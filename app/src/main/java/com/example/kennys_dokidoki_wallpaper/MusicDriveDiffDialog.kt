@@ -683,11 +683,38 @@ internal object MusicDriveDiffDialog {
                 if (trashCnt > 0) add("• Drive からゴミ箱へ移動: $trashCnt 曲")
             }
 
+            var destructivePushWarning: String? = null
+            if (activeTagRow != null && activeTagRow.plan.hasPushItems(activeTagRow.diff)) {
+                val p = activeTagRow.plan
+                val pushedChanges = activeTagRow.diff.trackTagChanges.filter {
+                    p.effectiveTrackAction(it.trackId) == TagSyncAction.PHONE_TO_CLOUD
+                }
+                val clearedTagCount = pushedChanges.count { it.oldTags.isEmpty() && it.newTags.isNotEmpty() }
+                val placeholderArtistCount = pushedChanges.count { ch ->
+                    ch.artistChanged && ch.newArtist.isNotBlank() && (
+                        ch.oldArtist.isBlank() ||
+                            ch.oldArtist.equals("BEMANI Sound Team", ignoreCase = true) ||
+                            ch.oldArtist.equals("V.A.", ignoreCase = true) ||
+                            ch.oldArtist.equals("Various Artists", ignoreCase = true)
+                        )
+                }
+                if (clearedTagCount > 0 || placeholderArtistCount > 0) {
+                    val details = buildList {
+                        if (clearedTagCount > 0) add("クラウド側のタグ消去: ${clearedTagCount}曲")
+                        if (placeholderArtistCount > 0) add("仮アーティスト名での上書き: ${placeholderArtistCount}曲")
+                    }
+                    destructivePushWarning =
+                        "\n\n⚠ 注意（端末 → クラウド上書き）\n" +
+                        details.joinToString(" / ") +
+                        "\nクラウド側の整理済みデータを残す場合は、一度キャンセルして「クラウドを優先」へ切り替えてください。"
+                }
+            }
+
             MaterialAlertDialogBuilder(context)
-                .setTitle("クラウド同期を実行")
-                .setMessage(lines.joinToString("\n"))
+                .setTitle(if (destructivePushWarning != null) "クラウド上書きの確認" else "クラウド同期を実行")
+                .setMessage(lines.joinToString("\n") + (destructivePushWarning ?: ""))
                 .setNegativeButton("キャンセル", null)
-                .setPositiveButton("実行する") { _, _ ->
+                .setPositiveButton(if (destructivePushWarning != null) "それでも実行" else "実行する") { _, _ ->
                     MusicDriveDiffSync.startBackgroundSync(
                         context = context,
                         items = audioItems,

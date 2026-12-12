@@ -305,6 +305,8 @@ internal object MusicTagCloudSync {
 
     private const val PREFS_NAME = "music_tag_cloud_sync_prefs"
     private const val KEY_LAST_APPLIED_PC_MS = "last_applied_pc_tags_ms_v2"
+    private const val KEY_LAST_SYNC_WALL_MS = "last_sync_wall_ms_v1"
+    private const val KEY_LOCAL_TAG_EDITED_MS = "local_tag_edited_ms_v1"
     private const val PC_SYNC_FILE = "music_tags_pc.json"
     private const val FALLBACK_LIBRARY_FILE = "music_library_latest.json"
     private const val KEY_PC_UPDATED_AT_MS = "pcUpdatedAtMs"
@@ -329,6 +331,15 @@ internal object MusicTagCloudSync {
         val leadingSilenceMs: Long? = null,
         val artDriveFileId: String? = null
     )
+
+    /** 端末上でユーザーがタグ・Favorite List・お気に入り・並び順・ループ等を手動編集した時刻を記録する */
+    fun markLocalTagEdited(context: Context) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LOCAL_TAG_EDITED_MS, System.currentTimeMillis())
+            .apply()
+    }
 
     fun isLoopDifferent(
         localEnabled: Boolean,
@@ -371,9 +382,13 @@ internal object MusicTagCloudSync {
 
                 val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 val lastAppliedMs = prefs.getLong(KEY_LAST_APPLIED_PC_MS, 0L)
+                val lastSyncWallMs = prefs.getLong(KEY_LAST_SYNC_WALL_MS, 0L)
+                val localTagEditedMs = prefs.getLong(KEY_LOCAL_TAG_EDITED_MS, 0L)
                 val cloudUnchangedSinceSync =
                     remoteInfo.modifiedTimeMs > 0L && remoteInfo.modifiedTimeMs <= lastAppliedMs
-                val suggested = if (cloudUnchangedSinceSync) {
+                val hasLocalEditsSinceSync =
+                    localTagEditedMs > 0L && localTagEditedMs > lastSyncWallMs
+                val suggested = if (cloudUnchangedSinceSync && hasLocalEditsSinceSync) {
                     TagSyncAction.PHONE_TO_CLOUD
                 } else {
                     TagSyncAction.CLOUD_TO_PHONE
@@ -435,13 +450,78 @@ internal object MusicTagCloudSync {
             }
         }
 
-        if (latestCloudMs > 0L) {
-            app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putLong(KEY_LAST_APPLIED_PC_MS, latestCloudMs)
-                .apply()
-        }
+        app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .apply {
+                if (latestCloudMs > 0L) {
+                    putLong(KEY_LAST_APPLIED_PC_MS, latestCloudMs)
+                }
+                putLong(KEY_LAST_SYNC_WALL_MS, System.currentTimeMillis())
+            }
+            .apply()
         plan.selectedItemCount(diff)
+    }
+
+    /**
+     * 新曲ダウンロード直後に、該当の新曲（addedAtMs >= addedSinceMs）だけへ
+     * クラウドJSON（music_tags_pc.json）のアーティスト名・アルバム名・タグ等を自動反映する。
+     * 既存の他曲やグローバル設定は一切変更しない。
+     */
+    suspend fun applyCloudMetadataToNewTracks(
+        context: Context,
+        addedSinceMs: Long,
+        cachedRemoteJson: String? = null
+    ): Int = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        MusicLibraryStore.ensureLoaded(app)
+        val local = MusicLibraryStore.snapshot.value
+        val newTrackIds = local.tracks
+            .filter { it.addedAtMs >= addedSinceMs }
+            .map { it.id }
+            .toSet()
+        if (newTrackIds.isEmpty()) {
+            return@withContext 0
+        }
+
+        val jsonText = cachedRemoteJson?.takeIf { it.isNotBlank() } ?: run {
+            val (gasUrl, gasToken) = MusicLibraryStore.loadDriveSyncConfig(app)
+            if (gasUrl.isBlank() || gasToken.isBlank()) {
+                return@withContext 0
+            }
+            runCatching {
+                DriveSessionCache.withValidSession(app, gasUrl, gasToken) { session ->
+                    val diaryMediaFolderId = session.folderIds[VaultMediaCategory.DIARY]
+                        ?: return@withValidSession null
+                    val remoteInfo = GoogleDriveClient.findMusicLibraryLatestDirect(
+                        session.accessToken,
+                        diaryMediaFolderId,
+                        fileName = PC_SYNC_FILE
+                    ) ?: GoogleDriveClient.findMusicLibraryLatestDirect(
+                        session.accessToken,
+                        diaryMediaFolderId,
+                        fileName = FALLBACK_LIBRARY_FILE
+                    ) ?: return@withValidSession null
+                    GoogleDriveClient.downloadFileTextDirect(session.accessToken, remoteInfo.fileId)
+                }
+            }.getOrNull()
+        } ?: return@withContext 0
+
+        val diff = runCatching { computeDiff(local, jsonText, 0L) }.getOrNull()
+            ?: return@withContext 0
+        val targetChanges = diff.trackTagChanges.filter { it.trackId in newTrackIds }
+        if (targetChanges.isEmpty()) {
+            return@withContext 0
+        }
+
+        val overrides = targetChanges.associate { it.trackId to TagSyncAction.CLOUD_TO_PHONE }
+        val newOnlyPlan = TagSyncPlan(
+            action = TagSyncAction.SKIP,
+            trackSourceOverrides = overrides
+        )
+        val updated = applyDiff(local, diff, newOnlyPlan)
+        MusicLibraryStore.applyTagSyncSnapshot(app, updated)
+        MusicPlayerController.syncLibrary(MusicLibraryStore.snapshot.value.tracks)
+        targetChanges.size
     }
 
     fun computeDiff(

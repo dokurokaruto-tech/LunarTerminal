@@ -342,6 +342,7 @@ object MusicLibraryStore {
             )
         }
         CloudDirtyTracker.markAutoBackupDirty(context, "loop:$trackId")
+        MusicTagCloudSync.markLocalTagEdited(context)
     }
 
     fun leadingSilenceOf(trackId: String): Long {
@@ -435,6 +436,7 @@ object MusicLibraryStore {
             current.copy(favoriteTags = nextFavs, tagPool = nextPool)
         }
         CloudDirtyTracker.markAutoBackupDirty(context, "tag:${clean.lowercase()}")
+        MusicTagCloudSync.markLocalTagEdited(context)
         return nowFavorite
     }
 
@@ -448,6 +450,7 @@ object MusicLibraryStore {
             current.copy(favoriteListTags = cleaned, tagPool = nextPool)
         }
         CloudDirtyTracker.markAutoBackupDirty(context, "tags:favorite_list")
+        MusicTagCloudSync.markLocalTagEdited(context)
     }
 
     /** Library の「Favorite List」に対してタグを追加・削除する（お気に入り星は変更しない） */
@@ -474,6 +477,7 @@ object MusicLibraryStore {
             current.copy(favoriteListTags = nextList, tagPool = nextPool)
         }
         CloudDirtyTracker.markAutoBackupDirty(context, "tag:${clean.lowercase()}")
+        MusicTagCloudSync.markLocalTagEdited(context)
         return nowInList
     }
 
@@ -489,6 +493,7 @@ object MusicLibraryStore {
             current.copy(tagTrackOrders = nextOrders)
         }
         CloudDirtyTracker.markAutoBackupDirty(context, "tag_order:$key")
+        MusicTagCloudSync.markLocalTagEdited(context)
     }
 
     /** タグ（Favorite List）のカスタムジャケットを設定・解除（null）する */
@@ -518,6 +523,7 @@ object MusicLibraryStore {
             current.copy(favoriteTags = cleaned, tagPool = nextPool)
         }
         CloudDirtyTracker.markAutoBackupDirty(context, "tags:favorites")
+        MusicTagCloudSync.markLocalTagEdited(context)
     }
 
     fun addTagToPool(context: Context, tag: String) {
@@ -533,6 +539,7 @@ object MusicLibraryStore {
             }
         }
         CloudDirtyTracker.markAutoBackupDirty(context, "tag:${clean.lowercase()}")
+        MusicTagCloudSync.markLocalTagEdited(context)
     }
 
     /** 指定タグを付与する楽曲セットを一括更新する（ジャケット複数選択用） */
@@ -561,6 +568,7 @@ object MusicLibraryStore {
             current.copy(tracks = updatedTracks, tagPool = nextPool)
         }
         CloudDirtyTracker.markAutoBackupDirty(context, "tag:${clean.lowercase()}")
+        MusicTagCloudSync.markLocalTagEdited(context)
     }
 
     fun toggleFavorite(context: Context, trackId: String) {
@@ -572,6 +580,7 @@ object MusicLibraryStore {
             )
         }
         CloudDirtyTracker.markAutoBackupDirty(context, "fav:$trackId")
+        MusicTagCloudSync.markLocalTagEdited(context)
     }
 
     /** 楽曲のユーザー編集タグを更新し、JSON保存および Google Drive 自動同期を予約する */
@@ -596,6 +605,7 @@ object MusicLibraryStore {
             )
         }
         CloudDirtyTracker.markAutoBackupDirty(context, "tags:$trackId")
+        MusicTagCloudSync.markLocalTagEdited(context)
         MusicPlayerController.syncLibrary(_snapshot.value.tracks)
     }
 

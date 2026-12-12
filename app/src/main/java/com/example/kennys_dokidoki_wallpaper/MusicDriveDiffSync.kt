@@ -358,6 +358,26 @@ internal object MusicDriveDiffSync {
                                 if (pendingQueue.isEmpty()) null else pendingQueue.removeFirst()
                             } ?: break
                             try {
+                                val batchStartMs = System.currentTimeMillis()
+                                var batchDownloadedNew = 0
+                                if (nextBatch.items.isNotEmpty()) {
+                                    val res = executeSyncPlan(
+                                        context = app,
+                                        items = nextBatch.items,
+                                        targetFolderId = nextBatch.targetFolderId,
+                                        tracker = tracker
+                                    ) { msg ->
+                                        tracker.updateDetail(msg)
+                                    }
+                                    batchDownloadedNew = res.downloadedNew
+                                    dlNew += res.downloadedNew
+                                    updLocal += res.updatedLocal
+                                    owDrive += res.overwrittenDrive
+                                    renDrive += res.renamedDrive
+                                    upDrive += res.uploadedDrive
+                                    trDrive += res.trashedDrive
+                                    failCnt += res.failed
+                                }
                                 if (nextBatch.activeTagDiff != null) {
                                     val plan = nextBatch.activeTagPlan
                                         ?: TagSyncPlan(action = TagSyncAction.CLOUD_TO_PHONE)
@@ -374,22 +394,14 @@ internal object MusicDriveDiffSync {
                                     tagUpdated += MusicTagCloudSync.executeTagSync(app, nextBatch.activeTagDiff, plan)
                                     tracker.taskFinished("タグ・Favorite List")
                                 }
-                                if (nextBatch.items.isNotEmpty()) {
-                                    val res = executeSyncPlan(
+                                if (batchDownloadedNew > 0) {
+                                    tracker.startPhase("新曲のクラウドタグを反映中...", 1)
+                                    tagUpdated += MusicTagCloudSync.applyCloudMetadataToNewTracks(
                                         context = app,
-                                        items = nextBatch.items,
-                                        targetFolderId = nextBatch.targetFolderId,
-                                        tracker = tracker
-                                    ) { msg ->
-                                        tracker.updateDetail(msg)
-                                    }
-                                    dlNew += res.downloadedNew
-                                    updLocal += res.updatedLocal
-                                    owDrive += res.overwrittenDrive
-                                    renDrive += res.renamedDrive
-                                    upDrive += res.uploadedDrive
-                                    trDrive += res.trashedDrive
-                                    failCnt += res.failed
+                                        addedSinceMs = batchStartMs,
+                                        cachedRemoteJson = nextBatch.activeTagDiff?.remoteJsonText
+                                    )
+                                    tracker.taskFinished("新曲タグ反映")
                                 }
                             } finally {
                                 MusicSyncStageManager.releaseAndDelete(nextBatch.stageDirs)
