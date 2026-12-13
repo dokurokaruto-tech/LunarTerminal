@@ -790,7 +790,9 @@ object ChatRichTextFormatter {
         density: Float,
         userNames: List<String> = listOf("ケニー"),
         nodeId: String? = null,
-        onRevealSeal: ((String, Int, RectF?) -> Unit)? = null
+        onRevealSeal: ((String, Int, RectF?) -> Unit)? = null,
+        allowSeal: Boolean = true,
+        allowAutoSealFallback: Boolean = true
     ): CharSequence {
         if (rawText.isEmpty() || preset == Preset.PLAIN) {
             return stripMarkup(rawText)
@@ -805,8 +807,8 @@ object ChatRichTextFormatter {
 
         // For PACHINKO_FEVER, pick a contiguous multi-line block (excluding Kenny/user dialogue)
         // Before 3 taps: sealed behind white frosted glass. After 3 taps: SUPER UNLOCKED rainbow-ruler sparkle climax!
-        val targetSealRange: IntRange? = if (preset == Preset.PACHINKO_FEVER && nodeId != null) {
-            pickPachinkoSealRange(lines, normalizedUserNames)
+        val targetSealRange: IntRange? = if (allowSeal && preset == Preset.PACHINKO_FEVER && nodeId != null) {
+            pickPachinkoSealRange(lines, normalizedUserNames, allowAutoFallback = allowAutoSealFallback)
         } else {
             null
         }
@@ -1023,7 +1025,11 @@ object ChatRichTextFormatter {
      * non-user/non-Kenny line to conceal behind the white frosted-glass PUSH seal.
      * Deterministic for identical text so re-opening the same image seals the exact same lines.
      */
-    private fun pickPachinkoSealRange(lines: List<String>, userNames: List<String>): IntRange? {
+    private fun pickPachinkoSealRange(
+        lines: List<String>,
+        userNames: List<String>,
+        allowAutoFallback: Boolean = true
+    ): IntRange? {
         val nonBlankIndices = lines.indices.filter { lines[it].trim().isNotEmpty() }
         if (nonBlankIndices.isEmpty()) return null
 
@@ -1033,8 +1039,8 @@ object ChatRichTextFormatter {
             REGEX_SEAL.containsMatchIn(t) && !isUserOrKennyLine(t, userNames)
         }
 
-        // Priority 2: auto-pick the hottest non-user/non-Kenny line
-        if (anchorIdx < 0) {
+        // Priority 2: auto-pick the hottest non-user/non-Kenny line (disabled on non-seal Pachinko S-game turns)
+        if (anchorIdx < 0 && allowAutoFallback) {
             var bestIdx = -1
             var bestScore = 0
             var lastCharDialogueIdx = -1

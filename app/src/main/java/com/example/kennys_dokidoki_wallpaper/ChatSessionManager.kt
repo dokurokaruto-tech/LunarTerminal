@@ -26,7 +26,8 @@ data class ChatNode(
     var cacheWriteTokens: Int? = null,
     var completionTokens: Int? = null,
     var usageCostUsd: Double? = null,
-    var cacheProvider: String? = null
+    var cacheProvider: String? = null,
+    var allowPachinkoSeal: Boolean? = null
 ) {
     internal var reasoningPhase: ChatReasoningPolicy.Phase = ChatReasoningPolicy.Phase.NONE
 }
@@ -260,6 +261,7 @@ object ChatSessionManager {
             node.completionTokens?.let { nObj.put("completionTokens", it) }
             node.usageCostUsd?.let { nObj.put("usageCostUsd", it) }
             node.cacheProvider?.let { nObj.put("cacheProvider", it) }
+            node.allowPachinkoSeal?.let { nObj.put("allowPachinkoSeal", it) }
             val childrenArray = JSONArray()
             node.childrenIds.forEach { childrenArray.put(it) }
             nObj.put("childrenIds", childrenArray)
@@ -309,7 +311,8 @@ object ChatSessionManager {
                         cacheWriteTokens = if (nObj.isNull("cacheWriteTokens")) null else nObj.optInt("cacheWriteTokens", -1).takeIf { it >= 0 },
                         completionTokens = if (nObj.isNull("completionTokens")) null else nObj.optInt("completionTokens", -1).takeIf { it >= 0 },
                         usageCostUsd = if (nObj.isNull("usageCostUsd")) null else nObj.optDouble("usageCostUsd", Double.NaN).takeIf { !it.isNaN() },
-                        cacheProvider = if (nObj.isNull("cacheProvider")) null else nObj.optString("cacheProvider", null)?.takeIf { it.isNotBlank() }
+                        cacheProvider = if (nObj.isNull("cacheProvider")) null else nObj.optString("cacheProvider", null)?.takeIf { it.isNotBlank() },
+                        allowPachinkoSeal = if (nObj.has("allowPachinkoSeal") && !nObj.isNull("allowPachinkoSeal")) nObj.optBoolean("allowPachinkoSeal") else null
                     ).apply {
                         reasoningPhase = if (reasoningText != null) {
                             ChatReasoningPolicy.Phase.FINISHED
