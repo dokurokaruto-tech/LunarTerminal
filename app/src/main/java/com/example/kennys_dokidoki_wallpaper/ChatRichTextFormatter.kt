@@ -71,17 +71,21 @@ object ChatRichTextFormatter {
      * Evaluates how "hot" an AI reply is for Pachinko pre-alert / RUSH combo scoring.
      * 0 = normal, 1 = 熱い(赤), 2 = 激アツ(金), 3 = 超激アツ(虹確定)
      */
+    private val REGEX_SENSORY_CLIMAX = Regex("(?:ドキ|熱く|濡れ|震え|吐息|密着|唇|胸|腰|指|触れ|好き|ダメ|やば|あっ|んっ|ふぁ|艶|とろ|脈打)")
+
     fun scoreHeatLevel(rawText: String): Int {
         if (rawText.isBlank()) return 0
         var pts = 0
         if (REGEX_SEAL.containsMatchIn(rawText)) pts += 4
         pts += REGEX_EMPHASIS.findAll(rawText).count() * 2
-        pts += REGEX_HEART.findAll(rawText).count()
+        pts += REGEX_HEART.findAll(rawText).count() * 2
         pts += REGEX_MARKER.findAll(rawText).count()
         if (rawText.contains("！！") || rawText.contains("っ！") || rawText.contains("ッ！")) pts += 2
+        else if (rawText.contains("！")) pts += 1
+        pts += REGEX_SENSORY_CLIMAX.findAll(rawText).count().coerceAtMost(3)
         return when {
-            pts >= 6 -> 3
-            pts >= 3 -> 2
+            pts >= 4 -> 3
+            pts >= 2 -> 2
             pts >= 1 -> 1
             else -> 0
         }
@@ -369,7 +373,7 @@ object ChatRichTextFormatter {
 
         // For PACHINKO_FEVER, pick at most 1 climax/sensual line to conceal behind an interactive PUSH seal
         val sealedLineIndex: Int = if (preset == Preset.PACHINKO_FEVER && nodeId != null && !isSealRevealed(nodeId)) {
-            pickPachinkoSealLineIndex(lines)
+            pickPachinkoSealLineIndex(lines, normalizedUserNames)
         } else {
             -1
         }
@@ -405,7 +409,7 @@ object ChatRichTextFormatter {
 
             if (index == sealedLineIndex && nodeId != null) {
                 val sealStart = result.length
-                val label = "⚡ TAP / PUSH で激アツ核心を解放 ⚡"
+                val label = "⚡ PUSH!! 激アツ核心を解放 ⚡"
                 result.append(label)
                 val sealEnd = result.length
                 result.setSpan(
@@ -465,29 +469,40 @@ object ChatRichTextFormatter {
     }
 
     /** Picks the single most dramatic/sensual line in a reply to conceal behind a Pachinko PUSH seal. */
-    private fun pickPachinkoSealLineIndex(lines: List<String>): Int {
+    private fun pickPachinkoSealLineIndex(lines: List<String>, userNames: List<String>): Int {
         // Priority 1: explicit ||...|| spoiler/climax markup from AI
         val explicitIdx = lines.indexOfFirst { REGEX_SEAL.containsMatchIn(it) }
         if (explicitIdx >= 0) return explicitIdx
 
-        // Priority 2: auto-pick the hottest line (for replies without explicit ||...|| or past logs)
+        // Priority 2: auto-pick the hottest non-user line (supports speaker-prefixed lines & sensory words)
         var bestIdx = -1
         var bestScore = 0
+        var lastCharDialogueIdx = -1
+        val nonBlankCount = lines.count { it.trim().length >= 6 }
+
         for (i in lines.indices) {
             val t = lines[i].trim()
-            if (t.length < 8) continue
+            if (t.length < 6) continue
+            val kind = classifyLine(t, userNames)
+            if (kind == LineKind.USER_DIALOGUE) continue
+            if (kind == LineKind.CHAR_DIALOGUE) lastCharDialogueIdx = i
+
             var score = 0
-            if (REGEX_EMPHASIS.containsMatchIn(t)) score += 4
-            if (REGEX_HEART.containsMatchIn(t)) score += 3
-            if (t.contains("！！") || t.contains("っ！") || t.contains("ッ！")) score += 3
-            if (REGEX_MARKER.containsMatchIn(t)) score += 2
-            if (t.startsWith("「") || t.startsWith("『")) score += 1
-            if (score >= 4 && score >= bestScore) {
+            if (REGEX_EMPHASIS.containsMatchIn(t)) score += 5
+            if (REGEX_HEART.containsMatchIn(t)) score += 4
+            if (t.contains("！！") || t.contains("っ！") || t.contains("ッ！")) score += 4
+            else if (t.contains("！")) score += 2
+            if (REGEX_MARKER.containsMatchIn(t)) score += 3
+            if (REGEX_SENSORY_CLIMAX.containsMatchIn(t)) score += 3
+            if (kind == LineKind.CHAR_DIALOGUE) score += 2
+            if (score >= 3 && score >= bestScore) {
                 bestScore = score
                 bestIdx = i
             }
         }
-        return bestIdx
+        if (bestIdx >= 0) return bestIdx
+        // Fallback for multi-line replies in PACHINKO_FEVER: seal the final character dialogue line so PUSH is always fun
+        return if (nonBlankCount >= 3 && lastCharDialogueIdx >= 0) lastCharDialogueIdx else -1
     }
 
     private fun classifyLine(trimmed: String, userNames: List<String>): LineKind {

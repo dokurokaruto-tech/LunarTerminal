@@ -3742,11 +3742,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
             2 -> {
                 triggerPachinkoHaptics(heavy = false)
-                shakeChatScreen(intensityDp = 5f)
-                playPachinkoBlackoutAndCutin("🔥 激アツ!! 先バレ発動 ×${pachinkoRushCount}! 🔥", withBlackout = false)
+                shakeChatScreen(intensityDp = 6f)
+                playPachinkoBlackoutAndCutin("🔥 激アツ!! 先バレ発動 ×${pachinkoRushCount}! 🔥", withBlackout = true)
             }
             else -> {
                 triggerPachinkoHaptics(heavy = false)
+                shakeChatScreen(intensityDp = 4f)
+                playPachinkoBlackoutAndCutin("⚡ チャンス到来!! 封印をPUSH!! ×${pachinkoRushCount} ⚡", withBlackout = false)
             }
         }
     }
