@@ -616,6 +616,10 @@ class MusicLockOverlayService : AccessibilityService() {
             }
             is MusicWallpaperHit.Seek -> applySeek(hit.fraction)
             MusicWallpaperHit.OpenColorPicker,
+            MusicWallpaperHit.ToggleMediaSwitcher,
+            is MusicWallpaperHit.SelectMediaSource,
+            MusicWallpaperHit.DismissMediaSwitcher,
+            MusicWallpaperHit.OpenExternalMediaSettings,
             MusicWallpaperHit.None -> Unit
         }
     }

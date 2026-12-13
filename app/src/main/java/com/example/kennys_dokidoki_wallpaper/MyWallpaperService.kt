@@ -491,7 +491,7 @@ class MyWallpaperService : WallpaperService() {
                             
                             if (distance <= TOUCH_TOLERANCE && (upTime - downTime) < 300L) {
                                 if (activeSourceKind == WallpaperSourceKind.MUSIC &&
-                                    tapCount == 0 &&
+                                    (tapCount == 0 || musicRenderer.isMediaSwitcherOpen) &&
                                     !isRecentsObstructingMusicTap() &&
                                     handleMusicTap(upX, upY)
                                 ) {
@@ -2065,6 +2065,7 @@ class MyWallpaperService : WallpaperService() {
         }
 
         private fun stopMusicObserver() {
+            musicRenderer.closeMediaSwitcher()
             cancelPostWakeLockChecks()
             val wasMorphing = lockMorphAnimator?.isRunning == true
             lockMorphAnimator?.cancel()
@@ -2181,6 +2182,40 @@ class MyWallpaperService : WallpaperService() {
                         val intent = MusicBgColorPickerActivity.createIntent(applicationContext, track.id)
                         launchActivityFromWallpaper(intent, 140)
                     }
+                    true
+                }
+                MusicWallpaperHit.ToggleMediaSwitcher -> {
+                    ExternalMediaHub.ensureStarted(applicationContext)
+                    ExternalMediaHub.refresh(applicationContext)
+                    musicRenderer.toggleMediaSwitcher()
+                    MusicTapSoundPlayer.play(applicationContext, layout.effectiveSfx(MusicTapSound.KEYPRESS), layout.sfxVolume)
+                    draw()
+                    true
+                }
+                is MusicWallpaperHit.SelectMediaSource -> {
+                    musicRenderer.closeMediaSwitcher()
+                    val pkg = hit.packageName
+                    if (pkg == null) {
+                        ExternalMediaHub.selectLocalSource()
+                    } else {
+                        if (localState.isPlaying) {
+                            MusicPlayerController.togglePlayPause(applicationContext)
+                        }
+                        ExternalMediaHub.selectExternalPackage(pkg)
+                    }
+                    MusicTapSoundPlayer.play(applicationContext, layout.effectiveSfx(MusicTapSound.NOTES), layout.sfxVolume)
+                    draw()
+                    true
+                }
+                MusicWallpaperHit.DismissMediaSwitcher -> {
+                    musicRenderer.closeMediaSwitcher()
+                    draw()
+                    true
+                }
+                MusicWallpaperHit.OpenExternalMediaSettings -> {
+                    musicRenderer.closeMediaSwitcher()
+                    ExternalMediaHub.openNotificationAccessSettings(applicationContext)
+                    draw()
                     true
                 }
                 MusicWallpaperHit.None -> false

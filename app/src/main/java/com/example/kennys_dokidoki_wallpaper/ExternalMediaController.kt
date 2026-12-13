@@ -439,6 +439,29 @@ object ExternalMediaHub {
         }
     }
 
+    /** ドロップダウンから LunarTune（内蔵プレーヤー）を明示選択する */
+    fun selectLocalSource() {
+        val st = _state.value
+        _state.value = st.copy(
+            preferLocalMode = true,
+            tickNonce = st.tickNonce + 1L
+        )
+    }
+
+    /** ドロップダウンから指定パッケージの外部メディアを明示選択する */
+    fun selectExternalPackage(packageName: String): Boolean {
+        val st = _state.value
+        val target = st.availableSessions.firstOrNull { it.packageName == packageName } ?: return false
+        selectedPackage = target.packageName
+        _state.value = st.copy(
+            activeSession = target,
+            preferLocalMode = false,
+            tickNonce = st.tickNonce + 1L
+        )
+        appContext?.let { scheduleRefresh(it) }
+        return true
+    }
+
     fun openActiveSourceApp(context: Context): Boolean {
         val controller = resolveActiveController()
         if (controller != null) {

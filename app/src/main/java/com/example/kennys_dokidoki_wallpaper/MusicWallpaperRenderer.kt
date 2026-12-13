@@ -23,6 +23,10 @@ sealed class MusicWallpaperHit {
     data object OpenQueue : MusicWallpaperHit()
     data object OpenColorPicker : MusicWallpaperHit()
     data class Seek(val fraction: Float) : MusicWallpaperHit()
+    data object ToggleMediaSwitcher : MusicWallpaperHit()
+    data class SelectMediaSource(val packageName: String?) : MusicWallpaperHit()
+    data object DismissMediaSwitcher : MusicWallpaperHit()
+    data object OpenExternalMediaSettings : MusicWallpaperHit()
 }
 
 enum class RenderCacheMode {
@@ -198,6 +202,63 @@ internal class MusicWallpaperRenderer {
     private val playPauseRect = RectF()
     private val nextRect = RectF()
     private val queueRect = RectF()
+    private val titleSwitcherRect = RectF()
+    private val titleSwitchIconRect = RectF()
+
+    private val dropdownBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val dropdownStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val dropdownDividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val dropdownTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        textAlign = Paint.Align.LEFT
+    }
+    private val dropdownSubPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        textAlign = Paint.Align.LEFT
+    }
+    private val dropdownBadgePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        textAlign = Paint.Align.RIGHT
+    }
+
+    private data class SwitcherRowEntry(
+        val label: String,
+        val subtitle: String,
+        val isPlaying: Boolean,
+        val isSelected: Boolean,
+        val isActionHint: Boolean,
+        val hit: MusicWallpaperHit
+    )
+
+    var isMediaSwitcherOpen: Boolean = false
+        private set
+
+    private val dropdownPanelRect = RectF()
+    private val dropdownRowRects = ArrayList<RectF>()
+    private val dropdownRowHits = ArrayList<MusicWallpaperHit>()
+
+    fun toggleMediaSwitcher(): Boolean {
+        isMediaSwitcherOpen = !isMediaSwitcherOpen
+        if (!isMediaSwitcherOpen) {
+            dropdownPanelRect.setEmpty()
+            dropdownRowRects.clear()
+            dropdownRowHits.clear()
+        }
+        return isMediaSwitcherOpen
+    }
+
+    fun closeMediaSwitcher() {
+        isMediaSwitcherOpen = false
+        dropdownPanelRect.setEmpty()
+        dropdownRowRects.clear()
+        dropdownRowHits.clear()
+    }
 
     fun draw(
         canvas: Canvas,
@@ -242,6 +303,16 @@ internal class MusicWallpaperRenderer {
 
         // 3. 動的コントロール部（シークバー・再生時間・5ボタン）
         drawDynamicControls(canvas, w, h, unit, layout, track, state, theme, externalSession)
+
+        // 4. 曲名＋左メディア切替アイコンのタップ領域を常に最新化 & 展開中ドロップダウンを描画
+        updateTitleSwitcherHitArea(w, h, unit, layout)
+        if (isMediaSwitcherOpen) {
+            drawMediaSwitcherDropdown(canvas, w, h, unit, layout, state, library, theme, externalSession)
+        } else {
+            dropdownPanelRect.setEmpty()
+            dropdownRowRects.clear()
+            dropdownRowHits.clear()
+        }
     }
 
     private fun drawStaticDirect(
@@ -451,16 +522,276 @@ internal class MusicWallpaperRenderer {
         val titleText = externalSession?.title?.ifBlank { externalSession.appLabel }
             ?: track?.title?.ifBlank { "No Title" }
             ?: "No Songs"
+        val iconSize = unit * 0.048f
+        val iconGap = unit * 0.018f
+        val maxTitleW = (panelWidth - iconSize - iconGap - unit * 0.016f).coerceAtLeast(unit * 0.22f)
         val ellipsizedTitle = TextUtils.ellipsize(
             titleText,
             titlePaint,
-            panelWidth,
+            maxTitleW,
             TextUtils.TruncateAt.END
         ).toString()
-        canvas.drawText(ellipsizedTitle, panelCenterX, titleY, titlePaint)
+        val textW = titlePaint.measureText(ellipsizedTitle)
+        val groupW = iconSize + iconGap + textW
+        val groupLeft = panelCenterX - groupW / 2f
+        val iconCx = groupLeft + iconSize / 2f
+        val iconCy = titleY - titlePaint.textSize * 0.34f
+
+        // 曲名の左に丸いメディア切替アイコンを配置
+        pillBgPaint.color = withAlpha(theme.foregroundArgb, 42)
+        canvas.drawCircle(iconCx, iconCy, iconSize / 2f, pillBgPaint)
+        iconStrokePaint.color = withAlpha(theme.foregroundArgb, 95)
+        iconStrokePaint.strokeWidth = (unit * 0.0026f).coerceAtLeast(1.2f)
+        canvas.drawCircle(iconCx, iconCy, iconSize / 2f, iconStrokePaint)
+        drawSourceSwitchIcon(
+            canvas,
+            iconCx,
+            iconCy,
+            iconSize * 0.30f,
+            theme.foregroundArgb,
+            (unit * 0.0040f).coerceAtLeast(1.8f)
+        )
+        titleSwitchIconRect.set(
+            iconCx - iconSize / 2f,
+            iconCy - iconSize / 2f,
+            iconCx + iconSize / 2f,
+            iconCy + iconSize / 2f
+        )
+
+        val textCenterX = groupLeft + iconSize + iconGap + textW / 2f
+        canvas.drawText(ellipsizedTitle, textCenterX, titleY, titlePaint)
+    }
+
+    private fun updateTitleSwitcherHitArea(
+        w: Float,
+        h: Float,
+        unit: Float,
+        layout: MusicWallpaperLayout
+    ) {
+        val safeMargin = w * layout.controlsMarginX.coerceIn(0.04f, 0.30f)
+        val panelWidth = (w - safeMargin * 2f).coerceAtLeast(unit * 0.38f)
+        val panelCenterX = (w * layout.controlsCenterX.coerceIn(0.20f, 0.80f))
+            .coerceIn(panelWidth / 2f, (w - panelWidth / 2f).coerceAtLeast(panelWidth / 2f))
+        val controlsY = h * layout.controlsY.coerceIn(0.20f, 0.95f)
+        val seekY = controlsY - unit * 0.095f
+        val titleY = seekY - unit * 0.064f
+        val titleSize = unit * 0.042f
+        val hitHalfW = (panelWidth * 0.50f).coerceAtLeast(unit * 0.24f)
+        titleSwitcherRect.set(
+            panelCenterX - hitHalfW,
+            titleY - titleSize * 1.15f,
+            panelCenterX + hitHalfW,
+            titleY + titleSize * 0.48f
+        )
+    }
+
+    private fun buildMediaSwitcherRows(
+        state: MusicPlaybackState,
+        library: MusicLibrarySnapshot,
+        externalSession: ExternalMediaSessionInfo?
+    ): List<SwitcherRowEntry> {
+        val extState = ExternalMediaHub.state.value
+        val rows = ArrayList<SwitcherRowEntry>()
+        val localTrack = state.currentTrack ?: library.tracks.firstOrNull()
+        val localSub = localTrack?.title?.ifBlank { "内蔵プレーヤー" } ?: "内蔵プレーヤー"
+        rows.add(
+            SwitcherRowEntry(
+                label = "LunarTune",
+                subtitle = localSub,
+                isPlaying = state.isPlaying,
+                isSelected = (externalSession == null),
+                isActionHint = false,
+                hit = MusicWallpaperHit.SelectMediaSource(null)
+            )
+        )
+        for (session in extState.availableSessions) {
+            val sub = buildString {
+                append(session.title.ifBlank { session.appLabel })
+                if (session.artist.isNotBlank() && session.artist != session.title) {
+                    append(" · ")
+                    append(session.artist)
+                }
+            }
+            rows.add(
+                SwitcherRowEntry(
+                    label = session.appLabel,
+                    subtitle = sub,
+                    isPlaying = session.isPlaying,
+                    isSelected = (externalSession?.packageName == session.packageName),
+                    isActionHint = false,
+                    hit = MusicWallpaperHit.SelectMediaSource(session.packageName)
+                )
+            )
+        }
+        if (!extState.hasPermission) {
+            rows.add(
+                SwitcherRowEntry(
+                    label = "外部アプリ連携を許可する",
+                    subtitle = "タップして通知アクセス設定を開く",
+                    isPlaying = false,
+                    isSelected = false,
+                    isActionHint = true,
+                    hit = MusicWallpaperHit.OpenExternalMediaSettings
+                )
+            )
+        } else if (extState.availableSessions.isEmpty()) {
+            rows.add(
+                SwitcherRowEntry(
+                    label = "他のメディアは未検出",
+                    subtitle = "Brave や YouTube 等で再生するとここに並びます",
+                    isPlaying = false,
+                    isSelected = false,
+                    isActionHint = true,
+                    hit = MusicWallpaperHit.DismissMediaSwitcher
+                )
+            )
+        }
+        return rows.take(6)
+    }
+
+    private fun drawMediaSwitcherDropdown(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        unit: Float,
+        layout: MusicWallpaperLayout,
+        state: MusicPlaybackState,
+        library: MusicLibrarySnapshot,
+        theme: MusicThemeColors,
+        externalSession: ExternalMediaSessionInfo?
+    ) {
+        val safeMargin = w * layout.controlsMarginX.coerceIn(0.04f, 0.30f)
+        val panelWidth = (w - safeMargin * 2f).coerceAtLeast(unit * 0.38f)
+        val panelCenterX = (w * layout.controlsCenterX.coerceIn(0.20f, 0.80f))
+            .coerceIn(panelWidth / 2f, (w - panelWidth / 2f).coerceAtLeast(panelWidth / 2f))
+        val controlsY = h * layout.controlsY.coerceIn(0.20f, 0.95f)
+        val seekY = controlsY - unit * 0.095f
+        val titleY = seekY - unit * 0.064f
+
+        // 開いている間、左の切替アイコンをアクセントリングでハイライト
+        if (!titleSwitchIconRect.isEmpty) {
+            iconStrokePaint.color = theme.accentArgb
+            iconStrokePaint.strokeWidth = (unit * 0.0048f).coerceAtLeast(2f)
+            canvas.drawCircle(
+                titleSwitchIconRect.centerX(),
+                titleSwitchIconRect.centerY(),
+                titleSwitchIconRect.width() / 2f + unit * 0.003f,
+                iconStrokePaint
+            )
+        }
+
+        val rows = buildMediaSwitcherRows(state, library, externalSession)
+        val menuW = (panelWidth * 0.98f).coerceIn(unit * 0.58f, w * 0.90f)
+        val menuLeft = (panelCenterX - menuW / 2f).coerceIn(w * 0.04f, (w - menuW - w * 0.04f).coerceAtLeast(w * 0.04f))
+        val padV = unit * 0.016f
+        val padH = unit * 0.022f
+        val rowH = unit * 0.104f
+        val menuH = padV * 2f + rowH * rows.size
+        val preferredTop = titleY + unit * 0.024f
+        val maxTop = (h - menuH - unit * 0.04f).coerceAtLeast(unit * 0.06f)
+        val menuTop = preferredTop.coerceAtMost(maxTop)
+
+        dropdownPanelRect.set(menuLeft, menuTop, menuLeft + menuW, menuTop + menuH)
+        val corner = unit * 0.036f
+
+        // 影
+        reusableShadowRect.set(dropdownPanelRect)
+        reusableShadowRect.offset(0f, unit * 0.010f)
+        shadowPaint.color = 0x7A000000
+        canvas.drawRoundRect(reusableShadowRect, corner, corner, shadowPaint)
+
+        // フロストダーク背景＋外枠
+        dropdownBgPaint.color = 0xEC161822.toInt()
+        canvas.drawRoundRect(dropdownPanelRect, corner, corner, dropdownBgPaint)
+        dropdownStrokePaint.color = 0x45FFFFFF
+        dropdownStrokePaint.strokeWidth = (unit * 0.0028f).coerceAtLeast(1.3f)
+        canvas.drawRoundRect(dropdownPanelRect, corner, corner, dropdownStrokePaint)
+
+        dropdownRowRects.clear()
+        dropdownRowHits.clear()
+
+        val dotRadius = unit * 0.010f
+        val dotX = menuLeft + padH + dotRadius
+        val textLeft = dotX + dotRadius + unit * 0.022f
+        val rightColW = unit * 0.085f
+        val maxTextW = (menuLeft + menuW - padH - rightColW - textLeft).coerceAtLeast(unit * 0.20f)
+
+        dropdownTitlePaint.textSize = unit * 0.031f
+        dropdownSubPaint.textSize = unit * 0.023f
+        dropdownBadgePaint.textSize = unit * 0.028f
+        dropdownDividerPaint.color = 0x20FFFFFF
+        dropdownDividerPaint.strokeWidth = (unit * 0.0018f).coerceAtLeast(1f)
+
+        for (i in rows.indices) {
+            val row = rows[i]
+            val rTop = menuTop + padV + i * rowH
+            val rBottom = rTop + rowH
+            val rowRect = RectF(menuLeft + unit * 0.012f, rTop + unit * 0.004f, menuLeft + menuW - unit * 0.012f, rBottom - unit * 0.004f)
+            dropdownRowRects.add(rowRect)
+            dropdownRowHits.add(row.hit)
+
+            if (row.isSelected) {
+                pillBgPaint.color = withAlpha(theme.accentArgb, 62)
+                canvas.drawRoundRect(rowRect, corner * 0.58f, corner * 0.58f, pillBgPaint)
+                dropdownStrokePaint.color = withAlpha(theme.accentArgb, 165)
+                dropdownStrokePaint.strokeWidth = (unit * 0.0028f).coerceAtLeast(1.3f)
+                canvas.drawRoundRect(rowRect, corner * 0.58f, corner * 0.58f, dropdownStrokePaint)
+            }
+
+            if (i > 0) {
+                canvas.drawLine(
+                    menuLeft + padH,
+                    rTop,
+                    menuLeft + menuW - padH,
+                    rTop,
+                    dropdownDividerPaint
+                )
+            }
+
+            val rowCy = (rTop + rBottom) / 2f
+            // 左側の状態ドット
+            iconFillPaint.color = when {
+                row.isPlaying -> theme.accentArgb
+                row.isSelected -> 0xE6FFFFFF.toInt()
+                row.isActionHint -> 0x66FFFFFF
+                else -> 0x55FFFFFF
+            }
+            canvas.drawCircle(dotX, rowCy, dotRadius, iconFillPaint)
+
+            // 1行目: メディア／アプリ名
+            dropdownTitlePaint.color = if (row.isActionHint) 0xCC9AD8FF.toInt() else 0xFFFFFFFF.toInt()
+            val titleLabel = if (row.isPlaying) "${row.label}  ▶" else row.label
+            val ellTitle = TextUtils.ellipsize(titleLabel, dropdownTitlePaint, maxTextW, TextUtils.TruncateAt.END).toString()
+            canvas.drawText(ellTitle, textLeft, rowCy - unit * 0.007f, dropdownTitlePaint)
+
+            // 2行目: 曲名・タイトル
+            dropdownSubPaint.color = 0xB8E2E6F0.toInt()
+            val ellSub = TextUtils.ellipsize(row.subtitle, dropdownSubPaint, maxTextW, TextUtils.TruncateAt.END).toString()
+            canvas.drawText(ellSub, textLeft, rowCy + unit * 0.028f, dropdownSubPaint)
+
+            // 右端: 選択中チェックマーク
+            if (row.isSelected) {
+                dropdownBadgePaint.color = theme.accentArgb
+                canvas.drawText("✓", menuLeft + menuW - padH, rowCy + dropdownBadgePaint.textSize * 0.35f, dropdownBadgePaint)
+            }
+        }
     }
 
     fun hitTest(x: Float, y: Float): MusicWallpaperHit {
+        if (isMediaSwitcherOpen) {
+            if (!titleSwitcherRect.isEmpty && titleSwitcherRect.contains(x, y)) {
+                return MusicWallpaperHit.ToggleMediaSwitcher
+            }
+            for (i in dropdownRowRects.indices) {
+                if (dropdownRowRects[i].contains(x, y)) {
+                    return dropdownRowHits[i]
+                }
+            }
+            return MusicWallpaperHit.DismissMediaSwitcher
+        }
+        if (!titleSwitcherRect.isEmpty && titleSwitcherRect.contains(x, y)) {
+            return MusicWallpaperHit.ToggleMediaSwitcher
+        }
         if (containsWithSlop(paletteRect, x, y)) {
             return MusicWallpaperHit.OpenColorPicker
         }
