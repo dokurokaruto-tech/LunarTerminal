@@ -1245,6 +1245,8 @@ class ChatAdapter(
     private val onSelectSuggestion: (String) -> Unit,
     private val onRetrySuggestions: (ChatNode) -> Unit,
     private val onRevealSeal: (String, Int, RectF?) -> Unit = { _, _, _ -> },
+    private val onSelectSuggestionA: ((String) -> Unit)? = null,
+    private val onSelectSuggestionB: ((String) -> Unit)? = null,
     private val onSelectSuggestionC: ((String) -> Unit)? = null
 ) : RecyclerView.Adapter<ChatAdapter.ViewHolder>() {
 
@@ -1580,23 +1582,42 @@ class ChatAdapter(
                 val density = holder.itemView.context.resources.displayMetrics.density
                 val isCasinoStyle = textStylePreset == ChatRichTextFormatter.Preset.CASINO_FEVER
                 val isPachinkoStyle = textStylePreset == ChatRichTextFormatter.Preset.PACHINKO_FEVER
-                holder.btnSuggestA.text = node.suggestionA?.let { ChatRichTextFormatter.formatSuggestionText("A", it, 0, textStylePreset, density) } ?: ""
-                holder.btnSuggestB.text = node.suggestionB?.let { ChatRichTextFormatter.formatSuggestionText("B", it, 1, textStylePreset, density) } ?: ""
-                val choiceCPrefix = if (isPachinkoStyle) {
-                    PachinkoSGamePolicy.choiceCBadgePrefix(
-                        holder.itemView.context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-                    )
+                val suggestPrefs = if (isPachinkoStyle) {
+                    holder.itemView.context.getSharedPreferences("settings", Context.MODE_PRIVATE)
                 } else {
-                    ""
+                    null
                 }
+                val choiceAPrefix = suggestPrefs?.let { PachinkoSGamePolicy.choiceABadgePrefix(it) } ?: ""
+                val choiceBPrefix = suggestPrefs?.let { PachinkoSGamePolicy.choiceBBadgePrefix(it) } ?: ""
+                val choiceCPrefix = suggestPrefs?.let { PachinkoSGamePolicy.choiceCBadgePrefix(it) } ?: ""
+                holder.btnSuggestA.text = node.suggestionA?.let {
+                    ChatRichTextFormatter.formatSuggestionText("A", "$choiceAPrefix$it", 0, textStylePreset, density)
+                } ?: ""
+                holder.btnSuggestB.text = node.suggestionB?.let {
+                    ChatRichTextFormatter.formatSuggestionText("B", "$choiceBPrefix$it", 1, textStylePreset, density)
+                } ?: ""
                 holder.btnSuggestC.text = node.suggestionC?.let {
                     ChatRichTextFormatter.formatSuggestionText("C", "$choiceCPrefix$it", 2, textStylePreset, density)
                 } ?: ""
                 holder.btnSuggestA.visibility = if (node.suggestionA.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestB.visibility = if (node.suggestionB.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestC.visibility = if (node.suggestionC.isNullOrBlank()) View.GONE else View.VISIBLE
-                holder.btnSuggestA.setOnClickListener { onSelectSuggestion(node.suggestionA ?: "") }
-                holder.btnSuggestB.setOnClickListener { onSelectSuggestion(node.suggestionB ?: "") }
+                holder.btnSuggestA.setOnClickListener {
+                    val txt = node.suggestionA ?: ""
+                    if (isPachinkoStyle && onSelectSuggestionA != null) {
+                        onSelectSuggestionA.invoke(txt)
+                    } else {
+                        onSelectSuggestion(txt)
+                    }
+                }
+                holder.btnSuggestB.setOnClickListener {
+                    val txt = node.suggestionB ?: ""
+                    if (isPachinkoStyle && onSelectSuggestionB != null) {
+                        onSelectSuggestionB.invoke(txt)
+                    } else {
+                        onSelectSuggestion(txt)
+                    }
+                }
                 holder.btnSuggestC.setOnClickListener {
                     val txt = node.suggestionC ?: ""
                     if (isPachinkoStyle && onSelectSuggestionC != null) {
@@ -1635,17 +1656,17 @@ class ChatAdapter(
                                 when (idx) {
                                     0 -> GradientDrawable(
                                         GradientDrawable.Orientation.LEFT_RIGHT,
-                                        intArrayOf(Color.parseColor("#EEB00000"), Color.parseColor("#EEFF0022"))
+                                        intArrayOf(Color.parseColor("#EE00796B"), Color.parseColor("#EE26A69A"))
                                     ).apply {
                                         cornerRadius = 14f * density
-                                        setStroke((2.2f * density).toInt().coerceAtLeast(3), Color.parseColor("#FFFFFF00"))
+                                        setStroke((2.2f * density).toInt().coerceAtLeast(3), Color.parseColor("#FF80CBC4"))
                                     }
                                     1 -> GradientDrawable(
                                         GradientDrawable.Orientation.LEFT_RIGHT,
-                                        intArrayOf(Color.parseColor("#EEB85C00"), Color.parseColor("#EEFFAA00"))
+                                        intArrayOf(Color.parseColor("#EEB71C1C"), Color.parseColor("#EEE91E63"))
                                     ).apply {
                                         cornerRadius = 14f * density
-                                        setStroke((2.4f * density).toInt().coerceAtLeast(3), Color.parseColor("#FFFFFF00"))
+                                        setStroke((2.4f * density).toInt().coerceAtLeast(3), Color.parseColor("#FFFFD54F"))
                                     }
                                     else -> GradientDrawable(
                                         GradientDrawable.Orientation.LEFT_RIGHT,
@@ -3206,6 +3227,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             },
             onRevealSeal = { nodeId, hitCount, sealRect ->
                 triggerPachinkoSealReveal(nodeId, hitCount, sealRect)
+            },
+            onSelectSuggestionA = { text ->
+                triggerChoiceAPachinkoAffectionateSend(text)
+            },
+            onSelectSuggestionB = { text ->
+                triggerChoiceBPachinkoGachaAndSend(text)
             },
             onSelectSuggestionC = { text ->
                 triggerChoiceCPachinkoGachaAndSend(text)
@@ -4914,6 +4941,48 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         scroll.addView(container)
 
+        // --- 選択肢C Sガチャ＆RUSH ゲーム設定（アプリ内編集＋Drive即時同期） ---
+        val sGameCard = LinearLayout(dialogContext).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(12.dp(), 11.dp(), 12.dp(), 11.dp())
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.parseColor("#2A1438"), Color.parseColor("#1D1433"))
+            ).apply {
+                cornerRadius = 10.dp().toFloat()
+                setStroke(1.5f.let { (it * density).toInt() }, Color.parseColor("#CCAA66FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 12.dp() }
+        }
+        val sGameSummaryTv = TextView(dialogContext).apply {
+            val sc = PachinkoSGamePolicy.loadConfig(getSharedPreferences("settings", Context.MODE_PRIVATE))
+            val statusStr = if (sc.enabled) "ON" else "OFF"
+            text = "🎰 Sガチャ＆RUSH ゲーム設定（Drive同期）\n現在: $statusStr ｜ 当たり${sc.hitRatePercent}% ｜ 継続${sc.rushContinueRatePercent}% ｜ 天井${sc.ceilingMissCount}回 ｜ ${sc.rushDurationTurns}T"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F5E1FF"))
+        }
+        sGameCard.addView(sGameSummaryTv)
+        val sGameOpenBtn = TextView(dialogContext).apply {
+            text = "確率・天井・S指示書を編集してDrive同期する →"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFE57F"))
+            setPadding(0, 6.dp(), 0, 2.dp())
+            setOnClickListener {
+                showPachinkoSGameSettingsDialog(dialogContext) {
+                    val sc = PachinkoSGamePolicy.loadConfig(getSharedPreferences("settings", Context.MODE_PRIVATE))
+                    val statusStr = if (sc.enabled) "ON" else "OFF"
+                    sGameSummaryTv.text = "🎰 Sガチャ＆RUSH ゲーム設定（Drive同期）\n現在: $statusStr ｜ 当たり${sc.hitRatePercent}% ｜ 継続${sc.rushContinueRatePercent}% ｜ 天井${sc.ceilingMissCount}回 ｜ ${sc.rushDurationTurns}T"
+                }
+            }
+        }
+        sGameCard.addView(sGameOpenBtn)
+        container.addView(sGameCard)
+
         // --- 激アツ文章構成プロンプト設定（パチンコ激アツ選択時のみ自動適用） ---
         val climaxCard = LinearLayout(dialogContext).apply {
             orientation = LinearLayout.VERTICAL
@@ -5274,6 +5343,236 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             .show()
     }
 
+    /** パチンコUI「選択肢C Sガチャ＆RUSH」の確率・天井・指示書をアプリ内で編集し、Driveへ即時同期するダイアログ */
+    private fun showPachinkoSGameSettingsDialog(
+        dialogContext: Context,
+        onSaved: (() -> Unit)? = null
+    ) {
+        val density = resources.displayMetrics.density
+        fun Int.dp(): Int = (this * density).toInt()
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val cfg = PachinkoSGamePolicy.loadConfig(prefs)
+        val state = PachinkoSGamePolicy.loadState(prefs)
+
+        val scroll = android.widget.ScrollView(dialogContext)
+        val container = LinearLayout(dialogContext).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16.dp(), 12.dp(), 16.dp(), 8.dp())
+        }
+        scroll.addView(container)
+
+        // 現在の状態ステータス表示＋リセットボタン
+        val statusCard = LinearLayout(dialogContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(12.dp(), 9.dp(), 10.dp(), 9.dp())
+            background = GradientDrawable().apply {
+                cornerRadius = 10.dp().toFloat()
+                setColor(Color.parseColor("#221633"))
+                setStroke(1.dp(), Color.parseColor("#7E57C2"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 10.dp() }
+        }
+        fun formatStateSummary(st: PachinkoSGamePolicy.State, ceiling: Int): String {
+            return if (st.isInRush) {
+                "現在: 🔥 S-RUSH Lv.${st.rushLevel}（残${st.rushRemainingTurns}G）｜ 累計 ${st.totalHits}/${st.totalSpins}回"
+            } else {
+                val rem = st.remainingToCeiling(ceiling)
+                val ceilStr = if (rem > 0) "天井まであと${rem}回" else "天井なし"
+                "現在: 通常（連続ハズレ ${st.missStreak}回 / $ceilStr）｜ 累計 ${st.totalHits}/${st.totalSpins}回"
+            }
+        }
+        val stateTv = TextView(dialogContext).apply {
+            text = formatStateSummary(state, cfg.ceilingMissCount)
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#E6D8FA"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val resetStateBtn = TextView(dialogContext).apply {
+            text = "状態リセット"
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFAB91"))
+            setPadding(8.dp(), 4.dp(), 8.dp(), 4.dp())
+            background = GradientDrawable().apply {
+                cornerRadius = 6.dp().toFloat()
+                setColor(Color.parseColor("#33FF7043"))
+                setStroke(1.dp(), Color.parseColor("#88FF7043"))
+            }
+            setOnClickListener {
+                val reset = PachinkoSGamePolicy.State()
+                PachinkoSGamePolicy.saveState(prefs, reset)
+                stateTv.text = formatStateSummary(reset, cfg.ceilingMissCount)
+                updatePachinkoRushBadge()
+                if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+                Toast.makeText(this@ChatOverlayActivity, "RUSH・連続ハズレ状態をリセットしました", Toast.LENGTH_SHORT).show()
+            }
+        }
+        statusCard.addView(stateTv)
+        statusCard.addView(resetStateBtn)
+        container.addView(statusCard)
+
+        // ON/OFF スイッチ
+        val swEnabled = SwitchCompat(dialogContext).apply {
+            text = "パチンコUI時に選択肢CのSガチャを有効にする"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFF0FF"))
+            isChecked = cfg.enabled
+            setPadding(0, 4.dp(), 0, 10.dp())
+        }
+        container.addView(swEnabled)
+
+        fun addNumberField(label: String, initialValue: Int, hintText: String): EditText {
+            val row = LinearLayout(dialogContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 8.dp() }
+            }
+            val tv = TextView(dialogContext).apply {
+                text = label
+                textSize = 12f
+                setTextColor(Color.parseColor("#E6E1E5"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val et = EditText(dialogContext).apply {
+                setText(initialValue.toString())
+                hint = hintText
+                inputType = InputType.TYPE_CLASS_NUMBER
+                textSize = 13f
+                gravity = android.view.Gravity.CENTER
+                setTextColor(Color.parseColor("#FFFDF0"))
+                setHintTextColor(Color.parseColor("#8C7E96"))
+                setPadding(10.dp(), 6.dp(), 10.dp(), 6.dp())
+                background = GradientDrawable().apply {
+                    cornerRadius = 8.dp().toFloat()
+                    setColor(Color.parseColor("#181224"))
+                    setStroke(1.dp(), Color.parseColor("#5A4475"))
+                }
+                layoutParams = LinearLayout.LayoutParams(82.dp(), LinearLayout.LayoutParams.WRAP_CONTENT)
+            }
+            row.addView(tv)
+            row.addView(et)
+            container.addView(row)
+            return et
+        }
+
+        val etHitRate = addNumberField("👑 C枠(ドS) 大当たり確率 (% / 1〜100)", cfg.hitRatePercent, "35")
+        val etContinueRate = addNumberField("👑 C枠(ドS) RUSH継続＆昇格率 (%)", cfg.rushContinueRatePercent, "65")
+        val etCeiling = addNumberField("👑 C枠(ドS) 天井回数 (0=なし)", cfg.ceilingMissCount, "5")
+        val etYHitRate = addNumberField("🔥 B枠(独占欲) 大当たり確率 (% / 1〜100)", cfg.yHitRatePercent, "40")
+        val etYContinueRate = addNumberField("🔥 B枠(独占欲) RUSH継続＆昇格率 (%)", cfg.yRushContinueRatePercent, "65")
+        val etYCeiling = addNumberField("🔥 B枠(独占欲) 天井回数 (0=なし)", cfg.yCeilingMissCount, "5")
+        val etSuperRate = addNumberField("★ 共通：初当たりSSR直行率 (% / 0〜100)", cfg.superHitRatePercent, "20")
+        val etDuration = addNumberField("★ 共通：RUSH継続ターン数 (1〜20)", cfg.rushDurationTurns, "3")
+
+        fun addDirectiveField(label: String, initialText: String): EditText {
+            val tv = TextView(dialogContext).apply {
+                text = label
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#FFE082"))
+                setPadding(0, 8.dp(), 0, 4.dp())
+            }
+            val et = EditText(dialogContext).apply {
+                setText(initialText)
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#F5F0FA"))
+                setHintTextColor(Color.parseColor("#8C7E96"))
+                minLines = 3
+                maxLines = 6
+                gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                setPadding(10.dp(), 8.dp(), 10.dp(), 8.dp())
+                background = GradientDrawable().apply {
+                    cornerRadius = 8.dp().toFloat()
+                    setColor(Color.parseColor("#140D18"))
+                    setStroke(1.dp(), Color.parseColor("#4D3554"))
+                }
+            }
+            container.addView(tv)
+            container.addView(et)
+            return et
+        }
+
+        val etChoiceCRule = addDirectiveField("🎰 3属性ルーレット（A/B/C）サジェスト生成ルール", cfg.choiceCSuggestRule)
+        val etAffDir = addDirectiveField("💚 A枠（溺愛・甘やかし安定）の指示書", cfg.affectionateDirective)
+        val etYMissDir = addDirectiveField("✧ B枠(独占欲) ハズレ時の指示書", cfg.yMissDirective)
+        val etYLv1Dir = addDirectiveField("💗 B枠 独占欲RUSH Lv.1（SR・ヤキモチ）の指示書", cfg.yRushDirectiveLv1)
+        val etYLv2Dir = addDirectiveField("🔥 B枠 独占欲RUSH Lv.2（SSR・重め束縛）の指示書", cfg.yRushDirectiveLv2)
+        val etYLv3Dir = addDirectiveField("🌹 B枠 独占欲RUSH Lv.3（UR・完全執着）の指示書", cfg.yRushDirectiveLv3)
+        val etMissDir = addDirectiveField("✧ C枠(ドS) ハズレ時の指示書", cfg.missDirective)
+        val etLv1Dir = addDirectiveField("✨ C枠 S-RUSH Lv.1（SR・小悪魔からかい）の指示書", cfg.rushDirectiveLv1)
+        val etLv2Dir = addDirectiveField("🔥 C枠 S-RUSH Lv.2（SSR・強気ドS覚醒）の指示書", cfg.rushDirectiveLv2)
+        val etLv3Dir = addDirectiveField("👑 C枠 S-RUSH Lv.3（UR・完全ドS支配）の指示書", cfg.rushDirectiveLv3)
+
+        val syncHintTv = TextView(dialogContext).apply {
+            text = "※「保存してDrive同期」を押すと chat_config_latest.json に即時反映され、他端末やGeminiからも同じ設定を参照・編集できます。"
+            textSize = 11f
+            setTextColor(Color.parseColor("#B8AEC4"))
+            setPadding(0, 10.dp(), 0, 4.dp())
+        }
+        container.addView(syncHintTv)
+
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+            .setTitle("🎰 パチンコ 3属性性格ルーレット設定")
+            .setView(scroll)
+            .setNeutralButton("初期値に戻す") { _, _ ->
+                val def = PachinkoSGamePolicy.defaultConfig()
+                PachinkoSGamePolicy.saveConfig(prefs, def)
+                ChatRealtimeCloudSync.schedulePushConfig(
+                    this@ChatOverlayActivity,
+                    immediate = true,
+                    changedKey = PachinkoSGamePolicy.CONFIG_SYNC_KEY
+                )
+                updatePachinkoRushBadge()
+                if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+                onSaved?.invoke()
+                Toast.makeText(this@ChatOverlayActivity, "Sガチャ設定を初期値に戻してDrive同期しました", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .setPositiveButton("保存してDrive同期") { _, _ ->
+                val def = PachinkoSGamePolicy.defaultConfig()
+                val newConfig = PachinkoSGamePolicy.Config(
+                    enabled = swEnabled.isChecked,
+                    hitRatePercent = (etHitRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.hitRatePercent).coerceIn(1, 100),
+                    superHitRatePercent = (etSuperRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.superHitRatePercent).coerceIn(0, 100),
+                    rushContinueRatePercent = (etContinueRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.rushContinueRatePercent).coerceIn(1, 100),
+                    ceilingMissCount = (etCeiling.text?.toString()?.trim()?.toIntOrNull() ?: cfg.ceilingMissCount).coerceIn(0, 99),
+                    rushDurationTurns = (etDuration.text?.toString()?.trim()?.toIntOrNull() ?: cfg.rushDurationTurns).coerceIn(1, 20),
+                    yHitRatePercent = (etYHitRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.yHitRatePercent).coerceIn(1, 100),
+                    yRushContinueRatePercent = (etYContinueRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.yRushContinueRatePercent).coerceIn(1, 100),
+                    yCeilingMissCount = (etYCeiling.text?.toString()?.trim()?.toIntOrNull() ?: cfg.yCeilingMissCount).coerceIn(0, 99),
+                    choiceCSuggestRule = etChoiceCRule.text?.toString()?.trim()?.ifEmpty { def.choiceCSuggestRule } ?: def.choiceCSuggestRule,
+                    affectionateDirective = etAffDir.text?.toString()?.trim()?.ifEmpty { def.affectionateDirective } ?: def.affectionateDirective,
+                    missDirective = etMissDir.text?.toString()?.trim()?.ifEmpty { def.missDirective } ?: def.missDirective,
+                    rushDirectiveLv1 = etLv1Dir.text?.toString()?.trim()?.ifEmpty { def.rushDirectiveLv1 } ?: def.rushDirectiveLv1,
+                    rushDirectiveLv2 = etLv2Dir.text?.toString()?.trim()?.ifEmpty { def.rushDirectiveLv2 } ?: def.rushDirectiveLv2,
+                    rushDirectiveLv3 = etLv3Dir.text?.toString()?.trim()?.ifEmpty { def.rushDirectiveLv3 } ?: def.rushDirectiveLv3,
+                    yMissDirective = etYMissDir.text?.toString()?.trim()?.ifEmpty { def.yMissDirective } ?: def.yMissDirective,
+                    yRushDirectiveLv1 = etYLv1Dir.text?.toString()?.trim()?.ifEmpty { def.yRushDirectiveLv1 } ?: def.yRushDirectiveLv1,
+                    yRushDirectiveLv2 = etYLv2Dir.text?.toString()?.trim()?.ifEmpty { def.yRushDirectiveLv2 } ?: def.yRushDirectiveLv2,
+                    yRushDirectiveLv3 = etYLv3Dir.text?.toString()?.trim()?.ifEmpty { def.yRushDirectiveLv3 } ?: def.yRushDirectiveLv3
+                )
+                PachinkoSGamePolicy.saveConfig(prefs, newConfig)
+                ChatRealtimeCloudSync.schedulePushConfig(
+                    this@ChatOverlayActivity,
+                    immediate = true,
+                    changedKey = PachinkoSGamePolicy.CONFIG_SYNC_KEY
+                )
+                updatePachinkoRushBadge()
+                if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+                onSaved?.invoke()
+                Toast.makeText(this@ChatOverlayActivity, "Sガチャ設定を保存し、Driveへ同期しました", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
     private fun showGestureDebugLogDialog(dialogContext: Context) {
         val density = resources.displayMetrics.density
         fun Int.dp(): Int = (this * density).toInt()
@@ -5601,10 +5900,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         pachinkoRushBadge?.apply {
             if (sRushText != null) {
                 text = sRushText
-                val gradColors = when (sState.rushLevel) {
-                    3 -> intArrayOf(Color.parseColor("#F59C27B0"), Color.parseColor("#F5FF1744"), Color.parseColor("#F5FFD600"))
-                    2 -> intArrayOf(Color.parseColor("#F5D500F9"), Color.parseColor("#F5FF4081"))
-                    else -> intArrayOf(Color.parseColor("#F57C4DFF"), Color.parseColor("#F5FF80AB"))
+                val isPossessive = sState.activeRushRoute == PachinkoSGamePolicy.Route.POSSESSIVE
+                val gradColors = if (isPossessive) {
+                    when (sState.rushLevel) {
+                        3 -> intArrayOf(Color.parseColor("#F5B71C1C"), Color.parseColor("#F5FF1744"), Color.parseColor("#F5FFD600"))
+                        2 -> intArrayOf(Color.parseColor("#F5C2185B"), Color.parseColor("#F5FF5252"))
+                        else -> intArrayOf(Color.parseColor("#F5D81B60"), Color.parseColor("#F5FF8A80"))
+                    }
+                } else {
+                    when (sState.rushLevel) {
+                        3 -> intArrayOf(Color.parseColor("#F59C27B0"), Color.parseColor("#F5FF1744"), Color.parseColor("#F5FFD600"))
+                        2 -> intArrayOf(Color.parseColor("#F5D500F9"), Color.parseColor("#F5FF4081"))
+                        else -> intArrayOf(Color.parseColor("#F57C4DFF"), Color.parseColor("#F5FF80AB"))
+                    }
                 }
                 background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, gradColors).apply {
                     cornerRadius = 12f * density
@@ -7137,6 +7445,39 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
             rootContainer.addView(styleHint)
 
+            val btnPachinkoSGame = TextView(md3Context).apply {
+                fun refreshLabel() {
+                    val sc = PachinkoSGamePolicy.loadConfig(prefs)
+                    val onOff = if (sc.enabled) "ON" else "OFF"
+                    text = "🎰 パチンコ 3属性性格ルーレット設定（$onOff・独占欲${sc.yHitRatePercent}% / ドS${sc.hitRatePercent}% / Drive同期）"
+                }
+                refreshLabel()
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#F5E1FF"))
+                setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(Color.parseColor("#337C4DFF"), Color.parseColor("#33FF4081"))
+                ).apply {
+                    cornerRadius = 10.dp().toFloat()
+                    setStroke(1.dp(), Color.parseColor("#AAEA80FC"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = 4.dp()
+                    bottomMargin = 4.dp()
+                }
+                setOnClickListener {
+                    showPachinkoSGameSettingsDialog(md3Context) {
+                        refreshLabel()
+                    }
+                }
+            }
+            rootContainer.addView(btnPachinkoSGame)
+
             val statusDivider = View(md3Context).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, 1.dp()
@@ -7491,10 +7832,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 if (!text.isNullOrBlank()) {
                     setRemoteFocusTarget(-1)
                     val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
-                    if (isPachinko && idx == 2 && text == lastAi.suggestionC) {
-                        triggerChoiceCPachinkoGachaAndSend(text)
-                    } else {
-                        submitOutgoingUserMessage(text)
+                    when {
+                        isPachinko && idx == 0 && text == lastAi.suggestionA -> triggerChoiceAPachinkoAffectionateSend(text)
+                        isPachinko && idx == 1 && text == lastAi.suggestionB -> triggerChoiceBPachinkoGachaAndSend(text)
+                        isPachinko && idx == 2 && text == lastAi.suggestionC -> triggerChoiceCPachinkoGachaAndSend(text)
+                        else -> submitOutgoingUserMessage(text)
                     }
                 }
             }
@@ -7502,7 +7844,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionA
                 if (!text.isNullOrBlank()) {
                     setRemoteFocusTarget(-1)
-                    submitOutgoingUserMessage(text)
+                    val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+                    if (isPachinko) {
+                        triggerChoiceAPachinkoAffectionateSend(text)
+                    } else {
+                        submitOutgoingUserMessage(text)
+                    }
                 } else if (displayMessages.none { it.node.isUser }) {
                     generateFirstLine(chatInput.text?.toString().orEmpty())
                 }
@@ -7511,7 +7858,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionB
                 if (!text.isNullOrBlank()) {
                     setRemoteFocusTarget(-1)
-                    submitOutgoingUserMessage(text)
+                    val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+                    if (isPachinko) {
+                        triggerChoiceBPachinkoGachaAndSend(text)
+                    } else {
+                        submitOutgoingUserMessage(text)
+                    }
                 }
             }
             ChatRemoteController.Action.SUGGEST_C -> {
@@ -9078,8 +9430,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         submitOutgoingUserMessage(text)
     }
 
-    /** パチンコUI装備時に選択肢C（Sおねだり枠）を押した際の美少女ソシャゲ風ガチャ抽選＋送信 */
-    private fun triggerChoiceCPachinkoGachaAndSend(text: String) {
+    /** パチンコUI装備時に選択肢A（💚 溺愛・甘やかし安定枠）を押した際の送信 */
+    private fun triggerChoiceAPachinkoAffectionateSend(text: String) {
         if (text.isBlank()) return
         val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -9088,7 +9440,31 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             submitOutgoingUserMessage(text)
             return
         }
-        val result = PachinkoSGamePolicy.rollOnChoiceC(prefs)
+        val directive = PachinkoSGamePolicy.resolveChoiceADirective(prefs)
+        updatePachinkoRushBadge()
+        submitOutgoingUserMessage(text, extraTurnDirective = directive)
+    }
+
+    /** パチンコUI装備時に選択肢B（🔥 独占欲・束縛ガチャ枠）を押した際の抽選＋送信 */
+    private fun triggerChoiceBPachinkoGachaAndSend(text: String) {
+        triggerRoutePachinkoGachaAndSend(text, PachinkoSGamePolicy.Route.POSSESSIVE)
+    }
+
+    /** パチンコUI装備時に選択肢C（👑 ドSガチャ枠）を押した際の抽選＋送信 */
+    private fun triggerChoiceCPachinkoGachaAndSend(text: String) {
+        triggerRoutePachinkoGachaAndSend(text, PachinkoSGamePolicy.Route.SADISTIC)
+    }
+
+    private fun triggerRoutePachinkoGachaAndSend(text: String, route: PachinkoSGamePolicy.Route) {
+        if (text.isBlank()) return
+        val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val config = PachinkoSGamePolicy.loadConfig(prefs)
+        if (!isPachinko || !config.enabled) {
+            submitOutgoingUserMessage(text)
+            return
+        }
+        val result = PachinkoSGamePolicy.rollForRoute(prefs, route)
         ensurePachinkoOverlays()
         triggerPachinkoHaptics(false)
         pachinkoSGachaView?.play(result) { isHit ->

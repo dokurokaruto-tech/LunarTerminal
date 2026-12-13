@@ -5,44 +5,72 @@ import org.json.JSONObject
 import kotlin.random.Random
 
 /**
- * パチンコUI装備時の「サジェストC（Sおねだり）抽選＆S-RUSH」ゲームエンジンとDrive同期設定。
+ * パチンコUI装備時の「3属性・キャラ性格ルーレット（A:溺愛 / B:独占欲ガチャ / C:ドSガチャ）」
+ * ゲームエンジンと Drive 同期設定。
  *
  * - 設定本体は SharedPreferences("settings") の CONFIG_SYNC_KEY ("pachinko_s_game_config_v1") に
  *   JSON文字列として保存し、ChatRealtimeCloudSync (chat_config_latest.json) でリアルタイム同期する。
- * - Drive上の JSON を直接編集するだけで、大当たり確率・天井回数・継続率・継続ターン数・
- *   サジェストC指示・当たり/ハズレ指示書をいつでも調整できる。
+ * - アプリ内の設定画面からも、Drive上の JSON 直接編集からも、確率・天井・継続ターン・各指示書をいつでも調整できる。
  */
 internal object PachinkoSGamePolicy {
 
     const val CONFIG_SYNC_KEY = "pachinko_s_game_config_v1"
     private const val STATE_KEY = "pachinko_s_game_state_v1"
 
+    enum class Route {
+        SADISTIC,    // 選択肢C: ドS・からかい支配（S-RUSH）
+        POSSESSIVE   // 選択肢B: 嫉妬・独占欲・束縛（Y-RUSH）
+    }
+
     data class Config(
         val enabled: Boolean = true,
+        // C枠（ドS・S-RUSH）
         val hitRatePercent: Int = 35,
         val rushContinueRatePercent: Int = 65,
         val ceilingMissCount: Int = 5,
         val rushDurationTurns: Int = 3,
         val superHitRatePercent: Int = 20,
-        val choiceCSuggestRule: String = DEFAULT_CHOICE_C_SUGGEST_RULE,
+        // B枠（独占欲・Y-RUSH）
+        val yHitRatePercent: Int = 40,
+        val yRushContinueRatePercent: Int = 65,
+        val yCeilingMissCount: Int = 5,
+        // サジェスト生成ルール（A/B/Cの3属性振り分け）
+        val choiceCSuggestRule: String = DEFAULT_ROULETTE_SUGGEST_RULE,
+        // A枠（溺愛・甘やかし安定）
+        val affectionateDirective: String = DEFAULT_AFFECTIONATE_DIRECTIVE,
+        // C枠（ドS）ハズレ＆Lv1〜Lv3指示書
         val missDirective: String = DEFAULT_MISS_DIRECTIVE,
         val rushDirectiveLv1: String = DEFAULT_RUSH_LV1,
         val rushDirectiveLv2: String = DEFAULT_RUSH_LV2,
-        val rushDirectiveLv3: String = DEFAULT_RUSH_LV3
+        val rushDirectiveLv3: String = DEFAULT_RUSH_LV3,
+        // B枠（独占欲）ハズレ＆Lv1〜Lv3指示書
+        val yMissDirective: String = DEFAULT_Y_MISS_DIRECTIVE,
+        val yRushDirectiveLv1: String = DEFAULT_Y_RUSH_LV1,
+        val yRushDirectiveLv2: String = DEFAULT_Y_RUSH_LV2,
+        val yRushDirectiveLv3: String = DEFAULT_Y_RUSH_LV3
     )
 
     data class State(
         val missStreak: Int = 0,
+        val yMissStreak: Int = 0,
         val rushRemainingTurns: Int = 0,
         val rushLevel: Int = 0,
+        val activeRushRoute: Route = Route.SADISTIC,
         val totalSpins: Int = 0,
         val totalHits: Int = 0
     ) {
         val isInRush: Boolean get() = rushRemainingTurns > 0 && rushLevel > 0
 
-        fun remainingToCeiling(ceilingMissCount: Int): Int {
+        fun isInRouteRush(route: Route): Boolean = isInRush && activeRushRoute == route
+
+        fun missStreakFor(route: Route): Int = when (route) {
+            Route.SADISTIC -> missStreak
+            Route.POSSESSIVE -> yMissStreak
+        }
+
+        fun remainingToCeiling(ceilingMissCount: Int, route: Route = Route.SADISTIC): Int {
             if (ceilingMissCount <= 0) return -1
-            return (ceilingMissCount - missStreak).coerceAtLeast(1)
+            return (ceilingMissCount - missStreakFor(route)).coerceAtLeast(1)
         }
     }
 
@@ -57,6 +85,7 @@ internal object PachinkoSGamePolicy {
     }
 
     data class RollResult(
+        val route: Route,
         val outcome: Outcome,
         val isHit: Boolean,
         val isCeiling: Boolean,
@@ -74,30 +103,60 @@ internal object PachinkoSGamePolicy {
             get() = if (ceilingMissCount <= 0) -1 else (ceilingMissCount - missStreak).coerceAtLeast(1)
     }
 
-    const val DEFAULT_CHOICE_C_SUGGEST_RULE =
-        "■【パチンコUI特別ルール：選択肢C（Sおねだり枠）】\n" +
-            "- 返信候補3つのうち、AとBは自然な通常展開のセリフにしつつ、必ず3番目の選択肢「C」だけは、ユーザー（ケニー）がキャラクターに対して「もう少し意地悪にしてほしい」「強気にからかって／サディスティックに振る舞ってほしい」と可愛くおねだり・お願いするセリフにすること。\n" +
-            "- 選択肢Cの文面自体は自然なケニーのセリフのみにし、システム用語や確率表記は書かないこと。"
+    const val DEFAULT_ROULETTE_SUGGEST_RULE =
+        "■【パチンコUI特別ルール：3属性キャラ性格ルーレット（A＝溺愛 / B＝独占欲 / C＝ドS）】\n" +
+            "- 返信候補3つ（A・B・C）は、それぞれ以下の3属性に対応した自然なユーザー（ケニー）のセリフにすること：\n" +
+            "  ・選択肢A（溺愛・甘やかし枠）：素直に甘える、優しく寄り添う、安心感を与える温かいセリフ。\n" +
+            "  ・選択肢B（独占欲・嫉妬くすぐり枠）：「俺のことどう思ってるの？」「他の子と話してたら嫉妬する？」など、キャラクターの独占欲や執着心・束縛スイッチをくすぐるセリフ。\n" +
+            "  ・選択肢C（ドSおねだり枠）：「もう少し意地悪にしてほしい」「強気にからかって／サディスティックに振る舞ってほしい」と可愛くおねだり・お願いするセリフ。\n" +
+            "- 各選択肢の文面自体は自然なケニーのセリフのみにし、システム用語や属性名・確率表記は書かないこと。"
+
+    // 旧定数名互換
+    const val DEFAULT_CHOICE_C_SUGGEST_RULE = DEFAULT_ROULETTE_SUGGEST_RULE
+
+    const val DEFAULT_AFFECTIONATE_DIRECTIVE =
+        "■【今回の性格モード：💚 溺愛・甘やかしモード（親愛・安定）】\n" +
+            "- ユーザーは素直に甘えてきている。普段の親愛的な指示書をベースに、優しく包み込むようにたっぷり甘やかして癒やすこと（キャラ本来の口調は維持）。"
 
     const val DEFAULT_MISS_DIRECTIVE =
-        "■【今回の性格モード：通常（親愛モード継続・不発）】\n" +
+        "■【今回の性格モード：通常（親愛モード継続・ドS不発）】\n" +
             "- ユーザーは少し意地悪／サディスティックな対応をお願いしているが、今回はSスイッチが入らない。\n" +
             "- サディスティックにはならず、いつもの親愛的な性格のまま「もう、変なこと言わないの」と優しくかわしたり照れたりしながら、通常通りの指示書で返答すること。"
 
     const val DEFAULT_RUSH_LV1 =
-        "■【今回の性格モード：S-RUSH Lv.1（SR・小悪魔からかいモード）】\n" +
+        "■【今回の性格モード：👑 S-RUSH Lv.1（SR・小悪魔からかいモード）】\n" +
             "- ユーザーのおねだりを受けて、キャラクターのSスイッチが入った！\n" +
             "- 普段より強気で小悪魔的に振る舞い、ユーザーの反応を観察しながら意地悪にからかったり、焦らしたり、少し上から目線で翻弄すること。ただしキャラ本来の口調・一人称・愛情の根っこは崩さないこと。"
 
     const val DEFAULT_RUSH_LV2 =
-        "■【今回の性格モード：S-RUSH Lv.2（SSR・強気ドSモード覚醒）】\n" +
+        "■【今回の性格モード：👑 S-RUSH Lv.2（SSR・強気ドSモード覚醒）】\n" +
             "- キャラクターのサディスティックな一面がさらに覚醒した！\n" +
             "- 会話の主導権を完全に握り、甘やかさずに意地悪な言葉攻めや焦らし・命令口調（キャラらしさを保った範囲）でユーザーをたっぷり翻弄すること。ユーザーの弱点や反応を面白がるように楽しむこと。"
 
     const val DEFAULT_RUSH_LV3 =
-        "■【今回の性格モード：S-RUSH Lv.3（UR・完全ドS支配モード）】\n" +
+        "■【今回の性格モード：👑 S-RUSH Lv.3（UR・完全ドS支配モード）】\n" +
             "- 最高ランクの完全ドSモードが発動！\n" +
             "- 圧倒的な余裕と優位性をもってユーザーを完全に手のひらの上で転がし、徹底的に意地悪かつ妖艶に責め立てること。逃げ場のない駆け引きと濃いS描写を存分に楽しむこと（キャラ本来の口調は維持）。"
+
+    const val DEFAULT_Y_MISS_DIRECTIVE =
+        "■【今回の性格モード：通常（親愛モード継続・独占欲不発）】\n" +
+            "- ユーザーは嫉妬や独占欲をくすぐるようなことを言っているが、今回は重い束縛スイッチは入らない。\n" +
+            "- 重くなりすぎず、いつもの親愛的な性格のまま軽く笑ってかわしたり「もう、試すようなこと言わないの」と優しく受け流しながら返答すること。"
+
+    const val DEFAULT_Y_RUSH_LV1 =
+        "■【今回の性格モード：🔥 独占欲RUSH Lv.1（SR・ヤキモチ独占欲モード）】\n" +
+            "- ユーザーの言葉でキャラクターの独占欲とヤキモチスイッチが入った！\n" +
+            "- 「私だけを見てて」「よそ見しないで」と普段より強い執着と甘く重い独占欲を滲ませ、ユーザーを逃がさないように距離を詰めてくること（キャラ本来の口調は維持）。"
+
+    const val DEFAULT_Y_RUSH_LV2 =
+        "■【今回の性格モード：🔥 独占欲RUSH Lv.2（SSR・重め束縛モード覚醒）】\n" +
+            "- キャラクターの独占欲と執着がさらに深く覚醒した！\n" +
+            "- 少しヤンデレ寄りの甘く危うい温度感で、他の誰にも渡さないという強い束縛・嫉妬・密着感を前面に出してユーザーを囲い込むこと（キャラらしさを保った範囲）。"
+
+    const val DEFAULT_Y_RUSH_LV3 =
+        "■【今回の性格モード：🔥 独占欲RUSH Lv.3（UR・完全執着・逃がさないモード）】\n" +
+            "- 最高ランクの完全独占モードが発動！\n" +
+            "- 逃げ場のない濃密な執着と深い愛でユーザーを完全に閉じ込めるように迫り、「ずっと私だけのもの」と甘く重く支配すること（キャラ本来の口調は維持）。"
 
     fun defaultConfig(): Config = Config()
 
@@ -126,11 +185,19 @@ internal object PachinkoSGamePolicy {
             ceilingMissCount = obj.optInt("ceilingMissCount", def.ceilingMissCount).coerceIn(0, 99),
             rushDurationTurns = obj.optInt("rushDurationTurns", def.rushDurationTurns).coerceIn(1, 20),
             superHitRatePercent = obj.optInt("superHitRatePercent", def.superHitRatePercent).coerceIn(0, 100),
+            yHitRatePercent = obj.optInt("yHitRatePercent", def.yHitRatePercent).coerceIn(1, 100),
+            yRushContinueRatePercent = obj.optInt("yRushContinueRatePercent", def.yRushContinueRatePercent).coerceIn(1, 100),
+            yCeilingMissCount = obj.optInt("yCeilingMissCount", def.yCeilingMissCount).coerceIn(0, 99),
             choiceCSuggestRule = obj.optString("choiceCSuggestRule", "").trim().ifEmpty { def.choiceCSuggestRule },
+            affectionateDirective = obj.optString("affectionateDirective", "").trim().ifEmpty { def.affectionateDirective },
             missDirective = obj.optString("missDirective", "").trim().ifEmpty { def.missDirective },
             rushDirectiveLv1 = obj.optString("rushDirectiveLv1", "").trim().ifEmpty { def.rushDirectiveLv1 },
             rushDirectiveLv2 = obj.optString("rushDirectiveLv2", "").trim().ifEmpty { def.rushDirectiveLv2 },
-            rushDirectiveLv3 = obj.optString("rushDirectiveLv3", "").trim().ifEmpty { def.rushDirectiveLv3 }
+            rushDirectiveLv3 = obj.optString("rushDirectiveLv3", "").trim().ifEmpty { def.rushDirectiveLv3 },
+            yMissDirective = obj.optString("yMissDirective", "").trim().ifEmpty { def.yMissDirective },
+            yRushDirectiveLv1 = obj.optString("yRushDirectiveLv1", "").trim().ifEmpty { def.yRushDirectiveLv1 },
+            yRushDirectiveLv2 = obj.optString("yRushDirectiveLv2", "").trim().ifEmpty { def.yRushDirectiveLv2 },
+            yRushDirectiveLv3 = obj.optString("yRushDirectiveLv3", "").trim().ifEmpty { def.yRushDirectiveLv3 }
         )
     }
 
@@ -141,20 +208,32 @@ internal object PachinkoSGamePolicy {
         put("ceilingMissCount", config.ceilingMissCount)
         put("rushDurationTurns", config.rushDurationTurns)
         put("superHitRatePercent", config.superHitRatePercent)
+        put("yHitRatePercent", config.yHitRatePercent)
+        put("yRushContinueRatePercent", config.yRushContinueRatePercent)
+        put("yCeilingMissCount", config.yCeilingMissCount)
         put("choiceCSuggestRule", config.choiceCSuggestRule)
+        put("affectionateDirective", config.affectionateDirective)
         put("missDirective", config.missDirective)
         put("rushDirectiveLv1", config.rushDirectiveLv1)
         put("rushDirectiveLv2", config.rushDirectiveLv2)
         put("rushDirectiveLv3", config.rushDirectiveLv3)
+        put("yMissDirective", config.yMissDirective)
+        put("yRushDirectiveLv1", config.yRushDirectiveLv1)
+        put("yRushDirectiveLv2", config.yRushDirectiveLv2)
+        put("yRushDirectiveLv3", config.yRushDirectiveLv3)
     }.toString()
 
     fun parseStateJson(raw: String?): State {
         if (raw.isNullOrBlank()) return State()
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return State()
+        val routeName = obj.optString("activeRushRoute", Route.SADISTIC.name)
+        val route = runCatching { Route.valueOf(routeName) }.getOrDefault(Route.SADISTIC)
         return State(
             missStreak = obj.optInt("missStreak", 0).coerceAtLeast(0),
+            yMissStreak = obj.optInt("yMissStreak", 0).coerceAtLeast(0),
             rushRemainingTurns = obj.optInt("rushRemainingTurns", 0).coerceAtLeast(0),
             rushLevel = obj.optInt("rushLevel", 0).coerceIn(0, 3),
+            activeRushRoute = route,
             totalSpins = obj.optInt("totalSpins", 0).coerceAtLeast(0),
             totalHits = obj.optInt("totalHits", 0).coerceAtLeast(0)
         )
@@ -162,117 +241,138 @@ internal object PachinkoSGamePolicy {
 
     fun serializeStateJson(state: State): String = JSONObject().apply {
         put("missStreak", state.missStreak)
+        put("yMissStreak", state.yMissStreak)
         put("rushRemainingTurns", state.rushRemainingTurns)
         put("rushLevel", state.rushLevel)
+        put("activeRushRoute", state.activeRushRoute.name)
         put("totalSpins", state.totalSpins)
         put("totalHits", state.totalHits)
     }.toString()
 
-    fun directiveForLevel(config: Config, level: Int, remainingAfterThisTurn: Int): String {
-        val base = when (level.coerceIn(1, 3)) {
-            1 -> config.rushDirectiveLv1
-            2 -> config.rushDirectiveLv2
-            else -> config.rushDirectiveLv3
+    fun directiveForLevel(
+        config: Config,
+        level: Int,
+        remainingAfterThisTurn: Int,
+        route: Route = Route.SADISTIC
+    ): String {
+        val clamped = level.coerceIn(1, 3)
+        val base = when (route) {
+            Route.SADISTIC -> when (clamped) {
+                1 -> config.rushDirectiveLv1
+                2 -> config.rushDirectiveLv2
+                else -> config.rushDirectiveLv3
+            }
+            Route.POSSESSIVE -> when (clamped) {
+                1 -> config.yRushDirectiveLv1
+                2 -> config.yRushDirectiveLv2
+                else -> config.yRushDirectiveLv3
+            }
         }
-        return "$base\n（現在の状態: S-RUSH Lv.${level.coerceIn(1, 3)} / このターン後に残り${remainingAfterThisTurn.coerceAtLeast(0)}ターン）"
+        val rushName = if (route == Route.POSSESSIVE) "独占欲RUSH" else "S-RUSH"
+        return "$base\n（現在の状態: $rushName Lv.$clamped / このターン後に残り${remainingAfterThisTurn.coerceAtLeast(0)}ターン）"
     }
 
-    /**
-     * 選択肢Cタップ時の抽選ロジック（純粋関数版・テスト容易）。
-     * 返却された newState を保存し、RollResult を演出＆プロンプト注入に使う。
-     */
+    /** 既存テスト互換のオーバーロード（デフォルトは選択肢C＝SADISTIC） */
     fun evaluateRoll(
         config: Config,
         state: State,
         rollPercent: Int,
-        superRollPercent: Int
+        superRollPercent: Int,
+        route: Route = Route.SADISTIC
     ): Pair<State, RollResult> {
         val roll = rollPercent.coerceIn(0, 99)
         val superRoll = superRollPercent.coerceIn(0, 99)
+        val hitRate = if (route == Route.POSSESSIVE) config.yHitRatePercent else config.hitRatePercent
+        val continueRate = if (route == Route.POSSESSIVE) config.yRushContinueRatePercent else config.rushContinueRatePercent
+        val ceilingCount = if (route == Route.POSSESSIVE) config.yCeilingMissCount else config.ceilingMissCount
+        val missDir = if (route == Route.POSSESSIVE) config.yMissDirective else config.missDirective
+        val rushTitle = if (route == Route.POSSESSIVE) "独占欲RUSH" else "S-RUSH"
+        val directiveLabel = if (route == Route.POSSESSIVE) "独占欲・束縛指示書" else "サディスティック指示書"
 
-        if (state.isInRush) {
-            val hit = roll < config.rushContinueRatePercent
+        if (state.isInRouteRush(route)) {
+            val hit = roll < continueRate
             return if (hit) {
                 val upgraded = state.rushLevel < 3
                 val nextLevel = (state.rushLevel + 1).coerceAtMost(3)
-                // 今ターン分を1消費し、残りを次ターン以降に引き継ぐ
                 val remainingAfterThis = (config.rushDurationTurns - 1).coerceAtLeast(0)
-                val nextState = state.copy(
-                    missStreak = 0,
+                val nextState = state.withRouteMiss(route, 0).copy(
                     rushRemainingTurns = remainingAfterThis,
                     rushLevel = nextLevel,
+                    activeRushRoute = route,
                     totalSpins = state.totalSpins + 1,
                     totalHits = state.totalHits + 1
                 )
                 val rarity = rarityForLevel(nextLevel)
                 val outcome = if (upgraded) Outcome.RUSH_UPGRADE else Outcome.RUSH_EXTEND
                 val headline = when {
-                    nextLevel >= 3 && upgraded -> "👑 虹確定!! UR 完全ドS覚醒!! 👑"
-                    upgraded -> "★ 昇格大当たり!! $rarity S-RUSH Lv.$nextLevel ★"
-                    else -> "🌈 超継続!! UR S-RUSH Lv.3 延長!! 🌈"
+                    nextLevel >= 3 && upgraded -> if (route == Route.POSSESSIVE) {
+                        "🌹 虹確定!! UR 完全執着・逃がさない!! 🌹"
+                    } else {
+                        "👑 虹確定!! UR 完全ドS覚醒!! 👑"
+                    }
+                    upgraded -> "★ 昇格大当たり!! $rarity $rushTitle Lv.$nextLevel ★"
+                    else -> "🌈 超継続!! UR $rushTitle Lv.3 延長!! 🌈"
                 }
-                val subline = "サディスティック指示書 Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
-                val flavor = when (nextLevel) {
-                    3 -> "「……もう逃がしてあげないよ？ 覚悟、できてるよね♡」"
-                    2 -> "「ふふっ、もっと意地悪してほしいんだ？ いいよ、たっぷり可愛がってあげる」"
-                    else -> "「しょうがないなぁ…少しだけ意地悪してあげる♡」"
-                }
+                val subline = "$directiveLabel Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
+                val flavor = flavorForHit(route, nextLevel, isContinue = true)
                 nextState to RollResult(
+                    route = route,
                     outcome = outcome,
                     isHit = true,
                     isCeiling = false,
                     newLevel = nextLevel,
                     remainingTurns = config.rushDurationTurns,
                     missStreak = 0,
-                    ceilingMissCount = config.ceilingMissCount,
+                    ceilingMissCount = ceilingCount,
                     rarityLabel = rarity,
                     headline = headline,
                     subline = subline,
                     flavorLine = flavor,
-                    directiveForThisTurn = directiveForLevel(config, nextLevel, remainingAfterThis)
+                    directiveForThisTurn = directiveForLevel(config, nextLevel, remainingAfterThis, route)
                 )
             } else {
                 val nextMiss = 1
-                val nextState = state.copy(
-                    missStreak = nextMiss,
+                val nextState = state.withRouteMiss(route, nextMiss).copy(
                     rushRemainingTurns = 0,
                     rushLevel = 0,
                     totalSpins = state.totalSpins + 1
                 )
-                val ceilHint = ceilingHintText(config.ceilingMissCount, nextMiss)
+                val ceilHint = ceilingHintText(ceilingCount, nextMiss)
                 nextState to RollResult(
+                    route = route,
                     outcome = Outcome.RUSH_ENDED,
                     isHit = false,
                     isCeiling = false,
                     newLevel = 0,
                     remainingTurns = 0,
                     missStreak = nextMiss,
-                    ceilingMissCount = config.ceilingMissCount,
+                    ceilingMissCount = ceilingCount,
                     rarityLabel = "R",
-                    headline = "✧ S-RUSH 終了 → 通常モードへ ✧",
+                    headline = "✧ $rushTitle 終了 → 通常モードへ ✧",
                     subline = "いつもの親愛指示書に戻ります$ceilHint",
-                    flavorLine = "「ふぅ…意地悪タイムはおしまい。また次のおねだりで狙ってね」",
-                    directiveForThisTurn = config.missDirective
+                    flavorLine = if (route == Route.POSSESSIVE) {
+                        "「ふぅ…独占タイムはおしまい。またBでヤキモチをくすぐってみてね」"
+                    } else {
+                        "「ふぅ…意地悪タイムはおしまい。また次のおねだりで狙ってね」"
+                    },
+                    directiveForThisTurn = missDir
                 )
             }
         }
 
-        // 通常時の抽選
-        val isCeiling = config.ceilingMissCount > 0 && state.missStreak >= config.ceilingMissCount - 1
-        val hit = isCeiling || roll < config.hitRatePercent
+        // 通常時（または別属性RUSHからの切り替え挑戦）
+        val currentMiss = state.missStreakFor(route)
+        val isCeiling = ceilingCount > 0 && currentMiss >= ceilingCount - 1
+        val hit = isCeiling || roll < hitRate
 
         return if (hit) {
             val isSuper = !isCeiling && superRoll < config.superHitRatePercent
-            val nextLevel = when {
-                isCeiling -> 2
-                isSuper -> 2
-                else -> 1
-            }
+            val nextLevel = if (isCeiling || isSuper) 2 else 1
             val remainingAfterThis = (config.rushDurationTurns - 1).coerceAtLeast(0)
-            val nextState = state.copy(
-                missStreak = 0,
+            val nextState = state.withRouteMiss(route, 0).copy(
                 rushRemainingTurns = remainingAfterThis,
                 rushLevel = nextLevel,
+                activeRushRoute = route,
                 totalSpins = state.totalSpins + 1,
                 totalHits = state.totalHits + 1
             )
@@ -283,66 +383,92 @@ internal object PachinkoSGamePolicy {
                 else -> Outcome.HIT_NORMAL
             }
             val headline = when (outcome) {
-                Outcome.HIT_CEILING -> "⚡ 天井確定!! $rarity S-RUSH Lv.$nextLevel 突入!! ⚡"
-                Outcome.HIT_SUPER -> "★ 超激アツ!! $rarity S-RUSH Lv.$nextLevel 突入!! ★"
-                else -> "★ 大当たり!! $rarity S-RUSH Lv.1 突入!! ★"
+                Outcome.HIT_CEILING -> "⚡ 天井確定!! $rarity $rushTitle Lv.$nextLevel 突入!! ⚡"
+                Outcome.HIT_SUPER -> "★ 超激アツ!! $rarity $rushTitle Lv.$nextLevel 突入!! ★"
+                else -> "★ 大当たり!! $rarity $rushTitle Lv.1 突入!! ★"
             }
-            val subline = "サディスティック指示書 Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
-            val flavor = when (nextLevel) {
-                2 -> "「……ふぅん、そこまでお願いするなら本気でいじめてあげる♡」"
-                else -> "「へぇ、意地悪されたいんだ？ いいよ、後悔しても知らないからね♡」"
-            }
+            val subline = "$directiveLabel Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
+            val flavor = flavorForHit(route, nextLevel, isContinue = false)
             nextState to RollResult(
+                route = route,
                 outcome = outcome,
                 isHit = true,
                 isCeiling = isCeiling,
                 newLevel = nextLevel,
                 remainingTurns = config.rushDurationTurns,
                 missStreak = 0,
-                ceilingMissCount = config.ceilingMissCount,
+                ceilingMissCount = ceilingCount,
                 rarityLabel = rarity,
                 headline = headline,
                 subline = subline,
                 flavorLine = flavor,
-                directiveForThisTurn = directiveForLevel(config, nextLevel, remainingAfterThis)
+                directiveForThisTurn = directiveForLevel(config, nextLevel, remainingAfterThis, route)
             )
         } else {
-            val nextMiss = state.missStreak + 1
-            val nextState = state.copy(
-                missStreak = nextMiss,
+            val nextMiss = currentMiss + 1
+            val nextState = state.withRouteMiss(route, nextMiss).copy(
                 rushRemainingTurns = 0,
                 rushLevel = 0,
                 totalSpins = state.totalSpins + 1
             )
-            val ceilHint = ceilingHintText(config.ceilingMissCount, nextMiss)
+            val ceilHint = ceilingHintText(ceilingCount, nextMiss)
+            val slotLabel = if (route == Route.POSSESSIVE) "B" else "C"
+            val switchLabel = if (route == Route.POSSESSIVE) "独占欲スイッチ" else "Sスイッチ"
             nextState to RollResult(
+                route = route,
                 outcome = Outcome.MISS,
                 isHit = false,
                 isCeiling = false,
                 newLevel = 0,
                 remainingTurns = 0,
                 missStreak = nextMiss,
-                ceilingMissCount = config.ceilingMissCount,
+                ceilingMissCount = ceilingCount,
                 rarityLabel = "R",
                 headline = "✧ 通常継続（親愛モード）✧",
                 subline = "いつもの指示書で続行$ceilHint",
-                flavorLine = "「今回は不発！ 次のCでまたSスイッチを狙おう」",
-                directiveForThisTurn = config.missDirective
+                flavorLine = "「今回は不発！ 次の$slotLabel でまた$switchLabel を狙おう」",
+                directiveForThisTurn = missDir
             )
         }
     }
 
-    /** 選択肢Cタップ時に抽選を実行し、状態を永続化して結果を返す。 */
-    fun rollOnChoiceC(prefs: SharedPreferences, rng: Random = Random.Default): RollResult {
+    /** 選択肢C（ドS枠）タップ時に抽選を実行し、状態を永続化して結果を返す。 */
+    fun rollOnChoiceC(prefs: SharedPreferences, rng: Random = Random.Default): RollResult =
+        rollForRoute(prefs, Route.SADISTIC, rng)
+
+    /** 選択肢B（独占欲枠）タップ時に抽選を実行し、状態を永続化して結果を返す。 */
+    fun rollOnChoiceB(prefs: SharedPreferences, rng: Random = Random.Default): RollResult =
+        rollForRoute(prefs, Route.POSSESSIVE, rng)
+
+    fun rollForRoute(
+        prefs: SharedPreferences,
+        route: Route,
+        rng: Random = Random.Default
+    ): RollResult {
         val config = loadConfig(prefs)
         val state = loadState(prefs)
-        val (nextState, result) = evaluateRoll(config, state, rng.nextInt(100), rng.nextInt(100))
+        val (nextState, result) = evaluateRoll(config, state, rng.nextInt(100), rng.nextInt(100), route)
         saveState(prefs, nextState)
         return result
     }
 
     /**
-     * 通常送信（A/B/手入力）時に S-RUSH 継続中であれば1ターン消費して S 指示書を返す。
+     * 選択肢A（溺愛・甘やかし安定枠）タップ時の指示書。
+     * RUSH中なら現在のRUSHを1ターン消費して継続し、通常時なら溺愛・甘やかし指示書を返す。
+     */
+    fun resolveChoiceADirective(prefs: SharedPreferences): String {
+        val config = loadConfig(prefs)
+        if (!config.enabled) return ""
+        val state = loadState(prefs)
+        return if (state.isInRush) {
+            consumeOngoingRushDirective(prefs)
+        } else {
+            config.affectionateDirective
+        }
+    }
+
+    /**
+     * 通常送信（手入力等）時に RUSH 継続中であれば1ターン消費して現在のRUSH指示書を返す。
      * RUSH 外なら空文字を返す（トークン消費ゼロ）。
      */
     fun consumeOngoingRushDirective(prefs: SharedPreferences): String {
@@ -356,18 +482,48 @@ internal object PachinkoSGamePolicy {
             rushLevel = if (remainingAfterThis > 0) state.rushLevel else 0
         )
         saveState(prefs, nextState)
-        return directiveForLevel(config, state.rushLevel, remainingAfterThis)
+        return directiveForLevel(config, state.rushLevel, remainingAfterThis, state.activeRushRoute)
     }
 
-    /** サジェストCボタンの先頭に付ける分かりやすいゲームバッジ文言。 */
-    fun choiceCBadgePrefix(prefs: SharedPreferences): String {
+    /** サジェストAボタンの先頭に付けるバッジ文言 */
+    fun choiceABadgePrefix(prefs: SharedPreferences): String {
         val config = loadConfig(prefs)
         if (!config.enabled) return ""
         val state = loadState(prefs)
         return if (state.isInRush) {
-            "🔥 S-RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.rushContinueRatePercent}%）\n"
+            val rushName = if (state.activeRushRoute == Route.POSSESSIVE) "独占欲RUSH" else "S-RUSH"
+            "💚 安定進行（$rushName 残${state.rushRemainingTurns}G）\n"
         } else {
-            val rem = state.remainingToCeiling(config.ceilingMissCount)
+            "💚 溺愛・甘やかし（安定）\n"
+        }
+    }
+
+    /** サジェストBボタン（独占欲枠）の先頭に付けるバッジ文言 */
+    fun choiceBBadgePrefix(prefs: SharedPreferences): String {
+        val config = loadConfig(prefs)
+        if (!config.enabled) return ""
+        val state = loadState(prefs)
+        return if (state.isInRouteRush(Route.POSSESSIVE)) {
+            "🔥 独占欲RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.yRushContinueRatePercent}%）\n"
+        } else {
+            val rem = state.remainingToCeiling(config.yCeilingMissCount, Route.POSSESSIVE)
+            when {
+                rem == 1 -> "⚡ 天井確定!! 独占欲CHANCE（100%大当たり）\n"
+                rem > 1 -> "🔥 独占欲CHANCE（${config.yHitRatePercent}%・天井まであと${rem}回）\n"
+                else -> "🔥 独占欲CHANCE（${config.yHitRatePercent}%）\n"
+            }
+        }
+    }
+
+    /** サジェストCボタン（ドS枠）の先頭に付けるバッジ文言 */
+    fun choiceCBadgePrefix(prefs: SharedPreferences): String {
+        val config = loadConfig(prefs)
+        if (!config.enabled) return ""
+        val state = loadState(prefs)
+        return if (state.isInRouteRush(Route.SADISTIC)) {
+            "👑 S-RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.rushContinueRatePercent}%）\n"
+        } else {
+            val rem = state.remainingToCeiling(config.ceilingMissCount, Route.SADISTIC)
             when {
                 rem == 1 -> "⚡ 天井確定!! S-CHANCE（100%大当たり）\n"
                 rem > 1 -> "🎰 S-CHANCE（${config.hitRatePercent}%・天井まであと${rem}回）\n"
@@ -376,18 +532,29 @@ internal object PachinkoSGamePolicy {
         }
     }
 
-    /** 画面上部のパチンコRUSHバッジ向けステータス文字列。 */
+    /** 画面上部のパチンコRUSHバッジ向けステータス文字列 */
     fun rushBadgeText(prefs: SharedPreferences): String? {
         val config = loadConfig(prefs)
         if (!config.enabled) return null
         val state = loadState(prefs)
         if (!state.isInRush) return null
-        val rarity = rarityForLevel(state.rushLevel)
-        return when (state.rushLevel) {
-            3 -> "👑 UR 完全ドS・Lv.3（残${state.rushRemainingTurns}G）"
-            2 -> "🔥 SSR S-RUSH Lv.2（残${state.rushRemainingTurns}G）"
-            else -> "✨ SR S-RUSH Lv.1（残${state.rushRemainingTurns}G）"
+        return when (state.activeRushRoute) {
+            Route.POSSESSIVE -> when (state.rushLevel) {
+                3 -> "🌹 UR 完全執着・Lv.3（残${state.rushRemainingTurns}G）"
+                2 -> "🔥 SSR 独占欲RUSH Lv.2（残${state.rushRemainingTurns}G）"
+                else -> "💗 SR 独占欲RUSH Lv.1（残${state.rushRemainingTurns}G）"
+            }
+            Route.SADISTIC -> when (state.rushLevel) {
+                3 -> "👑 UR 完全ドS・Lv.3（残${state.rushRemainingTurns}G）"
+                2 -> "🔥 SSR S-RUSH Lv.2（残${state.rushRemainingTurns}G）"
+                else -> "✨ SR S-RUSH Lv.1（残${state.rushRemainingTurns}G）"
+            }
         }
+    }
+
+    private fun State.withRouteMiss(route: Route, newMiss: Int): State = when (route) {
+        Route.SADISTIC -> copy(missStreak = newMiss)
+        Route.POSSESSIVE -> copy(yMissStreak = newMiss)
     }
 
     private fun rarityForLevel(level: Int): String = when (level) {
@@ -395,6 +562,27 @@ internal object PachinkoSGamePolicy {
         2 -> "SSR"
         1 -> "SR"
         else -> "R"
+    }
+
+    private fun flavorForHit(route: Route, level: Int, isContinue: Boolean): String = when (route) {
+        Route.POSSESSIVE -> when (level) {
+            3 -> "「……絶対に逃がさないよ？ ずっと私だけを見ていてね♡」"
+            2 -> if (isContinue) {
+                "「他のことなんて考えないで…全部、私のものなんだから♡」"
+            } else {
+                "「そんなに試すんだ…いいよ、もう誰にも渡さないから覚悟して♡」"
+            }
+            else -> "「もう…よそ見なんて許さないんだからね♡」"
+        }
+        Route.SADISTIC -> when (level) {
+            3 -> "「……もう逃がしてあげないよ？ 覚悟、できてるよね♡」"
+            2 -> if (isContinue) {
+                "「ふふっ、もっと意地悪してほしいんだ？ いいよ、たっぷり可愛がってあげる」"
+            } else {
+                "「……ふぅん、そこまでお願いするなら本気でいじめてあげる♡」"
+            }
+            else -> "「へぇ、意地悪されたいんだ？ いいよ、後悔しても知らないからね♡」"
+        }
     }
 
     private fun ceilingHintText(ceilingMissCount: Int, missStreak: Int): String {

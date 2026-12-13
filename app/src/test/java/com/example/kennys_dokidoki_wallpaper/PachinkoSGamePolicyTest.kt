@@ -8,22 +8,31 @@ import org.junit.Test
 class PachinkoSGamePolicyTest {
 
     @Test
-    fun configRoundTripPreservesAllDriveEditableFields() {
-        val cfg = PachinkoSGamePolicy.Config(
+    fun configJsonRoundTripPreservesAllRouletteFields() {
+        val original = PachinkoSGamePolicy.Config(
             enabled = true,
             hitRatePercent = 42,
             rushContinueRatePercent = 70,
             ceilingMissCount = 4,
             rushDurationTurns = 5,
             superHitRatePercent = 25,
-            choiceCSuggestRule = "Cはおねだり",
-            missDirective = "通常継続",
-            rushDirectiveLv1 = "S1",
-            rushDirectiveLv2 = "S2",
-            rushDirectiveLv3 = "S3"
+            yHitRatePercent = 48,
+            yRushContinueRatePercent = 72,
+            yCeilingMissCount = 3,
+            choiceCSuggestRule = "custom-roulette-rule",
+            affectionateDirective = "custom-affectionate",
+            missDirective = "custom-miss",
+            rushDirectiveLv1 = "custom-lv1",
+            rushDirectiveLv2 = "custom-lv2",
+            rushDirectiveLv3 = "custom-lv3",
+            yMissDirective = "custom-y-miss",
+            yRushDirectiveLv1 = "custom-y-lv1",
+            yRushDirectiveLv2 = "custom-y-lv2",
+            yRushDirectiveLv3 = "custom-y-lv3"
         )
-        val parsed = PachinkoSGamePolicy.parseConfigJson(PachinkoSGamePolicy.serializeConfigJson(cfg))
-        assertEquals(cfg, parsed)
+        val json = PachinkoSGamePolicy.serializeConfigJson(original)
+        val restored = PachinkoSGamePolicy.parseConfigJson(json)
+        assertEquals(original, restored)
     }
 
     @Test
@@ -39,35 +48,77 @@ class PachinkoSGamePolicyTest {
         assertFalse(r2.isHit)
         assertEquals(2, s2.missStreak)
 
-        // 3回目（missStreak == ceilingMissCount - 1）は rollPercent=99 でも天井確定！
+        // 3回目はロール99でも天井確定でSSR(Lv2)大当たり
         val (s3, r3) = PachinkoSGamePolicy.evaluateRoll(cfg, s2, rollPercent = 99, superRollPercent = 99)
         assertTrue(r3.isHit)
         assertTrue(r3.isCeiling)
         assertEquals(PachinkoSGamePolicy.Outcome.HIT_CEILING, r3.outcome)
+        assertEquals(2, r3.newLevel)
+        assertEquals("SSR", r3.rarityLabel)
         assertEquals(0, s3.missStreak)
-        assertEquals(2, s3.rushLevel)
+    }
+
+    @Test
+    fun rushContinuationUpgradesLevelToUr() {
+        val cfg = PachinkoSGamePolicy.Config(
+            hitRatePercent = 35,
+            rushContinueRatePercent = 65,
+            rushDurationTurns = 3,
+            superHitRatePercent = 0
+        )
+        val (s1, r1) = PachinkoSGamePolicy.evaluateRoll(cfg, PachinkoSGamePolicy.State(), rollPercent = 5, superRollPercent = 99)
+        assertTrue(r1.isHit)
+        assertEquals(1, r1.newLevel)
+        assertEquals("SR", r1.rarityLabel)
+        assertTrue(s1.isInRush)
+
+        val (s2, r2) = PachinkoSGamePolicy.evaluateRoll(cfg, s1, rollPercent = 10, superRollPercent = 99)
+        assertTrue(r2.isHit)
+        assertEquals(PachinkoSGamePolicy.Outcome.RUSH_UPGRADE, r2.outcome)
+        assertEquals(2, r2.newLevel)
+        assertEquals("SSR", r2.rarityLabel)
+
+        val (s3, r3) = PachinkoSGamePolicy.evaluateRoll(cfg, s2, rollPercent = 10, superRollPercent = 99)
+        assertTrue(r3.isHit)
+        assertEquals(3, r3.newLevel)
+        assertEquals("UR", r3.rarityLabel)
         assertEquals(2, s3.rushRemainingTurns)
     }
 
     @Test
-    fun rushHitUpgradesLevelUpToLv3() {
-        val cfg = PachinkoSGamePolicy.Config(rushContinueRatePercent = 80, rushDurationTurns = 3)
-        val inRushLv1 = PachinkoSGamePolicy.State(rushRemainingTurns = 2, rushLevel = 1)
+    fun possessiveRouteTracksSeparateCeilingAndUpgradesIndependently() {
+        val cfg = PachinkoSGamePolicy.Config(
+            yHitRatePercent = 20,
+            yRushContinueRatePercent = 70,
+            yCeilingMissCount = 2,
+            rushDurationTurns = 3,
+            superHitRatePercent = 0
+        )
+        val initial = PachinkoSGamePolicy.State(missStreak = 4)
 
-        val (s2, r2) = PachinkoSGamePolicy.evaluateRoll(cfg, inRushLv1, rollPercent = 10, superRollPercent = 50)
+        // B枠1回目ハズレ: yMissStreak=1, S枠のmissStreak=4はそのまま保持
+        val (s1, r1) = PachinkoSGamePolicy.evaluateRoll(
+            cfg, initial, rollPercent = 90, superRollPercent = 99, route = PachinkoSGamePolicy.Route.POSSESSIVE
+        )
+        assertFalse(r1.isHit)
+        assertEquals(PachinkoSGamePolicy.Route.POSSESSIVE, r1.route)
+        assertEquals(1, s1.yMissStreak)
+        assertEquals(4, s1.missStreak)
+
+        // B枠2回目: 天井確定で独占欲RUSH Lv.2 (SSR) 突入
+        val (s2, r2) = PachinkoSGamePolicy.evaluateRoll(
+            cfg, s1, rollPercent = 90, superRollPercent = 99, route = PachinkoSGamePolicy.Route.POSSESSIVE
+        )
         assertTrue(r2.isHit)
-        assertEquals(PachinkoSGamePolicy.Outcome.RUSH_UPGRADE, r2.outcome)
-        assertEquals(2, s2.rushLevel)
-
-        val (s3, r3) = PachinkoSGamePolicy.evaluateRoll(cfg, s2, rollPercent = 10, superRollPercent = 50)
-        assertTrue(r3.isHit)
-        assertEquals(PachinkoSGamePolicy.Outcome.RUSH_UPGRADE, r3.outcome)
-        assertEquals(3, s3.rushLevel)
-        assertEquals("UR", r3.rarityLabel)
+        assertTrue(r2.isCeiling)
+        assertEquals(PachinkoSGamePolicy.Route.POSSESSIVE, s2.activeRushRoute)
+        assertEquals(2, r2.newLevel)
+        assertEquals(0, s2.yMissStreak)
+        assertEquals(4, s2.missStreak)
     }
 
     @Test
-    fun syncKeyIsWatchedByRealtimeCloudSync() {
+    fun configSyncKeyIsWatchedByRealtimeCloudSync() {
         assertTrue(ChatRealtimeCloudSync.isWatchedSettingsKey(PachinkoSGamePolicy.CONFIG_SYNC_KEY))
     }
 }

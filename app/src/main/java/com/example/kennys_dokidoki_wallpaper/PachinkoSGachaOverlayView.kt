@@ -15,28 +15,34 @@ import android.graphics.Typeface
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.DecelerateInterpolator
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * 日本の美少女ソシャゲ×パチンコ風の「S-CHANCE 抽選＆結果発表」オーバーレイ演出ビュー。
+ * 日本の美少女ソシャゲ（召喚ガチャ）風の抽選＆結果発表オーバーレイ。
  *
- * - Phase 1 (0.0 .. 0.44): 魔法陣＆期待度オーブが高速回転し、R → SR → SSR → UR へと鼓動しながら抽選
- * - Phase 2 (0.44 .. 0.88): フラッシュ爆発とともにレアリティ（R / SR / SSR / UR）と当たり/ハズレ結果を大きく表示
- * - Phase 3 (0.88 .. 1.00): 滑らかにフェードアウト（タップでいつでも即スキップ可能）
- * - AI の返信生成は裏で同時進行するため、待ち時間ゼロで没入できる。
+ * - ルート別にテーマ演出を切り替え:
+ *   ・SADISTIC（選択肢C・ドS）: 紫〜マゼンタ〜虹の召喚魔法陣
+ *   ・POSSESSIVE（選択肢B・独占欲）: 深紅〜ローズ〜金のハート＆魔法陣
+ * - 0.00〜0.48: 魔法陣回転＋レアリティオーブ昇格（R → SR → SSR → UR）
+ * - 0.48〜0.56: 確定フラッシュ爆発
+ * - 0.56〜0.86: 結果カード（レアリティ・見出し・採用モード・フレーバー）をくっきり表示
+ * - 0.86〜1.00: フェードアウト（タップでいつでも即スキップ可能）
  */
 internal class PachinkoSGachaOverlayView(context: Context) : View(context) {
 
-    private val density = context.resources.displayMetrics.density
     private var result: PachinkoSGamePolicy.RollResult? = null
-    private var animator: ValueAnimator? = null
     private var progress: Float = 0f
+    private var animator: ValueAnimator? = null
     private var onRevealHit: ((Boolean) -> Unit)? = null
     private var revealTriggered: Boolean = false
 
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val density = resources.displayMetrics.density
+
+    private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val rayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -129,233 +135,240 @@ internal class PachinkoSGachaOverlayView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val fadeAlpha = when {
-            progress < 0.06f -> (progress / 0.06f).coerceIn(0f, 1f)
-            progress > 0.88f -> ((1f - progress) / 0.12f).coerceIn(0f, 1f)
+        val cx = w * 0.5f
+        val cy = h * 0.44f
+        val baseRadius = min(w, h) * 0.24f
+        val isPossessive = res.route == PachinkoSGamePolicy.Route.POSSESSIVE
+
+        val masterAlpha = when {
+            progress < 0.08f -> (progress / 0.08f).coerceIn(0f, 1f)
+            progress > 0.86f -> ((1f - progress) / 0.14f).coerceIn(0f, 1f)
             else -> 1f
         }
 
-        // 1. 夜空・ソシャゲ召喚風バックドロップ
-        val bgAlpha = (210 * fadeAlpha).toInt()
-        bgPaint.color = Color.argb(bgAlpha, 12, 6, 26)
-        canvas.drawRect(0f, 0f, w, h, bgPaint)
+        // 暗転背景（ルート別に深紅寄り／紫寄り）
+        val bgBase = if (isPossessive) Color.rgb(22, 6, 16) else Color.rgb(10, 8, 26)
+        scrimPaint.color = Color.argb((212 * masterAlpha).toInt(), Color.red(bgBase), Color.green(bgBase), Color.blue(bgBase))
+        canvas.drawRect(0f, 0f, w, h, scrimPaint)
 
-        val cx = w * 0.5f
-        val cy = h * 0.46f
-        val isReveal = progress >= REVEAL_POINT
+        val accentColor = themeColorForResult(res)
 
-        val themeColor = if (!isReveal) {
-            spinningColor(progress, res.isCeiling)
+        if (progress < REVEAL_POINT) {
+            val spinT = (progress / REVEAL_POINT).coerceIn(0f, 1f)
+            drawSummonPhase(canvas, cx, cy, baseRadius, spinT, masterAlpha, res, isPossessive)
         } else {
-            resultThemeColor(res)
+            val revealT = ((progress - REVEAL_POINT) / (1f - REVEAL_POINT)).coerceIn(0f, 1f)
+            drawResultPhase(canvas, w, h, cx, cy, baseRadius, revealT, masterAlpha, res, accentColor, isPossessive)
         }
+    }
 
-        // 2. 放射光線 & 魔法陣リング
-        val ringRadius = min(w, h) * 0.34f
-        drawMagicCircle(canvas, cx, cy, ringRadius, themeColor, fadeAlpha, isReveal && res.isHit)
-
-        // 3. 結果発表の瞬間のフラッシュ演出
-        if (isReveal && progress < REVEAL_POINT + 0.14f) {
-            val flashT = 1f - ((progress - REVEAL_POINT) / 0.14f).coerceIn(0f, 1f)
-            val flashAlpha = (if (res.isHit) 195 else 95) * flashT
-            bgPaint.color = Color.argb(flashAlpha.toInt(), Color.red(themeColor), Color.green(themeColor), Color.blue(themeColor))
-            canvas.drawRect(0f, 0f, w, h, bgPaint)
-        }
-
-        // 4. 中央の美少女ソシャゲ風カード
-        val cardW = min(w - 40f * density, 356f * density)
-        val cardH = 264f * density
-        val popScale = if (!isReveal) {
-            0.94f + 0.04f * sin(progress * 26f)
+    private fun drawSummonPhase(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        t: Float,
+        masterAlpha: Float,
+        res: PachinkoSGamePolicy.RollResult,
+        isPossessive: Boolean
+    ) {
+        val stageIndex = ((t * 7.5f).toInt()).coerceAtLeast(0)
+        val cycleRarities = if (res.isHit) {
+            listOf("R", "SR", "SSR", if (res.newLevel >= 3) "UR" else "SSR")
         } else {
-            val t = ((progress - REVEAL_POINT) / 0.12f).coerceIn(0f, 1f)
-            0.88f + 0.12f * t + 0.05f * sin(t * Math.PI).toFloat()
+            listOf("R", "SR", "R", "SR")
         }
+        val currentRarity = cycleRarities[stageIndex % cycleRarities.size]
+        val orbColor = rarityColor(currentRarity, isPossessive)
 
-        canvas.save()
-        canvas.scale(popScale, popScale, cx, cy)
-        cardRect.set(cx - cardW / 2f, cy - cardH / 2f, cx + cardW / 2f, cy + cardH / 2f)
-
-        // カード背景（濃紫〜ダークピンクグラデーション）
-        cardPaint.shader = LinearGradient(
-            cardRect.left, cardRect.top, cardRect.right, cardRect.bottom,
+        // 背景グロー
+        glowPaint.shader = RadialGradient(
+            cx, cy, baseRadius * (1.8f + 0.5f * t),
             intArrayOf(
-                Color.argb((242 * fadeAlpha).toInt(), 28, 16, 52),
-                Color.argb((242 * fadeAlpha).toInt(), 46, 18, 68),
-                Color.argb((242 * fadeAlpha).toInt(), 22, 12, 40)
+                Color.argb((170 * masterAlpha).toInt(), Color.red(orbColor), Color.green(orbColor), Color.blue(orbColor)),
+                Color.argb(0, Color.red(orbColor), Color.green(orbColor), Color.blue(orbColor))
             ),
             null,
             Shader.TileMode.CLAMP
         )
-        canvas.drawRoundRect(cardRect, 24f * density, 24f * density, cardPaint)
-        cardPaint.shader = null
+        canvas.drawCircle(cx, cy, baseRadius * (1.8f + 0.5f * t), glowPaint)
+        glowPaint.shader = null
 
-        // カード縁取り（当たり時は虹／ゴールド、ハズレ時はパステルブルー）
-        cardStrokePaint.strokeWidth = (if (isReveal && res.isHit) 3.5f else 2.2f) * density
-        if (isReveal && res.newLevel >= 3) {
-            cardStrokePaint.shader = LinearGradient(
-                cardRect.left, cardRect.top, cardRect.right, cardRect.bottom,
-                intArrayOf(
-                    Color.parseColor("#FFFF4081"),
-                    Color.parseColor("#FFFFD54F"),
-                    Color.parseColor("#FF69F0AE"),
-                    Color.parseColor("#FF40C4FF"),
-                    Color.parseColor("#FFE040FB")
-                ),
-                null,
-                Shader.TileMode.CLAMP
+        // 回転する召喚魔法陣（二重リング＋星芒）
+        val angleDeg = t * 540f
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.rotate(angleDeg)
+        ringPaint.color = Color.argb((220 * masterAlpha).toInt(), Color.red(orbColor), Color.green(orbColor), Color.blue(orbColor))
+        ringPaint.strokeWidth = 3f * density
+        canvas.drawCircle(0f, 0f, baseRadius * 1.15f, ringPaint)
+        ringPaint.strokeWidth = 1.6f * density
+        canvas.drawCircle(0f, 0f, baseRadius * 0.92f, ringPaint)
+
+        for (i in 0 until 6) {
+            val a1 = (i * 60.0) * PI / 180.0
+            val a2 = ((i + 2) * 60.0) * PI / 180.0
+            val r = baseRadius * 0.92f
+            canvas.drawLine(
+                (cos(a1) * r).toFloat(), (sin(a1) * r).toFloat(),
+                (cos(a2) * r).toFloat(), (sin(a2) * r).toFloat(),
+                ringPaint
             )
-        } else {
-            cardStrokePaint.shader = null
-            cardStrokePaint.color = Color.argb((245 * fadeAlpha).toInt(), Color.red(themeColor), Color.green(themeColor), Color.blue(themeColor))
         }
-        canvas.drawRoundRect(cardRect, 24f * density, 24f * density, cardStrokePaint)
+        canvas.restore()
 
-        // 上部ピル（フェーズ見出し）
-        val headerLabel = if (!isReveal) {
-            when {
-                res.isCeiling -> "⚡ 天井到達!! 確定演出 ⚡"
-                res.outcome == PachinkoSGamePolicy.Outcome.RUSH_UPGRADE ||
-                    res.outcome == PachinkoSGamePolicy.Outcome.RUSH_EXTEND ||
-                    res.outcome == PachinkoSGamePolicy.Outcome.RUSH_ENDED -> "🔥 S-RUSH 継続＆昇格ジャッジ 🔥"
-                else -> "✦ S-CHANCE 抽選中... ✦"
-            }
-        } else {
-            res.headline
-        }
-
-        val pillW = cardW - 32f * density
-        val pillH = 34f * density
-        pillRect.set(cx - pillW / 2f, cardRect.top + 18f * density, cx + pillW / 2f, cardRect.top + 18f * density + pillH)
-        orbPaint.color = Color.argb((68 * fadeAlpha).toInt(), Color.red(themeColor), Color.green(themeColor), Color.blue(themeColor))
-        canvas.drawRoundRect(pillRect, 17f * density, 17f * density, orbPaint)
-
-        titlePaint.textSize = 13.5f * density
-        titlePaint.color = Color.argb((255 * fadeAlpha).toInt(), 255, 255, 255)
-        canvas.drawText(headerLabel, cx, pillRect.centerY() + 5f * density, titlePaint)
-
-        // 中央のレアリティオーブ（抽選中は高速回転、確定時は大きく輝いて表示）
-        val orbCy = cardRect.top + 114f * density
-        val orbR = (if (isReveal && res.isHit) 46f else 40f) * density
+        // 中心レアリティオーブ（脈動）
+        val pulse = 1f + 0.14f * sin(t * 22f)
+        val orbR = baseRadius * 0.44f * pulse
         orbPaint.shader = RadialGradient(
-            cx, orbCy, orbR * 1.45f,
-            intArrayOf(
-                Color.argb((235 * fadeAlpha).toInt(), Color.red(themeColor), Color.green(themeColor), Color.blue(themeColor)),
-                Color.argb((90 * fadeAlpha).toInt(), Color.red(themeColor), Color.green(themeColor), Color.blue(themeColor)),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0f, 0.58f, 1f),
+            cx - orbR * 0.25f, cy - orbR * 0.25f, orbR * 1.2f,
+            intArrayOf(Color.WHITE, orbColor, Color.argb(230, 30, 10, 40)),
+            floatArrayOf(0f, 0.52f, 1f),
             Shader.TileMode.CLAMP
         )
-        canvas.drawCircle(cx, orbCy, orbR * 1.45f, orbPaint)
+        canvas.drawCircle(cx, cy, orbR, orbPaint)
         orbPaint.shader = null
 
-        val displayRarity = if (!isReveal) {
-            val cycle = arrayOf("R", "SR", "SSR", "UR")
-            val idx = ((progress / REVEAL_POINT) * 14f).toInt() % cycle.size
-            if (res.isCeiling) "SSR" else cycle[idx]
-        } else {
-            res.rarityLabel
+        rarityPaint.textSize = 28f * density
+        rarityPaint.color = Color.argb((255 * masterAlpha).toInt(), 255, 255, 255)
+        rarityPaint.setShadowLayer(8f * density, 0f, 0f, orbColor)
+        canvas.drawText(currentRarity, cx, cy + 10f * density, rarityPaint)
+
+        // 上部の抽選中ラベル
+        titlePaint.textSize = 18f * density
+        titlePaint.color = Color.argb((245 * masterAlpha).toInt(), 255, 245, 210)
+        titlePaint.setShadowLayer(6f * density, 0f, 0f, orbColor)
+        val summoningText = when {
+            res.isCeiling -> "⚡ 天井確定 召喚中…!! ⚡"
+            isPossessive -> "🔥 独占欲スイッチ 抽選中… 🔥"
+            else -> "✨ Sスイッチ 召喚抽選中… ✨"
         }
+        canvas.drawText(summoningText, cx, cy - baseRadius * 1.38f, titlePaint)
 
-        rarityPaint.textSize = (if (displayRarity.length >= 3) 26f else 30f) * density
-        rarityPaint.color = Color.argb((255 * fadeAlpha).toInt(), 255, 255, 255)
-        rarityPaint.setShadowLayer(10f * density, 0f, 0f, themeColor)
-        canvas.drawText(displayRarity, cx, orbCy + 11f * density, rarityPaint)
-        rarityPaint.clearShadowLayer()
-
-        // 下部サブタイトル & キャラ風セリフ
-        val subText = if (!isReveal) {
-            if (res.isCeiling) "運命のゲージがMAXに到達！" else "運命のスイッチが回り始めた……"
-        } else {
-            res.subline
-        }
-        subPaint.textSize = 13f * density
-        subPaint.color = Color.argb((250 * fadeAlpha).toInt(), Color.red(themeColor), Color.green(themeColor), Color.blue(themeColor))
-        canvas.drawText(subText, cx, cardRect.top + 188f * density, subPaint)
-
-        val flavorText = if (!isReveal) {
-            "キャラクターの瞳の奥が揺らいでいる……"
-        } else {
-            res.flavorLine
-        }
-        flavorPaint.textSize = 12f * density
-        flavorPaint.color = Color.argb((235 * fadeAlpha).toInt(), 245, 238, 255)
-        drawWrappedCentered(canvas, flavorText, cx, cardRect.top + 214f * density, cardW - 36f * density, flavorPaint)
-
-        canvas.restore()
-
-        // キラキラ星パーティクル
-        drawSparkles(canvas, cx, cy, cardW * 0.58f, themeColor, fadeAlpha, isReveal && res.isHit)
-
-        // スキップヒント
-        hintPaint.alpha = (175 * fadeAlpha).toInt()
-        canvas.drawText("タップでスキップ（AI返信は裏で生成中）", cx, cardRect.bottom + 26f * density, hintPaint)
+        canvas.drawText("タップでスキップ", cx, cy + baseRadius * 1.55f, hintPaint)
     }
 
-    private fun drawMagicCircle(
+    private fun drawResultPhase(
         canvas: Canvas,
+        w: Float,
+        h: Float,
         cx: Float,
         cy: Float,
-        radius: Float,
-        color: Int,
-        fadeAlpha: Float,
-        intense: Boolean
+        baseRadius: Float,
+        t: Float,
+        masterAlpha: Float,
+        res: PachinkoSGamePolicy.RollResult,
+        accentColor: Int,
+        isPossessive: Boolean
     ) {
-        val rot = progress * (if (intense) 220f else 130f)
-        canvas.save()
-        canvas.rotate(rot, cx, cy)
-        ringPaint.color = Color.argb(((if (intense) 165 else 95) * fadeAlpha).toInt(), Color.red(color), Color.green(color), Color.blue(color))
-        ringPaint.strokeWidth = (if (intense) 2.6f else 1.6f) * density
-        canvas.drawCircle(cx, cy, radius, ringPaint)
-        canvas.drawCircle(cx, cy, radius * 0.84f, ringPaint)
-
-        // 8方向スター光線
-        val rays = if (intense) 12 else 8
-        rayPaint.color = Color.argb(((if (intense) 58 else 26) * fadeAlpha).toInt(), Color.red(color), Color.green(color), Color.blue(color))
-        for (i in 0 until rays) {
-            val angle = Math.toRadians((i * (360.0 / rays)))
-            val x1 = cx + (cos(angle) * radius * 0.55f).toFloat()
-            val y1 = cy + (sin(angle) * radius * 0.55f).toFloat()
-            val x2 = cx + (cos(angle) * radius * 1.18f).toFloat()
-            val y2 = cy + (sin(angle) * radius * 1.18f).toFloat()
-            canvas.drawLine(x1, y1, x2, y2, ringPaint)
-        }
-        canvas.restore()
-    }
-
-    private fun drawSparkles(
-        canvas: Canvas,
-        cx: Float,
-        cy: Float,
-        spread: Float,
-        color: Int,
-        fadeAlpha: Float,
-        intense: Boolean
-    ) {
-        val count = if (intense) 18 else 8
-        for (i in 0 until count) {
-            val angle = i * (2.0 * Math.PI / count) + progress * 2.4
-            val dist = spread * (0.65f + 0.38f * ((i * 37) % 10) / 10f) * (0.85f + 0.25f * progress)
-            val px = cx + (cos(angle) * dist).toFloat()
-            val py = cy + (sin(angle) * dist * 0.82f).toFloat()
-            val r = (2.2f + (i % 3) * 1.4f) * density
-            val twinkle = (0.45f + 0.55f * sin(progress * 18f + i).toFloat()).coerceIn(0f, 1f)
-            particlePaint.color = if (intense && i % 2 == 0) {
-                Color.argb((235 * fadeAlpha * twinkle).toInt(), 255, 245, 180)
-            } else {
-                Color.argb((220 * fadeAlpha * twinkle).toInt(), Color.red(color), Color.green(color), Color.blue(color))
+        // 回転サンバースト光線（大当たり時のみ華やかに）
+        if (res.isHit) {
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.rotate(t * 48f)
+            rayPaint.color = Color.argb((65 * masterAlpha).toInt(), Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+            val rayLen = maxOf(w, h) * 0.85f
+            for (i in 0 until 12) {
+                canvas.rotate(30f)
+                canvas.drawRect(-14f * density, -rayLen, 14f * density, 0f, rayPaint)
             }
-            canvas.drawCircle(px, py, r, particlePaint)
+            canvas.restore()
+        }
+
+        // キラキラパーティクル
+        val particleCount = if (res.isHit) 26 else 10
+        for (i in 0 until particleCount) {
+            val angle = (i * (360.0 / particleCount) + t * 35.0) * PI / 180.0
+            val dist = baseRadius * (0.6f + 1.45f * t + (i % 4) * 0.18f)
+            val px = cx + (cos(angle) * dist).toFloat()
+            val py = cy + (sin(angle) * dist).toFloat()
+            val pSize = (3f + (i % 3) * 2.2f) * density * (1f - t * 0.4f)
+            val pAlpha = (230 * masterAlpha * (1f - t * 0.5f)).toInt().coerceIn(0, 255)
+            particlePaint.color = if (i % 2 == 0) {
+                Color.argb(pAlpha, 255, 245, 190)
+            } else {
+                Color.argb(pAlpha, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+            }
+            canvas.drawCircle(px, py, pSize, particlePaint)
+        }
+
+        // 結果カード本体（ソシャゲ風ポップイン）
+        val pop = (t / 0.16f).coerceIn(0f, 1f)
+        val scale = 0.76f + 0.24f * pop
+        val cardW = (w - 36f * density).coerceAtMost(360f * density)
+        val cardH = 194f * density
+
+        canvas.save()
+        canvas.scale(scale, scale, cx, cy)
+        cardRect.set(cx - cardW / 2f, cy - cardH / 2f, cx + cardW / 2f, cy + cardH / 2f)
+
+        val topCardColor = when {
+            !res.isHit -> Color.argb((238 * masterAlpha).toInt(), 28, 30, 48)
+            isPossessive -> Color.argb((244 * masterAlpha).toInt(), 62, 14, 34)
+            else -> Color.argb((244 * masterAlpha).toInt(), 42, 16, 66)
+        }
+        val botCardColor = when {
+            !res.isHit -> Color.argb((238 * masterAlpha).toInt(), 18, 20, 34)
+            isPossessive -> Color.argb((244 * masterAlpha).toInt(), 30, 8, 22)
+            else -> Color.argb((244 * masterAlpha).toInt(), 18, 12, 42)
+        }
+        cardPaint.shader = LinearGradient(
+            cardRect.left, cardRect.top, cardRect.right, cardRect.bottom,
+            topCardColor, botCardColor, Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(cardRect, 20f * density, 20f * density, cardPaint)
+        cardPaint.shader = null
+
+        cardStrokePaint.strokeWidth = (if (res.isHit) 3.2f else 1.8f) * density
+        cardStrokePaint.color = Color.argb((245 * masterAlpha).toInt(), Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+        canvas.drawRoundRect(cardRect, 20f * density, 20f * density, cardStrokePaint)
+
+        // レアリティバッジピル
+        val pillW = 86f * density
+        val pillH = 28f * density
+        pillRect.set(cx - pillW / 2f, cardRect.top + 14f * density, cx + pillW / 2f, cardRect.top + 14f * density + pillH)
+        orbPaint.color = Color.argb((235 * masterAlpha).toInt(), Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+        canvas.drawRoundRect(pillRect, 14f * density, 14f * density, orbPaint)
+
+        rarityPaint.textSize = 15f * density
+        rarityPaint.color = Color.argb((255 * masterAlpha).toInt(), 255, 255, 255)
+        rarityPaint.clearShadowLayer()
+        canvas.drawText(res.rarityLabel, cx, pillRect.centerY() + 5.5f * density, rarityPaint)
+
+        // 見出し
+        titlePaint.textSize = 16.5f * density
+        titlePaint.color = Color.argb((255 * masterAlpha).toInt(), 255, 248, 225)
+        titlePaint.setShadowLayer(6f * density, 0f, 0f, accentColor)
+        canvas.drawText(fitText(res.headline, titlePaint, cardW - 24f * density), cx, cardRect.top + 74f * density, titlePaint)
+
+        // サブ見出し（採用指示書＆ターン数／天井ヒント）
+        subPaint.textSize = 12.5f * density
+        subPaint.color = Color.argb((240 * masterAlpha).toInt(), 255, 224, 130)
+        canvas.drawText(fitText(res.subline, subPaint, cardW - 24f * density), cx, cardRect.top + 104f * density, subPaint)
+
+        // フレーバーテキスト（2行折り返し対応）
+        flavorPaint.textSize = 12f * density
+        flavorPaint.color = Color.argb((235 * masterAlpha).toInt(), 240, 232, 250)
+        drawWrappedText(canvas, res.flavorLine, cx, cardRect.top + 134f * density, cardW - 28f * density, 17f * density, flavorPaint)
+
+        canvas.drawText("タップで閉じる（裏でAI返信を生成中…）", cx, cardRect.bottom - 12f * density, hintPaint)
+        canvas.restore()
+
+        // 確定瞬間のホワイトフラッシュ
+        if (t < 0.18f) {
+            val flashAlpha = ((1f - t / 0.18f) * (if (res.isHit) 215f else 90f) * masterAlpha).toInt().coerceIn(0, 255)
+            scrimPaint.color = Color.argb(flashAlpha, 255, 250, 240)
+            canvas.drawRect(0f, 0f, w, h, scrimPaint)
         }
     }
 
-    private fun drawWrappedCentered(
+    private fun drawWrappedText(
         canvas: Canvas,
         text: String,
         cx: Float,
         startY: Float,
         maxWidth: Float,
+        lineHeight: Float,
         paint: Paint
     ) {
         if (paint.measureText(text) <= maxWidth) {
@@ -363,32 +376,48 @@ internal class PachinkoSGachaOverlayView(context: Context) : View(context) {
             return
         }
         val mid = text.length / 2
-        val line1 = text.substring(0, mid)
-        val line2 = text.substring(mid)
+        var split = mid
+        for (offset in 0..8) {
+            val idx = mid + offset
+            if (idx < text.length && text[idx] in listOf(' ', '　', '、', '。', '？', '！', '…')) {
+                split = idx + 1
+                break
+            }
+        }
+        val line1 = fitText(text.substring(0, split).trim(), paint, maxWidth)
+        val line2 = fitText(text.substring(split).trim(), paint, maxWidth)
         canvas.drawText(line1, cx, startY, paint)
-        canvas.drawText(line2, cx, startY + 17f * density, paint)
+        if (line2.isNotEmpty()) {
+            canvas.drawText(line2, cx, startY + lineHeight, paint)
+        }
     }
 
-    private fun spinningColor(p: Float, isCeiling: Boolean): Int {
-        if (isCeiling) return Color.parseColor("#FFFFD54F")
-        val palette = intArrayOf(
-            Color.parseColor("#FF4FC3F7"), // R Blue
-            Color.parseColor("#FFFFD54F"), // SR Gold
-            Color.parseColor("#FFFF4081"), // SSR Pink
-            Color.parseColor("#FFE040FB")  // UR Violet
-        )
-        val idx = ((p / REVEAL_POINT) * 12f).toInt() % palette.size
-        return palette[idx]
+    private fun fitText(text: String, paint: Paint, maxWidth: Float): String {
+        if (paint.measureText(text) <= maxWidth) return text
+        var end = text.length
+        while (end > 1 && paint.measureText(text.substring(0, end) + "…") > maxWidth) {
+            end--
+        }
+        return text.substring(0, end) + "…"
     }
 
-    private fun resultThemeColor(res: PachinkoSGamePolicy.RollResult): Int = when {
-        !res.isHit -> Color.parseColor("#FF80D8FF")
-        res.newLevel >= 3 -> Color.parseColor("#FFFF4081")
-        res.newLevel == 2 -> Color.parseColor("#FFFF80AB")
-        else -> Color.parseColor("#FFFFD54F")
+    private fun themeColorForResult(res: PachinkoSGamePolicy.RollResult): Int {
+        val isPossessive = res.route == PachinkoSGamePolicy.Route.POSSESSIVE
+        return if (!res.isHit) {
+            Color.parseColor("#64B5F6")
+        } else {
+            rarityColor(res.rarityLabel, isPossessive)
+        }
     }
 
-    private companion object {
-        const val REVEAL_POINT = 0.44f
+    private fun rarityColor(rarity: String, isPossessive: Boolean): Int = when (rarity) {
+        "UR" -> if (isPossessive) Color.parseColor("#FF1744") else Color.parseColor("#EA80FC")
+        "SSR" -> if (isPossessive) Color.parseColor("#FF5252") else Color.parseColor("#FF4081")
+        "SR" -> if (isPossessive) Color.parseColor("#FF8A65") else Color.parseColor("#B388FF")
+        else -> Color.parseColor("#4FC3F7")
+    }
+
+    companion object {
+        private const val REVEAL_POINT = 0.48f
     }
 }
