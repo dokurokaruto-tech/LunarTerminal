@@ -98,21 +98,8 @@ class FadingLayout @JvmOverloads constructor(
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
     }
 
-    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-        if (fadeEnabled && ev.y < (fadeStart + fadeHeight)) {
-            // フェードエリア内なら、子ビュー（RecyclerView）にイベントを渡さないわ！
-            return true 
-        }
-        return super.onInterceptTouchEvent(ev)
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (fadeEnabled && event.y < (fadeStart + fadeHeight)) {
-            // ここでイベントを吸収！目隠しエリアを触ってもチャットは動かさないわよ☆
-            return true
-        }
-        return super.onTouchEvent(event)
-    }
+    // フェード領域の上からでも全画面でスムーズにチャットをスクロールできるよう、
+    // タッチイベントの遮断は行わず子ビュー（RecyclerView）へそのまま渡す。
 
     override fun dispatchDraw(canvas: Canvas) {
         if (!fadeEnabled) {
