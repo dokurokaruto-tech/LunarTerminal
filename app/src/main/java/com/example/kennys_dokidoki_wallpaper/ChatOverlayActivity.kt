@@ -4008,7 +4008,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         val info = modelMap[entry.normalizedModelId]
                         val displayName = info?.name ?: entry.normalizedModelId
                         val providerLabel = entry.normalizedProviderName ?: entry.normalizedTag ?: "自動"
-                        val searchableName = "$displayName $providerLabel"
+                        val searchableName = listOfNotNull(displayName, providerLabel, entry.normalizedMemo).joinToString(" ")
                         val searchableId = listOfNotNull(entry.normalizedModelId, entry.normalizedTag).joinToString(" ")
                         if (!ModelSearch.matches(searchableName, searchableId, query)) {
                             null
@@ -4024,6 +4024,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                                     ?: ChatReasoningPolicy.Capability.UNSUPPORTED,
                                 providerTag = entry.normalizedTag,
                                 providerName = entry.normalizedProviderName,
+                                memo = entry.normalizedMemo,
                                 isFavoriteEntry = true
                             )
                         }

@@ -25,6 +25,7 @@ internal data class ModelMd3Item(
     val reasoningCapability: ChatReasoningPolicy.Capability = ChatReasoningPolicy.Capability.UNSUPPORTED,
     val providerTag: String? = null,
     val providerName: String? = null,
+    val memo: String? = null,
     val isFavoriteEntry: Boolean = false
 ) {
     val favoriteKey: String get() = FavoriteModelEntry.keyOf(id, providerTag)
@@ -46,6 +47,7 @@ internal class ModelMd3Adapter(
         val star: ImageView = view.findViewById(R.id.btn_favorite_star)
         val name: TextView = view.findViewById(R.id.tv_model_name)
         val meta: TextView = view.findViewById(R.id.tv_model_meta)
+        val memo: TextView? = view.findViewById(R.id.tv_model_memo)
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
@@ -57,6 +59,13 @@ internal class ModelMd3Adapter(
         val item = items[position]
         holder.name.text = item.name
         holder.meta.text = metaText(item)
+        val memoText = item.memo?.trim()?.takeIf { it.isNotEmpty() }
+        if (item.isFavoriteEntry && memoText != null) {
+            holder.memo?.text = memoText
+            holder.memo?.visibility = View.VISIBLE
+        } else {
+            holder.memo?.visibility = View.GONE
+        }
         bindStar(holder, item)
 
         val ctx = holder.itemView.context

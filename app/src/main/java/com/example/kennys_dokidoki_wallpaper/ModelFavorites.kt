@@ -11,11 +11,13 @@ import org.json.JSONObject
 internal data class FavoriteModelEntry(
     val modelId: String,
     val providerTag: String? = null,
-    val providerName: String? = null
+    val providerName: String? = null,
+    val memo: String? = null
 ) {
     val normalizedModelId: String get() = modelId.trim()
     val normalizedTag: String? get() = providerTag?.trim()?.takeIf { it.isNotEmpty() }
     val normalizedProviderName: String? get() = providerName?.trim()?.takeIf { it.isNotEmpty() }
+    val normalizedMemo: String? get() = memo?.trim()?.takeIf { it.isNotEmpty() }
     val key: String get() = keyOf(normalizedModelId, normalizedTag)
 
     companion object {
@@ -74,7 +76,8 @@ internal object ModelFavorites {
         prefs: SharedPreferences,
         modelId: String,
         providerTag: String?,
-        providerName: String? = null
+        providerName: String? = null,
+        memo: String? = null
     ): List<FavoriteModelEntry> {
         val id = modelId.trim()
         if (id.isEmpty()) return loadEntries(prefs)
@@ -88,7 +91,8 @@ internal object ModelFavorites {
                 FavoriteModelEntry(
                     modelId = id,
                     providerTag = providerTag?.trim()?.takeIf { it.isNotEmpty() },
-                    providerName = providerName?.trim()?.takeIf { it.isNotEmpty() }
+                    providerName = providerName?.trim()?.takeIf { it.isNotEmpty() },
+                    memo = memo?.trim()?.takeIf { it.isNotEmpty() }
                 )
             )
         }
@@ -151,7 +155,9 @@ internal object ModelFavorites {
                     else elem.optString("providerTag", "").trim().takeIf { it.isNotEmpty() }
                     val name = if (elem.isNull("providerName")) null
                     else elem.optString("providerName", "").trim().takeIf { it.isNotEmpty() }
-                    out.add(FavoriteModelEntry(modelId = modelId, providerTag = tag, providerName = name))
+                    val memo = if (elem.isNull("memo")) null
+                    else elem.optString("memo", "").trim().takeIf { it.isNotEmpty() }
+                    out.add(FavoriteModelEntry(modelId = modelId, providerTag = tag, providerName = name, memo = memo))
                 }
                 is String -> {
                     val modelId = elem.trim()
@@ -180,6 +186,9 @@ internal object ModelFavorites {
                     } else {
                         put("providerName", JSONObject.NULL)
                     }
+                    if (entry.normalizedMemo != null) {
+                        put("memo", entry.normalizedMemo)
+                    }
                 }
             )
         }
@@ -195,7 +204,8 @@ internal object ModelFavorites {
             val normalized = FavoriteModelEntry(
                 modelId = id,
                 providerTag = entry.normalizedTag,
-                providerName = entry.normalizedProviderName
+                providerName = entry.normalizedProviderName,
+                memo = entry.normalizedMemo
             )
             if (seen.add(normalized.key)) {
                 result.add(normalized)
