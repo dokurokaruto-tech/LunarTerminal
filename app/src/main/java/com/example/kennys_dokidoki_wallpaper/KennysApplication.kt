@@ -32,6 +32,8 @@ class KennysApplication : Application() {
         runCatching { PersistentSyncConfigStore.restoreIfNeeded(this) }
         // Drive 認証キャッシュが期限切れ／残り僅かな場合のみ裏で1回プリウォームする
         runCatching { DriveSessionCache.warmUpInBackground(this) }
+        // アプリ更新後の初回起動時のみ、既存の devices/registry.json へこの端末のバージョンを1回自動反映する
+        runCatching { DeviceProfileStore.syncRegistryIfAppVersionChangedAsync(this) }
         // 開いていない間は心拍・監視・RAM画像を全て捨てる省電力思想の入り口。
         AppPowerGovernor.install(this)
     }

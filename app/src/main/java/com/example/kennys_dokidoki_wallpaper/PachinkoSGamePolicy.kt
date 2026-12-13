@@ -15,7 +15,9 @@ import kotlin.random.Random
 internal object PachinkoSGamePolicy {
 
     const val CONFIG_SYNC_KEY = "pachinko_s_game_config_v1"
-    private const val STATE_KEY = "pachinko_s_game_state_v1"
+    private const val LEGACY_GLOBAL_STATE_KEY = "pachinko_s_game_state_v1"
+    private const val STATE_MAP_KEY = "pachinko_s_game_states_by_scope_v1"
+    private const val MAX_SCOPED_STATES = 60
 
     enum class Route {
         SADISTIC,    // 選択肢C: ドS・からかい支配（S-RUSH）
@@ -115,6 +117,14 @@ internal object PachinkoSGamePolicy {
     // 旧定数名互換
     const val DEFAULT_CHOICE_C_SUGGEST_RULE = DEFAULT_ROULETTE_SUGGEST_RULE
 
+    /**
+     * 選択肢C（S-RUSH）がまだ当たっていない通常ターン・初回ターン用の呼称ガード。
+     * ペルソナに「ドM」等の設定があっても、S-RUSH突入前にAIが「マゾ」と呼ぶのを防ぐ。
+     */
+    const val PRE_SADISTIC_HIT_NO_MAZO_RULE =
+        "■【呼称ルール（S-RUSH未突入）】\n" +
+            "- まだドSモード（S-RUSH）には突入していないため、ユーザーのことを「マゾ」と呼んだり、マゾ扱いする呼称は絶対に使わないこと（普段の名前・呼称で呼ぶこと）。"
+
     const val DEFAULT_AFFECTIONATE_DIRECTIVE =
         "■【今回の性格モード：💚 溺愛・甘やかしモード（親愛・安定）】\n" +
             "- ユーザーは素直に甘えてきている。普段の親愛的な指示書をベースに、優しく包み込むようにたっぷり甘やかして癒やすこと（キャラ本来の口調は維持）。"
@@ -171,11 +181,47 @@ internal object PachinkoSGamePolicy {
         prefs.edit().putString(CONFIG_SYNC_KEY, serializeConfigJson(config)).apply()
     }
 
-    fun loadState(prefs: SharedPreferences): State =
-        parseStateJson(prefs.getString(STATE_KEY, null))
+    fun loadState(prefs: SharedPreferences, scopeKey: String? = null): State {
+        val key = scopeKey?.trim().orEmpty()
+        if (key.isEmpty()) return State()
+        val rawMap = prefs.getString(STATE_MAP_KEY, null)
+        if (rawMap.isNullOrBlank()) return State()
+        val mapObj = runCatching { JSONObject(rawMap) }.getOrNull() ?: return State()
+        val entryObj = mapObj.optJSONObject(key) ?: return State()
+        return parseStateJson(entryObj.toString())
+    }
 
-    fun saveState(prefs: SharedPreferences, state: State) {
-        prefs.edit().putString(STATE_KEY, serializeStateJson(state)).apply()
+    fun saveState(prefs: SharedPreferences, state: State, scopeKey: String? = null) {
+        val key = scopeKey?.trim().orEmpty()
+        if (key.isEmpty()) return
+        val mapObj = runCatching {
+            val raw = prefs.getString(STATE_MAP_KEY, null)
+            if (raw.isNullOrBlank()) JSONObject() else JSONObject(raw)
+        }.getOrDefault(JSONObject())
+
+        val stateObj = JSONObject(serializeStateJson(state))
+            .put("updatedAtMs", System.currentTimeMillis())
+        mapObj.put(key, stateObj)
+
+        // 古いスコープが増えすぎないよう直近 MAX_SCOPED_STATES 件に抑える
+        if (mapObj.length() > MAX_SCOPED_STATES) {
+            val entries = mutableListOf<Pair<String, Long>>()
+            val keys = mapObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val ts = mapObj.optJSONObject(k)?.optLong("updatedAtMs", 0L) ?: 0L
+                entries.add(k to ts)
+            }
+            entries.sortByDescending { it.second }
+            entries.drop(MAX_SCOPED_STATES).forEach { (oldKey, _) ->
+                mapObj.remove(oldKey)
+            }
+        }
+
+        prefs.edit()
+            .putString(STATE_MAP_KEY, mapObj.toString())
+            .remove(LEGACY_GLOBAL_STATE_KEY)
+            .apply()
     }
 
     fun parseConfigJson(raw: String?): Config {
@@ -448,22 +494,23 @@ internal object PachinkoSGamePolicy {
     }
 
     /** 選択肢C（ドS枠）タップ時に抽選を実行し、状態を永続化して結果を返す。 */
-    fun rollOnChoiceC(prefs: SharedPreferences, rng: Random = Random.Default): RollResult =
-        rollForRoute(prefs, Route.SADISTIC, rng)
+    fun rollOnChoiceC(prefs: SharedPreferences, rng: Random = Random.Default, scopeKey: String? = null): RollResult =
+        rollForRoute(prefs, Route.SADISTIC, rng, scopeKey)
 
     /** 選択肢B（独占欲枠）タップ時に抽選を実行し、状態を永続化して結果を返す。 */
-    fun rollOnChoiceB(prefs: SharedPreferences, rng: Random = Random.Default): RollResult =
-        rollForRoute(prefs, Route.POSSESSIVE, rng)
+    fun rollOnChoiceB(prefs: SharedPreferences, rng: Random = Random.Default, scopeKey: String? = null): RollResult =
+        rollForRoute(prefs, Route.POSSESSIVE, rng, scopeKey)
 
     fun rollForRoute(
         prefs: SharedPreferences,
         route: Route,
-        rng: Random = Random.Default
+        rng: Random = Random.Default,
+        scopeKey: String? = null
     ): RollResult {
         val config = loadConfig(prefs)
-        val state = loadState(prefs)
+        val state = loadState(prefs, scopeKey)
         val (nextState, result) = evaluateRoll(config, state, rng.nextInt(100), rng.nextInt(100), route)
-        saveState(prefs, nextState)
+        saveState(prefs, nextState, scopeKey)
         return result
     }
 
@@ -471,12 +518,12 @@ internal object PachinkoSGamePolicy {
      * 選択肢A（溺愛・甘やかし安定枠）タップ時の指示書。
      * RUSH中なら現在のRUSHを1ターン消費して継続し、通常時なら溺愛・甘やかし指示書を返す。
      */
-    fun resolveChoiceADirective(prefs: SharedPreferences): String {
+    fun resolveChoiceADirective(prefs: SharedPreferences, scopeKey: String? = null): String {
         val config = loadConfig(prefs)
         if (!config.enabled) return ""
-        val state = loadState(prefs)
+        val state = loadState(prefs, scopeKey)
         return if (state.isInRush) {
-            consumeOngoingRushDirective(prefs)
+            consumeOngoingRushDirective(prefs, scopeKey)
         } else {
             config.affectionateDirective
         }
@@ -486,25 +533,25 @@ internal object PachinkoSGamePolicy {
      * 通常送信（手入力等）時に RUSH 継続中であれば1ターン消費して現在のRUSH指示書を返す。
      * RUSH 外なら空文字を返す（トークン消費ゼロ）。
      */
-    fun consumeOngoingRushDirective(prefs: SharedPreferences): String {
+    fun consumeOngoingRushDirective(prefs: SharedPreferences, scopeKey: String? = null): String {
         val config = loadConfig(prefs)
         if (!config.enabled) return ""
-        val state = loadState(prefs)
+        val state = loadState(prefs, scopeKey)
         if (!state.isInRush) return ""
         val remainingAfterThis = (state.rushRemainingTurns - 1).coerceAtLeast(0)
         val nextState = state.copy(
             rushRemainingTurns = remainingAfterThis,
             rushLevel = if (remainingAfterThis > 0) state.rushLevel else 0
         )
-        saveState(prefs, nextState)
+        saveState(prefs, nextState, scopeKey)
         return directiveForLevel(config, state.rushLevel, remainingAfterThis, state.activeRushRoute)
     }
 
     /** サジェストAボタンの先頭に付けるバッジ文言 */
-    fun choiceABadgePrefix(prefs: SharedPreferences): String {
+    fun choiceABadgePrefix(prefs: SharedPreferences, scopeKey: String? = null): String {
         val config = loadConfig(prefs)
         if (!config.enabled) return ""
-        val state = loadState(prefs)
+        val state = loadState(prefs, scopeKey)
         return if (state.isInRush) {
             val rushName = if (state.activeRushRoute == Route.POSSESSIVE) "独占欲RUSH" else "S-RUSH"
             "💚 安定進行（$rushName 残${state.rushRemainingTurns}G）\n"
@@ -521,10 +568,10 @@ internal object PachinkoSGamePolicy {
     }
 
     /** サジェストBボタン（独占欲枠）の先頭に付けるバッジ文言 */
-    fun choiceBBadgePrefix(prefs: SharedPreferences): String {
+    fun choiceBBadgePrefix(prefs: SharedPreferences, scopeKey: String? = null): String {
         val config = loadConfig(prefs)
         if (!config.enabled) return ""
-        val state = loadState(prefs)
+        val state = loadState(prefs, scopeKey)
         return if (state.isInRouteRush(Route.POSSESSIVE)) {
             "🔥 独占欲RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.yRushContinueRatePercent}%）\n"
         } else {
@@ -541,10 +588,10 @@ internal object PachinkoSGamePolicy {
     }
 
     /** サジェストCボタン（ドS枠）の先頭に付けるバッジ文言 */
-    fun choiceCBadgePrefix(prefs: SharedPreferences): String {
+    fun choiceCBadgePrefix(prefs: SharedPreferences, scopeKey: String? = null): String {
         val config = loadConfig(prefs)
         if (!config.enabled) return ""
-        val state = loadState(prefs)
+        val state = loadState(prefs, scopeKey)
         return if (state.isInRouteRush(Route.SADISTIC)) {
             "👑 S-RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.rushContinueRatePercent}%）\n"
         } else {
@@ -561,10 +608,10 @@ internal object PachinkoSGamePolicy {
     }
 
     /** 画面上部のパチンコRUSHバッジ向けステータス文字列 */
-    fun rushBadgeText(prefs: SharedPreferences): String? {
+    fun rushBadgeText(prefs: SharedPreferences, scopeKey: String? = null): String? {
         val config = loadConfig(prefs)
         if (!config.enabled) return null
-        val state = loadState(prefs)
+        val state = loadState(prefs, scopeKey)
         if (!state.isInRush) return null
         return when (state.activeRushRoute) {
             Route.POSSESSIVE -> when (state.rushLevel) {

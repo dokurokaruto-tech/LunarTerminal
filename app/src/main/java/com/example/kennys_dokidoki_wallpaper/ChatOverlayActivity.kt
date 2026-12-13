@@ -1247,7 +1247,8 @@ class ChatAdapter(
     private val onRevealSeal: (String, Int, RectF?) -> Unit = { _, _, _ -> },
     private val onSelectSuggestionA: ((String) -> Unit)? = null,
     private val onSelectSuggestionB: ((String) -> Unit)? = null,
-    private val onSelectSuggestionC: ((String) -> Unit)? = null
+    private val onSelectSuggestionC: ((String) -> Unit)? = null,
+    private val pachinkoScopeKeyProvider: () -> String? = { null }
 ) : RecyclerView.Adapter<ChatAdapter.ViewHolder>() {
 
     /** 再生成を押されてから結果が返るまでのノードID。この間はローディング表示にする。 */
@@ -1587,9 +1588,10 @@ class ChatAdapter(
                 } else {
                     null
                 }
-                val choiceAPrefix = suggestPrefs?.let { PachinkoSGamePolicy.choiceABadgePrefix(it) } ?: ""
-                val choiceBPrefix = suggestPrefs?.let { PachinkoSGamePolicy.choiceBBadgePrefix(it) } ?: ""
-                val choiceCPrefix = suggestPrefs?.let { PachinkoSGamePolicy.choiceCBadgePrefix(it) } ?: ""
+                val scopeKey = if (isPachinkoStyle) pachinkoScopeKeyProvider() else null
+                val choiceAPrefix = suggestPrefs?.let { PachinkoSGamePolicy.choiceABadgePrefix(it, scopeKey) } ?: ""
+                val choiceBPrefix = suggestPrefs?.let { PachinkoSGamePolicy.choiceBBadgePrefix(it, scopeKey) } ?: ""
+                val choiceCPrefix = suggestPrefs?.let { PachinkoSGamePolicy.choiceCBadgePrefix(it, scopeKey) } ?: ""
                 holder.btnSuggestA.text = node.suggestionA?.let {
                     ChatRichTextFormatter.formatSuggestionText("A", "$choiceAPrefix$it", 0, textStylePreset, density)
                 } ?: ""
@@ -3236,7 +3238,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             },
             onSelectSuggestionC = { text ->
                 triggerChoiceCPachinkoGachaAndSend(text)
-            }
+            },
+            pachinkoScopeKeyProvider = { currentPachinkoScopeKey() }
         )
         recyclerView.adapter = adapter
 
@@ -5352,7 +5355,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         fun Int.dp(): Int = (this * density).toInt()
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         val cfg = PachinkoSGamePolicy.loadConfig(prefs)
-        val state = PachinkoSGamePolicy.loadState(prefs)
+        val scopeKey = currentPachinkoScopeKey()
+        val state = PachinkoSGamePolicy.loadState(prefs, scopeKey)
 
         val scroll = android.widget.ScrollView(dialogContext)
         val container = LinearLayout(dialogContext).apply {
@@ -5404,7 +5408,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
             setOnClickListener {
                 val reset = PachinkoSGamePolicy.State()
-                PachinkoSGamePolicy.saveState(prefs, reset)
+                PachinkoSGamePolicy.saveState(prefs, reset, scopeKey)
                 stateTv.text = formatStateSummary(reset, cfg.ceilingMissCount)
                 updatePachinkoRushBadge()
                 if (::adapter.isInitialized) adapter.notifyDataSetChanged()
@@ -5886,10 +5890,20 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
     }
 
+    /** パチンコの当たり・RUSH・連続ハズレ状態を画像／チャット単位で分離するためのスコープキー */
+    private fun currentPachinkoScopeKey(): String? {
+        val chatId = currentChatId?.trim().orEmpty()
+        if (chatId.isNotBlank()) return "chat:$chatId"
+        val uri = currentImageEntry?.uri?.toString()?.trim().orEmpty()
+        if (uri.isNotBlank()) return "img:${GeneratedImageIdentity.canonicalKey(uri)}"
+        return null
+    }
+
     private fun updatePachinkoRushBadge() {
         val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
-        val sRushText = if (isPachinko) PachinkoSGamePolicy.rushBadgeText(prefs) else null
+        val scopeKey = currentPachinkoScopeKey()
+        val sRushText = if (isPachinko) PachinkoSGamePolicy.rushBadgeText(prefs, scopeKey) else null
         if (!isPachinko || (sRushText == null && pachinkoRushCount <= 0)) {
             pachinkoRushBadge?.visibility = View.GONE
             pachinkoNeonFrame?.visibility = View.GONE
@@ -5898,7 +5912,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         ensurePachinkoOverlays()
         positionPachinkoRushBadge()
         val density = resources.displayMetrics.density
-        val sState = PachinkoSGamePolicy.loadState(prefs)
+        val sState = PachinkoSGamePolicy.loadState(prefs, scopeKey)
         pachinkoRushBadge?.apply {
             if (sRushText != null) {
                 text = sRushText
@@ -6529,6 +6543,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             
+            if (imageChanged || decision.action == ChatRestorePolicy.Action.START_FRESH || decision.action == ChatRestorePolicy.Action.LOAD_DISK) {
+                pachinkoRushCount = 0
+                updatePachinkoRushBadge()
+            }
             applyVisualConfigs()
             updateIntegrityWarnings()
             scheduleTagVariantPicker()
@@ -9442,9 +9460,15 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             submitOutgoingUserMessage(text)
             return
         }
-        val directive = PachinkoSGamePolicy.resolveChoiceADirective(prefs)
+        if (currentChatId == null) {
+            createNewSessionFromTags(isAutoGenerated = true)
+        }
+        val scopeKey = currentPachinkoScopeKey()
+        val allowMazo = PachinkoSGamePolicy.loadState(prefs, scopeKey)
+            .isInRouteRush(PachinkoSGamePolicy.Route.SADISTIC)
+        val directive = PachinkoSGamePolicy.resolveChoiceADirective(prefs, scopeKey)
         updatePachinkoRushBadge()
-        submitOutgoingUserMessage(text, extraTurnDirective = directive)
+        submitOutgoingUserMessage(text, extraTurnDirective = directive, allowMazoAddress = allowMazo)
     }
 
     /** パチンコUI装備時に選択肢B（🔥 独占欲・束縛ガチャ枠）を押した際の抽選＋送信 */
@@ -9466,7 +9490,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             submitOutgoingUserMessage(text)
             return
         }
-        val result = PachinkoSGamePolicy.rollForRoute(prefs, route)
+        if (currentChatId == null) {
+            createNewSessionFromTags(isAutoGenerated = true)
+        }
+        val scopeKey = currentPachinkoScopeKey()
+        val result = PachinkoSGamePolicy.rollForRoute(prefs, route, scopeKey = scopeKey)
         ensurePachinkoOverlays()
         triggerPachinkoHaptics(false)
         pachinkoSGachaView?.play(result) { isHit ->
@@ -9476,8 +9504,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
             updatePachinkoRushBadge()
         }
+        val allowMazo = route == PachinkoSGamePolicy.Route.SADISTIC && result.isHit
         // ガチャ演出を再生しつつ、裏でAI返信の生成を即座にスタートして待ち時間を短縮
-        submitOutgoingUserMessage(text, extraTurnDirective = result.directiveForThisTurn)
+        submitOutgoingUserMessage(text, extraTurnDirective = result.directiveForThisTurn, allowMazoAddress = allowMazo)
     }
 
     /** サジェストだけを作り直す。会話履歴を渡し、返信本文は触らない。 */
@@ -9528,7 +9557,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
     }
 
-    private fun submitOutgoingUserMessage(text: String, extraTurnDirective: String? = null) {
+    private fun submitOutgoingUserMessage(
+        text: String,
+        extraTurnDirective: String? = null,
+        allowMazoAddress: Boolean? = null
+    ) {
         if (text.isEmpty()) return
         cancelFirstLine()
 
@@ -9539,12 +9572,16 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         if (currentChatId == null) {
             createNewSessionFromTags(isAutoGenerated = true)
         }
+        val scopeKey = currentPachinkoScopeKey()
+        var resolvedAllowMazo = allowMazoAddress ?: false
         val resolvedDirective = extraTurnDirective ?: run {
             val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
             if (isPachinko) {
-                val dir = PachinkoSGamePolicy.consumeOngoingRushDirective(
-                    getSharedPreferences("settings", Context.MODE_PRIVATE)
-                )
+                val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+                if (PachinkoSGamePolicy.loadState(prefs, scopeKey).isInRouteRush(PachinkoSGamePolicy.Route.SADISTIC)) {
+                    resolvedAllowMazo = true
+                }
+                val dir = PachinkoSGamePolicy.consumeOngoingRushDirective(prefs, scopeKey)
                 updatePachinkoRushBadge()
                 dir
             } else {
@@ -9554,11 +9591,16 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val validParentId = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
         val newNode = ChatNode(text = text, isUser = true, parentId = validParentId)
         addNodeToTree(newNode)
-        sendToLlm(newNode, recyclerView, resolvedDirective)
+        sendToLlm(newNode, recyclerView, resolvedDirective, allowMazoAddress = resolvedAllowMazo)
         chatInput.text.clear()
     }
 
-    private fun sendToLlm(userNode: ChatNode, recyclerView: RecyclerView, extraTurnDirective: String = "") {
+    private fun sendToLlm(
+        userNode: ChatNode,
+        recyclerView: RecyclerView,
+        extraTurnDirective: String = "",
+        allowMazoAddress: Boolean = false
+    ) {
         val aiNode = ChatNode(text = ChatPendingBubble.text(0), isUser = false, parentId = userNode.id)
         addNodeToTree(aiNode)
         chatStick.stickForNewContent()
@@ -9573,16 +9615,20 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         systemPrompt += ChatRichTextFormatter.pachinkoClimaxPromptInstruction(this)
 
+        val isPachinkoForSGame = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+        val sGameConfig = PachinkoSGamePolicy.loadConfig(prefs)
+        if (isPachinkoForSGame && sGameConfig.enabled && !allowMazoAddress) {
+            systemPrompt += "\n\n" + PachinkoSGamePolicy.PRE_SADISTIC_HIT_NO_MAZO_RULE
+        }
+
         val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
         if (isSuggestEnabled) {
             systemPrompt += "\n\n" + ChatInstructionPolicy.generationSuggestRules(
                 prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
                 prefs.getString("chat_suggest_custom_instructions", "") ?: ""
             )
-            val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
-            val sConfig = PachinkoSGamePolicy.loadConfig(prefs)
-            if (isPachinko && sConfig.enabled) {
-                systemPrompt += "\n\n" + sConfig.choiceCSuggestRule
+            if (isPachinkoForSGame && sGameConfig.enabled) {
+                systemPrompt += "\n\n" + sGameConfig.choiceCSuggestRule
             }
         }
 

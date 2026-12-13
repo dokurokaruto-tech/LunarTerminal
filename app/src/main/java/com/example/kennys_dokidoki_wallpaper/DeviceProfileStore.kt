@@ -17,8 +17,10 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.google.android.material.button.MaterialButton
+import androidx.core.content.pm.PackageInfoCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
@@ -36,6 +38,11 @@ internal data class DeviceProfileSyncResult(
     val message: String
 )
 
+internal data class DeviceAppVersionInfo(
+    val versionName: String,
+    val versionCode: Long
+)
+
 /**
  * マルチ端末（スマホ・タブレット同時稼働）のための端末識別・専用フォルダ解決・
  * 端末別設定プロファイル（My digital record/devices/<deviceId>/device_profile.json）
@@ -50,6 +57,8 @@ internal object DeviceProfileStore {
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_DEVICE_NICKNAME = "device_nickname"
     private const val KEY_LAST_PROFILE_SYNC_MS = "last_profile_sync_ms"
+    private const val KEY_LAST_REPORTED_VERSION_CODE = "last_reported_app_version_code"
+    private const val KEY_LAST_REPORTED_VERSION_NAME = "last_reported_app_version_name"
 
     private const val APP_STORAGE_DIR_NAME = "MyDigitalRecord"
     private const val DIR_CONFIG = "config"
@@ -122,6 +131,15 @@ internal object DeviceProfileStore {
         }
         invalidateRegistryThrottle()
     }
+
+    fun getAppVersionInfo(context: Context): DeviceAppVersionInfo = runCatching {
+        val app = context.applicationContext
+        val pi = app.packageManager.getPackageInfo(app.packageName, 0)
+        DeviceAppVersionInfo(
+            versionName = pi.versionName?.trim().orEmpty().ifBlank { "unknown" },
+            versionCode = PackageInfoCompat.getLongVersionCode(pi)
+        )
+    }.getOrDefault(DeviceAppVersionInfo(versionName = "unknown", versionCode = 0L))
 
     fun getDeviceRole(context: Context): String {
         val sw = context.applicationContext.resources.configuration.smallestScreenWidthDp
@@ -246,6 +264,44 @@ internal object DeviceProfileStore {
         }
     }
 
+    /**
+     * アプリ起動時に前回 Drive へ報告済みのバージョンと異なる場合のみ、
+     * 既存の端末一覧レジストリ（My digital record/devices/registry.json）へ
+     * この端末の appVersionName / appVersionCode を自動反映する。
+     * 同じバージョンを既に報告済みなら通信は一切行わない。
+     */
+    fun syncRegistryIfAppVersionChangedAsync(context: Context) {
+        val app = context.applicationContext
+        val appVer = getAppVersionInfo(app)
+        if (appVer.versionCode <= 0L) return
+        val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastCode = prefs.getLong(KEY_LAST_REPORTED_VERSION_CODE, -1L)
+        val lastName = prefs.getString(KEY_LAST_REPORTED_VERSION_NAME, null).orEmpty()
+        if (lastCode == appVer.versionCode && lastName == appVer.versionName) {
+            return
+        }
+        bgScope.launch {
+            delay(3_000L)
+            runCatching {
+                val (webAppUrl, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+                val rootFolderId = DriveRootResolver.getRootFolderId(app)
+                if (webAppUrl.isBlank() || token.isBlank() || rootFolderId.isNullOrBlank()) {
+                    return@runCatching
+                }
+                DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
+                    syncRegistryIfNeeded(
+                        context = app,
+                        accessToken = session.accessToken,
+                        rootFolderId = rootFolderId,
+                        liveBridgeOnline = TerminalBridgeService.isRunning,
+                        screenAgentArmed = LunarScreenAgentService.isArmed,
+                        force = true
+                    )
+                }
+            }
+        }
+    }
+
     internal suspend fun syncRegistryIfNeeded(
         context: Context,
         accessToken: String,
@@ -258,7 +314,8 @@ internal object DeviceProfileStore {
         val deviceId = getDeviceId(app)
         val nickname = getDeviceNickname(app)
         val readOnly = TerminalBridgePrefs.isLiveReadOnly(app)
-        val stateKey = "$deviceId|$nickname|$liveBridgeOnline|$screenAgentArmed|$readOnly"
+        val appVer = getAppVersionInfo(app)
+        val stateKey = "$deviceId|$nickname|${appVer.versionName}|${appVer.versionCode}|$liveBridgeOnline|$screenAgentArmed|$readOnly"
         val nowMs = System.currentTimeMillis()
         if (!force && stateKey == lastRegistryStateKey && (nowMs - lastRegistrySyncMs) < REGISTRY_THROTTLE_MS) {
             return
@@ -285,6 +342,8 @@ internal object DeviceProfileStore {
             .put("manufacturer", Build.MANUFACTURER.orEmpty())
             .put("model", Build.MODEL.orEmpty())
             .put("sdkInt", Build.VERSION.SDK_INT)
+            .put("appVersionName", appVer.versionName)
+            .put("appVersionCode", appVer.versionCode)
             .put("screenWidthPx", dm.widthPixels)
             .put("screenHeightPx", dm.heightPixels)
             .put("liveBridgeOnline", liveBridgeOnline)
@@ -311,6 +370,13 @@ internal object DeviceProfileStore {
         )
         lastRegistrySyncMs = nowMs
         lastRegistryStateKey = stateKey
+        if (appVer.versionCode > 0L) {
+            app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(KEY_LAST_REPORTED_VERSION_CODE, appVer.versionCode)
+                .putString(KEY_LAST_REPORTED_VERSION_NAME, appVer.versionName)
+                .apply()
+        }
     }
 
     /**
@@ -323,6 +389,7 @@ internal object DeviceProfileStore {
         val dm = app.resources.displayMetrics
         val nowMs = System.currentTimeMillis()
         val threeJsCfg = ThreeJsPowerStore.loadConfig(app)
+        val appVer = getAppVersionInfo(app)
 
         val deviceObj = JSONObject()
             .put("deviceId", getDeviceId(app))
@@ -331,6 +398,8 @@ internal object DeviceProfileStore {
             .put("manufacturer", Build.MANUFACTURER.orEmpty())
             .put("model", Build.MODEL.orEmpty())
             .put("sdkInt", Build.VERSION.SDK_INT)
+            .put("appVersionName", appVer.versionName)
+            .put("appVersionCode", appVer.versionCode)
             .put("screenWidthPx", dm.widthPixels)
             .put("screenHeightPx", dm.heightPixels)
 
@@ -736,9 +805,11 @@ internal object DeviceProfileStore {
         })
 
         val dm = context.resources.displayMetrics
+        val appVer = getAppVersionInfo(context)
         val infoView = TextView(context).apply {
             text = "種別: ${getDeviceRoleJapanese(context)}  /  機種: ${Build.MANUFACTURER} ${Build.MODEL}\n" +
-                "解像度: ${dm.widthPixels} × ${dm.heightPixels}  /  端末ID: ${getDeviceId(context)}\n" +
+                "アプリ版: v${appVer.versionName} (build ${appVer.versionCode})  /  端末ID: ${getDeviceId(context)}\n" +
+                "解像度: ${dm.widthPixels} × ${dm.heightPixels}\n" +
                 "専用中継フォルダ:\n${getDriveTerminalPathLabel(context)}"
             textSize = 12f
             setTextColor(COLOR_TEXT_SECONDARY)

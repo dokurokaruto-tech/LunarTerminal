@@ -140,4 +140,10 @@ class PachinkoSGamePolicyTest {
         assertTrue(r2.isHit)
         assertEquals(35, PachinkoSGamePolicy.effectiveHitRatePercent(cfg, s2, PachinkoSGamePolicy.Route.SADISTIC))
     }
+
+    @Test
+    fun preSadisticHitRuleForbidsMazoBeforeChoiceCHit() {
+        assertTrue(PachinkoSGamePolicy.PRE_SADISTIC_HIT_NO_MAZO_RULE.contains("マゾ"))
+        assertTrue(PachinkoSGamePolicy.DEFAULT_RUSH_LV1.contains("マゾ"))
+    }
 }
