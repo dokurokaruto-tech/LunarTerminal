@@ -3,6 +3,7 @@ package com.example.kennys_dokidoki_wallpaper
 /**
  * 生成文末尾のサジェストブロックを本文から切り離す。
  * ストリーム中はタグ以降を画面に出さず、完了時に A/B/C ボタンへ載せる。
+ * モデルによるタグ表記揺れ（<SUGGESTIONS> / <<SUGGESTIONS>> / [SUGGESTIONS] / **A:** / ① など）も柔軟に吸収する。
  */
 object ChatSuggestionParser {
     data class Result(
@@ -15,33 +16,31 @@ object ChatSuggestionParser {
             get() = !suggestionA.isNullOrBlank() || !suggestionB.isNullOrBlank() || !suggestionC.isNullOrBlank()
     }
 
-    private val openMarkers = listOf(
-        "<<<SUGGESTIONS>>>",
-        "[SUGGESTIONS]",
-        "<<< SUGGESTIONS >>>"
+    private val openMarkerRegex = Regex(
+        """(?:<{1,3}\s*SUGGESTIONS\s*>{1,3}|\[\s*SUGGESTIONS\s*])""",
+        setOf(RegexOption.IGNORE_CASE)
     )
 
     private val closedBlockRegex = Regex(
-        """<<<\s*SUGGESTIONS\s*>>>\s*(.*?)\s*<<<\s*/\s*SUGGESTIONS\s*>>>""",
+        """<{1,3}\s*SUGGESTIONS\s*>{1,3}\s*(.*?)\s*<{1,3}\s*/\s*SUGGESTIONS\s*>{1,3}""",
         setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
     )
     private val bracketBlockRegex = Regex(
-        """\[SUGGESTIONS]\s*(.*?)\s*\[/SUGGESTIONS]""",
+        """\[\s*SUGGESTIONS\s*]\s*(.*?)\s*\[\s*/\s*SUGGESTIONS\s*]""",
         setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
     )
-    private val lineA = Regex("""^[\s*\-]*\**[aA1]\**[\s.:：)\-]+(.*)$""")
-    private val lineB = Regex("""^[\s*\-]*\**[bB2]\**[\s.:：)\-]+(.*)$""")
-    private val lineC = Regex("""^[\s*\-]*\**[cC3]\**[\s.:：)\-]+(.*)$""")
+    private val closingTagRegex = Regex(
+        """(?:<{1,3}\s*/\s*SUGGESTIONS\s*>{1,3}|\[\s*/\s*SUGGESTIONS\s*])""",
+        setOf(RegexOption.IGNORE_CASE)
+    )
+
+    // A: / **A:** / [A] / （A） / 案A: / 1. / ① などを広く認識
+    private val lineA = Regex("""^[\s*\-•・]*\**\s*(?:案\s*)?(?:[\[(（]?\s*[aA1]\s*[\])）]?|①)\s*[:：.\-)\s]*\**\s*[:：.\-)]*\s*(.+)$""")
+    private val lineB = Regex("""^[\s*\-•・]*\**\s*(?:案\s*)?(?:[\[(（]?\s*[bB2]\s*[\])）]?|②)\s*[:：.\-)\s]*\**\s*[:：.\-)]*\s*(.+)$""")
+    private val lineC = Regex("""^[\s*\-•・]*\**\s*(?:案\s*)?(?:[\[(（]?\s*[cC3]\s*[\])）]?|③)\s*[:：.\-)\s]*\**\s*[:：.\-)]*\s*(.+)$""")
 
     fun markerIndex(raw: String): Int {
-        var cut = -1
-        for (marker in openMarkers) {
-            val i = raw.indexOf(marker, ignoreCase = true)
-            if (i >= 0 && (cut < 0 || i < cut)) cut = i
-        }
-        val alt = raw.indexOf("[SUGGESTIONS]", ignoreCase = true)
-        if (alt >= 0 && (cut < 0 || alt < cut)) cut = alt
-        return cut
+        return openMarkerRegex.find(raw)?.range?.first ?: -1
     }
 
     /** 生成中の吹き出し用。思考ブロックやタグ以降（未完了ブロック含む）は出さない。 */
@@ -72,20 +71,11 @@ object ChatSuggestionParser {
             return Result(clean, parsed.first, parsed.second, parsed.third)
         }
 
-        val cut = markerIndex(cleaned)
-        if (cut >= 0) {
-            val head = cleaned.substring(0, cut).trimEnd()
-            val tail = cleaned.substring(cut)
-            val body = tail
-                .lineSequence()
-                .drop(1)
-                .filterNot { line ->
-                    val t = line.trim()
-                    t.contains("<<</SUGGESTIONS>>>", ignoreCase = true) ||
-                        t.contains("[/SUGGESTIONS]", ignoreCase = true) ||
-                        t.contains("<<< /SUGGESTIONS >>>", ignoreCase = true)
-                }
-                .joinToString("\n")
+        val openMatch = openMarkerRegex.find(cleaned)
+        if (openMatch != null) {
+            val head = cleaned.substring(0, openMatch.range.first).trimEnd()
+            val afterOpen = cleaned.substring(openMatch.range.last + 1)
+            val body = closingTagRegex.replace(afterOpen, "").trim()
             val parsed = parseBlock(body)
             return Result(head.trim(), parsed.first, parsed.second, parsed.third)
         }
@@ -108,8 +98,8 @@ object ChatSuggestionParser {
         var b: String? = null
         var c: String? = null
         for (line in block.lineSequence()) {
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) continue
+            val trimmed = line.trim().trim('`').trim()
+            if (trimmed.isEmpty() || trimmed == "```") continue
             when {
                 a == null && lineA.find(trimmed) != null ->
                     a = cleanChoice(lineA.find(trimmed)!!.groupValues[1])
@@ -123,6 +113,13 @@ object ChatSuggestionParser {
     }
 
     private fun cleanChoice(value: String): String {
-        return value.trim().trim('"').trim('「', '」').trim()
+        return value
+            .trim()
+            .removePrefix("**")
+            .removeSuffix("**")
+            .trim()
+            .trim('"')
+            .trim('「', '」')
+            .trim()
     }
 }

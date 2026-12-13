@@ -23,7 +23,7 @@ import kotlinx.coroutines.launch
 internal object ChatSuggestionRetry {
     private const val HTTP_OK = 200
     private const val MAX_RETRY_HISTORY_MESSAGES = 4
-    private const val SUGGEST_RETRY_MAX_TOKENS = 256
+    private const val SUGGEST_RETRY_MAX_TOKENS = 1024
     private const val DEFAULT_HELPER_MAX_TOKENS = 512
     private const val RETRY_INSTRUCTION =
         "上の会話の流れを踏まえ、直前のアシスタント発言に対するユーザーの返信候補だけを出力してください。" +

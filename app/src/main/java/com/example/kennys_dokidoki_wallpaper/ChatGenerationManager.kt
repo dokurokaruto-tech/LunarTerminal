@@ -527,9 +527,10 @@ object ChatGenerationManager {
 
             val history = getRecentHistory(chatTree, aiNode.parentId)
             val targetReplyChars = ChatReplyLengthPolicy.fromPrefs(prefs)
+            val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
 
-            // systemPrompt の KVキャッシュを保ちつつ、文字数・パート分割指示は直近バイアスが効く
-            // 最新ユーザー発言の末尾へ注入する（スライダー変更時も systemPrompt キャッシュを維持できる）。
+            // systemPrompt の KVキャッシュを保ちつつ、文字数・パート分割指示とサジェスト必須リマインドは
+            // 直近バイアスが効く最新ユーザー発言の末尾へ注入する。
             val jsonArray = JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", systemPrompt))
             }
@@ -537,7 +538,12 @@ object ChatGenerationManager {
                 val msg = history[i]
                 val isLatestUser = i == history.lastIndex && msg.isUser
                 val contentText = if (isLatestUser) {
-                    ChatReplyLengthPolicy.applyToUserText(msg.text, targetReplyChars)
+                    val withLength = ChatReplyLengthPolicy.applyToUserText(msg.text, targetReplyChars)
+                    if (isSuggestEnabled) {
+                        "$withLength\n\n${ChatInstructionPolicy.CLOUD_RECENT_SUGGEST_REMINDER}"
+                    } else {
+                        withLength
+                    }
                 } else {
                     msg.text
                 }

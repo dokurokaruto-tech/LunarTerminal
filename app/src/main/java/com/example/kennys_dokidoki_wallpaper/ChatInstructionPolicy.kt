@@ -69,10 +69,34 @@ object ChatInstructionPolicy {
     fun categorySuffix(category: String): String =
         if (category.isBlank()) "" else " · ${category.trim()}"
 
+    private val PREVIOUS_DEFAULT_GENERATION_SUGGEST = """
+        ⚠️【最重要：システム指令】⚠️
+        ユーザーの今回のメッセージに対して、指定されたキャラクター設定を完璧に維持した魅力的な返答を生成してください。
+        そして、必ずその「返信文の末尾」に、ユーザーが次回タップして返信できるように、ユーザーの立場になりきった3つの返信候補（サジェスト）を正確に付記してください。
+        ■ サジェスト作成ルール・絶対厳守：
+        - サジェスト機能は常時ONです。今回の返信がどのような短いセリフや特別な内容であっても、必ず最後の最後に <<<SUGGESTIONS>>> タグで囲んで3つの選択肢を出力してください。
+        - サジェストの文字数はそれぞれ15文字以内で、短くタップしやすいものにしてください。
+        出力形式（この形式を必ずあなたの返信の最後の最後にそのまま正確に出力してください。余計な説明文やマークダウンは含めないでください）：
+        <<<SUGGESTIONS>>>
+        A: <返信案A>
+        B: <返信案B>
+        C: <返信案C>
+        <<</SUGGESTIONS>>>
+    """.trimIndent()
+
+    /**
+     * クラウド生成時に最新ユーザー発言の末尾へ1行だけ添える短いリマインド。
+     * systemPrompt の KV キャッシュを保ちつつ、直近バイアスでサジェスト抜けを防ぐ。
+     */
+    const val CLOUD_RECENT_SUGGEST_REMINDER =
+        "■ 返信末尾フォーマット（必須）：返信本文の最後に必ず <<<SUGGESTIONS>>> 〜 <<</SUGGESTIONS>>> で A: / B: / C: の3つの返信候補を出力して終了すること。"
+
     fun isUneditedStoredSuggest(stored: String?): Boolean {
         val edited = stored?.trim().orEmpty()
         if (edited.isEmpty()) return true
-        return normalizeSuggest(edited) == normalizeSuggest(LEGACY_EDITOR_SUGGEST)
+        val norm = normalizeSuggest(edited)
+        return norm == normalizeSuggest(LEGACY_EDITOR_SUGGEST) ||
+            norm == normalizeSuggest(PREVIOUS_DEFAULT_GENERATION_SUGGEST)
     }
 
     fun suggestText(stored: String?): String {
@@ -118,17 +142,23 @@ object ChatInstructionPolicy {
     }
 
     val DEFAULT_GENERATION_SUGGEST = """
-        ⚠️【最重要：システム指令】⚠️
-        ユーザーの今回のメッセージに対して、指定されたキャラクター設定を完璧に維持した魅力的な返答を生成してください。
-        そして、必ずその「返信文の末尾」に、ユーザーが次回タップして返信できるように、ユーザーの立場になりきった3つの返信候補（サジェスト）を正確に付記してください。
-        ■ サジェスト作成ルール・絶対厳守：
-        - サジェスト機能は常時ONです。今回の返信がどのような短いセリフや特別な内容であっても、必ず最後の最後に <<<SUGGESTIONS>>> タグで囲んで3つの選択肢を出力してください。
-        - サジェストの文字数はそれぞれ15文字以内で、短くタップしやすいものにしてください。
-        出力形式（この形式を必ずあなたの返信の最後の最後にそのまま正確に出力してください。余計な説明文やマークダウンは含めないでください）：
+        ■ 返信の出力フォーマット（毎回必須）
+        すべての返信は必ず【1. キャラクターの返信本文】と【2. ユーザーの次の一言候補】の2部構成で出力してください。
+        本文の長短や展開にかかわらず、返信の末尾は必ず <<</SUGGESTIONS>>> で終了させてください。
+
+        【2. ユーザーの次の一言候補のルール】
+        - ユーザーが次にタップしてそのまま送信できる、ユーザー視点の自然な返信候補を3つ（A・B・C）作る。
+        - A・B・Cは反応の方向性（例：素直に応じる／少し照れる・質問する／甘える・からかう）を分ける。
+        - 余計な解説や前置き、コードブロック（```）は付けず、以下の形式をそのまま末尾に出力する。
+        - 長さはタップしやすい簡潔な文にする（追加ルールに文字数指定がある場合はそちらを優先）。
+
+        出力例（この形式をそのまま使うこと）：
+        （ここにキャラクターの返信本文）
+
         <<<SUGGESTIONS>>>
-        A: <返信案A>
-        B: <返信案B>
-        C: <返信案C>
+        A: うん、もっと近くに来て
+        B: それ、本気で言ってるの？
+        C: しょうがないなぁ、今回だけだよ
         <<</SUGGESTIONS>>>
     """.trimIndent()
 
