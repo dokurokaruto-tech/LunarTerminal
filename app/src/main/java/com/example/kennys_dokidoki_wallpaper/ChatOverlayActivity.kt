@@ -1244,7 +1244,8 @@ class ChatAdapter(
     private val onNavigateBranch: (ChatNode, Int) -> Unit,
     private val onSelectSuggestion: (String) -> Unit,
     private val onRetrySuggestions: (ChatNode) -> Unit,
-    private val onRevealSeal: (String, Int, RectF?) -> Unit = { _, _, _ -> }
+    private val onRevealSeal: (String, Int, RectF?) -> Unit = { _, _, _ -> },
+    private val onSelectSuggestionC: ((String) -> Unit)? = null
 ) : RecyclerView.Adapter<ChatAdapter.ViewHolder>() {
 
     /** 再生成を押されてから結果が返るまでのノードID。この間はローディング表示にする。 */
@@ -1581,13 +1582,29 @@ class ChatAdapter(
                 val isPachinkoStyle = textStylePreset == ChatRichTextFormatter.Preset.PACHINKO_FEVER
                 holder.btnSuggestA.text = node.suggestionA?.let { ChatRichTextFormatter.formatSuggestionText("A", it, 0, textStylePreset, density) } ?: ""
                 holder.btnSuggestB.text = node.suggestionB?.let { ChatRichTextFormatter.formatSuggestionText("B", it, 1, textStylePreset, density) } ?: ""
-                holder.btnSuggestC.text = node.suggestionC?.let { ChatRichTextFormatter.formatSuggestionText("C", it, 2, textStylePreset, density) } ?: ""
+                val choiceCPrefix = if (isPachinkoStyle) {
+                    PachinkoSGamePolicy.choiceCBadgePrefix(
+                        holder.itemView.context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    )
+                } else {
+                    ""
+                }
+                holder.btnSuggestC.text = node.suggestionC?.let {
+                    ChatRichTextFormatter.formatSuggestionText("C", "$choiceCPrefix$it", 2, textStylePreset, density)
+                } ?: ""
                 holder.btnSuggestA.visibility = if (node.suggestionA.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestB.visibility = if (node.suggestionB.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestC.visibility = if (node.suggestionC.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestA.setOnClickListener { onSelectSuggestion(node.suggestionA ?: "") }
                 holder.btnSuggestB.setOnClickListener { onSelectSuggestion(node.suggestionB ?: "") }
-                holder.btnSuggestC.setOnClickListener { onSelectSuggestion(node.suggestionC ?: "") }
+                holder.btnSuggestC.setOnClickListener {
+                    val txt = node.suggestionC ?: ""
+                    if (isPachinkoStyle && onSelectSuggestionC != null) {
+                        onSelectSuggestionC.invoke(txt)
+                    } else {
+                        onSelectSuggestion(txt)
+                    }
+                }
                 val chipPairs = listOf(
                     holder.btnSuggestA to holder.defaultSuggestBgA,
                     holder.btnSuggestB to holder.defaultSuggestBgB,
@@ -1924,8 +1941,10 @@ class ChatAdapter(
                 holder.bubbleAi.background?.alpha = alpha
             }
             
-            holder.textAi.maxWidth = maxWidthPx
-            holder.textAi.minWidth = maxWidthPx
+            val bubblePadH = holder.bubbleAi.paddingLeft + holder.bubbleAi.paddingRight
+            val innerTextWidthPx = (maxWidthPx - bubblePadH).coerceAtLeast(1)
+            holder.textAi.maxWidth = innerTextWidthPx
+            holder.textAi.minWidth = innerTextWidthPx
             holder.containerAi.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -3187,6 +3206,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             },
             onRevealSeal = { nodeId, hitCount, sealRect ->
                 triggerPachinkoSealReveal(nodeId, hitCount, sealRect)
+            },
+            onSelectSuggestionC = { text ->
+                triggerChoiceCPachinkoGachaAndSend(text)
             }
         )
         recyclerView.adapter = adapter
@@ -5406,6 +5428,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var pachinkoCutinBanner: TextView? = null
     private var pachinkoRushBadge: TextView? = null
     private var pachinkoNeonFrame: View? = null
+    private var pachinkoSGachaView: PachinkoSGachaOverlayView? = null
 
     private fun ensurePachinkoOverlays() {
         val root = findViewById<android.view.ViewGroup>(android.R.id.content) ?: return
@@ -5515,6 +5538,15 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             root.addView(pachinkoRushBadge)
             pachinkoRushBadge?.post { positionPachinkoRushBadge() }
         }
+        if (pachinkoSGachaView == null) {
+            pachinkoSGachaView = PachinkoSGachaOverlayView(this).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            root.addView(pachinkoSGachaView)
+        }
     }
 
     /** 右上のケバブメニュー・画像ボタンの下に RUSH バッジを配置し重なりを防ぐ */
@@ -5555,7 +5587,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     private fun updatePachinkoRushBadge() {
         val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
-        if (!isPachinko || pachinkoRushCount <= 0) {
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val sRushText = if (isPachinko) PachinkoSGamePolicy.rushBadgeText(prefs) else null
+        if (!isPachinko || (sRushText == null && pachinkoRushCount <= 0)) {
             pachinkoRushBadge?.visibility = View.GONE
             pachinkoNeonFrame?.visibility = View.GONE
             return
@@ -5563,25 +5597,50 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         ensurePachinkoOverlays()
         positionPachinkoRushBadge()
         val density = resources.displayMetrics.density
+        val sState = PachinkoSGamePolicy.loadState(prefs)
         pachinkoRushBadge?.apply {
-            text = when {
-                pachinkoRushCount >= 5 -> "🌈 SUPER FEVER ×${pachinkoRushCount}!!"
-                pachinkoRushCount >= 2 -> "🔥 DOKIDOKI RUSH ×${pachinkoRushCount}!"
-                else -> "⚡ FEVER ×1"
+            if (sRushText != null) {
+                text = sRushText
+                val gradColors = when (sState.rushLevel) {
+                    3 -> intArrayOf(Color.parseColor("#F59C27B0"), Color.parseColor("#F5FF1744"), Color.parseColor("#F5FFD600"))
+                    2 -> intArrayOf(Color.parseColor("#F5D500F9"), Color.parseColor("#F5FF4081"))
+                    else -> intArrayOf(Color.parseColor("#F57C4DFF"), Color.parseColor("#F5FF80AB"))
+                }
+                background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, gradColors).apply {
+                    cornerRadius = 12f * density
+                    setStroke((2f * density).toInt(), Color.parseColor("#FFFFE57F"))
+                }
+            } else {
+                text = when {
+                    pachinkoRushCount >= 5 -> "🌈 SUPER FEVER ×${pachinkoRushCount}!!"
+                    pachinkoRushCount >= 2 -> "🔥 DOKIDOKI RUSH ×${pachinkoRushCount}!"
+                    else -> "⚡ FEVER ×1"
+                }
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(Color.parseColor("#F5FF0000"), Color.parseColor("#F5FFAA00"))
+                ).apply {
+                    cornerRadius = 12f * density
+                    setStroke((2f * density).toInt(), Color.parseColor("#FFFFFF00"))
+                }
             }
             visibility = View.VISIBLE
             scaleX = 1.28f
             scaleY = 1.28f
             animate().scaleX(1f).scaleY(1f).setDuration(240L).start()
         }
-        if (pachinkoRushCount >= 2) {
+        if (sRushText != null || pachinkoRushCount >= 2) {
             pachinkoNeonFrame?.apply {
+                val strokeColor = when {
+                    sRushText != null && sState.rushLevel >= 3 -> Color.parseColor("#CCEA80FC")
+                    sRushText != null && sState.rushLevel == 2 -> Color.parseColor("#CCFF4081")
+                    sRushText != null -> Color.parseColor("#CCB388FF")
+                    pachinkoRushCount >= 5 -> Color.parseColor("#CC00E5FF")
+                    else -> Color.parseColor("#CCFFD700")
+                }
                 background = GradientDrawable().apply {
                     setColor(Color.TRANSPARENT)
-                    setStroke(
-                        (3.5f * density).toInt(),
-                        if (pachinkoRushCount >= 5) Color.parseColor("#CC00E5FF") else Color.parseColor("#CCFFD700")
-                    )
+                    setStroke((3.5f * density).toInt(), strokeColor)
                 }
                 visibility = View.VISIBLE
                 alpha = 0.72f
@@ -7431,7 +7490,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     ?: lastAi.suggestionC?.takeIf { it.isNotBlank() }
                 if (!text.isNullOrBlank()) {
                     setRemoteFocusTarget(-1)
-                    submitOutgoingUserMessage(text)
+                    val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+                    if (isPachinko && idx == 2 && text == lastAi.suggestionC) {
+                        triggerChoiceCPachinkoGachaAndSend(text)
+                    } else {
+                        submitOutgoingUserMessage(text)
+                    }
                 }
             }
             ChatRemoteController.Action.SUGGEST_A -> {
@@ -7454,7 +7518,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionC
                 if (!text.isNullOrBlank()) {
                     setRemoteFocusTarget(-1)
-                    submitOutgoingUserMessage(text)
+                    val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+                    if (isPachinko) {
+                        triggerChoiceCPachinkoGachaAndSend(text)
+                    } else {
+                        submitOutgoingUserMessage(text)
+                    }
                 }
             }
             ChatRemoteController.Action.REGENERATE -> {
@@ -9009,6 +9078,30 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         submitOutgoingUserMessage(text)
     }
 
+    /** パチンコUI装備時に選択肢C（Sおねだり枠）を押した際の美少女ソシャゲ風ガチャ抽選＋送信 */
+    private fun triggerChoiceCPachinkoGachaAndSend(text: String) {
+        if (text.isBlank()) return
+        val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val config = PachinkoSGamePolicy.loadConfig(prefs)
+        if (!isPachinko || !config.enabled) {
+            submitOutgoingUserMessage(text)
+            return
+        }
+        val result = PachinkoSGamePolicy.rollOnChoiceC(prefs)
+        ensurePachinkoOverlays()
+        triggerPachinkoHaptics(false)
+        pachinkoSGachaView?.play(result) { isHit ->
+            triggerPachinkoHaptics(isHit)
+            if (isHit) {
+                pachinkoRushCount = (pachinkoRushCount + 1).coerceAtLeast(1)
+            }
+            updatePachinkoRushBadge()
+        }
+        // ガチャ演出を再生しつつ、裏でAI返信の生成を即座にスタートして待ち時間を短縮
+        submitOutgoingUserMessage(text, extraTurnDirective = result.directiveForThisTurn)
+    }
+
     /** サジェストだけを作り直す。会話履歴を渡し、返信本文は触らない。 */
     private fun retrySuggestions(node: ChatNode) {
         if (adapter.retryingSuggestionNodeId != null) {
@@ -9016,10 +9109,17 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         val history = ChatGenerationManager.recentHistory(chatTree, node.id)
-        val rules = ChatInstructionPolicy.generationSuggestRules(
+        val baseRules = ChatInstructionPolicy.generationSuggestRules(
             prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
             prefs.getString("chat_suggest_custom_instructions", "") ?: ""
         )
+        val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+        val sConfig = PachinkoSGamePolicy.loadConfig(prefs)
+        val rules = if (isPachinko && sConfig.enabled) {
+            "$baseRules\n\n${sConfig.choiceCSuggestRule}"
+        } else {
+            baseRules
+        }
         val systemPrompt = ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)) +
             "\n" + getUserPersonaPrompt()
 
@@ -9050,7 +9150,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
     }
 
-    private fun submitOutgoingUserMessage(text: String) {
+    private fun submitOutgoingUserMessage(text: String, extraTurnDirective: String? = null) {
         if (text.isEmpty()) return
         cancelFirstLine()
 
@@ -9061,14 +9161,26 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         if (currentChatId == null) {
             createNewSessionFromTags(isAutoGenerated = true)
         }
+        val resolvedDirective = extraTurnDirective ?: run {
+            val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+            if (isPachinko) {
+                val dir = PachinkoSGamePolicy.consumeOngoingRushDirective(
+                    getSharedPreferences("settings", Context.MODE_PRIVATE)
+                )
+                updatePachinkoRushBadge()
+                dir
+            } else {
+                ""
+            }
+        }
         val validParentId = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
         val newNode = ChatNode(text = text, isUser = true, parentId = validParentId)
         addNodeToTree(newNode)
-        sendToLlm(newNode, recyclerView)
+        sendToLlm(newNode, recyclerView, resolvedDirective)
         chatInput.text.clear()
     }
 
-    private fun sendToLlm(userNode: ChatNode, recyclerView: RecyclerView) {
+    private fun sendToLlm(userNode: ChatNode, recyclerView: RecyclerView, extraTurnDirective: String = "") {
         val aiNode = ChatNode(text = ChatPendingBubble.text(0), isUser = false, parentId = userNode.id)
         addNodeToTree(aiNode)
         chatStick.stickForNewContent()
@@ -9089,10 +9201,25 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
                 prefs.getString("chat_suggest_custom_instructions", "") ?: ""
             )
+            val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+            val sConfig = PachinkoSGamePolicy.loadConfig(prefs)
+            if (isPachinko && sConfig.enabled) {
+                systemPrompt += "\n\n" + sConfig.choiceCSuggestRule
+            }
         }
 
         val sessionId = currentChatId ?: ""
-        ChatGenerationManager.startGeneration(this, engine, sessionId, systemPrompt, chatTree, userNode, aiNode, currentImageEntry?.uri?.toString())
+        ChatGenerationManager.startGeneration(
+            this,
+            engine,
+            sessionId,
+            systemPrompt,
+            chatTree,
+            userNode,
+            aiNode,
+            currentImageEntry?.uri?.toString(),
+            extraTurnDirective = extraTurnDirective
+        )
         updateSendButtonForGeneration()
     }
 

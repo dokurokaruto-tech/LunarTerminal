@@ -2617,8 +2617,16 @@ object ChatRichTextFormatter {
         }
     }
 
-    /** Adjusts letter spacing for breathy whispers / tight punchlines in PACHINKO_FEVER mode. */
-    private class PachinkoLetterSpacingSpan(private val spacing: Float) : CharacterStyle(), UpdateAppearance {
+    /**
+     * Adjusts letter spacing for breathy whispers / tight punchlines in PACHINKO_FEVER mode.
+     * MetricAffectingSpan として実装することで、StaticLayout の行幅計測にも letterSpacing を反映し、
+     * 右端の句読点や文字が見切れるのを防ぐ。
+     */
+    private class PachinkoLetterSpacingSpan(private val spacing: Float) : android.text.style.MetricAffectingSpan() {
+        override fun updateMeasureState(tp: TextPaint) {
+            tp.letterSpacing = spacing
+        }
+
         override fun updateDrawState(tp: TextPaint) {
             tp.letterSpacing = spacing
         }

@@ -257,7 +257,8 @@ object ChatGenerationManager {
         chatTree: ChatTree,
         userNode: ChatNode,
         aiNode: ChatNode,
-        imageUri: String? = null
+        imageUri: String? = null,
+        extraTurnDirective: String = ""
     ) {
         // すでに動いていたら一度安全にキャンセル
         cancelActiveGeneration(context)
@@ -287,7 +288,7 @@ object ChatGenerationManager {
             if (engine == "LOCAL") {
                 runLocalResponse(app, epoch, sessionId, systemPrompt, chatTree, userNode, aiNode)
             } else {
-                runCloudResponse(app, epoch, sessionId, systemPrompt, chatTree, userNode, aiNode)
+                runCloudResponse(app, epoch, sessionId, systemPrompt, chatTree, userNode, aiNode, extraTurnDirective)
             }
         }
     }
@@ -483,7 +484,8 @@ object ChatGenerationManager {
         systemPrompt: String,
         chatTree: ChatTree,
         userNode: ChatNode,
-        aiNode: ChatNode
+        aiNode: ChatNode,
+        extraTurnDirective: String = ""
     ) {
         var tick = 0
         aiNode.text = ChatPendingBubble.text(tick)
@@ -539,10 +541,15 @@ object ChatGenerationManager {
                 val isLatestUser = i == history.lastIndex && msg.isUser
                 val contentText = if (isLatestUser) {
                     val withLength = ChatReplyLengthPolicy.applyToUserText(msg.text, targetReplyChars)
-                    if (isSuggestEnabled) {
-                        "$withLength\n\n${ChatInstructionPolicy.CLOUD_RECENT_SUGGEST_REMINDER}"
+                    val withDirective = if (extraTurnDirective.isNotBlank()) {
+                        "$withLength\n\n$extraTurnDirective"
                     } else {
                         withLength
+                    }
+                    if (isSuggestEnabled) {
+                        "$withDirective\n\n${ChatInstructionPolicy.CLOUD_RECENT_SUGGEST_REMINDER}"
+                    } else {
+                        withDirective
                     }
                 } else {
                     msg.text
