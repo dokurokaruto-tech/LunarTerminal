@@ -5994,9 +5994,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     private fun playPachinkoBlackoutAndCutin(bannerText: String, withBlackout: Boolean) {
         ensurePachinkoOverlays()
-        if (withBlackout) {
-            pachinkoBlackoutView?.playPuchun()
-        }
+        // 画面が一瞬暗転するプチュン演出は廃止（カットインバナーのみ表示）
+        @Suppress("UNUSED_VARIABLE")
+        val unusedBlackout = withBlackout
         pachinkoCutinBanner?.apply {
             animate().cancel()
             text = bannerText
@@ -6115,12 +6115,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             3 -> {
                 triggerPachinkoHaptics(heavy = true)
                 shakeChatScreen(intensityDp = 9f)
-                playPachinkoBlackoutAndCutin("🌈 超激アツ!! DOKIDOKI RUSH ×${pachinkoRushCount}!! 🌈", withBlackout = true)
+                playPachinkoBlackoutAndCutin("🌈 超激アツ!! DOKIDOKI RUSH ×${pachinkoRushCount}!! 🌈", withBlackout = false)
             }
             2 -> {
                 triggerPachinkoHaptics(heavy = false)
                 shakeChatScreen(intensityDp = 6f)
-                playPachinkoBlackoutAndCutin("🔥 激アツ!! 先バレ発動 ×${pachinkoRushCount}! 🔥", withBlackout = true)
+                playPachinkoBlackoutAndCutin("🔥 激アツ!! 先バレ発動 ×${pachinkoRushCount}! 🔥", withBlackout = false)
             }
             else -> {
                 triggerPachinkoHaptics(heavy = false)

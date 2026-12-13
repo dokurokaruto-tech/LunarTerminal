@@ -93,7 +93,32 @@ object ChatSuggestionParser {
         }
     }
 
+    // 改行なしで "A: ...B: ...C: ..." と1行に繋がって返ってきた場合に B:/C: の直前で分割する
+    private val inlineSplitB = Regex(
+        """(?<=\S)\s*(?=(?:\*\*\s*)?(?:案\s*)?(?:[\[(（]?\s*[bB]\s*[\])）]?\s*[:：]|②\s*[:：]?))"""
+    )
+    private val inlineSplitC = Regex(
+        """(?<=\S)\s*(?=(?:\*\*\s*)?(?:案\s*)?(?:[\[(（]?\s*[cC]\s*[\])）]?\s*[:：]|③\s*[:：]?))"""
+    )
+
     internal fun parseBlock(block: String): Triple<String?, String?, String?> {
+        val direct = parseBlockLines(block)
+        if (direct.first != null && direct.second != null && direct.third != null) {
+            return direct
+        }
+        // B または C が欠けている場合、1行に結合された inline B:/C: を改行分割して再解析する
+        val splitB = if (direct.second == null) inlineSplitB.replace(block, "\n") else block
+        val splitBC = if (direct.third == null) inlineSplitC.replace(splitB, "\n") else splitB
+        if (splitBC == block) return direct
+        val retried = parseBlockLines(splitBC)
+        return Triple(
+            retried.first ?: direct.first,
+            retried.second ?: direct.second,
+            retried.third ?: direct.third
+        )
+    }
+
+    private fun parseBlockLines(block: String): Triple<String?, String?, String?> {
         var a: String? = null
         var b: String? = null
         var c: String? = null

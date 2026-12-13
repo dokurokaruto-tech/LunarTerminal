@@ -78,4 +78,14 @@ class ChatSuggestionParserTest {
         assertEquals("い", node.suggestionB)
         assertEquals("う", node.suggestionC)
     }
+
+    @Test
+    fun parse_singleLineConcatenatedABC_splitsIntoThreeSuggestions() {
+        val raw = "返信本文だよ！\n<<<SUGGESTIONS>>>\nA: 選択肢Aのセリフだよ！B: 選択肢Bのセリフだよ！C: 選択肢Cのセリフだよ！\n<<< /SUGGESTIONS >>>"
+        val res = ChatSuggestionParser.parse(raw)
+        assertEquals("返信本文だよ！", res.cleanText)
+        assertEquals("選択肢Aのセリフだよ！", res.suggestionA)
+        assertEquals("選択肢Bのセリフだよ！", res.suggestionB)
+        assertEquals("選択肢Cのセリフだよ！", res.suggestionC)
+    }
 }

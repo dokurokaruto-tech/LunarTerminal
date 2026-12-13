@@ -2260,10 +2260,9 @@ object ChatRichTextFormatter {
             val prevStroke = paint.strokeWidth
             var cx = x
             for (i in start until end) {
-                val chWave = sin(phase * 6.0 * PI + i * 0.85).toFloat() * (1.6f * density)
-                val chTremble = cos(phase * 14.0 * PI + i * 1.7).toFloat() * (0.45f * density)
-                val drawX = cx + chTremble
-                val drawY = y.toFloat() + chWave
+                // 虹色グラデーション・ネオン発光のみ維持し、文字の揺れ（上下波・横振動）は撤廃
+                val drawX = cx
+                val drawY = y.toFloat()
 
                 // Pass 1: crisp dark outline behind glyph
                 paint.shader = null
