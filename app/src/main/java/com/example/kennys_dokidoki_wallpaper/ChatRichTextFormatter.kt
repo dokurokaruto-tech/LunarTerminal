@@ -23,7 +23,7 @@ import android.text.style.UpdateAppearance
  * Formats AI character chat text with role-based colors, typography, inner-thought bars,
  * heart/emotion highlights, and lightweight markup (**bold/emphasis**, ~whisper~, ==marker==).
  */
-internal object ChatRichTextFormatter {
+object ChatRichTextFormatter {
 
     const val PREF_PRESET_KEY = "chat_text_style_preset"
     const val PREF_MARKUP_PROMPT_KEY = "chat_rich_markup_prompt_enabled"
