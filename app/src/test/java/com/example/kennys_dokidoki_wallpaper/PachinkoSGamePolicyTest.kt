@@ -190,4 +190,36 @@ class PachinkoSGamePolicyTest {
             assertTrue("Boolean key $key should be watched", ChatRealtimeCloudSync.isWatchedSettingsKey(key))
         }
     }
+
+    @Test
+    fun sRushPresetsRoundTripAndLockSelectedRouteAcrossLevels() {
+        val cfg = PachinkoSGamePolicy.Config(
+            hitRatePercent = 100,
+            rushContinueRatePercent = 100,
+            superHitRatePercent = 0,
+            rushDurationTurns = 3,
+            sRushPresets = listOf(
+                PachinkoSGamePolicy.SRushPreset("humiliation", "屈辱ルート", true, "H-LV1", "H-LV2", "H-LV3"),
+                PachinkoSGamePolicy.SRushPreset("reverse_camera", "逆撮影ルート", true, "C-LV1", "C-LV2", "C-LV3")
+            )
+        )
+        assertEquals(cfg, PachinkoSGamePolicy.parseConfigJson(PachinkoSGamePolicy.serializeConfigJson(cfg)))
+
+        // 初当たりで index=1 (reverse_camera) を抽選
+        val (s1, r1) = PachinkoSGamePolicy.evaluateRoll(cfg, PachinkoSGamePolicy.State(), rollPercent = 0, superRollPercent = 99, presetRollIndex = 1)
+        assertEquals("reverse_camera", s1.activePresetId)
+        assertTrue(r1.directiveForThisTurn.contains("C-LV1"))
+        assertTrue(r1.headline.contains("逆撮影ルート"))
+
+        // Lv.2 昇格時は presetRollIndex=0 が渡されても、同じ reverse_camera ルートが維持される
+        val (s2, r2) = PachinkoSGamePolicy.evaluateRoll(cfg, s1, rollPercent = 0, superRollPercent = 99, presetRollIndex = 0)
+        assertEquals("reverse_camera", s2.activePresetId)
+        assertTrue(r2.directiveForThisTurn.contains("C-LV2"))
+
+        // Lv.3 到達で reverse_camera の Lv.3 指示書が採用され、セッション完走フラグが立つ
+        val (s3, r3) = PachinkoSGamePolicy.evaluateRoll(cfg, s2, rollPercent = 0, superRollPercent = 99, presetRollIndex = 0)
+        assertTrue(r3.directiveForThisTurn.contains("C-LV3"))
+        assertTrue(s3.hasCompletedLv3Climax)
+        assertEquals("", s3.activePresetId)
+    }
 }

@@ -5572,6 +5572,35 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         container.addView(pullDriveBtn)
 
+        // S-RUSH ランダム抽選プリセット ON/OFF 一覧
+        val presetHeaderTv = TextView(dialogContext).apply {
+            text = "🎲 S-RUSH ランダム抽選プリセット（ONのルートから当選時にランダム選択）"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFD54F"))
+            setPadding(0, 4.dp(), 0, 4.dp())
+        }
+        container.addView(presetHeaderTv)
+        val presetSwitches = mutableListOf<Pair<PachinkoSGamePolicy.SRushPreset, SwitchCompat>>()
+        for (preset in cfg.sRushPresets) {
+            val swPreset = SwitchCompat(dialogContext).apply {
+                text = "・${preset.name}"
+                textSize = 12f
+                setTextColor(Color.parseColor("#FFF0FF"))
+                isChecked = preset.enabled
+                setPadding(6.dp(), 2.dp(), 0, 2.dp())
+            }
+            container.addView(swPreset)
+            presetSwitches.add(preset to swPreset)
+        }
+        val presetHintTv = TextView(dialogContext).apply {
+            text = "※複数ONで当選時にランダム抽選され、同じセッションのLv.1〜3はそのルートで一貫して進行します（新ルートはDriveのJSONから追加可能）。"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#B8AEC4"))
+            setPadding(0, 2.dp(), 0, 10.dp())
+        }
+        container.addView(presetHintTv)
+
         fun addNumberField(label: String, initialValue: Int, hintText: String): EditText {
             val row = LinearLayout(dialogContext).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -5712,7 +5741,20 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     actionTeaserYMissAddon = cfg.actionTeaserYMissAddon,
                     preSadisticNoMazoRule = cfg.preSadisticNoMazoRule,
                     postLv3SuggestRule = cfg.postLv3SuggestRule,
-                    postLv3AftercareDirective = cfg.postLv3AftercareDirective
+                    postLv3AftercareDirective = cfg.postLv3AftercareDirective,
+                    sRushPresets = presetSwitches.map { (preset, sw) ->
+                        val updatedEnabled = sw.isChecked
+                        if (preset.id == "humiliation") {
+                            preset.copy(
+                                enabled = updatedEnabled,
+                                lv1Directive = etLv1Dir.text?.toString()?.trim()?.ifEmpty { preset.lv1Directive } ?: preset.lv1Directive,
+                                lv2Directive = etLv2Dir.text?.toString()?.trim()?.ifEmpty { preset.lv2Directive } ?: preset.lv2Directive,
+                                lv3Directive = etLv3Dir.text?.toString()?.trim()?.ifEmpty { preset.lv3Directive } ?: preset.lv3Directive
+                            )
+                        } else {
+                            preset.copy(enabled = updatedEnabled)
+                        }
+                    }
                 )
                 PachinkoSGamePolicy.saveConfig(prefs, newConfig)
                 ChatRealtimeCloudSync.schedulePushConfig(

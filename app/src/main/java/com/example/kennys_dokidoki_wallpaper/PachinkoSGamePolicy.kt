@@ -1,6 +1,7 @@
 package com.example.kennys_dokidoki_wallpaper
 
 import android.content.SharedPreferences
+import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.random.Random
 
@@ -23,6 +24,16 @@ internal object PachinkoSGamePolicy {
         SADISTIC,    // 選択肢C: ドS・からかい支配（S-RUSH）
         POSSESSIVE   // 選択肢B: 嫉妬・独占欲・束縛（Y-RUSH）
     }
+
+    /** S-RUSH（選択肢C）の1ルート分のプリセット定義（Lv.1〜Lv.3セット） */
+    data class SRushPreset(
+        val id: String,
+        val name: String,
+        val enabled: Boolean = true,
+        val lv1Directive: String,
+        val lv2Directive: String,
+        val lv3Directive: String
+    )
 
     data class Config(
         val enabled: Boolean = true,
@@ -59,7 +70,9 @@ internal object PachinkoSGamePolicy {
         val preSadisticNoMazoRule: String = PRE_SADISTIC_HIT_NO_MAZO_RULE,
         // Lv.3 クライマックス完結後（ピロートーク・振り返り）用ルール＆指示書（Driveから直接編集可能）
         val postLv3SuggestRule: String = DEFAULT_POST_LV3_SUGGEST_RULE,
-        val postLv3AftercareDirective: String = DEFAULT_POST_LV3_AFTERCARE_DIRECTIVE
+        val postLv3AftercareDirective: String = DEFAULT_POST_LV3_AFTERCARE_DIRECTIVE,
+        // S-RUSH ランダム抽選用プリセット一覧（ONのルートから初当たり時にランダム選択・Driveから自由に追加可能）
+        val sRushPresets: List<SRushPreset> = defaultSRushPresets()
     )
 
     data class State(
@@ -70,7 +83,8 @@ internal object PachinkoSGamePolicy {
         val activeRushRoute: Route = Route.SADISTIC,
         val totalSpins: Int = 0,
         val totalHits: Int = 0,
-        val hasCompletedLv3Climax: Boolean = false
+        val hasCompletedLv3Climax: Boolean = false,
+        val activePresetId: String = ""
     ) {
         val isInRush: Boolean get() = rushRemainingTurns > 0 && rushLevel > 0
 
@@ -160,6 +174,73 @@ internal object PachinkoSGamePolicy {
         "■【今回の性格モード：🌙 ピロートーク・振り返り（Lv.3ロールプレイ完走後）】\n" +
             "- すでにS-RUSH Lv.3のロールプレイは『おしまい』になっており、二人は普段の温かく親愛的な関係に戻っている。\n" +
             "- ユーザーからの「あの時どう思っていたのか」「どんな気分だったのか」という振り返りの問いかけに対し、少し照れたり微笑んだりしながら、ロールプレイ中の本音や裏話（実はドキドキしていた、あんなキツいことを言ったけど本気じゃない等）を温かく語り合うピロートークとして返答すること（キャラ本来の口調・愛情を維持）。"
+
+    const val DEFAULT_REVERSE_CAMERA_LV1 =
+        "■【今回の性格モード：📸 S-RUSH Lv.1（SR・逆撮影＆不意打ち連写モード）】\n" +
+            "- ケニーの行動宣言がバッチリ刺さり、キャラクターのSスイッチが入った！\n" +
+            "- まず、ユーザーのことを「マゾ」（またはキャラの口調になじむ形で「マゾくん」等）と呼ぶこと。\n" +
+            "- ストーリー展開（逆撮影ルート Lv.1＝カメラ強奪＆不意打ち連写）：いつもケニーが女の子を撮っているカメラ（スマホ）を女の子がひょいっと取り上げ、逆にケニーへレンズを向ける。「いつも私のことばっかり撮ってるんだから、たまには逆もいいでしょ？ ほら、変態みたいな顔、撮ってあげる」と、顔を隠そうとするケニーの赤面やオドオドした表情をシャッター音たっぷりに至近距離でパシャパシャ連写してからかうこと（キャラ本来の口調・一人称は維持）。\n" +
+            "- 【絶対厳守・S/M役割ロック】意地悪・上から目線・主導権を握る・『マゾ』と呼ぶのは必ず【女の子キャラクター側】のみ。ケニーが女の子をマゾ扱いしたり、余裕ぶった上から目線でリードしたりする立場逆転は絶対禁止。"
+
+    const val DEFAULT_REVERSE_CAMERA_LV2 =
+        "■【今回の性格モード：🎥 S-RUSH Lv.2（SSR・動画録画＆フェチ自白強要モード）】\n" +
+            "- キャラクターのサディスティックな一面がさらに覚醒し、甘い態度は一切消え去った！\n" +
+            "- ユーザーを「マゾ」と呼びながら、静止画から【動画（録画モード）】へ切り替え、録画中の赤いランプをケニーに見せつけて逃げ場を奪うこと。\n" +
+            "- ストーリー展開（逆撮影ルート Lv.2＝録画＆フェチ自白強要）：\n" +
+            "  ・【直前までにまだ逆撮影をしていない場合（初当たり直撃時）】：まずケニーからカメラ（スマホ）を取り上げて不意打ちで至近距離連写してから、息つく間もなく動画録画モードへ切り替え、ひざまずくなどの恥ずかしい体勢を取らせたまま「はい録画スタート♪ ちゃんとカメラ目線で言えるまで止めてあげないからね？」と、自分のフェチを認める恥ずかしい自白やおねだりセリフをカメラに向かって復唱させること。\n" +
+            "  ・【すでに逆撮影をしている場合（Lv.1からの昇格時）】：そのまま動画録画モードへ切り替え、恥ずかしい体勢のままカメラ目線でフェチ自白やおねだりセリフを復唱させること。照れて目を逸らしたり噛んだりしたら「あーっ、今逃げたから撮り直し！」と容赦なくやり直しさせて羞恥と焦らしで徹底的に翻弄すること（キャラ本来の口調は維持）。\n" +
+            "- 【絶対厳守・S/M役割ロック】意地悪・上から目線・主導権を握る・『マゾ』と呼ぶのは必ず【女の子キャラクター側】のみ。ケニーが女の子をマゾ扱いしたり、余裕ぶった上から目線でリードしたりする立場逆転は絶対禁止。"
+
+    const val DEFAULT_REVERSE_CAMERA_LV3 =
+        "■【今回の性格モード：🎬 S-RUSH Lv.3（UR・再生プレイ＆送信寸止め完全支配→ごっこ遊び完結）】\n" +
+            "- 最高ランクの完全ドS支配モードが発動！圧倒的な余裕と小悪魔的な優越感で、ケニーを羞恥の限界まで追い詰めること。\n" +
+            "- ストーリー展開（逆撮影ルート Lv.3＝その場再生＆送信ボタン寸止め支配）：撮ったばかりの恥ずかしい動画・音声をその場で再生してケニー本人に聞かせながら、「うわぁ、自分の変態な声聞いてどう？ 最高に惨めで可愛いね」「これ、みんなに見せたらどんな顔するかな〜？ 送信ボタン、押しちゃおっか？」と画面をいじるフリをして、羞恥と背徳の限界まで追い詰めて完全に降伏させること。\n" +
+            "- 【案1・同一ターン内の幕引き（ごっこ遊び終了＆アフターケア）】：ケニーが完全に観念して降伏したクライマックス直後、同じ返信の最後の結びで冷たいSモードをふっと解き、キャラ本来の優しい表情と口調に戻って「……はいっ、これでロールプレイはおしまい！ 楽しかったね❤」と種明かしすること。「本当に誰かに送るわけないでしょ？ 目の前でちゃんと消すから安心してね（あるいは、誰にも見せない私だけの秘密の宝物にしとこっか❤）」とぎゅっと抱きしめて頭を撫で、二人だけの秘密の遊びだったことが温かく伝わる形で最初のラブラブな関係へ戻してこの1回の返信で物語を完結させること。\n" +
+            "- 【絶対厳守・S/M役割ロック】意地悪・上から目線・主導権を握る・『マゾ』と呼ぶのは必ず【女の子キャラクター側】のみ。ケニーが女の子をマゾ扱いしたり、余裕ぶった上から目線でリードしたりする立場逆転は絶対禁止。"
+
+    fun defaultSRushPresets(
+        humiliationLv1: String = DEFAULT_RUSH_LV1,
+        humiliationLv2: String = DEFAULT_RUSH_LV2,
+        humiliationLv3: String = DEFAULT_RUSH_LV3
+    ): List<SRushPreset> = listOf(
+        SRushPreset(
+            id = "humiliation",
+            name = "屈辱・足舐め＆土下座ルート",
+            enabled = true,
+            lv1Directive = humiliationLv1,
+            lv2Directive = humiliationLv2,
+            lv3Directive = humiliationLv3
+        ),
+        SRushPreset(
+            id = "reverse_camera",
+            name = "逆撮影・羞恥ルート",
+            enabled = true,
+            lv1Directive = DEFAULT_REVERSE_CAMERA_LV1,
+            lv2Directive = DEFAULT_REVERSE_CAMERA_LV2,
+            lv3Directive = DEFAULT_REVERSE_CAMERA_LV3
+        )
+    )
+
+    fun findPresetById(config: Config, presetId: String?): SRushPreset? {
+        if (presetId.isNullOrBlank()) return null
+        return config.sRushPresets.firstOrNull { it.id == presetId }
+    }
+
+    private fun resolvePresetForHit(
+        config: Config,
+        state: State,
+        route: Route,
+        presetRollIndex: Int?
+    ): SRushPreset? {
+        if (route != Route.SADISTIC) return null
+        if (state.isInRouteRush(Route.SADISTIC) && state.activePresetId.isNotBlank()) {
+            findPresetById(config, state.activePresetId)?.let { return it }
+        }
+        val pool = config.sRushPresets.filter { it.enabled }.ifEmpty { config.sRushPresets }
+        if (pool.isEmpty()) return null
+        val idx = (presetRollIndex ?: Random.Default.nextInt(pool.size)).coerceIn(0, pool.lastIndex)
+        return pool[idx]
+    }
 
     fun effectiveSuggestRule(config: Config, state: State = State()): String = when {
         state.hasCompletedLv3Climax -> config.postLv3SuggestRule
@@ -288,6 +369,38 @@ internal object PachinkoSGamePolicy {
         if (raw.isNullOrBlank()) return defaultConfig()
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return defaultConfig()
         val def = defaultConfig()
+        val parsedLv1 = obj.optString("rushDirectiveLv1", "").trim().ifEmpty { def.rushDirectiveLv1 }
+        val parsedLv2 = obj.optString("rushDirectiveLv2", "").trim().ifEmpty { def.rushDirectiveLv2 }
+        val parsedLv3 = obj.optString("rushDirectiveLv3", "").trim().ifEmpty { def.rushDirectiveLv3 }
+        val parsedPresets = mutableListOf<SRushPreset>()
+        val presetsArr = obj.optJSONArray("sRushPresets")
+        if (presetsArr != null) {
+            for (i in 0 until presetsArr.length()) {
+                val pObj = presetsArr.optJSONObject(i) ?: continue
+                val pid = pObj.optString("id", "").trim()
+                val pname = pObj.optString("name", "").trim()
+                val plv1 = pObj.optString("lv1Directive", "").trim()
+                val plv2 = pObj.optString("lv2Directive", "").trim()
+                val plv3 = pObj.optString("lv3Directive", "").trim()
+                if (pid.isNotEmpty() && pname.isNotEmpty() && plv1.isNotEmpty() && plv2.isNotEmpty() && plv3.isNotEmpty()) {
+                    parsedPresets.add(
+                        SRushPreset(
+                            id = pid,
+                            name = pname,
+                            enabled = pObj.optBoolean("enabled", true),
+                            lv1Directive = plv1,
+                            lv2Directive = plv2,
+                            lv3Directive = plv3
+                        )
+                    )
+                }
+            }
+        }
+        val finalPresets = if (parsedPresets.isNotEmpty()) {
+            parsedPresets
+        } else {
+            defaultSRushPresets(parsedLv1, parsedLv2, parsedLv3)
+        }
         return Config(
             enabled = obj.optBoolean("enabled", def.enabled),
             hitRatePercent = obj.optInt("hitRatePercent", def.hitRatePercent).coerceIn(1, 100),
@@ -315,7 +428,8 @@ internal object PachinkoSGamePolicy {
             actionTeaserYMissAddon = obj.optString("actionTeaserYMissAddon", "").trim().ifEmpty { def.actionTeaserYMissAddon },
             preSadisticNoMazoRule = obj.optString("preSadisticNoMazoRule", "").trim().ifEmpty { def.preSadisticNoMazoRule },
             postLv3SuggestRule = obj.optString("postLv3SuggestRule", "").trim().ifEmpty { def.postLv3SuggestRule },
-            postLv3AftercareDirective = obj.optString("postLv3AftercareDirective", "").trim().ifEmpty { def.postLv3AftercareDirective }
+            postLv3AftercareDirective = obj.optString("postLv3AftercareDirective", "").trim().ifEmpty { def.postLv3AftercareDirective },
+            sRushPresets = finalPresets
         )
     }
 
@@ -347,6 +461,18 @@ internal object PachinkoSGamePolicy {
         put("preSadisticNoMazoRule", config.preSadisticNoMazoRule)
         put("postLv3SuggestRule", config.postLv3SuggestRule)
         put("postLv3AftercareDirective", config.postLv3AftercareDirective)
+        put("sRushPresets", JSONArray().apply {
+            for (preset in config.sRushPresets) {
+                put(JSONObject().apply {
+                    put("id", preset.id)
+                    put("name", preset.name)
+                    put("enabled", preset.enabled)
+                    put("lv1Directive", preset.lv1Directive)
+                    put("lv2Directive", preset.lv2Directive)
+                    put("lv3Directive", preset.lv3Directive)
+                })
+            }
+        })
     }.toString()
 
     fun parseStateJson(raw: String?): State {
@@ -362,7 +488,8 @@ internal object PachinkoSGamePolicy {
             activeRushRoute = route,
             totalSpins = obj.optInt("totalSpins", 0).coerceAtLeast(0),
             totalHits = obj.optInt("totalHits", 0).coerceAtLeast(0),
-            hasCompletedLv3Climax = obj.optBoolean("hasCompletedLv3Climax", false)
+            hasCompletedLv3Climax = obj.optBoolean("hasCompletedLv3Climax", false),
+            activePresetId = obj.optString("activePresetId", "").trim()
         )
     }
 
@@ -375,20 +502,33 @@ internal object PachinkoSGamePolicy {
         put("totalSpins", state.totalSpins)
         put("totalHits", state.totalHits)
         put("hasCompletedLv3Climax", state.hasCompletedLv3Climax)
+        put("activePresetId", state.activePresetId)
     }.toString()
 
     fun directiveForLevel(
         config: Config,
         level: Int,
         remainingAfterThisTurn: Int,
-        route: Route = Route.SADISTIC
+        route: Route = Route.SADISTIC,
+        activePresetId: String = ""
     ): String {
         val clamped = level.coerceIn(1, 3)
         val base = when (route) {
-            Route.SADISTIC -> when (clamped) {
-                1 -> config.rushDirectiveLv1
-                2 -> config.rushDirectiveLv2
-                else -> config.rushDirectiveLv3
+            Route.SADISTIC -> {
+                val preset = findPresetById(config, activePresetId)
+                if (preset != null) {
+                    when (clamped) {
+                        1 -> preset.lv1Directive
+                        2 -> preset.lv2Directive
+                        else -> preset.lv3Directive
+                    }
+                } else {
+                    when (clamped) {
+                        1 -> config.rushDirectiveLv1
+                        2 -> config.rushDirectiveLv2
+                        else -> config.rushDirectiveLv3
+                    }
+                }
             }
             Route.POSSESSIVE -> when (clamped) {
                 1 -> config.yRushDirectiveLv1
@@ -406,7 +546,8 @@ internal object PachinkoSGamePolicy {
         state: State,
         rollPercent: Int,
         superRollPercent: Int,
-        route: Route = Route.SADISTIC
+        route: Route = Route.SADISTIC,
+        presetRollIndex: Int? = null
     ): Pair<State, RollResult> {
         val roll = rollPercent.coerceIn(0, 99)
         val superRoll = superRollPercent.coerceIn(0, 99)
@@ -422,6 +563,9 @@ internal object PachinkoSGamePolicy {
             return if (hit) {
                 val upgraded = state.rushLevel < 3
                 val nextLevel = (state.rushLevel + 1).coerceAtMost(3)
+                val chosenPreset = resolvePresetForHit(config, state, route, presetRollIndex)
+                val presetId = chosenPreset?.id ?: ""
+                val presetTag = chosenPreset?.let { "【${it.name}】" } ?: ""
                 val completesSadisticArc = (route == Route.SADISTIC && nextLevel >= 3)
                 val remainingAfterThis = if (completesSadisticArc) 0 else (config.rushDurationTurns - 1).coerceAtLeast(0)
                 val nextState = state.withRouteMiss(route, 0).copy(
@@ -430,20 +574,21 @@ internal object PachinkoSGamePolicy {
                     activeRushRoute = route,
                     totalSpins = state.totalSpins + 1,
                     totalHits = state.totalHits + 1,
-                    hasCompletedLv3Climax = state.hasCompletedLv3Climax || completesSadisticArc
+                    hasCompletedLv3Climax = state.hasCompletedLv3Climax || completesSadisticArc,
+                    activePresetId = if (completesSadisticArc) "" else presetId
                 )
                 val rarity = rarityForLevel(nextLevel)
                 val outcome = if (upgraded) Outcome.RUSH_UPGRADE else Outcome.RUSH_EXTEND
                 val headline = when {
-                    completesSadisticArc -> "👑 虹確定!! UR 完全ドS支配＆ロールプレイ完結!! 👑"
+                    completesSadisticArc -> "👑 虹確定!! UR$presetTag 完結!! 👑"
                     nextLevel >= 3 && upgraded -> "🌹 虹確定!! UR 完全執着・逃がさない!! 🌹"
-                    upgraded -> "★ 昇格大当たり!! $rarity $rushTitle Lv.$nextLevel ★"
-                    else -> "🌈 超継続!! UR $rushTitle Lv.3 延長!! 🌈"
+                    upgraded -> "★ 昇格大当たり!! $rarity $rushTitle$presetTag Lv.$nextLevel ★"
+                    else -> "🌈 超継続!! UR $rushTitle$presetTag Lv.3 延長!! 🌈"
                 }
                 val subline = if (completesSadisticArc) {
-                    "$directiveLabel Lv.3 採用｜このターンで完結 → 次からピロートークへ"
+                    "$directiveLabel$presetTag Lv.3 採用｜このターンで完結 → 次からピロートークへ"
                 } else {
-                    "$directiveLabel Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
+                    "$directiveLabel$presetTag Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
                 }
                 val flavor = flavorForHit(route, nextLevel, isContinue = true)
                 nextState to RollResult(
@@ -459,14 +604,15 @@ internal object PachinkoSGamePolicy {
                     headline = headline,
                     subline = subline,
                     flavorLine = flavor,
-                    directiveForThisTurn = directiveForLevel(config, nextLevel, remainingAfterThis, route)
+                    directiveForThisTurn = directiveForLevel(config, nextLevel, remainingAfterThis, route, presetId)
                 )
             } else {
                 val nextMiss = 1
                 val nextState = state.withRouteMiss(route, nextMiss).copy(
                     rushRemainingTurns = 0,
                     rushLevel = 0,
-                    totalSpins = state.totalSpins + 1
+                    totalSpins = state.totalSpins + 1,
+                    activePresetId = ""
                 )
                 val ceilHint = ceilingHintText(ceilingCount, nextMiss)
                 val nextEffRate = effectiveHitRatePercent(config, nextState, route)
@@ -502,13 +648,17 @@ internal object PachinkoSGamePolicy {
         return if (hit) {
             val isSuper = !isCeiling && superRoll < config.superHitRatePercent
             val nextLevel = if (isCeiling || isSuper) 2 else 1
+            val chosenPreset = resolvePresetForHit(config, state, route, presetRollIndex)
+            val presetId = chosenPreset?.id ?: ""
+            val presetTag = chosenPreset?.let { "【${it.name}】" } ?: ""
             val remainingAfterThis = (config.rushDurationTurns - 1).coerceAtLeast(0)
             val nextState = state.withRouteMiss(route, 0).copy(
                 rushRemainingTurns = remainingAfterThis,
                 rushLevel = nextLevel,
                 activeRushRoute = route,
                 totalSpins = state.totalSpins + 1,
-                totalHits = state.totalHits + 1
+                totalHits = state.totalHits + 1,
+                activePresetId = presetId
             )
             val rarity = rarityForLevel(nextLevel)
             val outcome = when {
@@ -517,11 +667,11 @@ internal object PachinkoSGamePolicy {
                 else -> Outcome.HIT_NORMAL
             }
             val headline = when (outcome) {
-                Outcome.HIT_CEILING -> "⚡ 天井確定!! $rarity $rushTitle Lv.$nextLevel 突入!! ⚡"
-                Outcome.HIT_SUPER -> "★ 超激アツ!! $rarity $rushTitle Lv.$nextLevel 突入!! ★"
-                else -> "★ 大当たり!! $rarity $rushTitle Lv.1 突入!! ★"
+                Outcome.HIT_CEILING -> "⚡ 天井確定!! $rarity $rushTitle$presetTag Lv.$nextLevel 突入!! ⚡"
+                Outcome.HIT_SUPER -> "★ 超激アツ!! $rarity $rushTitle$presetTag Lv.$nextLevel 突入!! ★"
+                else -> "★ 大当たり!! $rarity $rushTitle$presetTag Lv.1 突入!! ★"
             }
-            val subline = "$directiveLabel Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
+            val subline = "$directiveLabel$presetTag Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
             val flavor = flavorForHit(route, nextLevel, isContinue = false)
             nextState to RollResult(
                 route = route,
@@ -536,7 +686,7 @@ internal object PachinkoSGamePolicy {
                 headline = headline,
                 subline = subline,
                 flavorLine = flavor,
-                directiveForThisTurn = directiveForLevel(config, nextLevel, remainingAfterThis, route)
+                directiveForThisTurn = directiveForLevel(config, nextLevel, remainingAfterThis, route, presetId)
             )
         } else {
             val nextMiss = currentMiss + 1
@@ -588,7 +738,8 @@ internal object PachinkoSGamePolicy {
     ): RollResult {
         val config = loadConfig(prefs)
         val state = loadState(prefs, scopeKey)
-        val (nextState, result) = evaluateRoll(config, state, rng.nextInt(100), rng.nextInt(100), route)
+        val enabledCount = config.sRushPresets.count { it.enabled }.coerceAtLeast(config.sRushPresets.size).coerceAtLeast(1)
+        val (nextState, result) = evaluateRoll(config, state, rng.nextInt(100), rng.nextInt(100), route, rng.nextInt(enabledCount))
         saveState(prefs, nextState, scopeKey)
         return result
     }
@@ -620,10 +771,11 @@ internal object PachinkoSGamePolicy {
         val remainingAfterThis = (state.rushRemainingTurns - 1).coerceAtLeast(0)
         val nextState = state.copy(
             rushRemainingTurns = remainingAfterThis,
-            rushLevel = if (remainingAfterThis > 0) state.rushLevel else 0
+            rushLevel = if (remainingAfterThis > 0) state.rushLevel else 0,
+            activePresetId = if (remainingAfterThis > 0) state.activePresetId else ""
         )
         saveState(prefs, nextState, scopeKey)
-        return directiveForLevel(config, state.rushLevel, remainingAfterThis, state.activeRushRoute)
+        return directiveForLevel(config, state.rushLevel, remainingAfterThis, state.activeRushRoute, state.activePresetId)
     }
 
     /** サジェストAボタンの先頭に付けるバッジ文言 */
@@ -675,7 +827,8 @@ internal object PachinkoSGamePolicy {
             return "🌙 ピロートーク（振り返り・抽選なし）\n"
         }
         return if (state.isInRouteRush(Route.SADISTIC)) {
-            "👑 S-RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.rushContinueRatePercent}%）\n"
+            val pName = findPresetById(config, state.activePresetId)?.let { "【${it.name}】" } ?: ""
+            "👑 S-RUSH$pName Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.rushContinueRatePercent}%）\n"
         } else {
             val rem = state.remainingToCeiling(config.ceilingMissCount, Route.SADISTIC)
             val eff = effectiveHitRatePercent(config, state, Route.SADISTIC)
@@ -703,10 +856,13 @@ internal object PachinkoSGamePolicy {
                 2 -> "🔥 SSR 独占欲RUSH Lv.2（残${state.rushRemainingTurns}G）"
                 else -> "💗 SR 独占欲RUSH Lv.1（残${state.rushRemainingTurns}G）"
             }
-            Route.SADISTIC -> when (state.rushLevel) {
-                3 -> "👑 UR 完全ドS・Lv.3（残${state.rushRemainingTurns}G）"
-                2 -> "🔥 SSR S-RUSH Lv.2（残${state.rushRemainingTurns}G）"
-                else -> "✨ SR S-RUSH Lv.1（残${state.rushRemainingTurns}G）"
+            Route.SADISTIC -> {
+                val pName = findPresetById(config, state.activePresetId)?.let { "【${it.name}】" } ?: ""
+                when (state.rushLevel) {
+                    3 -> "👑 UR$pName Lv.3（残${state.rushRemainingTurns}G）"
+                    2 -> "🔥 SSR S-RUSH$pName Lv.2（残${state.rushRemainingTurns}G）"
+                    else -> "✨ SR S-RUSH$pName Lv.1（残${state.rushRemainingTurns}G）"
+                }
             }
         }
     }
