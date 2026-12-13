@@ -130,6 +130,7 @@ object ExternalMediaHub {
 
     private val trackedControllers = LinkedHashMap<String, MediaController>()
     private val controllerCallbacks = HashMap<String, MediaController.Callback>()
+    private val preferredTokenByPkg = HashMap<String, MediaSession.Token>()
 
     private val uriBitmapCache = object : LruCache<String, Bitmap>(16) {}
     private val pendingUriLoads = ConcurrentHashMap<String, Boolean>()
@@ -492,16 +493,48 @@ object ExternalMediaHub {
         controllerCallbacks.clear()
     }
 
+    private fun scoreController(pkg: String, c: MediaController): Int {
+        val pbState = c.playbackState?.state ?: PlaybackState.STATE_NONE
+        val meta = c.metadata
+        val title = meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+            ?.takeIf { it.isNotBlank() }
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?.takeIf { it.isNotBlank() }
+            ?: ""
+        var score = 0
+        if (isPlayingPlaybackState(pbState)) {
+            score += 1000
+        } else if (pbState == PlaybackState.STATE_PAUSED) {
+            score += 60
+        }
+        if (title.isNotBlank()) {
+            score += 200
+        }
+        val token = c.sessionToken
+        if (preferredTokenByPkg[pkg] == token) {
+            // 直前まで再生中だったセッションを最優先で維持（停止時に古い別曲へ戻るのを防ぐ）
+            score += 160
+        } else if (trackedControllers[pkg]?.sessionToken == token) {
+            score += 90
+        }
+        return score
+    }
+
     private fun syncControllers(context: Context, controllers: List<MediaController>) {
         val ownPkg = context.packageName
         val incomingByPkg = LinkedHashMap<String, MediaController>()
+        val bestScoreByPkg = HashMap<String, Int>()
         for (c in controllers) {
             val pkg = c.packageName ?: continue
             if (pkg == ownPkg) continue
-            // 同一パッケージで複数セッションがある場合は再生中を優先
-            val existing = incomingByPkg[pkg]
-            if (existing == null || (!isControllerPlaying(existing) && isControllerPlaying(c))) {
+            if (isControllerPlaying(c)) {
+                preferredTokenByPkg[pkg] = c.sessionToken
+            }
+            val score = scoreController(pkg, c)
+            val prevScore = bestScoreByPkg[pkg]
+            if (prevScore == null || score > prevScore) {
                 incomingByPkg[pkg] = c
+                bestScoreByPkg[pkg] = score
             }
         }
 
@@ -528,6 +561,9 @@ object ExternalMediaHub {
             }
             val cb = object : MediaController.Callback() {
                 override fun onPlaybackStateChanged(state: PlaybackState?) {
+                    if (state != null && isPlayingPlaybackState(state.state)) {
+                        preferredTokenByPkg[pkg] = controller.sessionToken
+                    }
                     rebuildState(context)
                 }
 

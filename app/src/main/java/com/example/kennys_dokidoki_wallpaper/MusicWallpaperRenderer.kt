@@ -389,7 +389,7 @@ internal class MusicWallpaperRenderer {
             paletteRect.setEmpty()
         }
         val cornerPx = (layout.cornerRadiusDp * (unit / 360f)).coerceAtLeast(0f)
-        drawAlbumArt(canvas, art, artRect, cornerPx, layout, theme)
+        drawAlbumArt(canvas, art, artRect, cornerPx, layout, theme, fitUnCropped = (externalSession != null))
         drawStaticTitle(canvas, w, h, unit, layout, track, theme, externalSession)
     }
 
@@ -561,43 +561,89 @@ internal class MusicWallpaperRenderer {
         }
     }
 
+    private val reusableFitRect = RectF()
+
     private fun drawAlbumArt(
         canvas: Canvas,
         art: Bitmap?,
         rect: RectF,
         radius: Float,
         layout: MusicWallpaperLayout,
-        theme: MusicThemeColors
+        theme: MusicThemeColors,
+        fitUnCropped: Boolean = false
     ) {
-        val shadowAlpha = layout.artShadowAlpha.coerceIn(0f, 0.85f)
-        if (shadowAlpha > 0.001f) {
-            val dx = rect.width() * layout.artShadowOffsetX.coerceIn(-0.04f, 0.04f)
-            val dy = rect.width() * layout.artShadowOffsetY.coerceIn(-0.04f, 0.04f)
-            reusableShadowRect.set(rect.left + dx, rect.top + dy, rect.right + dx, rect.bottom + dy)
-            shadowPaint.color = withAlpha(0xFF000000.toInt(), (shadowAlpha * 255f).toInt())
-            canvas.drawRoundRect(reusableShadowRect, radius, radius, shadowPaint)
-        }
-        canvas.drawRoundRect(rect, radius, radius, cardPaint)
+        val hasValidArt = art != null && !art.isRecycled && art.width > 0 && art.height > 0
+        val useFitAspect = fitUnCropped && hasValidArt &&
+            kotlin.math.abs(art!!.width.toFloat() / art.height.toFloat() - 1f) > 0.06f
 
-        if (art == null || art.isRecycled) {
-            iconFillPaint.color = theme.mutedForegroundArgb
+        val targetRect: RectF = if (useFitAspect) {
+            val bw = art!!.width.toFloat()
+            val bh = art.height.toFloat()
+            val aspect = bw / bh
+            // 16:9 等の動画サムネイルを切り取らず全体を少しコンパクトに収める
+            val maxW = rect.width() * 0.94f
+            val maxH = rect.height() * 0.94f
+            val fitW: Float
+            val fitH: Float
+            if (aspect >= 1f) {
+                fitW = maxW
+                fitH = (maxW / aspect).coerceAtMost(maxH)
+            } else {
+                fitH = maxH
+                fitW = (maxH * aspect).coerceAtMost(maxW)
+            }
             val cx = rect.centerX()
             val cy = rect.centerY()
-            val r = rect.width() * 0.07f
+            reusableFitRect.set(cx - fitW / 2f, cy - fitH / 2f, cx + fitW / 2f, cy + fitH / 2f)
+            reusableFitRect
+        } else {
+            rect
+        }
+        val effectiveRadius = if (useFitAspect) {
+            radius.coerceAtMost(min(targetRect.width(), targetRect.height()) * 0.16f)
+        } else {
+            radius
+        }
+
+        val shadowAlpha = layout.artShadowAlpha.coerceIn(0f, 0.85f)
+        if (shadowAlpha > 0.001f) {
+            val dx = targetRect.width() * layout.artShadowOffsetX.coerceIn(-0.04f, 0.04f)
+            val dy = targetRect.width() * layout.artShadowOffsetY.coerceIn(-0.04f, 0.04f)
+            reusableShadowRect.set(
+                targetRect.left + dx,
+                targetRect.top + dy,
+                targetRect.right + dx,
+                targetRect.bottom + dy
+            )
+            shadowPaint.color = withAlpha(0xFF000000.toInt(), (shadowAlpha * 255f).toInt())
+            canvas.drawRoundRect(reusableShadowRect, effectiveRadius, effectiveRadius, shadowPaint)
+        }
+        canvas.drawRoundRect(targetRect, effectiveRadius, effectiveRadius, cardPaint)
+
+        if (!hasValidArt) {
+            iconFillPaint.color = theme.mutedForegroundArgb
+            val cx = targetRect.centerX()
+            val cy = targetRect.centerY()
+            val r = targetRect.width() * 0.07f
             canvas.drawCircle(cx - r * 0.4f, cy + r * 0.7f, r, iconFillPaint)
             canvas.drawRect(cx + r * 0.2f, cy - r * 1.5f, cx + r * 0.65f, cy + r * 0.7f, iconFillPaint)
             canvas.drawRect(cx + r * 0.2f, cy - r * 1.5f, cx + r * 1.6f, cy - r * 1.0f, iconFillPaint)
             return
         }
 
-        if (lastArtPreRounded) {
-            canvas.drawBitmap(art, null, rect, artPaint)
+        if (lastArtPreRounded && !useFitAspect) {
+            canvas.drawBitmap(art!!, null, targetRect, artPaint)
         } else {
             val save = canvas.save()
-            val clip = Path().apply { addRoundRect(rect, radius, radius, Path.Direction.CW) }
+            val clip = Path().apply { addRoundRect(targetRect, effectiveRadius, effectiveRadius, Path.Direction.CW) }
             canvas.clipPath(clip)
-            val src = centerCropSrc(art.width, art.height)
-            canvas.drawBitmap(art, src, rect, artPaint)
+            if (useFitAspect) {
+                reusableSrcRect.set(0, 0, art!!.width, art.height)
+                canvas.drawBitmap(art, reusableSrcRect, targetRect, artPaint)
+            } else {
+                val src = centerCropSrc(art!!.width, art.height)
+                canvas.drawBitmap(art, src, targetRect, artPaint)
+            }
             canvas.restoreToCount(save)
         }
     }
