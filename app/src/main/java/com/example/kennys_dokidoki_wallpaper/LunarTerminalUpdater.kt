@@ -998,62 +998,18 @@ internal object LunarTerminalUpdater {
         }
 
         val appContext = context.applicationContext
-        Toast.makeText(appContext, "更新を準備中（サービス停止＆高速ステージング）…", Toast.LENGTH_SHORT).show()
         prepareForSelfUpdate(appContext)
-
-        updaterScope.launch(Dispatchers.IO) {
-            try {
-                val installer = appContext.packageManager.packageInstaller
-                // 過去に途中で止まった未完了セッションを掃除して One UI の詰まりを防ぐ
-                runCatching {
-                    installer.mySessions.forEach { old ->
-                        runCatching { installer.abandonSession(old.sessionId) }
-                    }
-                }
-
-                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
-                    setSize(apkFile.length())
-                    setAppPackageName(appContext.packageName)
-                }
-                val sessionId = installer.createSession(params)
-                var committed = false
-                try {
-                    installer.openSession(sessionId).use { session ->
-                        session.openWrite("base.apk", 0L, apkFile.length()).use { out ->
-                            apkFile.inputStream().use { input ->
-                                val buf = ByteArray(256 * 1024)
-                                while (true) {
-                                    val read = input.read(buf)
-                                    if (read <= 0) break
-                                    out.write(buf, 0, read)
-                                }
-                            }
-                            session.fsync(out)
-                        }
-                        val callbackIntent = Intent(appContext, LunarUpdateInstallReceiver::class.java)
-                        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-                        val pendingIntent = PendingIntent.getBroadcast(
-                            appContext,
-                            sessionId,
-                            callbackIntent,
-                            piFlags
-                        )
-                        session.commit(pendingIntent.intentSender)
-                        committed = true
-                    }
-                } finally {
-                    if (!committed) {
-                        runCatching { installer.abandonSession(sessionId) }
-                    }
-                }
-            } catch (_: Throwable) {
-                Handler(Looper.getMainLooper()).post {
-                    runCatching { launchLegacyViewInstaller(appContext, apkFile) }
-                }
-            } finally {
-                stagingInstallActive.set(false)
+        // 過去に途中で止まった未完了セッションを掃除してから、進捗バーが表示される標準インストーラーを起動
+        runCatching {
+            val installer = appContext.packageManager.packageInstaller
+            installer.mySessions.forEach { old ->
+                runCatching { installer.abandonSession(old.sessionId) }
             }
+        }
+        try {
+            launchLegacyViewInstaller(context, apkFile)
+        } finally {
+            stagingInstallActive.set(false)
         }
         return true
     }
