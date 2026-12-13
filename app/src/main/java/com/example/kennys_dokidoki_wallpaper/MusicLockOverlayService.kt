@@ -262,7 +262,7 @@ class MusicLockOverlayService : AccessibilityService() {
                 this,
                 screenReceiver,
                 filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED
+                ContextCompat.RECEIVER_EXPORTED
             )
 
             layoutJob?.cancel()
@@ -339,14 +339,21 @@ class MusicLockOverlayService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private var lastObservedLocked: Boolean = false
+
     private fun syncOverlayVisibility() {
         val pm = getSystemService(PowerManager::class.java)
         val km = getSystemService(KeyguardManager::class.java)
         val interactive = pm?.isInteractive == true
         val locked = km?.isKeyguardLocked == true
+        val justUnlocked = lastObservedLocked && !locked && interactive
+        lastObservedLocked = locked
 
         if (!interactive || !locked) {
             removeOverlay()
+            if (justUnlocked) {
+                MusicWallpaperLayoutStore.notifyDeviceUnlocked()
+            }
             return
         }
 

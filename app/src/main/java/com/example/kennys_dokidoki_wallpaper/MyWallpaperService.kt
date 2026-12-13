@@ -102,6 +102,7 @@ class MyWallpaperService : WallpaperService() {
         private var musicStateJob: Job? = null
         private var lockMorphProgress: Float = 0f
         private var lockMorphAnimator: ValueAnimator? = null
+        private val postWakeLockCheckRunnables = ArrayList<Runnable>()
         private val musicVizBands = FloatArray(MusicAudioVisualizer.BAND_COUNT)
         private var musicVizScheduled = false
         private var lastFluidDrawNanos = 0L
@@ -199,6 +200,7 @@ class MyWallpaperService : WallpaperService() {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         powerHandler.post {
+                            cancelPostWakeLockChecks()
                             onScreenTurnedOff()
                             if (activeSourceKind == WallpaperSourceKind.MUSIC) {
                                 prepareLockFrameForNextWake()
@@ -209,16 +211,33 @@ class MyWallpaperService : WallpaperService() {
                         powerHandler.post {
                             if (activeSourceKind == WallpaperSourceKind.MUSIC) {
                                 val km = getSystemService(android.app.KeyguardManager::class.java)
-                                if (km?.isKeyguardLocked == true && lockMorphProgress < 0.999f) {
-                                    prepareLockFrameForNextWake()
+                                if (km?.isKeyguardLocked == true) {
+                                    if (lockMorphProgress < 0.999f) {
+                                        prepareLockFrameForNextWake()
+                                    }
+                                    schedulePostWakeLockChecks()
+                                } else {
+                                    cancelPostWakeLockChecks()
+                                    if (lockMorphProgress > 0.001f) {
+                                        if (engineVisible) {
+                                            startLockToHomeMorph()
+                                        } else {
+                                            snapToHomeLayoutIfUnlocked()
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                     Intent.ACTION_USER_PRESENT -> {
                         powerHandler.post {
+                            cancelPostWakeLockChecks()
                             if (activeSourceKind == WallpaperSourceKind.MUSIC) {
-                                startLockToHomeMorph()
+                                if (engineVisible) {
+                                    startLockToHomeMorph()
+                                } else {
+                                    snapToHomeLayoutIfUnlocked()
+                                }
                             }
                         }
                     }
@@ -259,23 +278,6 @@ class MyWallpaperService : WallpaperService() {
                     ThreeJsPowerStore.ACTION_PURGE_NOW -> {
                         powerHandler.post { onManualThreePurge() }
                     }
-                    Intent.ACTION_SCREEN_OFF -> {
-                        powerHandler.post {
-                            onScreenTurnedOff()
-                            if (activeSourceKind == WallpaperSourceKind.MUSIC) {
-                                lockMorphAnimator?.cancel()
-                                lockMorphAnimator = null
-                                lockMorphProgress = 1f
-                            }
-                        }
-                    }
-                    Intent.ACTION_USER_PRESENT -> {
-                        powerHandler.post {
-                            if (activeSourceKind == WallpaperSourceKind.MUSIC) {
-                                startLockToHomeMorph()
-                            }
-                        }
-                    }
                     else -> {}
                 }
             }
@@ -300,8 +302,6 @@ class MyWallpaperService : WallpaperService() {
                 addAction("com.example.kennys_dokidoki_wallpaper.ACTION_WALLPAPER_CHANGED")
                 addAction(ThreeJsPowerStore.ACTION_POWER_CHANGED)
                 addAction(ThreeJsPowerStore.ACTION_PURGE_NOW)
-                addAction(Intent.ACTION_SCREEN_OFF)
-                addAction(Intent.ACTION_USER_PRESENT)
                 addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
             }
             ContextCompat.registerReceiver(applicationContext, tapReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -1019,8 +1019,12 @@ class MyWallpaperService : WallpaperService() {
                         lockMorphAnimator?.cancel()
                         lockMorphAnimator = null
                         lockMorphProgress = 1f
-                    } else if (lockMorphProgress > 0.001f) {
-                        startLockToHomeMorph()
+                        schedulePostWakeLockChecks()
+                    } else {
+                        cancelPostWakeLockChecks()
+                        if (lockMorphProgress > 0.001f) {
+                            startLockToHomeMorph()
+                        }
                     }
                 }
                 if (needsReload || missingFrame) {
@@ -1184,6 +1188,24 @@ class MyWallpaperService : WallpaperService() {
                 if (activeSourceKind == WallpaperSourceKind.THREE_JS) {
                     drawThreeJsFrame(canvas)
                 } else if (activeSourceKind == WallpaperSourceKind.MUSIC) {
+                    if (engineVisible &&
+                        forceMode == DrawForceMode.VISIBLE_ONLY &&
+                        lockMorphProgress > 0.001f &&
+                        lockMorphAnimator?.isRunning != true
+                    ) {
+                        val km = getSystemService(android.app.KeyguardManager::class.java)
+                        if (km?.isKeyguardLocked != true) {
+                            powerHandler.post {
+                                if (engineVisible &&
+                                    activeSourceKind == WallpaperSourceKind.MUSIC &&
+                                    lockMorphProgress > 0.001f &&
+                                    lockMorphAnimator?.isRunning != true
+                                ) {
+                                    startLockToHomeMorph()
+                                }
+                            }
+                        }
+                    }
                     val homeLayout = MusicWallpaperLayoutStore.activeLayout.value
                     val lockLayout = MusicWallpaperLayoutStore.activeLockLayout.value
                     val effectiveLayout = MusicWallpaperLayout.lerp(homeLayout, lockLayout, lockMorphProgress)
@@ -1932,9 +1954,64 @@ class MyWallpaperService : WallpaperService() {
             }
         }
 
-        private fun stopMusicObserver() {
+        /**
+         * 指紋認証による画面消灯→ホーム直行復帰時、onVisibilityChanged(true) や ACTION_SCREEN_ON の
+         * 瞬間はまだ KeyguardManager.isKeyguardLocked == true のまま遅延することがある。
+         * 短時間だけ段階的に再確認し、解除済みなら即座にホーム画面レイアウトへ移行させる。
+         */
+        private fun schedulePostWakeLockChecks() {
+            cancelPostWakeLockChecks()
+            val delaysMs = longArrayOf(120L, 320L, 650L)
+            for (delayMs in delaysMs) {
+                val r = Runnable {
+                    if (activeSourceKind != WallpaperSourceKind.MUSIC) {
+                        cancelPostWakeLockChecks()
+                        return@Runnable
+                    }
+                    val km = getSystemService(android.app.KeyguardManager::class.java)
+                    if (km?.isKeyguardLocked != true) {
+                        cancelPostWakeLockChecks()
+                        if (lockMorphProgress > 0.001f) {
+                            if (engineVisible) {
+                                startLockToHomeMorph()
+                            } else {
+                                snapToHomeLayoutIfUnlocked()
+                            }
+                        }
+                    }
+                }
+                postWakeLockCheckRunnables.add(r)
+                powerHandler.postDelayed(r, delayMs)
+            }
+        }
+
+        private fun cancelPostWakeLockChecks() {
+            for (r in postWakeLockCheckRunnables) {
+                powerHandler.removeCallbacks(r)
+            }
+            postWakeLockCheckRunnables.clear()
+        }
+
+        private fun snapToHomeLayoutIfUnlocked() {
             lockMorphAnimator?.cancel()
             lockMorphAnimator = null
+            lockMorphProgress = 0f
+            if (engineVisible && activeSourceKind == WallpaperSourceKind.MUSIC) {
+                draw()
+            }
+        }
+
+        private fun stopMusicObserver() {
+            cancelPostWakeLockChecks()
+            val wasMorphing = lockMorphAnimator?.isRunning == true
+            lockMorphAnimator?.cancel()
+            lockMorphAnimator = null
+            if (wasMorphing) {
+                val km = getSystemService(android.app.KeyguardManager::class.java)
+                if (km?.isKeyguardLocked != true) {
+                    lockMorphProgress = 0f
+                }
+            }
             musicStateJob?.cancel()
             musicStateJob = null
             if (musicVizScheduled) {
