@@ -39,7 +39,8 @@ object ChatRemoteController {
         REGENERATE("regenerate", "AI 返答を再生成"),
         BRANCH_PREV("branch_prev", "前の分岐へ (<)"),
         BRANCH_NEXT("branch_next", "次の分岐へ (>)"),
-        TOGGLE_UI_HIDE("toggle_ui_hide", "チャット枠の表示 / 非表示");
+        TOGGLE_UI_HIDE("toggle_ui_hide", "チャット枠の表示 / 非表示"),
+        VOICE_INPUT_TOGGLE("voice_input", "音声入力の開始 / 停止");
 
         companion object {
             fun fromId(id: String): Action? = entries.firstOrNull { it.id == id }
