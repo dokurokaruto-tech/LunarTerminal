@@ -766,15 +766,14 @@ internal object VisualCloudDiffSync {
     internal fun computeMetaHash(
         tags: Collection<String>,
         description: String?,
-        linkedChatId: String?,
+        @Suppress("UNUSED_PARAMETER") linkedChatId: String?,
         isActive: Boolean,
         @Suppress("UNUSED_PARAMETER") cropRect: RectF? = null
     ): String {
         val normTags = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted().joinToString("")
         val normDesc = description.orEmpty().trim()
-        val normChat = linkedChatId.orEmpty().trim()
-        // 壁紙クロップは端末別（devices/<deviceId>/wallpaper_crops.json）で分離管理するため共通メタハッシュから除外
-        val payload = "$normTags$normDesc$normChat$isActive"
+        // 壁紙クロップは端末別管理、AIキャラチャット紐付け(linkedChatId)はリアルタイム同期管理のため共通メタハッシュから除外
+        val payload = "$normTags$normDesc$isActive"
         val digest = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
         val sb = StringBuilder(16)
         for (i in 0 until 8) {
@@ -924,10 +923,9 @@ internal object VisualCloudDiffSync {
         val cloudTags = cloud.tags.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         val tagsDiffer = localTags != cloudTags
         val descDiffer = local.description.orEmpty().trim() != cloud.description.orEmpty().trim()
-        val chatDiffer = local.linkedChatId.orEmpty() != cloud.linkedChatId.orEmpty()
         val activeDiffer = local.isActive != cloud.isActive
 
-        if (!tagsDiffer && !descDiffer && !chatDiffer && !activeDiffer) {
+        if (!tagsDiffer && !descDiffer && !activeDiffer) {
             return null
         }
 
@@ -956,9 +954,6 @@ internal object VisualCloudDiffSync {
         }
         if (descDiffer) {
             reasons.add("説明文が異なります（端末 ${local.description.orEmpty().length}文字 ↔ クラウド ${cloud.description.orEmpty().length}文字）")
-        }
-        if (chatDiffer) {
-            reasons.add("AIキャラチャット紐付けが異なります")
         }
         if (activeDiffer) {
             reasons.add("表示設定（有効/無効）が異なります")

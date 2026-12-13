@@ -84,8 +84,15 @@ object ChatRealtimeCloudSync {
         ChatReplyLengthPolicy.PREF_KEY
     )
 
+    private const val ALBUM_INDEX_PREFIX = "last_index_for_album_"
+
     val WATCHED_SETTINGS_KEYS: Set<String> =
         (CHAT_SETTINGS_STRING_KEYS + CHAT_SETTINGS_BOOLEAN_KEYS + CHAT_SETTINGS_INT_KEYS).toSet()
+
+    fun isWatchedSettingsKey(key: String?): Boolean {
+        if (key.isNullOrBlank()) return false
+        return key in WATCHED_SETTINGS_KEYS || key.startsWith(ALBUM_INDEX_PREFIX)
+    }
 
     val WATCHED_PERSONA_KEYS: Set<String> = PERSONA_STRING_KEYS.toSet()
 
@@ -787,6 +794,7 @@ object ChatRealtimeCloudSync {
             }
             if (written > 0 || replaceAll) {
                 ChatSessionManager.invalidateLinksCache()
+                syncChatLinksToDataManager(app, dir)
             }
             written > 0
         } finally {
@@ -824,13 +832,80 @@ object ChatRealtimeCloudSync {
             }
         }
 
+        val setCurrentImagesObj = exportSetCurrentImagesJson(app, settingsPrefs)
+
         return JSONObject().apply {
             put("version", 1)
             put("updatedAtMs", System.currentTimeMillis())
             put("deviceId", DeviceProfileStore.getDeviceId(app))
             put("user_persona_prefs", personaObj)
             put("chat_settings", chatSettingsObj)
+            put("set_current_images", setCurrentImagesObj)
         }.toString()
+    }
+
+    private fun exportSetCurrentImagesJson(
+        app: Context,
+        settingsPrefs: android.content.SharedPreferences
+    ): JSONObject {
+        val out = JSONObject()
+        runCatching {
+            if (!DataManager.isLoaded) {
+                DataManager.loadData(app)
+            }
+            val imagesSnapshot = synchronized(DataManager) { DataManager.allImages.toList() }
+            val setsSnapshot = synchronized(DataManager) { DataManager.imageSetList.toList() }
+            for (set in setsSnapshot) {
+                val prefKey = "$ALBUM_INDEX_PREFIX${set.name}"
+                if (!settingsPrefs.contains(prefKey)) continue
+                val filtered = set.filterImages(imagesSnapshot).filter { it.isActive }
+                if (filtered.isEmpty()) continue
+                val idx = settingsPrefs.getInt(prefKey, -1)
+                if (idx !in filtered.indices) continue
+                val fileName = canonicalImageFileName(filtered[idx].uri.toString())
+                if (fileName.isNotEmpty()) {
+                    out.put(set.name, fileName)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun syncChatLinksToDataManager(app: Context, chatDir: File) {
+        runCatching {
+            val linksFile = File(chatDir, "chat_links.json")
+            val raw = AtomicFiles.readUtf8(linksFile) ?: return
+            val linksObj = JSONObject(raw)
+            val byFileName = HashMap<String, String>()
+            val keys = linksObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val chatId = linksObj.optString(k, "").trim()
+                if (chatId.isEmpty()) continue
+                val fn = canonicalImageFileName(k).lowercase()
+                if (fn.isNotEmpty()) {
+                    byFileName[fn] = chatId
+                }
+            }
+            if (byFileName.isEmpty()) return
+            if (!DataManager.isLoaded) {
+                DataManager.loadData(app)
+            }
+            var updated = false
+            synchronized(DataManager) {
+                for (entry in DataManager.allImages) {
+                    val fn = canonicalImageFileName(entry.uri.toString()).lowercase()
+                    val remoteChatId = byFileName[fn] ?: continue
+                    if (entry.linkedChatId != remoteChatId) {
+                        entry.linkedChatId = remoteChatId
+                        updated = true
+                    }
+                }
+            }
+            if (updated) {
+                DataManager.saveDataAsync(app, createBackup = false)
+            }
+        }
     }
 
     private fun applyChatConfigJson(app: Context, rawJson: String): Boolean {
@@ -884,10 +959,58 @@ object ChatRealtimeCloudSync {
                 editor.commit()
             }
 
+            val setImagesObj = rootObj.optJSONObject("set_current_images")
+            if (setImagesObj != null && setImagesObj.length() > 0) {
+                val setImagesChanged = applySetCurrentImagesJson(app, setImagesObj)
+                if (setImagesChanged) {
+                    changed = true
+                    runCatching {
+                        val broadcast = android.content.Intent("com.example.kennys_dokidoki_wallpaper.ACTION_WALLPAPER_CHANGED")
+                        broadcast.setPackage(app.packageName)
+                        app.sendBroadcast(broadcast)
+                    }
+                }
+            }
+
             changed
         } finally {
             isApplyingRemote = false
         }
+    }
+
+    private fun applySetCurrentImagesJson(app: Context, setImagesObj: JSONObject): Boolean {
+        return runCatching {
+            if (!DataManager.isLoaded) {
+                DataManager.loadData(app)
+            }
+            val imagesSnapshot = synchronized(DataManager) { DataManager.allImages.toList() }
+            val setsSnapshot = synchronized(DataManager) { DataManager.imageSetList.toList() }
+            val settingsPrefs = app.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+            val editor = settingsPrefs.edit()
+            var anyChanged = false
+            val keys = setImagesObj.keys()
+            while (keys.hasNext()) {
+                val setName = keys.next()
+                val targetFileName = setImagesObj.optString(setName, "").trim()
+                if (targetFileName.isEmpty()) continue
+                val set = setsSnapshot.find { it.name == setName } ?: continue
+                val filtered = set.filterImages(imagesSnapshot).filter { it.isActive }
+                if (filtered.isEmpty()) continue
+                val matchedIdx = filtered.indexOfFirst {
+                    canonicalImageFileName(it.uri.toString()).equals(targetFileName, ignoreCase = true)
+                }
+                if (matchedIdx < 0) continue
+                val prefKey = "$ALBUM_INDEX_PREFIX$setName"
+                if (settingsPrefs.getInt(prefKey, -1) != matchedIdx) {
+                    editor.putInt(prefKey, matchedIdx)
+                    anyChanged = true
+                }
+            }
+            if (anyChanged) {
+                editor.commit()
+            }
+            anyChanged
+        }.getOrDefault(false)
     }
 
     private fun exportTagsLatestJson(app: Context): String {

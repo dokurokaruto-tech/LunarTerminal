@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -54,7 +55,8 @@ internal object TrackLongPressHelper {
         }
         val intent = MusicTrackDetailActivity.createIntent(context, track.id)
         if (context !is Activity || context is MusicQueueSheetActivity) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            intent.data = Uri.parse("lunarterminal://track/${Uri.encode(track.id)}")
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
         }
         context.startActivity(intent)
         onAfterLaunch?.invoke()

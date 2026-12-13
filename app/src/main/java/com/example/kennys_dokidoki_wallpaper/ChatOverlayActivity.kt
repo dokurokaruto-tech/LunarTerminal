@@ -3159,7 +3159,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
-        if (!ChatRealtimeCloudSync.isApplyingRemote && key != null && key in ChatRealtimeCloudSync.WATCHED_SETTINGS_KEYS) {
+        if (!ChatRealtimeCloudSync.isApplyingRemote && ChatRealtimeCloudSync.isWatchedSettingsKey(key)) {
             ChatRealtimeCloudSync.schedulePushConfig(this)
         }
         if (key?.startsWith("chat_") == true || key == "openrouter_api_key" || key == "cached_openrouter_models") {
@@ -5827,7 +5827,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         if (result.configUpdated) {
             UserPersonaManager.loadPersonas(this)
-            if (::adapter.isInitialized) {
+            if (!ChatGenerationManager.isGenerating && !intent.hasExtra("IMAGE_URI") && replySessionPinned == null) {
+                loadCurrentSession()
+            } else if (::adapter.isInitialized) {
                 adapter.notifyDataSetChanged()
             }
         }
