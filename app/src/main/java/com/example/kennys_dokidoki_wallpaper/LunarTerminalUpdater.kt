@@ -126,7 +126,14 @@ class LunarUpdateInstallReceiver : BroadcastReceiver() {
                 }
                 if (confirmIntent != null) {
                     confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { context.startActivity(confirmIntent) }
+                    val started = runCatching {
+                        context.startActivity(confirmIntent)
+                        true
+                    }.getOrDefault(false)
+                    // バックグラウンド起動制限（Android 10+ BAL）で弾かれた場合でも通知から確実に開けるようにする
+                    if (!started) {
+                        LunarTerminalUpdater.postInstallConfirmNotification(context, confirmIntent)
+                    }
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> {
@@ -994,7 +1001,7 @@ internal object LunarTerminalUpdater {
         Toast.makeText(appContext, "更新を準備中（サービス停止＆高速ステージング）…", Toast.LENGTH_SHORT).show()
         prepareForSelfUpdate(appContext)
 
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        updaterScope.launch(Dispatchers.IO) {
             try {
                 val installer = appContext.packageManager.packageInstaller
                 // 過去に途中で止まった未完了セッションを掃除して One UI の詰まりを防ぐ
@@ -1049,6 +1056,42 @@ internal object LunarTerminalUpdater {
             }
         }
         return true
+    }
+
+    internal fun postInstallConfirmNotification(context: Context, confirmIntent: Intent) {
+        val appContext = context.applicationContext
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        runCatching {
+            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    NOTIF_CHANNEL_ID,
+                    "LunarTerminal Updates",
+                    NotificationManager.IMPORTANCE_HIGH
+                )
+                nm.createNotificationChannel(ch)
+            }
+            val pi = PendingIntent.getActivity(
+                appContext,
+                NOTIF_ID_READY + 1,
+                confirmIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(appContext, NOTIF_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("LunarTerminal の更新準備が完了しました")
+                .setContentText("タップしてインストールを続行してください")
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(pi)
+                .build()
+            nm.notify(NOTIF_ID_READY + 1, notif)
+        }
     }
 
     private fun postUpdateNotification(appContext: Context, title: String, message: String) {

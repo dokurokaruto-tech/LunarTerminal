@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadata
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.net.Uri
@@ -132,9 +133,12 @@ object ExternalMediaHub {
     private val controllerCallbacks = HashMap<String, MediaController.Callback>()
     private val preferredTokenByPkg = HashMap<String, MediaSession.Token>()
 
-    private val uriBitmapCache = object : LruCache<String, Bitmap>(16) {}
+    private val uriBitmapCache = object : LruCache<String, Bitmap>(8) {}
+    private val inlineBitmapCache = object : LruCache<String, Bitmap>(8) {}
     private val pendingUriLoads = ConcurrentHashMap<String, Boolean>()
 
+    @Volatile
+    private var displayVisible: Boolean = true
     private var tickerJob: Job? = null
     private var refreshPosted: Boolean = false
 
@@ -200,6 +204,21 @@ object ExternalMediaHub {
             refresh(app)
         } else {
             stopTicker()
+        }
+    }
+
+    /**
+     * 壁紙の可視状態に連動して 1 秒シークバーティッカーの稼働を制御する（画面消灯・他アプリ全画面中の省電力対策）。
+     */
+    fun setDisplayVisible(visible: Boolean) {
+        displayVisible = visible
+        if (!visible) {
+            stopTicker()
+        } else {
+            val st = _state.value
+            if (st.enabled && st.activeSession?.isPlaying == true) {
+                startTicker()
+            }
         }
     }
 
@@ -634,7 +653,7 @@ object ExternalMediaHub {
             tickNonce = SystemClock.elapsedRealtime()
         )
 
-        if (active != null && active.isPlaying && _state.value.enabled) {
+        if (displayVisible && active != null && active.isPlaying && _state.value.enabled) {
             startTicker()
         } else {
             stopTicker()
@@ -648,7 +667,7 @@ object ExternalMediaHub {
                 delay(1000L)
                 val st = _state.value
                 val active = st.activeSession
-                if (!st.enabled || active == null || !active.isPlaying) {
+                if (!displayVisible || !st.enabled || active == null || !active.isPlaying) {
                     break
                 }
                 val livePos = active.computeLivePositionMs()
@@ -706,16 +725,23 @@ object ExternalMediaHub {
         val isPlaying = isPlayingPlaybackState(pbState)
         val actions = pb?.actions ?: 0L
 
-        val inlineBmp = extractSoftwareBitmap(meta)
+        val inlinePair = extractSoftwareBitmapCached(pkg, meta)
         val artUri = extractArtworkUri(meta)
-        val resolvedBmp: Bitmap? = inlineBmp ?: artUri?.let { uri ->
-            uriBitmapCache.get(uri) ?: run {
-                requestAsyncUriBitmap(context, uri)
+        val resolvedBmp: Bitmap?
+        val bmpSig: String
+        if (inlinePair != null) {
+            resolvedBmp = inlinePair.first
+            bmpSig = inlinePair.second
+        } else if (artUri != null) {
+            resolvedBmp = uriBitmapCache.get(artUri) ?: run {
+                requestAsyncUriBitmap(context, artUri)
                 null
             }
+            bmpSig = if (resolvedBmp != null) "uri:${artUri.hashCode()}" else "uri-pending:${artUri.hashCode()}"
+        } else {
+            resolvedBmp = null
+            bmpSig = "none"
         }
-
-        val bmpSig = resolvedBmp?.let { "${it.width}x${it.height}:${it.generationId}" } ?: (artUri ?: "none")
         val artKey = "ext:$pkg:$title:$bmpSig"
 
         return ExternalMediaSessionInfo(
@@ -737,20 +763,41 @@ object ExternalMediaHub {
         )
     }
 
-    private fun extractSoftwareBitmap(meta: MediaMetadata?): Bitmap? {
+    private fun extractSoftwareBitmapCached(pkg: String, meta: MediaMetadata?): Pair<Bitmap, String>? {
         if (meta == null) return null
         val raw = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
             ?: meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
             ?: return null
         if (raw.isRecycled || raw.width <= 0 || raw.height <= 0) return null
-        return runCatching {
-            raw.copy(Bitmap.Config.ARGB_8888, false)
+        val sig = "${raw.width}x${raw.height}:${raw.generationId}"
+        val cacheKey = "$pkg:$sig"
+        inlineBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { cached ->
+            return cached to sig
+        }
+        val copied = runCatching {
+            val maxDim = 720
+            if (raw.width > maxDim || raw.height > maxDim) {
+                val scale = maxDim.toFloat() / kotlin.math.max(raw.width, raw.height).toFloat()
+                val sw = (raw.width * scale).toInt().coerceAtLeast(1)
+                val sh = (raw.height * scale).toInt().coerceAtLeast(1)
+                val soft = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && raw.config == Bitmap.Config.HARDWARE) {
+                    raw.copy(Bitmap.Config.ARGB_8888, false)
+                } else {
+                    raw
+                }
+                Bitmap.createScaledBitmap(soft, sw, sh, true)
+            } else {
+                raw.copy(Bitmap.Config.ARGB_8888, false)
+            }
         }.getOrNull() ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && raw.config == Bitmap.Config.HARDWARE) {
             null
         } else {
             raw
         }
+        if (copied == null || copied.isRecycled) return null
+        inlineBitmapCache.put(cacheKey, copied)
+        return copied to sig
     }
 
     private fun extractArtworkUri(meta: MediaMetadata?): String? {
@@ -776,12 +823,26 @@ object ExternalMediaHub {
         }
     }
 
+    private fun decodeDownsampledBytes(bytes: ByteArray, maxDim: Int = 720): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sample = 1
+        while ((w / sample) > maxDim * 2 || (h / sample) > maxDim * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
     private fun loadBitmapFromUri(context: Context, uriStr: String): Bitmap? {
         return runCatching {
-            val opts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            if (uriStr.startsWith("http://", ignoreCase = true) || uriStr.startsWith("https://", ignoreCase = true)) {
+            val bytes: ByteArray? = if (uriStr.startsWith("http://", ignoreCase = true) || uriStr.startsWith("https://", ignoreCase = true)) {
                 val conn = (URL(uriStr).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 5000
                     readTimeout = 6000
@@ -789,7 +850,7 @@ object ExternalMediaHub {
                 }
                 try {
                     if (conn.responseCode in 200..299) {
-                        conn.inputStream.use { BitmapFactory.decodeStream(it, null, opts) }
+                        conn.inputStream.use { it.readBytes() }
                     } else {
                         null
                     }
@@ -797,10 +858,9 @@ object ExternalMediaHub {
                     conn.disconnect()
                 }
             } else {
-                context.contentResolver.openInputStream(Uri.parse(uriStr))?.use {
-                    BitmapFactory.decodeStream(it, null, opts)
-                }
+                context.contentResolver.openInputStream(Uri.parse(uriStr))?.use { it.readBytes() }
             }
+            if (bytes != null && bytes.isNotEmpty()) decodeDownsampledBytes(bytes) else null
         }.getOrNull()
     }
 

@@ -1014,6 +1014,7 @@ class MyWallpaperService : WallpaperService() {
                     WallpaperSourceKind.IMAGES -> currentBitmap == null
                 }
                 if (activeSourceKind == WallpaperSourceKind.MUSIC) {
+                    ExternalMediaHub.setDisplayVisible(true)
                     ExternalMediaHub.ensureStarted(applicationContext)
                     ExternalMediaHub.refresh(applicationContext)
                     val km = getSystemService(android.app.KeyguardManager::class.java)
@@ -1055,6 +1056,7 @@ class MyWallpaperService : WallpaperService() {
             cancelHomeIdleTimer()
             clearToolFinder()
             threeJsDriver?.pause()
+            ExternalMediaHub.setDisplayVisible(false)
             stopMusicObserver()
             musicRenderer.release()
             applyBackgroundPower()

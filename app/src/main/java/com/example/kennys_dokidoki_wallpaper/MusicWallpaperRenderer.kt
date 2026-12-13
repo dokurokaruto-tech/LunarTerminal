@@ -432,7 +432,8 @@ internal class MusicWallpaperRenderer {
             val textW = extBadgeTextPaint.measureText(ellipsizedBadge)
             val padH = unit * 0.024f
             val pillH = unit * 0.044f
-            val pillCy = titleY - unit * 0.062f
+            val minPillCy = (artRect.bottom + pillH * 0.65f).coerceAtMost(titleY - unit * 0.045f)
+            val pillCy = (titleY - unit * 0.062f).coerceAtLeast(minPillCy)
             pillBgPaint.color = withAlpha(theme.foregroundArgb, 38)
             reusableOval.set(
                 panelCenterX - textW / 2f - padH,

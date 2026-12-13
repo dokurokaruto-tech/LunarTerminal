@@ -346,6 +346,15 @@ class PachinkoGlassShatterView(context: Context) : View(context) {
         visibility = GONE
     }
 
+    override fun onDetachedFromWindow() {
+        running = false
+        android.view.Choreographer.getInstance().removeFrameCallback(frameCallback)
+        shards.clear()
+        dust.clear()
+        rings.clear()
+        super.onDetachedFromWindow()
+    }
+
     fun playGlassCrack(originRect: RectF, stage: Int) {
         val cx = originRect.centerX()
         val cy = originRect.centerY()
