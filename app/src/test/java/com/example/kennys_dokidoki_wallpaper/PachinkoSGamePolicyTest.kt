@@ -87,7 +87,11 @@ class PachinkoSGamePolicyTest {
         assertTrue(r3.isHit)
         assertEquals(3, r3.newLevel)
         assertEquals("UR", r3.rarityLabel)
-        assertEquals(2, s3.rushRemainingTurns)
+        assertTrue(s3.hasCompletedLv3Climax)
+        assertEquals(0, s3.rushRemainingTurns)
+        assertEquals(0, s3.rushLevel)
+        assertEquals(cfg.postLv3SuggestRule, PachinkoSGamePolicy.effectiveSuggestRule(cfg, s3))
+        assertEquals(s3, PachinkoSGamePolicy.parseStateJson(PachinkoSGamePolicy.serializeStateJson(s3)))
     }
 
     @Test

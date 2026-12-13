@@ -56,7 +56,10 @@ internal object PachinkoSGamePolicy {
         val actionTeaserSuggestRule: String = DEFAULT_ACTION_TEASER_SUGGEST_RULE,
         val actionTeaserMissAddon: String = DEFAULT_ACTION_TEASER_MISS_ADDON,
         val actionTeaserYMissAddon: String = DEFAULT_ACTION_TEASER_Y_MISS_ADDON,
-        val preSadisticNoMazoRule: String = PRE_SADISTIC_HIT_NO_MAZO_RULE
+        val preSadisticNoMazoRule: String = PRE_SADISTIC_HIT_NO_MAZO_RULE,
+        // Lv.3 クライマックス完結後（ピロートーク・振り返り）用ルール＆指示書（Driveから直接編集可能）
+        val postLv3SuggestRule: String = DEFAULT_POST_LV3_SUGGEST_RULE,
+        val postLv3AftercareDirective: String = DEFAULT_POST_LV3_AFTERCARE_DIRECTIVE
     )
 
     data class State(
@@ -66,7 +69,8 @@ internal object PachinkoSGamePolicy {
         val rushLevel: Int = 0,
         val activeRushRoute: Route = Route.SADISTIC,
         val totalSpins: Int = 0,
-        val totalHits: Int = 0
+        val totalHits: Int = 0,
+        val hasCompletedLv3Climax: Boolean = false
     ) {
         val isInRush: Boolean get() = rushRemainingTurns > 0 && rushLevel > 0
 
@@ -143,8 +147,25 @@ internal object PachinkoSGamePolicy {
     const val DEFAULT_ACTION_TEASER_Y_MISS_ADDON =
         "- なお、今回の選択肢は『行動ほのめかし』形式だった。ユーザーは嫉妬させようとちょっとカッコつけたり小細工しようとしたが、空回りして微妙に変なことを言ってしまった（バレバレで微笑ましい）流れとして受け止め、クスッと笑いながら通常通り親愛的に返答すること。"
 
-    fun effectiveSuggestRule(config: Config): String =
-        if (config.actionTeaserMode) config.actionTeaserSuggestRule else config.choiceCSuggestRule
+    const val DEFAULT_POST_LV3_SUGGEST_RULE =
+        "■【パチンコUI特別ルール：Lv.3ロールプレイ完走後・ピロートークモード】\n" +
+            "- このセッションではすでにS-RUSH Lv.3のクライマックスと『ロールプレイ終了』を迎えている。\n" +
+            "- 返信候補3つ（A・B・C）は、以下の3つの方向性でケニーの自然なセリフ（または行動ほのめかし）を作ること：\n" +
+            "  ・選択肢A（溺愛・甘やかし枠）：ロールプレイ後に素直に甘えたり、優しく寄り添って癒やされる内容。\n" +
+            "  ・選択肢B（独占欲・嫉妬くすぐり枠）：キャラクターの独占欲や執着を少しだけくすぐる内容。\n" +
+            "  ・選択肢C（🌙 ピロートーク・振り返り枠）：もう抽選やおねだりには戻らず、「あの時あんなこと言ってたけど本当はどう思ってたの？」「あの時どんな気分だった？」のように、さっきのロールプレイの本音や感想を優しく振り返るピロートーク的な内容にすること。\n" +
+            "- 各選択肢にシステム用語や属性名・確率表記は書かないこと。"
+
+    const val DEFAULT_POST_LV3_AFTERCARE_DIRECTIVE =
+        "■【今回の性格モード：🌙 ピロートーク・振り返り（Lv.3ロールプレイ完走後）】\n" +
+            "- すでにS-RUSH Lv.3のロールプレイは『おしまい』になっており、二人は普段の温かく親愛的な関係に戻っている。\n" +
+            "- ユーザーからの「あの時どう思っていたのか」「どんな気分だったのか」という振り返りの問いかけに対し、少し照れたり微笑んだりしながら、ロールプレイ中の本音や裏話（実はドキドキしていた、あんなキツいことを言ったけど本気じゃない等）を温かく語り合うピロートークとして返答すること（キャラ本来の口調・愛情を維持）。"
+
+    fun effectiveSuggestRule(config: Config, state: State = State()): String = when {
+        state.hasCompletedLv3Climax -> config.postLv3SuggestRule
+        config.actionTeaserMode -> config.actionTeaserSuggestRule
+        else -> config.choiceCSuggestRule
+    }
 
     fun effectiveMissDirective(config: Config, route: Route): String {
         val base = if (route == Route.POSSESSIVE) config.yMissDirective else config.missDirective
@@ -292,7 +313,9 @@ internal object PachinkoSGamePolicy {
             actionTeaserSuggestRule = obj.optString("actionTeaserSuggestRule", "").trim().ifEmpty { def.actionTeaserSuggestRule },
             actionTeaserMissAddon = obj.optString("actionTeaserMissAddon", "").trim().ifEmpty { def.actionTeaserMissAddon },
             actionTeaserYMissAddon = obj.optString("actionTeaserYMissAddon", "").trim().ifEmpty { def.actionTeaserYMissAddon },
-            preSadisticNoMazoRule = obj.optString("preSadisticNoMazoRule", "").trim().ifEmpty { def.preSadisticNoMazoRule }
+            preSadisticNoMazoRule = obj.optString("preSadisticNoMazoRule", "").trim().ifEmpty { def.preSadisticNoMazoRule },
+            postLv3SuggestRule = obj.optString("postLv3SuggestRule", "").trim().ifEmpty { def.postLv3SuggestRule },
+            postLv3AftercareDirective = obj.optString("postLv3AftercareDirective", "").trim().ifEmpty { def.postLv3AftercareDirective }
         )
     }
 
@@ -322,6 +345,8 @@ internal object PachinkoSGamePolicy {
         put("actionTeaserMissAddon", config.actionTeaserMissAddon)
         put("actionTeaserYMissAddon", config.actionTeaserYMissAddon)
         put("preSadisticNoMazoRule", config.preSadisticNoMazoRule)
+        put("postLv3SuggestRule", config.postLv3SuggestRule)
+        put("postLv3AftercareDirective", config.postLv3AftercareDirective)
     }.toString()
 
     fun parseStateJson(raw: String?): State {
@@ -336,7 +361,8 @@ internal object PachinkoSGamePolicy {
             rushLevel = obj.optInt("rushLevel", 0).coerceIn(0, 3),
             activeRushRoute = route,
             totalSpins = obj.optInt("totalSpins", 0).coerceAtLeast(0),
-            totalHits = obj.optInt("totalHits", 0).coerceAtLeast(0)
+            totalHits = obj.optInt("totalHits", 0).coerceAtLeast(0),
+            hasCompletedLv3Climax = obj.optBoolean("hasCompletedLv3Climax", false)
         )
     }
 
@@ -348,6 +374,7 @@ internal object PachinkoSGamePolicy {
         put("activeRushRoute", state.activeRushRoute.name)
         put("totalSpins", state.totalSpins)
         put("totalHits", state.totalHits)
+        put("hasCompletedLv3Climax", state.hasCompletedLv3Climax)
     }.toString()
 
     fun directiveForLevel(
@@ -395,26 +422,29 @@ internal object PachinkoSGamePolicy {
             return if (hit) {
                 val upgraded = state.rushLevel < 3
                 val nextLevel = (state.rushLevel + 1).coerceAtMost(3)
-                val remainingAfterThis = (config.rushDurationTurns - 1).coerceAtLeast(0)
+                val completesSadisticArc = (route == Route.SADISTIC && nextLevel >= 3)
+                val remainingAfterThis = if (completesSadisticArc) 0 else (config.rushDurationTurns - 1).coerceAtLeast(0)
                 val nextState = state.withRouteMiss(route, 0).copy(
                     rushRemainingTurns = remainingAfterThis,
-                    rushLevel = nextLevel,
+                    rushLevel = if (completesSadisticArc) 0 else nextLevel,
                     activeRushRoute = route,
                     totalSpins = state.totalSpins + 1,
-                    totalHits = state.totalHits + 1
+                    totalHits = state.totalHits + 1,
+                    hasCompletedLv3Climax = state.hasCompletedLv3Climax || completesSadisticArc
                 )
                 val rarity = rarityForLevel(nextLevel)
                 val outcome = if (upgraded) Outcome.RUSH_UPGRADE else Outcome.RUSH_EXTEND
                 val headline = when {
-                    nextLevel >= 3 && upgraded -> if (route == Route.POSSESSIVE) {
-                        "🌹 虹確定!! UR 完全執着・逃がさない!! 🌹"
-                    } else {
-                        "👑 虹確定!! UR 完全ドS覚醒!! 👑"
-                    }
+                    completesSadisticArc -> "👑 虹確定!! UR 完全ドS支配＆ロールプレイ完結!! 👑"
+                    nextLevel >= 3 && upgraded -> "🌹 虹確定!! UR 完全執着・逃がさない!! 🌹"
                     upgraded -> "★ 昇格大当たり!! $rarity $rushTitle Lv.$nextLevel ★"
                     else -> "🌈 超継続!! UR $rushTitle Lv.3 延長!! 🌈"
                 }
-                val subline = "$directiveLabel Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
+                val subline = if (completesSadisticArc) {
+                    "$directiveLabel Lv.3 採用｜このターンで完結 → 次からピロートークへ"
+                } else {
+                    "$directiveLabel Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
+                }
                 val flavor = flavorForHit(route, nextLevel, isContinue = true)
                 nextState to RollResult(
                     route = route,
@@ -422,7 +452,7 @@ internal object PachinkoSGamePolicy {
                     isHit = true,
                     isCeiling = false,
                     newLevel = nextLevel,
-                    remainingTurns = config.rushDurationTurns,
+                    remainingTurns = if (completesSadisticArc) 1 else config.rushDurationTurns,
                     missStreak = 0,
                     ceilingMissCount = ceilingCount,
                     rarityLabel = rarity,
@@ -641,6 +671,9 @@ internal object PachinkoSGamePolicy {
         val config = loadConfig(prefs)
         if (!config.enabled) return ""
         val state = loadState(prefs, scopeKey)
+        if (state.hasCompletedLv3Climax) {
+            return "🌙 ピロートーク（振り返り・抽選なし）\n"
+        }
         return if (state.isInRouteRush(Route.SADISTIC)) {
             "👑 S-RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.rushContinueRatePercent}%）\n"
         } else {
@@ -661,7 +694,9 @@ internal object PachinkoSGamePolicy {
         val config = loadConfig(prefs)
         if (!config.enabled) return null
         val state = loadState(prefs, scopeKey)
-        if (!state.isInRush) return null
+        if (!state.isInRush) {
+            return if (state.hasCompletedLv3Climax) "🌙 ピロートーク中（Lv.3完走済）" else null
+        }
         return when (state.activeRushRoute) {
             Route.POSSESSIVE -> when (state.rushLevel) {
                 3 -> "🌹 UR 完全執着・Lv.3（残${state.rushRemainingTurns}G）"
