@@ -109,7 +109,7 @@ internal data class CloudBuildRunInfo(
  * LunarTerminal のアプリ内ワンタップ更新センター。
  * 確認ボタンを押すとバックグラウンドで「ドライブ変更の反映 → クラウドビルド監視（時間制限付き自動ポーリング）→ 最新APK通知」まで実行します。
  */
-internal /**
+/**
  * PackageInstaller セッションコミット結果を受け取り、
  * OS の更新確認画面を安全に開くレシーバー（One UI での自己上書き詰まり対策）。
  */
@@ -147,7 +147,7 @@ class LunarUpdateInstallReceiver : BroadcastReceiver() {
     }
 }
 
-object LunarTerminalUpdater {
+internal object LunarTerminalUpdater {
 
     const val EXTRA_OPEN_UPDATE_CENTER = "extra_open_lunar_update_center"
 
