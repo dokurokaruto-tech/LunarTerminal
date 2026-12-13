@@ -975,6 +975,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     private val tuneChatToBottomRunnable = Runnable {
         if (!::recyclerView.isInitialized) return@Runnable
+        if (recyclerView.isComputingLayout) return@Runnable
         if (isUserInteractingWithChat()) return@Runnable
         if (recyclerView.scrollState == RecyclerView.SCROLL_STATE_DRAGGING) return@Runnable
         if (displayMessages.isEmpty()) return@Runnable
@@ -1025,6 +1026,16 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     private fun restoreChatViewport(anchor: ChatAutoScrollPolicy.ViewportAnchor) {
         if (!::recyclerView.isInitialized) return
+        if (recyclerView.isComputingLayout) {
+            val seq = viewportRestoreSeq
+            recyclerView.post {
+                if (seq != viewportRestoreSeq) return@post
+                if (isUserInteractingWithChat()) return@post
+                if (!::recyclerView.isInitialized || recyclerView.isComputingLayout) return@post
+                restoreChatViewport(anchor)
+            }
+            return
+        }
         val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
         val child = lm.findViewByPosition(anchor.position)
         if (child != null) {
@@ -1185,14 +1196,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 v: View?, left: Int, top: Int, right: Int, bottom: Int,
                 oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
             ) {
-                if (seq != viewportRestoreSeq) {
-                    view.removeOnLayoutChangeListener(this)
-                    return
-                }
                 view.removeOnLayoutChangeListener(this)
+                if (seq != viewportRestoreSeq) return
                 val growth = view.height - preHeight
-                if (ChatAutoScrollPolicy.shouldCompensateStreamingGrowth(growth)) {
+                if (!ChatAutoScrollPolicy.shouldCompensateStreamingGrowth(growth)) return
+                if (!recyclerView.isComputingLayout) {
                     recyclerView.scrollBy(0, -growth)
+                } else {
+                    recyclerView.post {
+                        if (seq != viewportRestoreSeq) return@post
+                        if (!::recyclerView.isInitialized || recyclerView.isComputingLayout) return@post
+                        recyclerView.scrollBy(0, -growth)
+                    }
                 }
             }
         }
