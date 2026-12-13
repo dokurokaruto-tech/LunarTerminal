@@ -154,7 +154,10 @@ class ChatAdapter(
     private var bubbleOpacity: Int = 60
     private var bubbleWidth: Int = 670
     private var textStylePreset: ChatRichTextFormatter.Preset = ChatRichTextFormatter.Preset.NOVEL
+    private val REMOTE_FOCUS_INPUT_BOX = 3
     private var remoteFocusedSuggestionIndex: Int = -1
+    private var defaultChatInputBg: android.graphics.drawable.Drawable? = null
+    private var defaultChatInputBgSaved: Boolean = false
     private val manualReasoningOverrides = mutableMapOf<String, ChatReasoningPolicy.AccordionState>()
 
     fun setRemoteFocusedSuggestionIndex(index: Int) {
@@ -4566,28 +4569,49 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             ChatRemoteController.Action.SUGGEST_NEXT -> {
-                val lastAi = displayMessages.lastOrNull { !it.node.isUser }?.node
-                val available = buildList {
-                    if (!lastAi?.suggestionA.isNullOrBlank()) add(0)
-                    if (!lastAi?.suggestionB.isNullOrBlank()) add(1)
-                    if (!lastAi?.suggestionC.isNullOrBlank()) add(2)
-                }
+                val available = buildRemoteSelectableTargets()
                 if (available.isNotEmpty()) {
                     val curPos = available.indexOf(remoteFocusedSuggestionIndex)
-                    val nextIdx = available[(curPos + 1) % available.size]
-                    remoteFocusedSuggestionIndex = nextIdx
-                    if (::adapter.isInitialized) {
-                        adapter.setRemoteFocusedSuggestionIndex(nextIdx)
-                    }
+                    val nextIdx = if (curPos < 0) available.first() else available[(curPos + 1) % available.size]
+                    setRemoteFocusTarget(nextIdx)
+                    scrollChatToBottom(force = true)
+                }
+            }
+            ChatRemoteController.Action.SUGGEST_PREV -> {
+                val available = buildRemoteSelectableTargets()
+                if (available.isNotEmpty()) {
+                    val curPos = available.indexOf(remoteFocusedSuggestionIndex)
+                    val prevIdx = if (curPos < 0) available.last() else available[(curPos - 1 + available.size) % available.size]
+                    setRemoteFocusTarget(prevIdx)
                     scrollChatToBottom(force = true)
                 }
             }
             ChatRemoteController.Action.SUGGEST_CONFIRM -> {
-                if (displayMessages.none { it.node.isUser }) {
-                    generateFirstLine(chatInput.text?.toString().orEmpty())
+                val typedText = if (::chatInput.isInitialized) chatInput.text?.toString()?.trim().orEmpty() else ""
+                if (remoteFocusedSuggestionIndex == REMOTE_FOCUS_INPUT_BOX && typedText.isNotBlank()) {
+                    setRemoteFocusTarget(-1)
+                    chatInput.setText("")
+                    submitOutgoingUserMessage(typedText)
                     return
                 }
-                val lastAi = displayMessages.lastOrNull { !it.node.isUser }?.node ?: return
+                if (displayMessages.none { it.node.isUser }) {
+                    if (typedText.isNotBlank()) {
+                        setRemoteFocusTarget(-1)
+                        chatInput.setText("")
+                        submitOutgoingUserMessage(typedText)
+                    } else {
+                        generateFirstLine("")
+                    }
+                    return
+                }
+                val lastAi = displayMessages.lastOrNull { !it.node.isUser }?.node
+                if (remoteFocusedSuggestionIndex == -1 && typedText.isNotBlank()) {
+                    setRemoteFocusTarget(-1)
+                    chatInput.setText("")
+                    submitOutgoingUserMessage(typedText)
+                    return
+                }
+                if (lastAi == null) return
                 val idx = if (remoteFocusedSuggestionIndex in 0..2) remoteFocusedSuggestionIndex else 0
                 val text = when (idx) {
                     0 -> lastAi.suggestionA
@@ -4599,16 +4623,14 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     ?: lastAi.suggestionB?.takeIf { it.isNotBlank() }
                     ?: lastAi.suggestionC?.takeIf { it.isNotBlank() }
                 if (!text.isNullOrBlank()) {
-                    remoteFocusedSuggestionIndex = -1
-                    if (::adapter.isInitialized) adapter.setRemoteFocusedSuggestionIndex(-1)
+                    setRemoteFocusTarget(-1)
                     submitOutgoingUserMessage(text)
                 }
             }
             ChatRemoteController.Action.SUGGEST_A -> {
                 val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionA
                 if (!text.isNullOrBlank()) {
-                    remoteFocusedSuggestionIndex = -1
-                    if (::adapter.isInitialized) adapter.setRemoteFocusedSuggestionIndex(-1)
+                    setRemoteFocusTarget(-1)
                     submitOutgoingUserMessage(text)
                 } else if (displayMessages.none { it.node.isUser }) {
                     generateFirstLine(chatInput.text?.toString().orEmpty())
@@ -4617,16 +4639,14 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             ChatRemoteController.Action.SUGGEST_B -> {
                 val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionB
                 if (!text.isNullOrBlank()) {
-                    remoteFocusedSuggestionIndex = -1
-                    if (::adapter.isInitialized) adapter.setRemoteFocusedSuggestionIndex(-1)
+                    setRemoteFocusTarget(-1)
                     submitOutgoingUserMessage(text)
                 }
             }
             ChatRemoteController.Action.SUGGEST_C -> {
                 val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionC
                 if (!text.isNullOrBlank()) {
-                    remoteFocusedSuggestionIndex = -1
-                    if (::adapter.isInitialized) adapter.setRemoteFocusedSuggestionIndex(-1)
+                    setRemoteFocusTarget(-1)
                     submitOutgoingUserMessage(text)
                 }
             }
@@ -5185,6 +5205,43 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
     }
 
+    private fun buildRemoteSelectableTargets(): List<Int> {
+        val lastAi = displayMessages.lastOrNull { !it.node.isUser }?.node
+        return buildList {
+            if (!lastAi?.suggestionA.isNullOrBlank()) add(0)
+            if (!lastAi?.suggestionB.isNullOrBlank()) add(1)
+            if (!lastAi?.suggestionC.isNullOrBlank()) add(2)
+            if (::chatInput.isInitialized && !chatInput.text.isNullOrBlank()) add(REMOTE_FOCUS_INPUT_BOX)
+        }
+    }
+
+    private fun setRemoteFocusTarget(index: Int) {
+        remoteFocusedSuggestionIndex = index
+        if (::adapter.isInitialized) {
+            adapter.setRemoteFocusedSuggestionIndex(if (index in 0..2) index else -1)
+        }
+        updateInputBoxRemoteFocusVisual()
+    }
+
+    private fun updateInputBoxRemoteFocusVisual() {
+        if (!::chatInput.isInitialized) return
+        if (!defaultChatInputBgSaved) {
+            defaultChatInputBg = chatInput.background
+            defaultChatInputBgSaved = true
+        }
+        val focused = remoteFocusedSuggestionIndex == REMOTE_FOCUS_INPUT_BOX &&
+            (!chatInput.text.isNullOrBlank() || isVoiceRecording || isVoiceProcessing)
+        if (focused) {
+            chatInput.background = GradientDrawable().apply {
+                cornerRadius = 14.dp().toFloat()
+                setColor(Color.parseColor("#33FA2D48"))
+                setStroke(2.dp().coerceAtLeast(3), Color.parseColor("#FA2D48"))
+            }
+        } else {
+            chatInput.background = defaultChatInputBg
+        }
+    }
+
     private fun setupVoiceMicButton() {
         val inputContainer = findViewById<LinearLayout>(R.id.input_container) ?: return
         if (btnVoiceMic != null) return
@@ -5206,6 +5263,17 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             inputContainer.addView(micBtn)
         }
         btnVoiceMic = micBtn
+        chatInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (s.isNullOrBlank() && remoteFocusedSuggestionIndex == REMOTE_FOCUS_INPUT_BOX && !isVoiceRecording && !isVoiceProcessing) {
+                    setRemoteFocusTarget(-1)
+                } else {
+                    updateInputBoxRemoteFocusVisual()
+                }
+            }
+        })
         updateVoiceMicVisual()
     }
 
@@ -5264,6 +5332,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         voiceBaseInputText = chatInput.text?.toString().orEmpty()
         isVoiceRecording = true
         isVoiceProcessing = false
+        setRemoteFocusTarget(REMOTE_FOCUS_INPUT_BOX)
         updateVoiceMicVisual()
 
         val session = ChatGeminiVoiceManager.VoiceSession(
@@ -5281,6 +5350,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     val merged = if (voiceBaseInputText.isBlank()) text else "$voiceBaseInputText $text"
                     chatInput.setText(merged)
                     chatInput.setSelection(chatInput.text?.length ?: 0)
+                    if (merged.isNotBlank()) {
+                        setRemoteFocusTarget(REMOTE_FOCUS_INPUT_BOX)
+                    }
                 }
 
                 override fun onFinalResult(text: String, usedFallback: Boolean) {
@@ -5294,6 +5366,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     val finalMerged = if (voiceBaseInputText.isBlank()) text else "$voiceBaseInputText $text"
                     chatInput.setText(finalMerged)
                     chatInput.setSelection(chatInput.text?.length ?: 0)
+                    if (finalMerged.isNotBlank()) {
+                        setRemoteFocusTarget(REMOTE_FOCUS_INPUT_BOX)
+                    }
 
                     if (usedFallback) {
                         Toast.makeText(this@ChatOverlayActivity, "ローカル♡辞書フォールバックで反映しました", Toast.LENGTH_SHORT).show()

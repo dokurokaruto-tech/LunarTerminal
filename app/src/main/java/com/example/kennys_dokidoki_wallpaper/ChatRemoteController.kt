@@ -31,8 +31,9 @@ object ChatRemoteController {
     enum class Action(val id: String, val label: String) {
         SCROLL_UP("scroll_up", "上にスクロール"),
         SCROLL_DOWN("scroll_down", "下にスクロール"),
-        SUGGEST_NEXT("suggest_next", "サジェスト選択送り (A→B→C)"),
-        SUGGEST_CONFIRM("suggest_confirm", "選択中サジェスト送信 / 初回生成"),
+        SUGGEST_NEXT("suggest_next", "選択送り (A→B→C→入力枠)"),
+        SUGGEST_PREV("suggest_prev", "選択戻し (入力枠→C→B→A)"),
+        SUGGEST_CONFIRM("suggest_confirm", "選択中を送信 / 初回生成"),
         SUGGEST_A("suggest_a", "サジェスト A を即送信"),
         SUGGEST_B("suggest_b", "サジェスト B を即送信"),
         SUGGEST_C("suggest_c", "サジェスト C を即送信"),
