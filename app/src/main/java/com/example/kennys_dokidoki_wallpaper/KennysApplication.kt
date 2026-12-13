@@ -22,6 +22,8 @@ class KennysApplication : Application() {
             .edit()
             .putBoolean("is_chat_active", false)
             .apply()
+        // 壁紙・ギャラリー等どの画面でイメージセットの現在画像やチャット設定を変えても自動Pushされるよう常時監視
+        ChatRealtimeCloudSync.installGlobalSettingsObserver(this)
         OriginalImageMemoryCache.initialize(this)
         ImageMemoryGovernor.start(this)
         // ストリーム再生用の一時キャッシュはアプリ起動ごとに必ず破棄する

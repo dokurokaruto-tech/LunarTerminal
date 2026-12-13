@@ -152,6 +152,29 @@ object ChatRealtimeCloudSync {
     @Volatile
     private var lastLivePublishAtMs: Long = 0L
 
+    @Volatile
+    private var globalSettingsObserverInstalled: Boolean = false
+
+    // SharedPreferences は WeakReference でリスナーを保持するため、object の強参照フィールドに保持する
+    private var globalSettingsListener: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null
+
+    fun installGlobalSettingsObserver(context: Context) {
+        if (globalSettingsObserverInstalled) return
+        val app = context.applicationContext
+        synchronized(this) {
+            if (globalSettingsObserverInstalled) return
+            val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (!isApplyingRemote && isWatchedSettingsKey(key)) {
+                    schedulePushConfig(app)
+                }
+            }
+            globalSettingsListener = listener
+            app.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+                .registerOnSharedPreferenceChangeListener(listener)
+            globalSettingsObserverInstalled = true
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Public Dirty / Push Scheduling API
     // -------------------------------------------------------------------------
@@ -704,14 +727,47 @@ object ChatRealtimeCloudSync {
     }
 
     private fun mergeChatLinksJson(localRaw: String?, remoteRaw: String): String {
-        val out = runCatching { if (!localRaw.isNullOrBlank()) JSONObject(localRaw) else JSONObject() }
+        val localObj = runCatching { if (!localRaw.isNullOrBlank()) JSONObject(localRaw) else JSONObject() }
             .getOrDefault(JSONObject())
-        val remoteObj = runCatching { JSONObject(remoteRaw) }.getOrNull() ?: return out.toString()
-        val keys = remoteObj.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            val v = remoteObj.optString(k, "")
-            if (v.isNotBlank() || !out.has(k)) {
+        val remoteObj = runCatching { JSONObject(remoteRaw) }.getOrNull() ?: return localObj.toString()
+
+        // 端末間でURIパスが異なっても同一ファイル名の最新紐付けで上書きできるようファイル名索引を作る
+        val remoteByFileName = HashMap<String, String>()
+        val rKeys1 = remoteObj.keys()
+        while (rKeys1.hasNext()) {
+            val k = rKeys1.next()
+            val v = if (remoteObj.isNull(k)) "" else remoteObj.optString(k, "").trim()
+            if (v.isNotEmpty()) {
+                val fn = canonicalImageFileName(k).lowercase()
+                if (fn.isNotEmpty()) {
+                    remoteByFileName[fn] = v
+                }
+            }
+        }
+
+        fun isLegacyTreeArtifactKey(key: String, rawObj: JSONObject): Boolean {
+            if (key == "nodes" || key == "currentNodeId") return true
+            val rawVal = rawObj.opt(key)
+            return rawVal != null && rawVal !== JSONObject.NULL && rawVal !is String
+        }
+
+        val out = JSONObject()
+        val lKeys = localObj.keys()
+        while (lKeys.hasNext()) {
+            val k = lKeys.next()
+            if (isLegacyTreeArtifactKey(k, localObj)) continue
+            val localVal = if (localObj.isNull(k)) "" else localObj.optString(k, "").trim()
+            val fn = canonicalImageFileName(k).lowercase()
+            val remoteOverride = if (fn.isNotEmpty()) remoteByFileName[fn] else null
+            out.put(k, remoteOverride ?: localVal)
+        }
+
+        val rKeys2 = remoteObj.keys()
+        while (rKeys2.hasNext()) {
+            val k = rKeys2.next()
+            if (isLegacyTreeArtifactKey(k, remoteObj)) continue
+            val v = if (remoteObj.isNull(k)) "" else remoteObj.optString(k, "").trim()
+            if (v.isNotEmpty() || !out.has(k)) {
                 out.put(k, v)
             }
         }
@@ -774,9 +830,11 @@ object ChatRealtimeCloudSync {
                 } else {
                     val localRaw = runCatching { targetFile.readText(Charsets.UTF_8) }.getOrNull()
                     when {
-                        fileName.equals("chat_index.json", ignoreCase = true) ->
+                        fileName.equals("sessions_index.json", ignoreCase = true) ||
+                            fileName.equals("chat_index.json", ignoreCase = true) ->
                             mergeChatIndexJson(localRaw, content)
-                        fileName.equals("chat_links.json", ignoreCase = true) ->
+                        fileName.equals("image_links.json", ignoreCase = true) ||
+                            fileName.equals("chat_links.json", ignoreCase = true) ->
                             mergeChatLinksJson(localRaw, content)
                         else ->
                             mergeChatTreeJson(localRaw, content)
@@ -873,14 +931,15 @@ object ChatRealtimeCloudSync {
 
     private fun syncChatLinksToDataManager(app: Context, chatDir: File) {
         runCatching {
-            val linksFile = File(chatDir, "chat_links.json")
+            val primaryLinksFile = File(chatDir, "image_links.json")
+            val linksFile = if (primaryLinksFile.exists()) primaryLinksFile else File(chatDir, "chat_links.json")
             val raw = AtomicFiles.readUtf8(linksFile) ?: return
             val linksObj = JSONObject(raw)
             val byFileName = HashMap<String, String>()
             val keys = linksObj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                val chatId = linksObj.optString(k, "").trim()
+                val chatId = if (linksObj.isNull(k)) "" else linksObj.optString(k, "").trim()
                 if (chatId.isEmpty()) continue
                 val fn = canonicalImageFileName(k).lowercase()
                 if (fn.isNotEmpty()) {
