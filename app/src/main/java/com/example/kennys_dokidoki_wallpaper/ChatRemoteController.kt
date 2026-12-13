@@ -7,7 +7,7 @@ import org.json.JSONObject
 import java.util.UUID
 
 /**
- * Multi-profile Bluetooth remote / gamepad key-binding store and hover-scroll configuration
+ * Multi-profile Bluetooth remote / gamepad key-binding store and cursor/hover scroll configuration
  * for hands-free AI character chat navigation (e.g., ELECOM JC-XR05BK, 8BitDo, Joy-Con).
  */
 object ChatRemoteController {
@@ -16,6 +16,17 @@ object ChatRemoteController {
     const val KEY_ENABLED = "chat_remote_enabled"
     private const val KEY_PROFILES = "chat_remote_profiles_json"
     private const val KEY_ACTIVE_PROFILE_ID = "chat_remote_active_profile_id"
+
+    enum class HoverScrollMode(val id: String, val label: String) {
+        FOLLOW("follow", "カーソル連動"),
+        EDGE("edge", "画面端ホバー"),
+        OFF("off", "オフ");
+
+        companion object {
+            fun fromId(id: String?): HoverScrollMode =
+                entries.firstOrNull { it.id == id } ?: FOLLOW
+        }
+    }
 
     enum class Action(val id: String, val label: String) {
         SCROLL_UP("scroll_up", "上にスクロール"),
@@ -39,10 +50,14 @@ object ChatRemoteController {
         val id: String = UUID.randomUUID().toString(),
         val name: String,
         val hoverScrollEnabled: Boolean = true,
-        val hoverSpeedDp: Int = 12,
+        val hoverScrollMode: String = HoverScrollMode.FOLLOW.id,
+        val hoverInvertDirection: Boolean = false,
+        val hoverSpeedDp: Int = 14,
         val scrollStepPercent: Int = 45,
         val bindings: Map<String, Int> = emptyMap()
     ) {
+        fun hoverMode(): HoverScrollMode = HoverScrollMode.fromId(hoverScrollMode)
+
         fun keyCodeFor(action: Action): Int? = bindings[action.id]
 
         fun actionForKeyCode(keyCode: Int): Action? {
@@ -68,7 +83,9 @@ object ChatRemoteController {
             id = "preset_elecom_jc_xr05bk",
             name = "ELECOM JC-XR05BK",
             hoverScrollEnabled = true,
-            hoverSpeedDp = 12,
+            hoverScrollMode = HoverScrollMode.FOLLOW.id,
+            hoverInvertDirection = false,
+            hoverSpeedDp = 14,
             scrollStepPercent = 45,
             bindings = mapOf(
                 Action.SCROLL_UP.id to KeyEvent.KEYCODE_VOLUME_UP,
@@ -82,7 +99,9 @@ object ChatRemoteController {
             id = "preset_gamepad_standard",
             name = "ゲームパッド（標準）",
             hoverScrollEnabled = false,
-            hoverSpeedDp = 12,
+            hoverScrollMode = HoverScrollMode.OFF.id,
+            hoverInvertDirection = false,
+            hoverSpeedDp = 14,
             scrollStepPercent = 45,
             bindings = mapOf(
                 Action.SCROLL_UP.id to KeyEvent.KEYCODE_DPAD_UP,
@@ -112,7 +131,14 @@ object ChatRemoteController {
                         val id = obj.optString("id").ifBlank { UUID.randomUUID().toString() }
                         val name = obj.optString("name").trim().ifBlank { "コントローラー ${i + 1}" }
                         val hoverEnabled = obj.optBoolean("hoverScrollEnabled", true)
-                        val hoverSpeed = obj.optInt("hoverSpeedDp", 12).coerceIn(4, 32)
+                        val rawMode = obj.optString("hoverScrollMode", "")
+                        val hoverMode = if (rawMode.isNotBlank()) {
+                            HoverScrollMode.fromId(rawMode).id
+                        } else {
+                            if (hoverEnabled) HoverScrollMode.FOLLOW.id else HoverScrollMode.OFF.id
+                        }
+                        val invertDir = obj.optBoolean("hoverInvertDirection", false)
+                        val hoverSpeed = obj.optInt("hoverSpeedDp", 14).coerceIn(4, 32)
                         val scrollStep = obj.optInt("scrollStepPercent", 45).coerceIn(15, 90)
                         val bindObj = obj.optJSONObject("bindings")
                         val map = mutableMapOf<String, Int>()
@@ -126,7 +152,18 @@ object ChatRemoteController {
                                 }
                             }
                         }
-                        add(Profile(id, name, hoverEnabled, hoverSpeed, scrollStep, map))
+                        add(
+                            Profile(
+                                id = id,
+                                name = name,
+                                hoverScrollEnabled = hoverMode != HoverScrollMode.OFF.id,
+                                hoverScrollMode = hoverMode,
+                                hoverInvertDirection = invertDir,
+                                hoverSpeedDp = hoverSpeed,
+                                scrollStepPercent = scrollStep,
+                                bindings = map
+                            )
+                        )
                     }
                 }
             }.getOrDefault(emptyList())
@@ -161,7 +198,9 @@ object ChatRemoteController {
                 JSONObject().apply {
                     put("id", p.id)
                     put("name", p.name)
-                    put("hoverScrollEnabled", p.hoverScrollEnabled)
+                    put("hoverScrollEnabled", p.hoverMode() != HoverScrollMode.OFF)
+                    put("hoverScrollMode", p.hoverMode().id)
+                    put("hoverInvertDirection", p.hoverInvertDirection)
                     put("hoverSpeedDp", p.hoverSpeedDp)
                     put("scrollStepPercent", p.scrollStepPercent)
                     put("bindings", bindObj)
@@ -184,7 +223,10 @@ object ChatRemoteController {
 
     fun updateProfile(context: Context, updated: Profile) {
         val profiles = loadProfiles(context)
-        val next = profiles.map { if (it.id == updated.id) updated else it }
+        val normalized = updated.copy(
+            hoverScrollEnabled = updated.hoverMode() != HoverScrollMode.OFF
+        )
+        val next = profiles.map { if (it.id == normalized.id) normalized else it }
         saveProfiles(context, next, activeProfile(context).id)
     }
 
@@ -194,7 +236,9 @@ object ChatRemoteController {
             id = UUID.randomUUID().toString(),
             name = name.trim().ifBlank { "コントローラー ${profiles.size + 1}" },
             hoverScrollEnabled = true,
-            hoverSpeedDp = 12,
+            hoverScrollMode = HoverScrollMode.FOLLOW.id,
+            hoverInvertDirection = false,
+            hoverSpeedDp = 14,
             scrollStepPercent = 45,
             bindings = emptyMap()
         )
@@ -220,7 +264,6 @@ object ChatRemoteController {
         if (keyCode == null || keyCode == KeyEvent.KEYCODE_UNKNOWN) {
             newMap.remove(action.id)
         } else {
-            // Avoid duplicate key bindings within the same profile
             val existingOwners = newMap.filterValues { it == keyCode }.keys.toList()
             for (k in existingOwners) {
                 newMap.remove(k)
