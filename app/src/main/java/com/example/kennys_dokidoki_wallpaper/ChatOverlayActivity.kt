@@ -1951,7 +1951,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var sealTouchDownTimeMs: Long = 0L
     private var sealRevealDispatchSeq: Int = 0
 
-    private fun cancelWallpaperTapGesture(suppressWindowMs: Long = 1500L) {
+    private fun cancelWallpaperTapGesture(suppressWindowMs: Long = 2500L) {
         tapTimeoutHandler.removeCallbacks(tapRunnable)
         holdRunnable?.let { tapTimeoutHandler.removeCallbacks(it); holdRunnable = null }
         longPressRunnable?.let { tapTimeoutHandler.removeCallbacks(it); longPressRunnable = null }
@@ -1961,6 +1961,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         if (targetUntil > suppressWallpaperTapUntilMs) {
             suppressWallpaperTapUntilMs = targetUntil
         }
+        GestureDebugLog.extendWallpaperGestureSuppression(suppressWindowMs)
     }
 
     /** Finds an active (unrevealed) Pachinko frosted-glass seal under screen coordinates (rawX, rawY). */
@@ -1977,25 +1978,81 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         return null
     }
 
+    /**
+     * Bounding-box fallback check: returns true if (rawX, rawY) lands inside ANY visible AI bubble
+     * that currently contains an unrevealed Pachinko seal (immune to TextView layout transitions
+     * during RecyclerView notifyItemChanged animations).
+     */
+    private fun isTouchInsideActiveSealBubble(rawX: Float, rawY: Float): Pair<Boolean, String> {
+        if (!::recyclerView.isInitialized) return Pair(false, "rvUninit")
+        if (ChatRichTextFormatter.currentPreset(this) != ChatRichTextFormatter.Preset.PACHINKO_FEVER) {
+            return Pair(false, "notPachinko")
+        }
+        val pad = 16f * resources.displayMetrics.density
+        val loc = IntArray(2)
+        var diag = "noAiChild(${recyclerView.childCount})"
+        for (i in 0 until recyclerView.childCount) {
+            val child = recyclerView.getChildAt(i) ?: continue
+            val bubble = child.findViewById<View>(R.id.bubble_ai) ?: continue
+            val tv = child.findViewById<TextView>(R.id.text_message_ai) ?: continue
+            if (bubble.visibility != View.VISIBLE || tv.visibility != View.VISIBLE) continue
+            bubble.getLocationOnScreen(loc)
+            val left = loc[0] - pad
+            val right = loc[0] + bubble.width + pad
+            val top = loc[1] - pad
+            val bottom = loc[1] + bubble.height + pad
+            if (rawX in left..right && rawY in top..bottom) {
+                val hasActive = ChatRichTextFormatter.hasActiveSealInTextView(tv)
+                val reason = ChatRichTextFormatter.diagnoseSealHitAt(tv, rawX, rawY)
+                if (hasActive) return Pair(true, "bubbleWithSeal:$reason")
+                diag = "bubbleNoActiveSeal:$reason"
+            }
+        }
+        return Pair(false, diag)
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
         val event = ev ?: return super.dispatchTouchEvent(null)
         val nowUptime = android.os.SystemClock.uptimeMillis()
 
-        // 1) Proactive Pachinko seal hit-test: ANY touch on an active frosted-glass seal immediately
-        //    suppresses wallpaper multi-tap/hold gestures BEFORE counting taps, and also provides a
+        // 1) Proactive Pachinko seal hit-test: ANY touch on an active frosted-glass seal OR its AI bubble
+        //    immediately suppresses wallpaper multi-tap/hold gestures BEFORE counting taps, and also provides a
         //    full-width fallback tap trigger if LinkMovementMethod misses (e.g. right edge or mid-shake).
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                val preset = ChatRichTextFormatter.currentPreset(this)
                 val sealHit = findPachinkoSealAtScreenPos(event.rawX, event.rawY)
                 if (sealHit != null) {
                     activeSealTouchTarget = sealHit
                     sealTouchDownRawX = event.rawX
                     sealTouchDownRawY = event.rawY
                     sealTouchDownTimeMs = nowUptime
-                    cancelWallpaperTapGesture(suppressWindowMs = 1500L)
+                    cancelWallpaperTapGesture(suppressWindowMs = 2500L)
+                    GestureDebugLog.log(
+                        this,
+                        "Chat.DOWN",
+                        "raw=(${event.rawX.toInt()},${event.rawY.toInt()}) preset=${preset.code} SEAL_HIT=${sealHit.nodeId.take(8)} hits=${ChatRichTextFormatter.getSealHitCount(sealHit.nodeId)}"
+                    )
+                    return super.dispatchTouchEvent(event)
+                }
+                val (inSealBubble, diag) = isTouchInsideActiveSealBubble(event.rawX, event.rawY)
+                if (inSealBubble) {
+                    activeSealTouchTarget = null
+                    cancelWallpaperTapGesture(suppressWindowMs = 2500L)
+                    GestureDebugLog.log(
+                        this,
+                        "Chat.DOWN",
+                        "raw=(${event.rawX.toInt()},${event.rawY.toInt()}) preset=${preset.code} BUBBLE_SEAL_GUARD ($diag)"
+                    )
                     return super.dispatchTouchEvent(event)
                 }
                 activeSealTouchTarget = null
+                val remMs = (suppressWallpaperTapUntilMs - nowUptime).coerceAtLeast(0L)
+                GestureDebugLog.log(
+                    this,
+                    "Chat.DOWN",
+                    "raw=(${event.rawX.toInt()},${event.rawY.toInt()}) preset=${preset.code} seal=null($diag) supRem=${remMs}ms tapCnt=$tapCount"
+                )
             }
             MotionEvent.ACTION_MOVE -> {
                 if (activeSealTouchTarget != null) {
@@ -2006,11 +2063,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 val sealTarget = activeSealTouchTarget
                 if (sealTarget != null) {
                     activeSealTouchTarget = null
-                    cancelWallpaperTapGesture(suppressWindowMs = 1500L)
+                    cancelWallpaperTapGesture(suppressWindowMs = 2500L)
                     val seqBefore = sealRevealDispatchSeq
                     val handled = super.dispatchTouchEvent(event)
                     // If LinkMovementMethod didn't fire ClickableSpan (e.g., user tapped empty right side
                     // of the frosted glass or RecyclerView was shaking from Tap 1/2), fire the seal hit cleanly.
+                    val fallbackFired: Boolean
                     if (sealRevealDispatchSeq == seqBefore && !ChatRichTextFormatter.isSealRevealed(sealTarget.nodeId)) {
                         val dx = event.rawX - sealTouchDownRawX
                         val dy = event.rawY - sealTouchDownRawY
@@ -2019,21 +2077,32 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         if (dist <= TOUCH_TOLERANCE * 1.4f && elapsed < 550L) {
                             val newHits = ChatRichTextFormatter.registerSealHit(sealTarget.nodeId)
                             triggerPachinkoSealReveal(sealTarget.nodeId, newHits, sealTarget.rectInWindow)
+                            fallbackFired = true
+                        } else {
+                            fallbackFired = false
                         }
+                    } else {
+                        fallbackFired = false
                     }
+                    GestureDebugLog.log(
+                        this,
+                        "Chat.UP",
+                        "SEAL_UP node=${sealTarget.nodeId.take(8)} spanFired=${sealRevealDispatchSeq > seqBefore} fallback=$fallbackFired handled=$handled"
+                    )
                     return handled
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
                 if (activeSealTouchTarget != null) {
                     activeSealTouchTarget = null
-                    cancelWallpaperTapGesture(suppressWindowMs = 1500L)
+                    cancelWallpaperTapGesture(suppressWindowMs = 2500L)
+                    GestureDebugLog.log(this, "Chat.CANCEL", "SEAL_CANCEL")
                     return super.dispatchTouchEvent(event)
                 }
             }
         }
 
-        val tapSuppressed = nowUptime < suppressWallpaperTapUntilMs
+        val tapSuppressed = nowUptime < suppressWallpaperTapUntilMs || GestureDebugLog.remainingSuppressionMs() > 0L
         when (event.action) {
             MotionEvent.ACTION_DOWN -> {
                 if (tapSuppressed) {
@@ -2108,7 +2177,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         }
                         lastTapTime = currentTime
                         tapTimeoutHandler.postDelayed(tapRunnable, tapTimeout)
+                        GestureDebugLog.log(
+                            this,
+                            "Chat.UP",
+                            "raw=(${event.rawX.toInt()},${event.rawY.toInt()}) tapCnt->$tapCount dist=${distance.toInt()} dt=${currentTime - downTime}ms"
+                        )
                     }
+                } else if (event.action == MotionEvent.ACTION_UP && tapSuppressed) {
+                    GestureDebugLog.log(
+                        this,
+                        "Chat.UP",
+                        "SUPPRESSED raw=(${event.rawX.toInt()},${event.rawY.toInt()}) rem=${GestureDebugLog.remainingSuppressionMs()}ms"
+                    )
                 }
             }
             else -> {}
@@ -2124,6 +2204,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             else -> "NONE"
         }
         val action = prefs.getString("action_tap_$count", defaultAction) ?: "NONE"
+        val supRem = GestureDebugLog.remainingSuppressionMs()
+        if (supRem > 0L && GestureDebugLog.isWallpaperGestureBlockedAction(action)) {
+            GestureDebugLog.log(this, "Chat.EXEC", "BLOCKED tapCnt=$count action=$action supRem=${supRem}ms")
+            return
+        }
+        GestureDebugLog.log(this, "Chat.EXEC", "FIRE tapCnt=$count action=$action")
         executeActionString(action)
     }
 
@@ -4482,6 +4568,31 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             container.addView(card)
         }
 
+        val logBtn = TextView(dialogContext).apply {
+            text = "📋 タッチ／ジェスチャー診断ログを見る・コピー"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#7CF6FF"))
+            gravity = android.view.Gravity.CENTER
+            setPadding(12.dp(), 11.dp(), 12.dp(), 11.dp())
+            background = GradientDrawable().apply {
+                cornerRadius = 10.dp().toFloat()
+                setColor(Color.parseColor("#13222B"))
+                setStroke(1.dp(), Color.parseColor("#2E6D7A"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 4.dp()
+                bottomMargin = 6.dp()
+            }
+            setOnClickListener {
+                showGestureDebugLogDialog(dialogContext)
+            }
+        }
+        container.addView(logBtn)
+
         com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
             .setTitle("⚡ パチンコ激アツ 文字色設定")
             .setView(scroll)
@@ -4492,6 +4603,43 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 Toast.makeText(this, "パチンコ激アツの文字色を初期原色に戻しました", Toast.LENGTH_SHORT).show()
             }
             .setPositiveButton("閉じる", null)
+            .show()
+    }
+
+    private fun showGestureDebugLogDialog(dialogContext: Context) {
+        val density = resources.displayMetrics.density
+        fun Int.dp(): Int = (this * density).toInt()
+        val rawLog = GestureDebugLog.dump(this)
+        val displayLog = if (rawLog.isBlank()) {
+            "(まだログがありません。封印ガラスをタップした後にここを開くと履歴が表示されます)"
+        } else {
+            rawLog
+        }
+        val scroll = android.widget.ScrollView(dialogContext)
+        val tv = TextView(dialogContext).apply {
+            text = displayLog
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#E6F4F1"))
+            setTextIsSelectable(true)
+            setPadding(14.dp(), 10.dp(), 14.dp(), 10.dp())
+        }
+        scroll.addView(tv)
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+            .setTitle("📋 タッチ／ジェスチャー診断ログ")
+            .setView(scroll)
+            .setPositiveButton("📋 全文コピー") { _, _ ->
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("gesture_debug_log", displayLog))
+                Toast.makeText(this, "診断ログをクリップボードにコピーしました", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("🗑️ クリア") { _, _ ->
+                GestureDebugLog.clear(this)
+                Toast.makeText(this, "診断ログをクリアしました", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("閉じる", null)
             .show()
     }
 
@@ -4839,7 +4987,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private fun triggerPachinkoSealReveal(nodeId: String, hitCount: Int, sealRectInWindow: RectF?) {
         sealRevealDispatchSeq++
         // 封印ガラスを連打したときに壁紙のダブル/トリプルタップ（イメージセット切替等）が誤発火するのを完全に抑止
-        cancelWallpaperTapGesture(suppressWindowMs = 1500L)
+        cancelWallpaperTapGesture(suppressWindowMs = 2500L)
+        GestureDebugLog.log(this, "Chat.SEAL", "trigger node=${nodeId.take(8)} hits=$hitCount seq=$sealRevealDispatchSeq")
         ensurePachinkoOverlays()
         val shatterView = pachinkoShatterView
         val localRect = if (shatterView != null && sealRectInWindow != null) {
@@ -4917,6 +5066,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     override fun onResume() {
         super.onResume()
+        GestureDebugLog.isChatForeground = true
+        GestureDebugLog.log(this, "Chat.LIFE", "onResume preset=${ChatRichTextFormatter.currentPreset(this).code}")
         replyChatResumed = true
         ChatReplyNotifications.viewing(this, replyNoticeOwner, currentChatId)
 
@@ -4954,6 +5105,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     override fun onPause() {
+        GestureDebugLog.isChatForeground = false
+        GestureDebugLog.log(this, "Chat.LIFE", "onPause")
         replyChatResumed = false
         ChatReplyNotifications.leave(replyNoticeOwner)
         super.onPause()

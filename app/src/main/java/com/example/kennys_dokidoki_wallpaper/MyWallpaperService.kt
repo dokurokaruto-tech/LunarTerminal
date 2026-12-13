@@ -250,12 +250,23 @@ class MyWallpaperService : WallpaperService() {
                 when (intent?.action) {
                     "com.example.kennys_dokidoki_wallpaper.ACTION_SIMULATE_TAP" -> {
                         val count = intent.getIntExtra("tap_count", 0)
-                        if (count > 0) executeTapAction(count)
+                        val supRem = GestureDebugLog.remainingSuppressionMs()
+                        GestureDebugLog.log(applicationContext, "WP.RX", "SIMULATE_TAP cnt=$count supRem=${supRem}ms")
+                        if (count > 0 && supRem == 0L) executeTapAction(count)
                     }
                     "com.example.kennys_dokidoki_wallpaper.ACTION_EXECUTE_ACTION" -> {
                         val actionStr = intent.getStringExtra("action_string")
                         if (actionStr != null) {
-                            executeActionString(actionStr)
+                            val supRem = GestureDebugLog.remainingSuppressionMs()
+                            val blocked = supRem > 0L && GestureDebugLog.isWallpaperGestureBlockedAction(actionStr)
+                            GestureDebugLog.log(
+                                applicationContext,
+                                "WP.RX",
+                                "EXECUTE_ACTION action=$actionStr supRem=${supRem}ms blocked=$blocked"
+                            )
+                            if (!blocked) {
+                                executeActionString(actionStr)
+                            }
                         }
                     }
                     "com.example.kennys_dokidoki_wallpaper.ACTION_SHOW_SET_NAME" -> {
@@ -361,6 +372,29 @@ class MyWallpaperService : WallpaperService() {
         override fun onTouchEvent(event: MotionEvent?) {
             super.onTouchEvent(event)
             event?.let {
+                val chatFg = GestureDebugLog.isChatForeground
+                val supRem = GestureDebugLog.remainingSuppressionMs()
+                if (chatFg || supRem > 0L) {
+                    if (it.actionMasked == MotionEvent.ACTION_DOWN || it.actionMasked == MotionEvent.ACTION_UP) {
+                        GestureDebugLog.log(
+                            applicationContext,
+                            "WP.TOUCH",
+                            "IGNORED act=${MotionEvent.actionToString(it.actionMasked)} (${it.x.toInt()},${it.y.toInt()}) chatFg=$chatFg supRem=${supRem}ms"
+                        )
+                    }
+                    tapHandler.removeCallbacks(tapRunnable)
+                    holdRunnable?.let { r -> tapHandler.removeCallbacks(r); holdRunnable = null }
+                    longPressRunnable?.let { r -> tapHandler.removeCallbacks(r); longPressRunnable = null }
+                    tapCount = 0
+                    return
+                }
+                if (it.actionMasked == MotionEvent.ACTION_DOWN || it.actionMasked == MotionEvent.ACTION_UP) {
+                    GestureDebugLog.log(
+                        applicationContext,
+                        "WP.TOUCH",
+                        "act=${MotionEvent.actionToString(it.actionMasked)} (${it.x.toInt()},${it.y.toInt()}) tapCnt=$tapCount"
+                    )
+                }
                 when (it.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         onHomeSurfaceTouched()
@@ -727,6 +761,21 @@ class MyWallpaperService : WallpaperService() {
             val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
             val defaultAction = if (count == 2) "NEXT_IMAGE" else if (count == 3) "NEXT_SET" else "NONE"
             val action = prefs.getString("action_tap_$count", defaultAction) ?: "NONE"
+            val supRem = GestureDebugLog.remainingSuppressionMs()
+            val chatFg = GestureDebugLog.isChatForeground
+            if ((chatFg || supRem > 0L) && GestureDebugLog.isWallpaperGestureBlockedAction(action)) {
+                GestureDebugLog.log(
+                    applicationContext,
+                    "WP.EXEC",
+                    "BLOCKED tapCnt=$count action=$action chatFg=$chatFg supRem=${supRem}ms"
+                )
+                return
+            }
+            GestureDebugLog.log(
+                applicationContext,
+                "WP.EXEC",
+                "FIRE tapCnt=$count action=$action chatFg=$chatFg supRem=${supRem}ms"
+            )
             executeActionString(action)
         }
 

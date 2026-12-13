@@ -35,6 +35,84 @@ import android.text.style.UpdateAppearance
  * Formats AI character chat text with role-based colors, typography, inner-thought bars,
  * heart/emotion highlights, and lightweight markup (**bold/emphasis**, ~whisper~, ==marker==).
  */
+/**
+ * Lightweight on-device diagnostic logger & cross-component gesture suppression coordinator
+ * shared between ChatOverlayActivity and MyWallpaperService.
+ */
+object GestureDebugLog {
+    private const val MAX_LINES = 160
+    private const val LOG_FILE_NAME = "gesture_debug.log"
+    private val lock = Any()
+    private val lines = ArrayDeque<String>(MAX_LINES + 8)
+    private val timeFmt = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+
+    @Volatile
+    var isChatForeground: Boolean = false
+
+    @Volatile
+    var suppressWallpaperGesturesUntilMs: Long = 0L
+
+    fun extendWallpaperGestureSuppression(windowMs: Long) {
+        val target = android.os.SystemClock.uptimeMillis() + windowMs
+        if (target > suppressWallpaperGesturesUntilMs) {
+            suppressWallpaperGesturesUntilMs = target
+        }
+    }
+
+    fun remainingSuppressionMs(): Long {
+        return (suppressWallpaperGesturesUntilMs - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L)
+    }
+
+    fun isWallpaperGestureBlockedAction(action: String): Boolean {
+        return action == "NEXT_IMAGE" || action == "NEXT_SET" || action.startsWith("SPECIFIC_SET:")
+    }
+
+    fun log(context: Context?, tag: String, message: String) {
+        val ts = synchronized(timeFmt) { timeFmt.format(java.util.Date()) }
+        val entry = "$ts [$tag] $message"
+        var snapshotForDisk: List<String>? = null
+        synchronized(lock) {
+            lines.addLast(entry)
+            while (lines.size > MAX_LINES) {
+                lines.removeFirst()
+            }
+            if (context != null) {
+                snapshotForDisk = lines.toList()
+            }
+        }
+        val ctx = context?.applicationContext ?: return
+        val dump = snapshotForDisk ?: return
+        try {
+            val file = java.io.File(ctx.filesDir, LOG_FILE_NAME)
+            file.writeText(dump.joinToString("\n"))
+        } catch (_: Throwable) {}
+    }
+
+    fun dump(context: Context): String {
+        synchronized(lock) {
+            if (lines.isNotEmpty()) {
+                return lines.joinToString("\n")
+            }
+        }
+        return try {
+            val file = java.io.File(context.applicationContext.filesDir, LOG_FILE_NAME)
+            if (file.exists()) file.readText() else ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    fun clear(context: Context) {
+        synchronized(lock) {
+            lines.clear()
+        }
+        try {
+            val file = java.io.File(context.applicationContext.filesDir, LOG_FILE_NAME)
+            if (file.exists()) file.delete()
+        } catch (_: Throwable) {}
+    }
+}
+
 object ChatRichTextFormatter {
 
     const val PREF_PRESET_KEY = "chat_text_style_preset"
@@ -124,6 +202,38 @@ object ChatRichTextFormatter {
             }
         }
         return null
+    }
+
+    /** Returns true if [textView] currently contains any unrevealed Pachinko frosted-glass seal. */
+    fun hasActiveSealInTextView(textView: TextView): Boolean {
+        val spanned = textView.text as? android.text.Spanned ?: return false
+        val metaSpans = spanned.getSpans(0, spanned.length, PachinkoSealMetaSpan::class.java)
+        return metaSpans.any { !isSealRevealed(it.nodeId) }
+    }
+
+    /** Compact diagnostic string explaining why findActiveSealAt matched or missed on [textView]. */
+    fun diagnoseSealHitAt(textView: TextView, rawX: Float, rawY: Float): String {
+        val spanned = textView.text as? android.text.Spanned ?: return "notSpanned"
+        val metaSpans = spanned.getSpans(0, spanned.length, PachinkoSealMetaSpan::class.java)
+        if (metaSpans.isEmpty()) return "noMeta"
+        val active = metaSpans.filter { !isSealRevealed(it.nodeId) }
+        if (active.isEmpty()) return "allRevealed(${metaSpans.size})"
+        val layout = textView.layout ?: return "layoutNull(active=${active.size})"
+        val screenLoc = IntArray(2)
+        textView.getLocationOnScreen(screenLoc)
+        val density = textView.resources.displayMetrics.density
+        val padY = 14f * density
+        val padX = 12f * density
+        val meta = active.first()
+        val s = spanned.getSpanStart(meta)
+        val e = spanned.getSpanEnd(meta)
+        val startLine = layout.getLineForOffset(s.coerceIn(0, spanned.length))
+        val endLine = layout.getLineForOffset((e - 1).coerceIn(0, spanned.length))
+        val hitLeft = (screenLoc[0] + textView.totalPaddingLeft - textView.scrollX - padX).toInt()
+        val hitRight = (screenLoc[0] + textView.width - textView.totalPaddingRight - textView.scrollX + padX).toInt()
+        val hitTop = (screenLoc[1] + textView.totalPaddingTop + layout.getLineTop(startLine) - textView.scrollY - padY).toInt()
+        val hitBottom = (screenLoc[1] + textView.totalPaddingTop + layout.getLineBottom(endLine) - textView.scrollY + padY).toInt()
+        return "missRect(raw=${rawX.toInt()},${rawY.toInt()} box=$hitLeft..$hitRight,$hitTop..$hitBottom)"
     }
 
     const val PACHINKO_COLOR_RAINBOW_KEY = "RAINBOW"
