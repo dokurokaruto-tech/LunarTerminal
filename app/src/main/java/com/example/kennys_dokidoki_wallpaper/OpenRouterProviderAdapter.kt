@@ -4,6 +4,7 @@ import android.content.Context
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.ImageView
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.card.MaterialCardView
@@ -14,11 +15,16 @@ import java.util.Locale
 internal class OpenRouterProviderAdapter(
     private val endpoints: List<OpenRouterEndpoint>,
     private val selectedTag: String?,
+    favoriteTags: Set<String> = emptySet(),
+    private val onToggleFavorite: ((OpenRouterEndpoint) -> Unit)? = null,
     private val onSelect: (OpenRouterEndpoint) -> Unit
 ) : RecyclerView.Adapter<OpenRouterProviderAdapter.Holder>() {
+    private var favoriteTags: Set<String> = favoriteTags
+
     class Holder(view: View) : RecyclerView.ViewHolder(view) {
         val card = view as MaterialCardView
         val name: TextView = view.findViewById(R.id.tv_endpoint_name)
+        val star: ImageView? = view.findViewById(R.id.btn_endpoint_favorite)
         val tag: TextView = view.findViewById(R.id.tv_endpoint_tag)
         val price: TextView = view.findViewById(R.id.tv_endpoint_price)
         val health: TextView = view.findViewById(R.id.tv_endpoint_health)
@@ -30,11 +36,17 @@ internal class OpenRouterProviderAdapter(
 
     override fun getItemCount(): Int = endpoints.size
 
+    fun updateFavoriteTags(next: Set<String>) {
+        favoriteTags = next
+        notifyDataSetChanged()
+    }
+
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val endpoint = endpoints[position]
         val context = holder.itemView.context
         val active = endpoint.tag != null && endpoint.tag == selectedTag
         holder.name.text = endpoint.name
+        bindStar(holder, endpoint)
         holder.tag.text = listOfNotNull(
             endpoint.tag ?: context.getString(R.string.or_provider_no_tag),
             context.getString(R.string.or_provider_active).takeIf { active }
@@ -61,6 +73,31 @@ internal class OpenRouterProviderAdapter(
         holder.card.setOnClickListener { onSelect(endpoint) }
         holder.card.isEnabled = endpoint.tag != null
         holder.card.isClickable = endpoint.tag != null
+    }
+
+    private fun bindStar(holder: Holder, endpoint: OpenRouterEndpoint) {
+        val star = holder.star ?: return
+        val toggle = onToggleFavorite
+        val tag = endpoint.tag
+        if (toggle == null || tag.isNullOrBlank()) {
+            star.visibility = View.GONE
+            star.setOnClickListener(null)
+            return
+        }
+        val context = holder.itemView.context
+        val isFav = tag in favoriteTags
+        star.visibility = View.VISIBLE
+        star.setImageResource(
+            if (isFav) R.drawable.ic_md3_star_filled else R.drawable.ic_md3_star_border
+        )
+        star.setColorFilter(
+            if (isFav) STAR_ON_COLOR
+            else MaterialColors.getColor(context, com.google.android.material.R.attr.colorOnSurfaceVariant, 0)
+        )
+        star.contentDescription = context.getString(
+            if (isFav) R.string.model_unfavorite else R.string.model_favorite
+        )
+        star.setOnClickListener { toggle(endpoint) }
     }
 
     private fun prices(context: Context, endpoint: OpenRouterEndpoint): String = buildList {
@@ -90,4 +127,8 @@ internal class OpenRouterProviderAdapter(
     private fun metric(context: Context, value: Double?, unit: Int): String =
         value?.let { context.getString(unit, String.format(Locale.US, "%.2f", it)) }
             ?: context.getString(R.string.or_provider_unknown)
+
+    private companion object {
+        val STAR_ON_COLOR = 0xFFFFC107.toInt()
+    }
 }

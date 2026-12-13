@@ -3,6 +3,7 @@ package com.example.kennys_dokidoki_wallpaper
 import android.content.Context
 import android.view.View
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatDialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -25,6 +26,7 @@ internal object OpenRouterProviderPicker {
         scope: CoroutineScope,
         model: ModelMd3Item,
         onReasoningChanged: (() -> Unit)? = null,
+        onFavoritesChanged: (() -> Unit)? = null,
         onSelect: (OpenRouterEndpoint?) -> Unit
     ): AppCompatDialog {
         val (_, view) = Md3PopupDialog.inflate(context, R.layout.dialog_openrouter_providers)
@@ -57,9 +59,15 @@ internal object OpenRouterProviderPicker {
             reasoningRow.visibility = View.GONE
         }
         list.layoutManager = LinearLayoutManager(view.context)
-        if (prefs.getString("chat_openrouter_model", null) == model.id && selectedTag == null) {
-            auto.setText(R.string.or_provider_auto_active)
+        fun refreshAutoLabel() {
+            val isAutoActive = prefs.getString("chat_openrouter_model", null) == model.id && selectedTag == null
+            val isAutoFav = ModelFavorites.isFavorited(ModelFavorites.loadEntries(prefs), model.id, null)
+            val baseText = context.getString(
+                if (isAutoActive) R.string.or_provider_auto_active else R.string.or_provider_auto
+            )
+            auto.text = if (isAutoFav) "★ $baseText" else baseText
         }
+        refreshAutoLabel()
 
         val dialog = Md3PopupDialog.show(context, view)
         var loadJob: Job? = null
@@ -100,7 +108,30 @@ internal object OpenRouterProviderPicker {
                             DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
                         )
                     }
-                    list.adapter = OpenRouterProviderAdapter(endpoints, selectedTag) { select(it) }
+                    val initialFavTags = ModelFavorites.favoriteTagsForModel(
+                        ModelFavorites.loadEntries(prefs),
+                        model.id
+                    )
+                    var adapter: OpenRouterProviderAdapter? = null
+                    adapter = OpenRouterProviderAdapter(
+                        endpoints = endpoints,
+                        selectedTag = selectedTag,
+                        favoriteTags = initialFavTags,
+                        onToggleFavorite = { endpoint ->
+                            val updated = ModelFavorites.toggleEntry(prefs, model.id, endpoint.tag, endpoint.name)
+                            val nowFav = ModelFavorites.isFavorited(updated, model.id, endpoint.tag)
+                            adapter?.updateFavoriteTags(ModelFavorites.favoriteTagsForModel(updated, model.id))
+                            onFavoritesChanged?.invoke()
+                            Toast.makeText(
+                                context,
+                                if (nowFav) "★ お気に入り登録: ${model.name} (${endpoint.name})"
+                                else "お気に入り解除: ${model.name} (${endpoint.name})",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        onSelect = { select(it) }
+                    )
+                    list.adapter = adapter
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -118,6 +149,19 @@ internal object OpenRouterProviderPicker {
 
         retry.setOnClickListener { load() }
         auto.setOnClickListener { select(null) }
+        auto.setOnLongClickListener {
+            val updated = ModelFavorites.toggleEntry(prefs, model.id, null, null)
+            val nowFav = ModelFavorites.isFavorited(updated, model.id, null)
+            refreshAutoLabel()
+            onFavoritesChanged?.invoke()
+            Toast.makeText(
+                context,
+                if (nowFav) "★ お気に入り登録: ${model.name} (自動)"
+                else "お気に入り解除: ${model.name} (自動)",
+                Toast.LENGTH_SHORT
+            ).show()
+            true
+        }
         view.findViewById<View>(R.id.btn_provider_back).setOnClickListener { dialog.dismiss() }
         load()
         return dialog

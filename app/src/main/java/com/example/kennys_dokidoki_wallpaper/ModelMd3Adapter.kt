@@ -13,6 +13,7 @@ import com.google.android.material.color.MaterialColors
  * Material Design 3 調のモデル選択リストの1件分。
  * 選択中は secondaryContainer で塗りつぶし、primary で縁取りする（MD3 の selected card）。
  * 左端の星でOpenRouterモデルをお気に入り登録できる（onToggleFavorite 未指定なら星は出ない）。
+ * isFavoriteEntry が true の場合は「モデル＋プロバイダー」のお気に入り1件として表示・即適用できる。
  */
 internal data class ModelMd3Item(
     val id: String,
@@ -21,13 +22,20 @@ internal data class ModelMd3Item(
     val isFree: Boolean,
     val pricePerMillion: Double,
     val outputPricePerMillion: Double = 0.0,
-    val reasoningCapability: ChatReasoningPolicy.Capability = ChatReasoningPolicy.Capability.UNSUPPORTED
-)
+    val reasoningCapability: ChatReasoningPolicy.Capability = ChatReasoningPolicy.Capability.UNSUPPORTED,
+    val providerTag: String? = null,
+    val providerName: String? = null,
+    val isFavoriteEntry: Boolean = false
+) {
+    val favoriteKey: String get() = FavoriteModelEntry.keyOf(id, providerTag)
+}
 
 internal class ModelMd3Adapter(
     private val items: List<ModelMd3Item>,
     private val selectedId: String?,
     private val onToggleFavorite: ((ModelMd3Item) -> Unit)? = null,
+    private val selectedProviderTag: String? = null,
+    private val onLongClick: ((ModelMd3Item) -> Unit)? = null,
     private val onSelect: (ModelMd3Item) -> Unit
 ) : RecyclerView.Adapter<ModelMd3Adapter.VH>() {
 
@@ -53,7 +61,12 @@ internal class ModelMd3Adapter(
 
         val ctx = holder.itemView.context
         val density = ctx.resources.displayMetrics.density
-        if (item.id == selectedId) {
+        val isSelected = if (item.isFavoriteEntry) {
+            item.id == selectedId && item.providerTag == selectedProviderTag
+        } else {
+            item.id == selectedId
+        }
+        if (isSelected) {
             holder.card.setCardBackgroundColor(
                 MaterialColors.getColor(ctx, com.google.android.material.R.attr.colorSecondaryContainer, 0)
             )
@@ -82,6 +95,14 @@ internal class ModelMd3Adapter(
         }
 
         holder.card.setOnClickListener { onSelect(item) }
+        if (onLongClick != null) {
+            holder.card.setOnLongClickListener {
+                onLongClick.invoke(item)
+                true
+            }
+        } else {
+            holder.card.setOnLongClickListener(null)
+        }
     }
 
     override fun getItemCount(): Int = items.size
@@ -99,7 +120,7 @@ internal class ModelMd3Adapter(
             return
         }
         val ctx = holder.itemView.context
-        val isFav = item.id in favorites
+        val isFav = if (item.isFavoriteEntry) item.favoriteKey in favorites else item.id in favorites
         holder.star.visibility = View.VISIBLE
         holder.star.setImageResource(
             if (isFav) R.drawable.ic_md3_star_filled else R.drawable.ic_md3_star_border
@@ -115,22 +136,32 @@ internal class ModelMd3Adapter(
     }
 
     private fun metaText(item: ModelMd3Item): String {
-        val priceStr = when {
-            item.isFree -> "Free"
-            item.pricePerMillion < 0.0 -> "API key"
-            else -> "In ${perMillion(item.pricePerMillion)} • Out ${perMillion(item.outputPricePerMillion)}"
+        val parts = ArrayList<String>(4)
+        if (item.isFavoriteEntry) {
+            val providerLabel = item.providerName?.takeIf { it.isNotBlank() }
+                ?: item.providerTag?.takeIf { it.isNotBlank() }
+                ?: "自動"
+            parts.add("提供元: $providerLabel")
         }
-        val ctxStr = if (item.contextLength >= 1000) {
-            "${item.contextLength / 1000}k"
-        } else {
-            "${item.contextLength}"
+        if (item.contextLength > 0) {
+            val ctxStr = if (item.contextLength >= 1000) {
+                "${item.contextLength / 1000}k"
+            } else {
+                "${item.contextLength}"
+            }
+            parts.add("Context $ctxStr")
         }
-        val base = "Context $ctxStr  •  $priceStr"
-        return if (item.reasoningCapability == ChatReasoningPolicy.Capability.SUPPORTED) {
-            "$base  •  推論対応"
-        } else {
-            base
+        if (item.isFree) {
+            parts.add("Free")
+        } else if (item.pricePerMillion < 0.0) {
+            parts.add("API key")
+        } else if (item.pricePerMillion > 0.0 || item.outputPricePerMillion > 0.0) {
+            parts.add("In ${perMillion(item.pricePerMillion)} • Out ${perMillion(item.outputPricePerMillion)}")
         }
+        if (item.reasoningCapability == ChatReasoningPolicy.Capability.SUPPORTED) {
+            parts.add("推論対応")
+        }
+        return parts.joinToString("  •  ")
     }
 
     private companion object {

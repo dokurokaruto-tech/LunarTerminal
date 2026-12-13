@@ -1515,14 +1515,10 @@ object ChatRichTextFormatter {
                     }
                 }
                 TokenKind.MARKER -> {
-                    if (!lightweightMode && isPachinko && (e - s) <= 5) {
-                        out.setSpan(TigerStripeSparkleSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    } else if (!lightweightMode && isCasino && (e - s) <= 5) {
-                        out.setSpan(CasinoGoldSparkleSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    } else if (isCasino || isPachinko) {
-                        out.setSpan(BackgroundColorSpan(Color.parseColor("#40FFD700")), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        out.setSpan(CasinoGoldShimmerTextSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        out.setSpan(StyleSpan(Typeface.BOLD), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (isPachinko) {
+                        applyPerCharTigerStripeMarker(out, s, e, density)
+                    } else if (isCasino) {
+                        applyPerCharCasinoGoldMarker(out, s, e, density)
                     } else {
                         out.setSpan(BackgroundColorSpan(palette.markerBgColor), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                         out.setSpan(ForegroundColorSpan(palette.markerTextColor), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1944,6 +1940,256 @@ object ChatRichTextFormatter {
      * 1文字ずつ PachinkoRainbowShakeSpan を付与することで、行末での自然な折り返し改行を維持しながら
      * 滑らかな波打ち虹シェイク演出を実現する（ReplacementSpanの1行はみ出し防止）。
      */
+    /**
+     * 虎柄マーカーを1文字（コードポイント）単位で連続リボン描画する。
+     * 行末で自然に折り返され右端はみ出しを防ぎつつ、黒縁＋純白文字＋暗めスクリムで曇りなくくっきり読める。
+     */
+    private fun applyPerCharTigerStripeMarker(out: SpannableStringBuilder, start: Int, end: Int, density: Float) {
+        var idx = start
+        while (idx < end) {
+            val step = Character.charCount(Character.codePointAt(out, idx)).coerceAtLeast(1)
+            val next = (idx + step).coerceAtMost(end)
+            out.setSpan(
+                TigerStripeCharSpan(density, isFirst = (idx == start), isLast = (next == end)),
+                idx,
+                next,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            idx = next
+        }
+    }
+
+    /**
+     * カジノゴールドマーカーを1文字（コードポイント）単位で連続リボン描画する。
+     * 深いダークゴールド背景＋金上下ライン＋黒縁純白文字で曇りを排除し、行末折り返しにも対応する。
+     */
+    private fun applyPerCharCasinoGoldMarker(out: SpannableStringBuilder, start: Int, end: Int, density: Float) {
+        var idx = start
+        while (idx < end) {
+            val step = Character.charCount(Character.codePointAt(out, idx)).coerceAtLeast(1)
+            val next = (idx + step).coerceAtMost(end)
+            out.setSpan(
+                CasinoGoldCharSpan(density, isFirst = (idx == start), isLast = (next == end)),
+                idx,
+                next,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            idx = next
+        }
+    }
+
+    private class TigerStripeCharSpan(
+        private val density: Float,
+        private val isFirst: Boolean,
+        private val isLast: Boolean
+    ) : ReplacementSpan() {
+        private val padSide = 4.5f * density
+        private val stripeCyclePx = (24f * density).coerceAtLeast(24f)
+        private val stripeShader = LinearGradient(
+            0f, 0f, stripeCyclePx, stripeCyclePx,
+            intArrayOf(
+                Color.parseColor("#E6141008"),
+                Color.parseColor("#E6141008"),
+                Color.parseColor("#E8FFB800"),
+                Color.parseColor("#E8FFE066"),
+                Color.parseColor("#E6141008")
+            ),
+            floatArrayOf(0f, 0.36f, 0.42f, 0.78f, 0.84f),
+            Shader.TileMode.REPEAT
+        )
+        private val matrix = Matrix()
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            shader = this@TigerStripeCharSpan.stripeShader
+        }
+        private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#85080604")
+        }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1.5f * density).coerceAtLeast(2f)
+        }
+        private val sparklePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#FFFDF0")
+        }
+        private val starPath = Path()
+
+        override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+            val prevBold = paint.isFakeBoldText
+            paint.isFakeBoldText = true
+            val textW = kotlin.math.ceil(paint.measureText(text, start, end).toDouble()).toInt()
+            paint.isFakeBoldText = prevBold
+            val leftP = if (isFirst) kotlin.math.ceil(padSide.toDouble()).toInt() else 0
+            val rightP = if (isLast) kotlin.math.ceil(padSide.toDouble()).toInt() else 0
+            return textW + leftP + rightP
+        }
+
+        override fun draw(
+            canvas: Canvas, text: CharSequence, start: Int, end: Int,
+            x: Float, top: Int, y: Int, bottom: Int, paint: Paint
+        ) {
+            val prevColor = paint.color
+            val prevBold = paint.isFakeBoldText
+            val prevShader = paint.shader
+            val prevStyle = paint.style
+            val prevStroke = paint.strokeWidth
+
+            paint.isFakeBoldText = true
+            val textW = kotlin.math.ceil(paint.measureText(text, start, end).toDouble()).toFloat()
+            val leftPad = if (isFirst) padSide else 0f
+            val rightPad = if (isLast) padSide else 0f
+            val cellW = textW + leftPad + rightPad
+
+            val fm = paint.fontMetrics
+            val rectTop = y + fm.ascent - 1.5f * density
+            val rectBottom = y + fm.descent + 1.5f * density
+            val bgLeft = if (isFirst) x else x - 0.75f
+            val bgRight = if (isLast) x + cellW else x + cellW + 0.75f
+
+            val phase = if (lightweightMode) 0f else animationPhase
+            matrix.setTranslate(phase * stripeCyclePx * 2f, 0f)
+            stripeShader.setLocalMatrix(matrix)
+
+            // 1. 連続虎柄ストライプ背景 + 暗めスクリム（文字の背後に曇りが出ない高コントラスト下地）
+            canvas.drawRect(bgLeft, rectTop, bgRight, rectBottom, bgPaint)
+            canvas.drawRect(bgLeft, rectTop, bgRight, rectBottom, scrimPaint)
+
+            // 2. 上下のゴールド枠ライン（端文字のみ左右ラインも描画）
+            val shimmer = if (lightweightMode) 0f else (0.5f + 0.5f * sin(phase * 6.0 * PI).toFloat())
+            borderPaint.color = if (shimmer > 0.65f) Color.parseColor("#FFFFF0A0") else Color.parseColor("#FFFFB800")
+            canvas.drawLine(bgLeft, rectTop, bgRight, rectTop, borderPaint)
+            canvas.drawLine(bgLeft, rectBottom, bgRight, rectBottom, borderPaint)
+            if (isFirst) canvas.drawLine(x, rectTop, x, rectBottom, borderPaint)
+            if (isLast) canvas.drawLine(x + cellW, rectTop, x + cellW, rectBottom, borderPaint)
+
+            // 3. 文字本体: くっきり黒縁アウトライン + 曇りゼロの純白フィル
+            val textX = x + leftPad
+            paint.shader = null
+            paint.clearShadowLayer()
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = (2.2f * density).coerceAtLeast(2.4f)
+            paint.color = Color.argb(242, 8, 6, 12)
+            canvas.drawText(text, start, end, textX, y.toFloat(), paint)
+
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#FFFFFF")
+            canvas.drawText(text, start, end, textX, y.toFloat(), paint)
+
+            // 4. 通常モード時は先頭・末尾の角に小さなキラ星
+            if (!lightweightMode && isFirst) {
+                val s1 = (0.45f + 0.55f * ((sin(phase * 6.0 * PI) + 1.0) * 0.5).toFloat())
+                drawCornerStar(canvas, x + 2f * density, rectTop + 2f * density, 3.8f * density * s1, (240 * s1).toInt())
+            }
+            if (!lightweightMode && isLast) {
+                val s2 = (0.45f + 0.55f * ((cos(phase * 6.0 * PI) + 1.0) * 0.5).toFloat())
+                drawCornerStar(canvas, x + cellW - 2f * density, rectTop + 2f * density, 3.6f * density * s2, (240 * s2).toInt())
+            }
+
+            paint.style = prevStyle
+            paint.strokeWidth = prevStroke
+            paint.shader = prevShader
+            paint.color = prevColor
+            paint.isFakeBoldText = prevBold
+        }
+
+        private fun drawCornerStar(canvas: Canvas, cx: Float, cy: Float, r: Float, alpha: Int) {
+            if (r <= 0.5f || alpha <= 5) return
+            sparklePaint.alpha = alpha.coerceIn(0, 255)
+            starPath.reset()
+            starPath.moveTo(cx, cy - r)
+            starPath.lineTo(cx + r * 0.25f, cy - r * 0.25f)
+            starPath.lineTo(cx + r, cy)
+            starPath.lineTo(cx + r * 0.25f, cy + r * 0.25f)
+            starPath.lineTo(cx, cy + r)
+            starPath.lineTo(cx - r * 0.25f, cy + r * 0.25f)
+            starPath.lineTo(cx - r, cy)
+            starPath.lineTo(cx - r * 0.25f, cy - r * 0.25f)
+            starPath.close()
+            canvas.drawPath(starPath, sparklePaint)
+        }
+    }
+
+    private class CasinoGoldCharSpan(
+        private val density: Float,
+        private val isFirst: Boolean,
+        private val isLast: Boolean
+    ) : ReplacementSpan() {
+        private val padSide = 4.5f * density
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#BD241200")
+        }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1.35f * density).coerceAtLeast(1.8f)
+        }
+
+        override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+            val prevBold = paint.isFakeBoldText
+            paint.isFakeBoldText = true
+            val textW = kotlin.math.ceil(paint.measureText(text, start, end).toDouble()).toInt()
+            paint.isFakeBoldText = prevBold
+            val leftP = if (isFirst) kotlin.math.ceil(padSide.toDouble()).toInt() else 0
+            val rightP = if (isLast) kotlin.math.ceil(padSide.toDouble()).toInt() else 0
+            return textW + leftP + rightP
+        }
+
+        override fun draw(
+            canvas: Canvas, text: CharSequence, start: Int, end: Int,
+            x: Float, top: Int, y: Int, bottom: Int, paint: Paint
+        ) {
+            val prevColor = paint.color
+            val prevBold = paint.isFakeBoldText
+            val prevShader = paint.shader
+            val prevStyle = paint.style
+            val prevStroke = paint.strokeWidth
+
+            paint.isFakeBoldText = true
+            val textW = kotlin.math.ceil(paint.measureText(text, start, end).toDouble()).toFloat()
+            val leftPad = if (isFirst) padSide else 0f
+            val rightPad = if (isLast) padSide else 0f
+            val cellW = textW + leftPad + rightPad
+
+            val fm = paint.fontMetrics
+            val rectTop = y + fm.ascent - 1.5f * density
+            val rectBottom = y + fm.descent + 1.5f * density
+            val bgLeft = if (isFirst) x else x - 0.75f
+            val bgRight = if (isLast) x + cellW else x + cellW + 0.75f
+
+            canvas.drawRect(bgLeft, rectTop, bgRight, rectBottom, bgPaint)
+
+            val phase = if (lightweightMode) 0f else animationPhase
+            val shimmer = (0.5f + 0.5f * sin(phase * 4.0 * PI).toFloat())
+            val borderG = (195 + (55 * shimmer).toInt()).coerceIn(190, 255)
+            val borderB = (25 + (140 * shimmer).toInt()).coerceIn(20, 200)
+            borderPaint.color = Color.argb(235, 255, borderG, borderB)
+            canvas.drawLine(bgLeft, rectTop, bgRight, rectTop, borderPaint)
+            canvas.drawLine(bgLeft, rectBottom, bgRight, rectBottom, borderPaint)
+            if (isFirst) canvas.drawLine(x, rectTop, x, rectBottom, borderPaint)
+            if (isLast) canvas.drawLine(x + cellW, rectTop, x + cellW, rectBottom, borderPaint)
+
+            val textX = x + leftPad
+            paint.shader = null
+            paint.clearShadowLayer()
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = (2.0f * density).coerceAtLeast(2.2f)
+            paint.color = Color.argb(235, 14, 8, 4)
+            canvas.drawText(text, start, end, textX, y.toFloat(), paint)
+
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#FFFDF5")
+            canvas.drawText(text, start, end, textX, y.toFloat(), paint)
+
+            paint.style = prevStyle
+            paint.strokeWidth = prevStroke
+            paint.shader = prevShader
+            paint.color = prevColor
+            paint.isFakeBoldText = prevBold
+        }
+    }
+
     private fun applyPerCharRainbowShake(out: SpannableStringBuilder, start: Int, end: Int, density: Float) {
         var idx = start
         var charIndex = 0

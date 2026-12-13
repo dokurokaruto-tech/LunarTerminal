@@ -3904,11 +3904,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         dialog.setOnDismissListener { providerPicker?.dismiss() }
 
         var filter = ModelListFilter.ALL
-        var favorites = ModelFavorites.load(prefs)
+        var favoriteEntries = ModelFavorites.loadEntries(prefs)
         var isLoading = false
 
         // 未選択なら既定モデルが実質の選択中。表示名はキャッシュ済み一覧から解決する
         val currentModelId = currentModel ?: DEFAULT_OPENROUTER_MODEL
+        val currentProviderTag = OpenRouterRouting.selected(prefs, currentModelId)
 
         fun syncReasoningRow() {
             layoutReasoning.visibility = View.VISIBLE
@@ -3945,9 +3946,52 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
 
         fun updateCurrentBar() {
-            tvCurrentModel.text = openRouterModels
+            val baseName = openRouterModels
                 .firstOrNull { it.id == currentModelId }?.name ?: currentModelId
+            tvCurrentModel.text = if (!currentProviderTag.isNullOrBlank()) {
+                "$baseName  ·  $currentProviderTag"
+            } else {
+                baseName
+            }
             syncReasoningRow()
+        }
+
+        fun applySelection(modelId: String, displayName: String, providerTag: String?, providerName: String?) {
+            OpenRouterRouting.save(prefs, modelId, providerTag)
+            updateCounter()
+            val resolvedProvider = providerName?.takeIf { it.isNotBlank() }
+                ?: providerTag?.takeIf { it.isNotBlank() }
+                ?: getString(R.string.or_provider_auto_short)
+            Toast.makeText(
+                this, getString(R.string.or_provider_selected, displayName, resolvedProvider),
+                Toast.LENGTH_SHORT
+            ).show()
+            dialog.dismiss()
+            if (findViewById<View>(R.id.extra_menu_scroll).visibility == View.VISIBLE) {
+                toggleExtraMenu()
+            }
+        }
+
+        var renderRef: (() -> Unit)? = null
+
+        fun openProviderPickerFor(item: ModelMd3Item) {
+            if (providerPicker?.isShowing == true) {
+                return
+            }
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .hideSoftInputFromWindow(search.windowToken, 0)
+            providerPicker = OpenRouterProviderPicker.show(
+                this,
+                coroutineScope,
+                item,
+                onReasoningChanged = { syncReasoningRow() },
+                onFavoritesChanged = {
+                    favoriteEntries = ModelFavorites.loadEntries(prefs)
+                    renderRef?.invoke()
+                }
+            ) { endpoint ->
+                applySelection(item.id, item.name, endpoint?.tag, endpoint?.name)
+            }
         }
 
         fun render() {
@@ -3956,73 +4000,122 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             if (isLoading) {
                 rv.visibility = View.GONE
                 empty.visibility = View.GONE
-                return
-            }
-            val query = search.text.toString()
-            val filtered = openRouterModels.filter {
-                val passFilter = when (filter) {
-                    ModelListFilter.ALL -> true
-                    ModelListFilter.FREE -> it.isFree
-                    ModelListFilter.FAVORITE -> it.id in favorites
-                }
-                passFilter && ModelSearch.matches(it.name, it.id, query)
-            }
-            val sorted = if (openRouterSortByDate) {
-                filtered.sortedByDescending { it.created }
             } else {
-                filtered.sortedBy { it.name.lowercase() }
-            }
-            count.text = getString(R.string.model_result_count, filtered.size)
-            empty.setText(
-                if (openRouterModels.isEmpty()) R.string.model_load_empty else R.string.model_search_empty
-            )
-            if (sorted.isEmpty()) {
-                rv.visibility = View.GONE
-                empty.visibility = View.VISIBLE
-            } else {
-                empty.visibility = View.GONE
-                rv.visibility = View.VISIBLE
-                val items = sorted.map {
-                    ModelMd3Item(
-                        it.id, it.name, it.contextLength, it.isFree,
-                        it.pricePerMillion, it.outputPricePerMillion,
-                        it.reasoningCapability
-                    )
-                }
-                rv.adapter = ModelMd3Adapter(
-                    items, currentModel,
-                    onToggleFavorite = { item ->
-                        // 星だけ押した場合はリストを作り直さず差し替える（スクロール位置維持）
-                        favorites = ModelFavorites.toggle(prefs, item.id)
-                        (rv.adapter as? ModelMd3Adapter)?.updateFavorites(favorites)
-                    }
-                ) onSelect@ { item ->
-                    if (providerPicker?.isShowing == true) {
-                        return@onSelect
-                    }
-                    (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
-                        .hideSoftInputFromWindow(search.windowToken, 0)
-                    providerPicker = OpenRouterProviderPicker.show(
-                        this,
-                        coroutineScope,
-                        item,
-                        onReasoningChanged = { syncReasoningRow() }
-                    ) { endpoint ->
-                        OpenRouterRouting.save(prefs, item.id, endpoint?.tag)
-                        updateCounter()
-                        val providerName = endpoint?.name ?: getString(R.string.or_provider_auto_short)
-                        Toast.makeText(
-                            this, getString(R.string.or_provider_selected, item.name, providerName),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        dialog.dismiss()
-                        if (findViewById<View>(R.id.extra_menu_scroll).visibility == View.VISIBLE) {
-                            toggleExtraMenu()
+                val query = search.text.toString()
+                if (filter == ModelListFilter.FAVORITE) {
+                    val modelMap = openRouterModels.associateBy { it.id }
+                    val favItems = favoriteEntries.mapNotNull { entry ->
+                        val info = modelMap[entry.normalizedModelId]
+                        val displayName = info?.name ?: entry.normalizedModelId
+                        val providerLabel = entry.normalizedProviderName ?: entry.normalizedTag ?: "自動"
+                        val searchableName = "$displayName $providerLabel"
+                        val searchableId = listOfNotNull(entry.normalizedModelId, entry.normalizedTag).joinToString(" ")
+                        if (!ModelSearch.matches(searchableName, searchableId, query)) {
+                            null
+                        } else {
+                            ModelMd3Item(
+                                id = entry.normalizedModelId,
+                                name = displayName,
+                                contextLength = info?.contextLength ?: 0,
+                                isFree = info?.isFree ?: false,
+                                pricePerMillion = info?.pricePerMillion ?: 0.0,
+                                outputPricePerMillion = info?.outputPricePerMillion ?: 0.0,
+                                reasoningCapability = info?.reasoningCapability
+                                    ?: ChatReasoningPolicy.Capability.UNSUPPORTED,
+                                providerTag = entry.normalizedTag,
+                                providerName = entry.normalizedProviderName,
+                                isFavoriteEntry = true
+                            )
                         }
+                    }
+                    count.text = getString(R.string.model_result_count, favItems.size)
+                    empty.setText(R.string.model_search_empty)
+                    if (favItems.isEmpty()) {
+                        rv.visibility = View.GONE
+                        empty.visibility = View.VISIBLE
+                    } else {
+                        empty.visibility = View.GONE
+                        rv.visibility = View.VISIBLE
+                        val adapter = ModelMd3Adapter(
+                            items = favItems,
+                            selectedId = currentModel,
+                            selectedProviderTag = currentProviderTag,
+                            onToggleFavorite = { item ->
+                                favoriteEntries = ModelFavorites.toggleEntry(
+                                    prefs, item.id, item.providerTag, item.providerName
+                                )
+                                render()
+                            },
+                            onLongClick = { item ->
+                                openProviderPickerFor(item)
+                            },
+                            onSelect = { item ->
+                                applySelection(item.id, item.name, item.providerTag, item.providerName)
+                            }
+                        )
+                        adapter.favorites = ModelFavorites.favoriteKeys(favoriteEntries)
+                        rv.adapter = adapter
+                    }
+                } else {
+                    val favModelIds = ModelFavorites.favoriteModelIds(favoriteEntries)
+                    val filtered = openRouterModels.filter {
+                        val passFilter = when (filter) {
+                            ModelListFilter.ALL -> true
+                            ModelListFilter.FREE -> it.isFree
+                            ModelListFilter.FAVORITE -> it.id in favModelIds
+                        }
+                        passFilter && ModelSearch.matches(it.name, it.id, query)
+                    }
+                    val sorted = if (openRouterSortByDate) {
+                        filtered.sortedByDescending { it.created }
+                    } else {
+                        filtered.sortedBy { it.name.lowercase() }
+                    }
+                    count.text = getString(R.string.model_result_count, filtered.size)
+                    empty.setText(
+                        if (openRouterModels.isEmpty()) R.string.model_load_empty else R.string.model_search_empty
+                    )
+                    if (sorted.isEmpty()) {
+                        rv.visibility = View.GONE
+                        empty.visibility = View.VISIBLE
+                    } else {
+                        empty.visibility = View.GONE
+                        rv.visibility = View.VISIBLE
+                        val items = sorted.map {
+                            ModelMd3Item(
+                                it.id, it.name, it.contextLength, it.isFree,
+                                it.pricePerMillion, it.outputPricePerMillion,
+                                it.reasoningCapability
+                            )
+                        }
+                        val adapter = ModelMd3Adapter(
+                            items = items,
+                            selectedId = currentModel,
+                            onToggleFavorite = { item ->
+                                // 星だけ押した場合はリストを作り直さず差し替える（スクロール位置維持）
+                                val currentFavIds = ModelFavorites.favoriteModelIds(favoriteEntries)
+                                favoriteEntries = if (item.id in currentFavIds) {
+                                    ModelFavorites.removeAllForModel(prefs, item.id)
+                                } else {
+                                    val pinnedTag = OpenRouterRouting.selected(prefs, item.id)
+                                    ModelFavorites.toggleEntry(prefs, item.id, pinnedTag, null)
+                                }
+                                (rv.adapter as? ModelMd3Adapter)?.updateFavorites(
+                                    ModelFavorites.favoriteModelIds(favoriteEntries)
+                                )
+                            },
+                            onSelect = { item ->
+                                openProviderPickerFor(item)
+                            }
+                        )
+                        adapter.favorites = favModelIds
+                        rv.adapter = adapter
                     }
                 }
             }
         }
+
+        renderRef = { render() }
 
         fun setLoading(loading: Boolean) {
             isLoading = loading
@@ -4061,8 +4154,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         fun doRefresh() {
             setLoading(true)
+            coroutineScope.launch {
+                val res = runCatching { ChatRealtimeCloudSync.syncNow(this@ChatOverlayActivity, force = true) }.getOrNull()
+                if (dialog.isShowing && res?.configUpdated == true) {
+                    favoriteEntries = ModelFavorites.loadEntries(prefs)
+                    if (!isLoading) {
+                        render()
+                    }
+                }
+            }
             fetchOpenRouterModels { success ->
                 if (!dialog.isShowing) return@fetchOpenRouterModels
+                favoriteEntries = ModelFavorites.loadEntries(prefs)
                 setLoading(false)
                 if (!success && openRouterModels.isEmpty()) {
                     Toast.makeText(this, "モデルリストの取得に失敗しました。", Toast.LENGTH_SHORT).show()

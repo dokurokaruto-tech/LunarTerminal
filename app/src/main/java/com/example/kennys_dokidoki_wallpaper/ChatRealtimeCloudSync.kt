@@ -73,7 +73,8 @@ object ChatRealtimeCloudSync {
         "chat_suggest_custom_instructions",
         "chat_suggest_profiles",
         "chat_suggest_active_profile_id",
-        "chat_first_user_line_target_lengths"
+        "chat_first_user_line_target_lengths",
+        ModelFavorites.SYNC_KEY
     )
 
     private val CHAT_SETTINGS_BOOLEAN_KEYS = listOf(
@@ -1016,6 +1017,11 @@ object ChatRealtimeCloudSync {
                     }
                 }
                 editor.commit()
+                if (chatSettingsObj.has(ModelFavorites.SYNC_KEY)) {
+                    ModelFavorites.syncLegacyKeyFromSynced(
+                        app.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+                    )
+                }
             }
 
             val setImagesObj = rootObj.optJSONObject("set_current_images")
