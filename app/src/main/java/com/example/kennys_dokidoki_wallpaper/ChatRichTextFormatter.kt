@@ -684,8 +684,8 @@ object ChatRichTextFormatter {
             if (index > 0) {
                 val sepStart = result.length
                 result.append("\n")
-                // Add subtle breathing room when transitioning between dialogue / narration / thought
-                if (!inSealedBlock && prevKind != LineKind.BLANK && kind != LineKind.BLANK && prevKind != kind) {
+                // Add identical breathing room whether sealed or unlocked so shattering never shifts layout
+                if (prevKind != LineKind.BLANK && kind != LineKind.BLANK && prevKind != kind) {
                     result.append("\n")
                     result.setSpan(
                         RelativeSizeSpan(0.42f),
@@ -699,40 +699,51 @@ object ChatRichTextFormatter {
             if (inSealedBlock && sealedRange != null && nodeId != null) {
                 val hitCount = getSealHitCount(nodeId).coerceIn(0, PACHINKO_SEAL_MAX_HITS - 1)
                 if (index == sealedRange.first) {
-                    val remaining = (PACHINKO_SEAL_MAX_HITS - hitCount).coerceAtLeast(1)
                     blockSealStart = result.length
-                    val badge = when (hitCount) {
-                        0 -> "🔒 タップで砕く(あと${remaining}回)"
-                        1 -> "⚡ ヒビ割れ！(あと${remaining}回)"
-                        else -> "💥 もう一撃で粉砕！(あと1回)"
-                    }
-                    result.append(badge)
-                    val badgeEnd = result.length
-                    result.setSpan(
-                        PachinkoSealPushSpan(density, hitCount),
-                        blockSealStart,
-                        badgeEnd,
-                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
-                    result.append("\n")
                 }
 
                 if (kind != LineKind.BLANK) {
-                    val textStart = result.length
-                    val parsedSeal = parseInlineMarkup(rawLine)
-                    result.append(parsedSeal.text)
-                    val textEnd = result.length
-                    result.setSpan(
-                        PachinkoFrostedGlassTextSpan(density, hitCount),
-                        textStart,
-                        textEnd,
-                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
+                    val lineStart = result.length
+                    // Render with the EXACT same styled text, 1.26f BOLD scale, and margins as unlocked state
+                    // so breaking the seal produces zero layout jump (0px height/wrap shift).
+                    appendStyledLine(result, rawLine, trimmed, kind, preset, palette, density, normalizedUserNames)
+                    val lineEnd = result.length
+                    if (lineEnd > lineStart) {
+                        result.setSpan(RelativeSizeSpan(1.26f), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        result.setSpan(StyleSpan(Typeface.BOLD), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        if (kind == LineKind.THOUGHT) {
+                            val marginPx = (5.0f * density).coerceAtLeast(4f).toInt() + (10f * density).toInt()
+                            result.setSpan(
+                                LeadingMarginSpan.Standard(marginPx),
+                                lineStart,
+                                lineEnd,
+                                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                            )
+                        }
+                        // Strip marker background fills while sealed so bright colors don't bleed through white glass
+                        result.getSpans(lineStart, lineEnd, BackgroundColorSpan::class.java).forEach {
+                            result.removeSpan(it)
+                        }
+                        // Apply frosted-glass blur/white conceal LAST so it overrides text colors/shaders
+                        // without changing any font size or character metrics.
+                        result.setSpan(
+                            PachinkoFrostedGlassTextSpan(density, hitCount),
+                            lineStart,
+                            lineEnd,
+                            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                    }
                 }
 
                 if (index == sealedRange.last && blockSealStart >= 0) {
                     val sealStart = blockSealStart
                     val sealEnd = result.length
+                    val remaining = (PACHINKO_SEAL_MAX_HITS - hitCount).coerceAtLeast(1)
+                    val badge = when (hitCount) {
+                        0 -> "🔒 タップで砕く(あと${remaining}回)"
+                        1 -> "⚡ ヒビ割れ！(あと${remaining}回)"
+                        else -> "💥 もう一撃で粉砕！(あと1回)"
+                    }
                     result.setSpan(
                         PachinkoSealMetaSpan(nodeId),
                         sealStart,
@@ -740,7 +751,12 @@ object ChatRichTextFormatter {
                         Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                     )
                     result.setSpan(
-                        PachinkoFrostedGlassLineBgSpan(density, hitCount),
+                        PachinkoFrostedGlassLineBgSpan(
+                            density = density,
+                            hitCount = hitCount,
+                            badgeText = badge,
+                            badgeAnchorOffset = sealStart
+                        ),
                         sealStart,
                         sealEnd,
                         Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
@@ -2249,6 +2265,7 @@ object ChatRichTextFormatter {
         }
 
         override fun updateDrawState(tp: TextPaint) {
+            tp.shader = null
             tp.maskFilter = blurFilter
             tp.color = Color.argb(textAlpha, 255, 255, 255)
             val glowColor = Color.argb(if (hitCount >= 2) 235 else 215, 255, 255, 255)
@@ -2262,8 +2279,70 @@ object ChatRichTextFormatter {
      */
     private class PachinkoFrostedGlassLineBgSpan(
         private val density: Float,
-        private val hitCount: Int = 0
+        private val hitCount: Int = 0,
+        private val badgeText: String = "",
+        private val badgeAnchorOffset: Int = -1
     ) : LineBackgroundSpan {
+        private val badgeCyclePx = (220f * density).coerceAtLeast(240f)
+        private val badgeBgShader = LinearGradient(
+            0f, 0f, badgeCyclePx, 0f,
+            when (hitCount) {
+                0 -> intArrayOf(
+                    Color.parseColor("#F0B80000"),
+                    Color.parseColor("#F0FF0066"),
+                    Color.parseColor("#F0FFAA00"),
+                    Color.parseColor("#F0CC00FF"),
+                    Color.parseColor("#F0B80000")
+                )
+                1 -> intArrayOf(
+                    Color.parseColor("#F5FF0000"),
+                    Color.parseColor("#F5FF8800"),
+                    Color.parseColor("#F5FFFF00"),
+                    Color.parseColor("#F5FF00CC"),
+                    Color.parseColor("#F5FF0000")
+                )
+                else -> intArrayOf(
+                    Color.parseColor("#FFFF0000"),
+                    Color.parseColor("#FFFFFF00"),
+                    Color.parseColor("#FF00FF00"),
+                    Color.parseColor("#FF00FFFF"),
+                    Color.parseColor("#FFFF00FF"),
+                    Color.parseColor("#FFFF0000")
+                )
+            },
+            null,
+            Shader.TileMode.REPEAT
+        )
+        private val badgeBorderShader = LinearGradient(
+            0f, 0f, badgeCyclePx, 0f,
+            intArrayOf(
+                Color.parseColor("#FFFFFF"),
+                Color.parseColor("#FFFF00"),
+                Color.parseColor("#FF0000"),
+                Color.parseColor("#00FFFF"),
+                Color.parseColor("#FFFFFF")
+            ),
+            null,
+            Shader.TileMode.REPEAT
+        )
+        private val badgeMatrix = Matrix()
+        private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            shader = this@PachinkoFrostedGlassLineBgSpan.badgeBgShader
+        }
+        private val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (2.0f * density).coerceAtLeast(2.5f)
+            shader = this@PachinkoFrostedGlassLineBgSpan.badgeBorderShader
+        }
+        private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 12.5f * density
+            isFakeBoldText = true
+            textAlign = Paint.Align.CENTER
+            setShadowLayer(4f * density, 0f, 1f * density, Color.argb(220, 0, 0, 0))
+        }
+        private val badgeRect = RectF()
         private val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = when (hitCount) {
@@ -2352,6 +2431,28 @@ object ChatRichTextFormatter {
             }
 
             canvas.drawRoundRect(bgRect, 8f * density, 8f * density, rimPaint)
+
+            // Draw the "タップで砕く" pill badge overlaid on the first sealed line without adding an extra line
+            if (badgeText.isNotEmpty() && badgeAnchorOffset in start until end) {
+                val shift = animationPhase * badgeCyclePx
+                badgeMatrix.setTranslate(shift, 0f)
+                badgeBgShader.setLocalMatrix(badgeMatrix)
+                badgeBorderShader.setLocalMatrix(badgeMatrix)
+                val padH = 11f * density
+                val padV = 4f * density
+                val textW = badgeTextPaint.measureText(badgeText)
+                val fm = badgeTextPaint.fontMetrics
+                val pillW = (textW + padH * 2f).coerceAtMost(w - 8f * density)
+                val pillH = (fm.descent - fm.ascent) + padV * 2f
+                val cx = (l + r) * 0.5f
+                val cy = (t + b) * 0.5f
+                badgeRect.set(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f)
+                val corner = 9f * density
+                canvas.drawRoundRect(badgeRect, corner, corner, badgeBgPaint)
+                canvas.drawRoundRect(badgeRect, corner, corner, badgeBorderPaint)
+                val textBaseline = cy - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText(badgeText, cx, textBaseline, badgeTextPaint)
+            }
         }
 
         private fun drawGlassCracks(

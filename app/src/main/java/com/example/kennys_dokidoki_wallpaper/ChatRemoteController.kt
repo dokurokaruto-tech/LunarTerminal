@@ -28,6 +28,16 @@ object ChatRemoteController {
         }
     }
 
+    enum class HoverScrollAxis(val id: String, val label: String) {
+        VERTICAL("vertical", "上下（上↑ / 下↓）"),
+        HORIZONTAL("horizontal", "左右（左↑ / 右↓）");
+
+        companion object {
+            fun fromId(id: String?): HoverScrollAxis =
+                entries.firstOrNull { it.id == id } ?: VERTICAL
+        }
+    }
+
     enum class Action(val id: String, val label: String) {
         SCROLL_UP("scroll_up", "上にスクロール"),
         SCROLL_DOWN("scroll_down", "下にスクロール"),
@@ -53,6 +63,7 @@ object ChatRemoteController {
         val name: String,
         val hoverScrollEnabled: Boolean = true,
         val hoverScrollMode: String = HoverScrollMode.FOLLOW.id,
+        val hoverScrollAxis: String = HoverScrollAxis.VERTICAL.id,
         val hoverInvertDirection: Boolean = false,
         val pointerCaptureEnabled: Boolean = false,
         val hoverSpeedDp: Int = 14,
@@ -60,6 +71,8 @@ object ChatRemoteController {
         val bindings: Map<String, Int> = emptyMap()
     ) {
         fun hoverMode(): HoverScrollMode = HoverScrollMode.fromId(hoverScrollMode)
+
+        fun scrollAxis(): HoverScrollAxis = HoverScrollAxis.fromId(hoverScrollAxis)
 
         fun keyCodeFor(action: Action): Int? = bindings[action.id]
 
@@ -140,6 +153,7 @@ object ChatRemoteController {
                         } else {
                             if (hoverEnabled) HoverScrollMode.FOLLOW.id else HoverScrollMode.OFF.id
                         }
+                        val hoverAxis = HoverScrollAxis.fromId(obj.optString("hoverScrollAxis", "")).id
                         val invertDir = obj.optBoolean("hoverInvertDirection", false)
                         val pointerCapture = obj.optBoolean("pointerCaptureEnabled", false)
                         val hoverSpeed = obj.optInt("hoverSpeedDp", 14).coerceIn(4, 32)
@@ -162,6 +176,7 @@ object ChatRemoteController {
                                 name = name,
                                 hoverScrollEnabled = hoverMode != HoverScrollMode.OFF.id,
                                 hoverScrollMode = hoverMode,
+                                hoverScrollAxis = hoverAxis,
                                 hoverInvertDirection = invertDir,
                                 pointerCaptureEnabled = pointerCapture,
                                 hoverSpeedDp = hoverSpeed,
@@ -205,6 +220,7 @@ object ChatRemoteController {
                     put("name", p.name)
                     put("hoverScrollEnabled", p.hoverMode() != HoverScrollMode.OFF)
                     put("hoverScrollMode", p.hoverMode().id)
+                    put("hoverScrollAxis", p.scrollAxis().id)
                     put("hoverInvertDirection", p.hoverInvertDirection)
                     put("pointerCaptureEnabled", p.pointerCaptureEnabled)
                     put("hoverSpeedDp", p.hoverSpeedDp)
