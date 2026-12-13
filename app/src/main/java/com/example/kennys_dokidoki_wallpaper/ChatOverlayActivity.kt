@@ -3818,8 +3818,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             localName
         )
         val retryShort = ChatGenerationManager.formatAutoRetriesShort(this)
+        val voiceCfg = ChatGeminiVoiceManager.loadConfig(this)
+        val voiceStateLabel = if (voiceCfg.apiKey.isNotBlank()) "設定済 · ${voiceCfg.mode.label}" else "APIキー未設定"
         val entries = buildList<Pair<String, () -> Unit>> {
             add("ビジュアル設定" to { showVisualConfigDialog() })
+            add("Gemini 音声入力設定（$voiceStateLabel）" to { showGeminiVoiceSettingsDialog() })
             add("チャットの結びつけ" to { showSessionSelectionDialog() })
             add("性格を選択" to {
                 if (!maybeShowTagVariantPicker(force = true)) {
