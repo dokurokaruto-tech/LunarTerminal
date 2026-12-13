@@ -1374,6 +1374,11 @@ class ChatAdapter(
         } else {
             textView.text = formatted
         }
+        if (textStylePreset == ChatRichTextFormatter.Preset.PACHINKO_FEVER) {
+            textView.post {
+                (textView.context as? ChatOverlayActivity)?.checkPachinkoSweetSpotArming()
+            }
+        }
     }
 
     init {
@@ -2367,7 +2372,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     /** スクロール・レイアウト更新時に激甘判定ONの瞬間を検知して3D漢字確定演出を発火する */
-    private fun checkPachinkoSweetSpotArming() {
+    internal fun checkPachinkoSweetSpotArming() {
         val armed = findArmedPachinkoSealInSweetSpot() ?: return
         if (pachinkoArmedAnnouncedNodeIds.add(armed.nodeId)) {
             playPachinko3DKakuteiOverlay()
@@ -2492,9 +2497,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 // 激甘判定: 封印がチャット可視領域の中央80%に少しでも入っていれば、操作ボタン以外の画面どこをタップしても砕ける
                 val armedSeal = findArmedPachinkoSealInSweetSpot()
                 if (armedSeal != null && !isTouchOnInteractiveChatControl(event.rawX, event.rawY)) {
-                    if (pachinkoArmedAnnouncedNodeIds.add(armedSeal.nodeId)) {
-                        playPachinko3DKakuteiOverlay()
-                    }
+                    pachinkoArmedAnnouncedNodeIds.add(armedSeal.nodeId)
                     activeSealTouchTarget = armedSeal
                     sealTouchDownRawX = event.rawX
                     sealTouchDownRawY = event.rawY
@@ -3139,6 +3142,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         recyclerView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             recyclerView.post { checkPachinkoSweetSpotArming() }
         }
+        recyclerView.addOnChildAttachStateChangeListener(object : RecyclerView.OnChildAttachStateChangeListener {
+            override fun onChildViewAttachedToWindow(view: View) {
+                recyclerView.post { checkPachinkoSweetSpotArming() }
+            }
+            override fun onChildViewDetachedFromWindow(view: View) {}
+        })
         recyclerView.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
                 when (newState) {
@@ -3193,6 +3202,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
                 chatStick.onUserMoved(chatDistanceFromBottomPx(), allowRejoin = false)
                 checkPachinkoSweetSpotArming()
+                recyclerView.post { checkPachinkoSweetSpotArming() }
             }
         })
 
@@ -5709,6 +5719,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
         }
         ChatGenerationManager.registerListener(this)
+        if (::recyclerView.isInitialized) {
+            recyclerView.postDelayed({ checkPachinkoSweetSpotArming() }, 200L)
+        }
         applyStatusBarVisibility()
         updateRichTextFeverAnimation()
         if (::adapter.isInitialized &&

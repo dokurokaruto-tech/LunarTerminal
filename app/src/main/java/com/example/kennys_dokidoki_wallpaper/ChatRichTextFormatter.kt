@@ -832,9 +832,17 @@ object ChatRichTextFormatter {
                                 Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                             )
                         }
-                        // Strip marker background fills while sealed so bright colors don't bleed through white glass
-                        result.getSpans(lineStart, lineEnd, BackgroundColorSpan::class.java).forEach {
-                            result.removeSpan(it)
+                        // Strip ALL visual/spoiler spans (rainbow shake ReplacementSpan, gold marker backgrounds,
+                        // neon shaders, colored hearts, thought bands) while sealed, keeping ONLY pure layout-metric
+                        // spans (RelativeSizeSpan / StyleSpan / LeadingMarginSpan) so there is zero spoiler leak
+                        // AND zero layout jump when shattering.
+                        result.getSpans(lineStart, lineEnd, Any::class.java).forEach { sp ->
+                            val keepForLayout = sp is RelativeSizeSpan ||
+                                sp is StyleSpan ||
+                                sp is LeadingMarginSpan
+                            if (!keepForLayout) {
+                                result.removeSpan(sp)
+                            }
                         }
                         // Apply frosted-glass blur/white conceal LAST so it overrides text colors/shaders
                         // without changing any font size or character metrics.
