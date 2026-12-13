@@ -22,8 +22,11 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.content.res.ColorStateList
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -62,6 +65,20 @@ class VisualThemeActivity : AppCompatActivity() {
     private lateinit var topOverlayBar: LinearLayout
     private lateinit var errorBanner: LinearLayout
     private lateinit var errorBannerText: TextView
+    private lateinit var btnVisualCloudSync: FrameLayout
+    private lateinit var ivVisualCloudIcon: ImageView
+    private lateinit var pbVisualCloudLoading: ProgressBar
+    private lateinit var tvVisualCloudBadge: TextView
+
+    private enum class VisualCloudBtnState {
+        IDLE,
+        SCANNING,
+        HAS_CHANGES,
+        UP_TO_DATE
+    }
+
+    private var visualCloudState: VisualCloudBtnState = VisualCloudBtnState.IDLE
+    private var cachedVisualScan: VisualDiffScanResult? = null
 
     private val imageDeletionRequester = ImageDeletionRequester(this)
     private var activeThemeId: String = LunarThemeManager.THEME_ID_DEFAULT
@@ -152,11 +169,16 @@ class VisualThemeActivity : AppCompatActivity() {
         topOverlayBar.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
+        btnVisualCloudSync = createVisualCloudSyncButton().apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        }
+        topOverlayBar.addView(btnVisualCloudSync)
         topOverlayBar.addView(createOverlayPill("一覧UI") { openDefaultVisual() }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
         })
         topOverlayBar.addView(createOverlayPill("テーマ") { openThemePicker() })
         root.addView(topOverlayBar)
+        setupVisualCloudSyncButton()
 
         // 万が一テーマJSが落ちた場合のフォールバックバナー
         errorBanner = LinearLayout(this).apply {
@@ -641,6 +663,201 @@ class VisualThemeActivity : AppCompatActivity() {
             } else {
                 openDefaultVisualAndFinish()
             }
+        }
+    }
+
+    private fun createVisualCloudSyncButton(): FrameLayout {
+        val container = FrameLayout(this).apply {
+            contentDescription = "Visual Cloud Sync"
+            isClickable = true
+            isFocusable = true
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.parseColor("#AA14141A"))
+                setStroke(dp(1), Color.parseColor("#44FFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+        }
+        ivVisualCloudIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_music_cloud)
+            setColorFilter(Color.parseColor("#FA2D48"))
+            layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+        }
+        pbVisualCloudLoading = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
+            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#FA2D48"))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+        }
+        tvVisualCloudBadge = TextView(this).apply {
+            gravity = Gravity.CENTER
+            minWidth = dp(20)
+            setPadding(dp(5), 0, dp(5), 0)
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#FA2D48"))
+            }
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(20),
+                Gravity.CENTER
+            )
+        }
+        container.addView(ivVisualCloudIcon)
+        container.addView(pbVisualCloudLoading)
+        container.addView(tvVisualCloudBadge)
+        return container
+    }
+
+    private fun setupVisualCloudSyncButton() {
+        renderVisualCloudBtn(VisualCloudBtnState.IDLE)
+        btnVisualCloudSync.setOnClickListener { onVisualCloudSyncClicked() }
+        lifecycleScope.launch {
+            VisualCloudDiffSync.sessionState.collect { st ->
+                if (st.running) {
+                    renderVisualCloudBtn(VisualCloudBtnState.SCANNING)
+                } else if (!st.completedSummary.isNullOrBlank()) {
+                    val summary = VisualCloudDiffSync.consumeCompletedSummary()
+                    if (!summary.isNullOrBlank()) {
+                        Toast.makeText(this@VisualThemeActivity, summary, Toast.LENGTH_LONG).show()
+                    }
+                    cachedVisualScan = null
+                    refreshThemeDataAfterSync()
+                    val remainingDirty = CloudDirtyTracker.visualCount.value
+                    if (remainingDirty > 0) {
+                        renderVisualCloudBtn(VisualCloudBtnState.HAS_CHANGES, changeCount = remainingDirty)
+                    } else {
+                        renderVisualCloudBtn(VisualCloudBtnState.UP_TO_DATE)
+                    }
+                }
+            }
+        }
+        CloudDirtyTracker.init(this)
+        lifecycleScope.launch {
+            CloudDirtyTracker.visualCount.collect { dirtyCount ->
+                if (VisualCloudDiffSync.isSyncRunning() || visualCloudState == VisualCloudBtnState.SCANNING) {
+                    return@collect
+                }
+                if (dirtyCount > 0) {
+                    cachedVisualScan = null
+                    renderVisualCloudBtn(VisualCloudBtnState.HAS_CHANGES, changeCount = dirtyCount)
+                } else if (cachedVisualScan == null && visualCloudState == VisualCloudBtnState.HAS_CHANGES) {
+                    renderVisualCloudBtn(VisualCloudBtnState.IDLE)
+                }
+            }
+        }
+    }
+
+    private fun onVisualCloudSyncClicked() {
+        if (VisualCloudDiffSync.isSyncRunning()) {
+            openVisualCloudDialog()
+            return
+        }
+        when (visualCloudState) {
+            VisualCloudBtnState.IDLE -> startVisualCloudCheck()
+            VisualCloudBtnState.SCANNING,
+            VisualCloudBtnState.HAS_CHANGES,
+            VisualCloudBtnState.UP_TO_DATE -> openVisualCloudDialog()
+        }
+    }
+
+    private fun startVisualCloudCheck() {
+        renderVisualCloudBtn(VisualCloudBtnState.SCANNING)
+        lifecycleScope.launch {
+            val scan = VisualCloudDiffSync.scanDiffs(this@VisualThemeActivity) {}
+            if (!scan.errorMessage.isNullOrBlank()) {
+                cachedVisualScan = null
+                renderVisualCloudBtn(VisualCloudBtnState.IDLE)
+                VisualCloudSyncDialog.show(
+                    context = this@VisualThemeActivity,
+                    preloadedScan = scan,
+                    onSyncCompleted = {
+                        cachedVisualScan = null
+                        refreshThemeDataAfterSync()
+                        renderVisualCloudBtn(VisualCloudBtnState.UP_TO_DATE)
+                    }
+                )
+                return@launch
+            }
+            cachedVisualScan = scan
+            if (scan.hasAnyDiff) {
+                renderVisualCloudBtn(VisualCloudBtnState.HAS_CHANGES, changeCount = scan.items.size)
+            } else {
+                CloudDirtyTracker.clearAll(this@VisualThemeActivity, SyncDomain.VISUAL)
+                renderVisualCloudBtn(VisualCloudBtnState.UP_TO_DATE)
+            }
+        }
+    }
+
+    private fun openVisualCloudDialog() {
+        VisualCloudSyncDialog.show(
+            context = this,
+            preloadedScan = cachedVisualScan,
+            onSyncCompleted = {
+                cachedVisualScan = null
+                refreshThemeDataAfterSync()
+                val remainingDirty = CloudDirtyTracker.visualCount.value
+                if (remainingDirty > 0) {
+                    renderVisualCloudBtn(VisualCloudBtnState.HAS_CHANGES, changeCount = remainingDirty)
+                } else {
+                    renderVisualCloudBtn(VisualCloudBtnState.UP_TO_DATE)
+                }
+            }
+        )
+    }
+
+    private fun renderVisualCloudBtn(state: VisualCloudBtnState, changeCount: Int = 0) {
+        visualCloudState = state
+        when (state) {
+            VisualCloudBtnState.IDLE -> {
+                pbVisualCloudLoading.visibility = View.GONE
+                tvVisualCloudBadge.visibility = View.GONE
+                ivVisualCloudIcon.visibility = View.VISIBLE
+                ivVisualCloudIcon.setImageResource(R.drawable.ic_music_cloud)
+                ivVisualCloudIcon.setColorFilter(Color.parseColor("#FA2D48"))
+            }
+            VisualCloudBtnState.SCANNING -> {
+                ivVisualCloudIcon.visibility = View.GONE
+                tvVisualCloudBadge.visibility = View.GONE
+                pbVisualCloudLoading.visibility = View.VISIBLE
+            }
+            VisualCloudBtnState.HAS_CHANGES -> {
+                pbVisualCloudLoading.visibility = View.GONE
+                ivVisualCloudIcon.visibility = View.GONE
+                tvVisualCloudBadge.visibility = View.VISIBLE
+                tvVisualCloudBadge.text = changeCount.toString()
+                tvVisualCloudBadge.scaleX = 0.7f
+                tvVisualCloudBadge.scaleY = 0.7f
+                tvVisualCloudBadge.animate().scaleX(1f).scaleY(1f).setDuration(180L).start()
+            }
+            VisualCloudBtnState.UP_TO_DATE -> {
+                pbVisualCloudLoading.visibility = View.GONE
+                tvVisualCloudBadge.visibility = View.GONE
+                ivVisualCloudIcon.visibility = View.VISIBLE
+                ivVisualCloudIcon.setImageResource(R.drawable.ic_md3_check)
+                ivVisualCloudIcon.setColorFilter(Color.parseColor("#30D158"))
+                ivVisualCloudIcon.scaleX = 0.7f
+                ivVisualCloudIcon.scaleY = 0.7f
+                ivVisualCloudIcon.animate().scaleX(1f).scaleY(1f).setDuration(180L).start()
+            }
+        }
+    }
+
+    private fun refreshThemeDataAfterSync() {
+        DataManager.loadData(this, forceReload = true)
+        TagManager.loadTags(this, forceReload = true)
+        PromptCardManager.loadCards(this)
+        PresetManager.loadPresets(this)
+        BaseModelManager.loadThumbs(this)
+        refreshOrderedImages()
+        if (::webView.isInitialized) {
+            webView.evaluateJavascript(
+                "if (window.onLunarVisualResume) window.onLunarVisualResume(); if (window.onLunarBuilderUpdated) window.onLunarBuilderUpdated('sync');",
+                null
+            )
         }
     }
 

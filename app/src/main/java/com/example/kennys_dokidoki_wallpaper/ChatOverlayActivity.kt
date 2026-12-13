@@ -1745,19 +1745,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val sessionIdAtRequest = currentChatId
         val imageUriAtRequest = currentImageEntry?.uri?.toString()
         val history = ChatGenerationManager.recentHistory(chatTree, chatTree.currentNodeId)
-        val systemPrompt = buildString {
-            append(ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)))
-            append("\n")
-            append(getUserPersonaPrompt())
-            append(getActiveImageTagsPrompt())
-            append(getMemoriesPrompt())
-            append("\n\n【今回の生成タスク】キャラクターとして返答するのではなく、ユーザー本人が会話へ送る最初の発言だけを代筆する。")
-        }
+        val activePersonaName = UserPersonaManager.activePersona?.name?.trim().orEmpty()
+        val systemPrompt = ChatFirstUserLinePolicy.buildSystemPrompt(
+            userPersonaName = activePersonaName.ifBlank { null },
+            userPersonaPrompt = getUserPersonaPrompt(),
+            characterContextPrompt = getActiveImageTagsPrompt(),
+            memoriesPrompt = getMemoriesPrompt()
+        )
         val targetCharacters = ChatSuggestProfileStore.targetCharacters(this, userPersonaId)
         val request = ChatFirstUserLinePolicy.buildRequest(
-            profile.name,
-            profile.instructions,
-            targetCharacters
+            profileName = profile.name,
+            savedInstructions = profile.instructions,
+            targetCharacters = targetCharacters,
+            userSpeakerName = activePersonaName.ifBlank { null }
         )
         val token = ++firstUserLineGenerationToken
         isGeneratingFirstUserLine = true
