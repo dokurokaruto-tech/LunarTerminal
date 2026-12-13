@@ -20,7 +20,13 @@ data class ChatNode(
     var suggestionB: String? = null,
     var suggestionC: String? = null,
     var reasoningText: String? = null,
-    var reasoningDurationMs: Long? = null
+    var reasoningDurationMs: Long? = null,
+    var promptTokens: Int? = null,
+    var cachedTokens: Int? = null,
+    var cacheWriteTokens: Int? = null,
+    var completionTokens: Int? = null,
+    var usageCostUsd: Double? = null,
+    var cacheProvider: String? = null
 ) {
     internal var reasoningPhase: ChatReasoningPolicy.Phase = ChatReasoningPolicy.Phase.NONE
 }
@@ -248,6 +254,12 @@ object ChatSessionManager {
             nObj.put("suggestionC", node.suggestionC)
             nObj.put("reasoningText", node.reasoningText)
             nObj.put("reasoningDurationMs", node.reasoningDurationMs)
+            node.promptTokens?.let { nObj.put("promptTokens", it) }
+            node.cachedTokens?.let { nObj.put("cachedTokens", it) }
+            node.cacheWriteTokens?.let { nObj.put("cacheWriteTokens", it) }
+            node.completionTokens?.let { nObj.put("completionTokens", it) }
+            node.usageCostUsd?.let { nObj.put("usageCostUsd", it) }
+            node.cacheProvider?.let { nObj.put("cacheProvider", it) }
             val childrenArray = JSONArray()
             node.childrenIds.forEach { childrenArray.put(it) }
             nObj.put("childrenIds", childrenArray)
@@ -291,7 +303,13 @@ object ChatSessionManager {
                         suggestionB = if (nObj.isNull("suggestionB")) null else nObj.optString("suggestionB", null),
                         suggestionC = if (nObj.isNull("suggestionC")) null else nObj.optString("suggestionC", null),
                         reasoningText = reasoningText,
-                        reasoningDurationMs = reasoningDurationMs
+                        reasoningDurationMs = reasoningDurationMs,
+                        promptTokens = if (nObj.isNull("promptTokens")) null else nObj.optInt("promptTokens", -1).takeIf { it >= 0 },
+                        cachedTokens = if (nObj.isNull("cachedTokens")) null else nObj.optInt("cachedTokens", -1).takeIf { it >= 0 },
+                        cacheWriteTokens = if (nObj.isNull("cacheWriteTokens")) null else nObj.optInt("cacheWriteTokens", -1).takeIf { it >= 0 },
+                        completionTokens = if (nObj.isNull("completionTokens")) null else nObj.optInt("completionTokens", -1).takeIf { it >= 0 },
+                        usageCostUsd = if (nObj.isNull("usageCostUsd")) null else nObj.optDouble("usageCostUsd", Double.NaN).takeIf { !it.isNaN() },
+                        cacheProvider = if (nObj.isNull("cacheProvider")) null else nObj.optString("cacheProvider", null)?.takeIf { it.isNotBlank() }
                     ).apply {
                         reasoningPhase = if (reasoningText != null) {
                             ChatReasoningPolicy.Phase.FINISHED

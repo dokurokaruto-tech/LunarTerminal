@@ -184,7 +184,27 @@ class ChatAdapter(
         return names
     }
 
-    private fun applyRichAiText(textView: TextView, displayText: String, modelFooter: String?) {
+    private fun formatKvCacheFooter(node: ChatNode?): Pair<String, Int>? {
+        val prompt = node?.promptTokens ?: return null
+        if (prompt <= 0) return null
+        val cached = (node.cachedTokens ?: 0).coerceIn(0, prompt)
+        val written = node.cacheWriteTokens ?: 0
+        val hitPct = ((cached * 100.0) / prompt).toInt().coerceIn(0, 100)
+        val costPart = node.usageCostUsd?.let { c ->
+            if (c > 0.0) String.format(java.util.Locale.US, " · \$%.5f", c) else ""
+        }.orEmpty()
+        val provPart = node.cacheProvider?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+        return when {
+            cached > 0 ->
+                "⚡ KV ${hitPct}% (${cached}/${prompt} tok${if (written > 0) " · 書込${written}" else ""}$costPart$provPart)" to Color.parseColor("#7CE8B8")
+            written > 0 ->
+                "📝 KV書込 ${written}/${prompt} tok$costPart$provPart" to Color.parseColor("#FFD27F")
+            else ->
+                "KV 0% (${prompt} tok$costPart$provPart)" to Color.parseColor("#9A9AA8")
+        }
+    }
+
+    private fun applyRichAiText(textView: TextView, displayText: String, modelFooter: String?, node: ChatNode? = null) {
         val density = textView.context.resources.displayMetrics.density
         val isStatus = displayText.startsWith("推論中") ||
             displayText.startsWith("思考中") ||
@@ -194,13 +214,23 @@ class ChatAdapter(
         if (isStatus || textStylePreset == ChatRichTextFormatter.Preset.PLAIN) {
             textView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
             val clean = if (isStatus) displayText else ChatRichTextFormatter.stripMarkup(displayText)
-            if (modelFooter != null && !isStatus) {
+            val kvFooter = if (!isStatus) formatKvCacheFooter(node) else null
+            if ((modelFooter != null || kvFooter != null) && !isStatus) {
                 val ssb = SpannableStringBuilder(clean)
-                ssb.append("\n\n")
-                val start = ssb.length
-                ssb.append("via $modelFooter")
-                ssb.setSpan(ForegroundColorSpan(Color.GRAY), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                ssb.setSpan(RelativeSizeSpan(0.7f), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (modelFooter != null) {
+                    ssb.append("\n\n")
+                    val start = ssb.length
+                    ssb.append("via $modelFooter")
+                    ssb.setSpan(ForegroundColorSpan(Color.GRAY), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    ssb.setSpan(RelativeSizeSpan(0.7f), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                if (kvFooter != null) {
+                    ssb.append(if (modelFooter != null) "\n" else "\n\n")
+                    val kStart = ssb.length
+                    ssb.append(kvFooter.first)
+                    ssb.setSpan(ForegroundColorSpan(kvFooter.second), kStart, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    ssb.setSpan(RelativeSizeSpan(0.68f), kStart, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
                 textView.text = ssb
             } else {
                 textView.text = clean
@@ -209,13 +239,23 @@ class ChatAdapter(
         }
         textView.setShadowLayer(3.5f, 0f, 1.2f, Color.argb(175, 0, 0, 0))
         val formatted = ChatRichTextFormatter.format(displayText, textStylePreset, density, activeUserSpeakerNames())
-        if (modelFooter != null) {
+        val kvFooter = formatKvCacheFooter(node)
+        if (modelFooter != null || kvFooter != null) {
             val ssb = SpannableStringBuilder(formatted)
-            ssb.append("\n\n")
-            val start = ssb.length
-            ssb.append("via $modelFooter")
-            ssb.setSpan(ForegroundColorSpan(Color.GRAY), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-            ssb.setSpan(RelativeSizeSpan(0.7f), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (modelFooter != null) {
+                ssb.append("\n\n")
+                val start = ssb.length
+                ssb.append("via $modelFooter")
+                ssb.setSpan(ForegroundColorSpan(Color.GRAY), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.setSpan(RelativeSizeSpan(0.7f), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (kvFooter != null) {
+                ssb.append(if (modelFooter != null) "\n" else "\n\n")
+                val kStart = ssb.length
+                ssb.append(kvFooter.first)
+                ssb.setSpan(ForegroundColorSpan(kvFooter.second), kStart, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.setSpan(RelativeSizeSpan(0.68f), kStart, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
             textView.text = ssb
         } else {
             textView.text = formatted
@@ -622,7 +662,7 @@ class ChatAdapter(
                 holder.textAi.visibility = View.GONE
             } else {
                 holder.textAi.visibility = View.VISIBLE
-                applyRichAiText(holder.textAi, displayText, node.modelName)
+                applyRichAiText(holder.textAi, displayText, node.modelName, node)
             }
             holder.bubbleAi.background.alpha = alpha
             
@@ -805,7 +845,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     // Gemini API 音声入力用状態
     private val REQUEST_CODE_VOICE_AUDIO = 9401
-    private var btnVoiceMic: TextView? = null
+    private var btnVoiceMic: AppleMusicVoiceButton? = null
     private var activeVoiceSession: ChatGeminiVoiceManager.VoiceSession? = null
     private var isVoiceRecording: Boolean = false
     private var isVoiceProcessing: Boolean = false
@@ -4969,20 +5009,186 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             .show()
     }
 
+    private inner class AppleMusicVoiceButton(context: Context) : View(context) {
+        private val density = context.resources.displayMetrics.density
+        private var animPhase: Float = 0f
+        private var animator: ValueAnimator? = null
+        private var currentState: Int = 0 // 0=idle, 1=recording, 2=processing
+
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val glyphFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#F5F5F7")
+        }
+        private val glyphStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = Color.parseColor("#F5F5F7")
+        }
+        private val tmpRect = android.graphics.RectF()
+
+        init {
+            isClickable = true
+            isFocusable = true
+        }
+
+        fun setVoiceState(recording: Boolean, processing: Boolean) {
+            val next = when {
+                recording -> 1
+                processing -> 2
+                else -> 0
+            }
+            if (next == currentState) {
+                invalidate()
+                return
+            }
+            currentState = next
+            animator?.cancel()
+            animator = null
+            if (currentState != 0) {
+                animator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = if (currentState == 1) 950L else 1050L
+                    repeatCount = ValueAnimator.INFINITE
+                    interpolator = android.view.animation.LinearInterpolator()
+                    addUpdateListener {
+                        animPhase = it.animatedValue as Float
+                        invalidate()
+                    }
+                    start()
+                }
+            } else {
+                animPhase = 0f
+            }
+            invalidate()
+        }
+
+        override fun drawableStateChanged() {
+            super.drawableStateChanged()
+            alpha = if (isPressed) 0.72f else 1f
+        }
+
+        override fun onDetachedFromWindow() {
+            animator?.cancel()
+            animator = null
+            super.onDetachedFromWindow()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val r = minOf(w, h) * 0.5f - 1f * density
+
+            when (currentState) {
+                1 -> {
+                    // Apple Music vibrant pink-red gradient pill + animated 5-bar waveform
+                    bgPaint.shader = LinearGradient(
+                        cx, cy - r, cx, cy + r,
+                        intArrayOf(
+                            Color.parseColor("#FF4265"),
+                            Color.parseColor("#FA2D48"),
+                            Color.parseColor("#D81B3E")
+                        ),
+                        floatArrayOf(0f, 0.55f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                    canvas.drawCircle(cx, cy, r, bgPaint)
+                    bgPaint.shader = null
+
+                    val pulse = (0.5 + 0.5 * kotlin.math.sin(animPhase * 2.0 * Math.PI)).toFloat()
+                    ringPaint.strokeWidth = 1.25f * density
+                    ringPaint.color = Color.argb((130 + (100 * pulse).toInt()).coerceIn(0, 255), 255, 255, 255)
+                    canvas.drawCircle(cx, cy, r - 0.6f * density, ringPaint)
+
+                    glyphStrokePaint.color = Color.WHITE
+                    glyphStrokePaint.strokeWidth = 2.05f * density
+                    val barSpacing = 3.5f * density
+                    val maxHalfH = 7.0f * density
+                    val minHalfH = 2.0f * density
+                    val offsets = floatArrayOf(0.0f, 0.22f, 0.45f, 0.68f, 0.88f)
+                    val weights = floatArrayOf(0.62f, 0.92f, 1.0f, 0.88f, 0.58f)
+                    for (i in 0 until 5) {
+                        val bx = cx + (i - 2) * barSpacing
+                        val wave = (0.5 + 0.5 * kotlin.math.sin((animPhase + offsets[i]) * 2.0 * Math.PI)).toFloat()
+                        val halfH = minHalfH + (maxHalfH - minHalfH) * (0.25f + 0.75f * wave) * weights[i]
+                        canvas.drawLine(bx, cy - halfH, bx, cy + halfH, glyphStrokePaint)
+                    }
+                }
+                2 -> {
+                    // Apple Intelligence-inspired violet-to-rose gradient + sleek rotating arc
+                    bgPaint.shader = LinearGradient(
+                        cx - r, cy - r, cx + r, cy + r,
+                        Color.parseColor("#7B61FF"),
+                        Color.parseColor("#FA2D48"),
+                        Shader.TileMode.CLAMP
+                    )
+                    canvas.drawCircle(cx, cy, r, bgPaint)
+                    bgPaint.shader = null
+
+                    ringPaint.strokeWidth = 1f * density
+                    ringPaint.color = Color.parseColor("#55FFFFFF")
+                    canvas.drawCircle(cx, cy, r - 0.5f * density, ringPaint)
+
+                    val arcR = 6.5f * density
+                    tmpRect.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
+                    glyphStrokePaint.color = Color.WHITE
+                    glyphStrokePaint.strokeWidth = 2.0f * density
+                    canvas.drawArc(tmpRect, animPhase * 360f - 90f, 250f, false, glyphStrokePaint)
+                }
+                else -> {
+                    // Apple Music frosted dark-glass circular pill + crisp SF-Symbols microphone glyph
+                    bgPaint.shader = LinearGradient(
+                        cx, cy - r, cx, cy + r,
+                        Color.parseColor("#38FFFFFF"),
+                        Color.parseColor("#16FFFFFF"),
+                        Shader.TileMode.CLAMP
+                    )
+                    canvas.drawCircle(cx, cy, r, bgPaint)
+                    bgPaint.shader = null
+
+                    ringPaint.strokeWidth = 0.9f * density
+                    ringPaint.color = Color.parseColor("#42FFFFFF")
+                    canvas.drawCircle(cx, cy, r - 0.45f * density, ringPaint)
+
+                    // Sleek capsule mic head
+                    val capW = 2.75f * density
+                    val capTop = cy - 7.1f * density
+                    val capBot = cy + 0.8f * density
+                    tmpRect.set(cx - capW, capTop, cx + capW, capBot)
+                    glyphFillPaint.color = Color.parseColor("#F5F5F7")
+                    canvas.drawRoundRect(tmpRect, capW, capW, glyphFillPaint)
+
+                    // Delicate open U-cradle arc
+                    val cradleR = 5.05f * density
+                    tmpRect.set(cx - cradleR, cy - 4.3f * density, cx + cradleR, cy + 3.4f * density)
+                    glyphStrokePaint.color = Color.parseColor("#F5F5F7")
+                    glyphStrokePaint.strokeWidth = 1.55f * density
+                    canvas.drawArc(tmpRect, 10f, 160f, false, glyphStrokePaint)
+
+                    // Stem & base
+                    val stemTop = cy + 3.4f * density
+                    val stemBot = cy + 6.4f * density
+                    canvas.drawLine(cx, stemTop, cx, stemBot, glyphStrokePaint)
+                    canvas.drawLine(cx - 2.5f * density, stemBot, cx + 2.5f * density, stemBot, glyphStrokePaint)
+                }
+            }
+        }
+    }
+
     private fun setupVoiceMicButton() {
         val inputContainer = findViewById<LinearLayout>(R.id.input_container) ?: return
         if (btnVoiceMic != null) return
-        val micBtn = TextView(this).apply {
-            text = "🎤"
-            textSize = 18f
-            gravity = android.view.Gravity.CENTER
+        val micBtn = AppleMusicVoiceButton(this).apply {
             contentDescription = "Gemini音声入力（長押しで設定）"
             layoutParams = LinearLayout.LayoutParams(38.dp(), 38.dp()).apply {
-                marginEnd = 4.dp()
-            }
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#26FFFFFF"))
+                marginEnd = 5.dp()
             }
             setOnClickListener { toggleGeminiVoiceInput() }
             setOnLongClickListener {
@@ -5001,24 +5207,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     private fun updateVoiceMicVisual() {
-        val mic = btnVoiceMic ?: return
-        val bg = GradientDrawable().apply { shape = GradientDrawable.OVAL }
-        when {
-            isVoiceRecording -> {
-                mic.text = "⏹"
-                bg.setColor(Color.parseColor("#E6FA2D48"))
-                bg.setStroke(2.dp(), Color.WHITE)
-            }
-            isVoiceProcessing -> {
-                mic.text = "⏳"
-                bg.setColor(Color.parseColor("#998E6CEF"))
-            }
-            else -> {
-                mic.text = "🎤"
-                bg.setColor(Color.parseColor("#26FFFFFF"))
-            }
-        }
-        mic.background = bg
+        btnVoiceMic?.setVoiceState(isVoiceRecording, isVoiceProcessing)
     }
 
     private fun toggleGeminiVoiceInput() {
@@ -5236,11 +5425,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         // 3. Model selector
         container.addView(sectionTitle("スタイル変換／音声解析モデル"))
+        val modelChipScroll = HorizontalScrollView(md3Context).apply { isHorizontalScrollBarEnabled = false }
         val modelChipRow = LinearLayout(md3Context).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, 6.dp())
         }
-        container.addView(modelChipRow)
+        modelChipScroll.addView(modelChipRow)
+        container.addView(modelChipScroll)
 
         val etStyleModel = styledEditText(ChatGeminiVoiceManager.DEFAULT_STYLE_MODEL).apply {
             setText(cfg.styleModel)
@@ -5351,8 +5542,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
             modelChipRow.removeAllViews()
             val quickModels = listOf(
-                ChatGeminiVoiceManager.DEFAULT_STYLE_MODEL to "3.5 Flash-Lite（高速・安価）",
-                ChatGeminiVoiceManager.ALT_STYLE_MODEL to "3.8 Flash（高精度）"
+                ChatGeminiVoiceManager.DEFAULT_STYLE_MODEL to "3.5 Flash-Lite（最速・最安）",
+                ChatGeminiVoiceManager.ALT_STYLE_MODEL to "3.8 Flash（高精度）",
+                "gemini-4-hydrogen" to "4 Hydrogen（最新Gemini 4）"
             )
             val currentModelStr = etStyleModel.text?.toString()?.trim().orEmpty()
             for ((modelId, label) in quickModels) {

@@ -555,6 +555,10 @@ object ChatGenerationManager {
                 put("stream", true)
                 if (provider == "OPENROUTER") {
                     put("max_tokens", ChatReplyLengthPolicy.OPENROUTER_MAX_TOKENS)
+                    if (sessionId.isNotBlank()) {
+                        put("session_id", sessionId)
+                    }
+                    put("cache_control", JSONObject().put("type", "ephemeral"))
                     OpenRouterRouting.apply(prefs, modelName, this)
                     ChatReasoningPolicy.applyOpenRouter(prefs, modelName, this)
                 }
@@ -581,6 +585,12 @@ object ChatGenerationManager {
                     var rawReasoning = ""
                     var reasoningStartedAt = 0L
                     var visibleStarted = false
+                    var usagePromptTokens: Int? = null
+                    var usageCachedTokens: Int? = null
+                    var usageCacheWriteTokens: Int? = null
+                    var usageCompletionTokens: Int? = null
+                    var usageCostUsd: Double? = null
+                    var usageProvider: String? = null
                     var conn: HttpURLConnection? = null
                     try {
                         val url = URL(apiUrl)
@@ -620,6 +630,28 @@ object ChatGenerationManager {
                                             if (!json.isNull("error")) {
                                                 stream.fail()
                                                 return@forEach
+                                            }
+                                            json.optString("provider", "").takeIf { it.isNotBlank() }?.let {
+                                                usageProvider = it
+                                            }
+                                            json.optJSONObject("usage")?.let { u ->
+                                                val pTok = u.optInt("prompt_tokens", -1)
+                                                if (pTok > 0) usagePromptTokens = pTok
+                                                val cTok = u.optInt("completion_tokens", -1)
+                                                if (cTok >= 0) usageCompletionTokens = cTok
+                                                val details = u.optJSONObject("prompt_tokens_details")
+                                                val cached = details?.optInt("cached_tokens", -1)
+                                                    ?.takeIf { it >= 0 }
+                                                    ?: u.optInt("cached_tokens", -1).takeIf { it >= 0 }
+                                                if (cached != null) usageCachedTokens = cached
+                                                val written = details?.optInt("cache_write_tokens", -1)
+                                                    ?.takeIf { it >= 0 }
+                                                    ?: u.optInt("cache_write_tokens", -1).takeIf { it >= 0 }
+                                                if (written != null) usageCacheWriteTokens = written
+                                                if (u.has("cost") && !u.isNull("cost")) {
+                                                    val c = u.optDouble("cost", Double.NaN)
+                                                    if (!c.isNaN()) usageCostUsd = c
+                                                }
                                             }
                                             val choice = json.optJSONArray("choices")?.optJSONObject(0) ?: return@forEach
                                             stream.finishReason(if (choice.isNull("finish_reason")) { null } else { choice.optString("finish_reason") })
@@ -769,6 +801,14 @@ object ChatGenerationManager {
                     } else {
                         null
                     }
+                    if (usagePromptTokens != null) {
+                        aiNode.promptTokens = usagePromptTokens
+                        aiNode.cachedTokens = usageCachedTokens ?: 0
+                        aiNode.cacheWriteTokens = usageCacheWriteTokens
+                        aiNode.completionTokens = usageCompletionTokens
+                        aiNode.usageCostUsd = usageCostUsd
+                        aiNode.cacheProvider = usageProvider
+                    }
                     Triple(finalExtracted, finalDuration, true)
                 }
 
@@ -910,7 +950,13 @@ object ChatGenerationManager {
                 trace = node.parentId
             } else break
         }
-        return history.takeLast(10)
+        // KVキャッシュのプレフィックス一致を保つため、毎ターン1件ずつ削らず
+        // 最大30件まで先頭固定で保持し、超過時のみ10件単位でまとめて切り詰める
+        val maxWindow = 30
+        val dropChunk = 10
+        if (history.size <= maxWindow) return history
+        val dropCount = ((history.size - maxWindow + dropChunk - 1) / dropChunk) * dropChunk
+        return history.drop(dropCount)
     }
 
     private fun saveAndNotify(
