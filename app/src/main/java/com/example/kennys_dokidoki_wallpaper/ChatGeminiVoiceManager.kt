@@ -49,6 +49,13 @@ object ChatGeminiVoiceManager {
     private const val KEY_CUSTOM_VOCAB = "chat_gemini_voice_custom_vocab"
     private const val KEY_PRESETS_JSON = "chat_gemini_voice_presets_json"
     private const val KEY_ACTIVE_PRESET_ID = "chat_gemini_voice_active_preset_id"
+    private const val KEY_SILENCE_AUTO_STOP = "chat_gemini_voice_silence_auto_stop"
+    private const val KEY_SILENCE_TIMEOUT_SEC = "chat_gemini_voice_silence_timeout_sec"
+    private const val KEY_MAX_RECORD_SEC = "chat_gemini_voice_max_record_sec"
+
+    const val DEFAULT_SILENCE_TIMEOUT_SEC = 8
+    const val DEFAULT_MAX_RECORD_SEC = 60
+    private const val SPEECH_RMS_THRESHOLD = 350.0
 
     const val DEFAULT_STYLE_MODEL = "gemini-3.5-flash-lite"
     const val ALT_STYLE_MODEL = "gemini-3.8-flash"
@@ -95,7 +102,10 @@ object ChatGeminiVoiceManager {
         val localHeartFallbackEnabled: Boolean,
         val localHeartKeywords: String,
         val customVocabulary: String,
-        val activePresetId: String
+        val activePresetId: String,
+        val silenceAutoStopEnabled: Boolean = true,
+        val silenceTimeoutSec: Int = DEFAULT_SILENCE_TIMEOUT_SEC,
+        val maxRecordSec: Int = DEFAULT_MAX_RECORD_SEC
     )
 
     private val httpClient: OkHttpClient by lazy {
@@ -150,7 +160,7 @@ object ChatGeminiVoiceManager {
             ?: presets.first().id
         return VoiceConfig(
             apiKey = prefs.getString(KEY_API_KEY, "").orEmpty().trim(),
-            mode = VoiceMode.fromId(prefs.getString(KEY_MODE, VoiceMode.LIVE_THEN_STYLE.id)),
+            mode = VoiceMode.fromId(prefs.getString(KEY_MODE, VoiceMode.NATIVE_AUDIO_STYLE.id)),
             styleModel = prefs.getString(KEY_STYLE_MODEL, DEFAULT_STYLE_MODEL)
                 .orEmpty().trim().ifBlank { DEFAULT_STYLE_MODEL },
             liveModel = prefs.getString(KEY_LIVE_MODEL, DEFAULT_LIVE_MODEL)
@@ -160,7 +170,10 @@ object ChatGeminiVoiceManager {
             localHeartKeywords = prefs.getString(KEY_HEART_KEYWORDS, DEFAULT_HEART_KEYWORDS)
                 .orEmpty(),
             customVocabulary = prefs.getString(KEY_CUSTOM_VOCAB, "ケニー").orEmpty(),
-            activePresetId = activeId
+            activePresetId = activeId,
+            silenceAutoStopEnabled = prefs.getBoolean(KEY_SILENCE_AUTO_STOP, true),
+            silenceTimeoutSec = prefs.getInt(KEY_SILENCE_TIMEOUT_SEC, DEFAULT_SILENCE_TIMEOUT_SEC).coerceIn(3, 30),
+            maxRecordSec = prefs.getInt(KEY_MAX_RECORD_SEC, DEFAULT_MAX_RECORD_SEC).coerceIn(15, 180)
         )
     }
 
@@ -176,6 +189,9 @@ object ChatGeminiVoiceManager {
             .putString(KEY_HEART_KEYWORDS, config.localHeartKeywords)
             .putString(KEY_CUSTOM_VOCAB, config.customVocabulary)
             .putString(KEY_ACTIVE_PRESET_ID, config.activePresetId)
+            .putBoolean(KEY_SILENCE_AUTO_STOP, config.silenceAutoStopEnabled)
+            .putInt(KEY_SILENCE_TIMEOUT_SEC, config.silenceTimeoutSec.coerceIn(3, 30))
+            .putInt(KEY_MAX_RECORD_SEC, config.maxRecordSec.coerceIn(15, 180))
             .apply()
     }
 
@@ -292,6 +308,23 @@ object ChatGeminiVoiceManager {
         fun onInterimText(text: String)
         fun onFinalResult(text: String, usedFallback: Boolean)
         fun onError(message: String)
+        fun onAutoStopTriggered(reason: String) {}
+        fun onAutoCancelled(reason: String) {}
+    }
+
+    private fun computePcm16Rms(bytes: ByteArray, length: Int): Double {
+        val samples = length / 2
+        if (samples <= 0) return 0.0
+        var sumSq = 0.0
+        var i = 0
+        while (i + 1 < length) {
+            val lo = bytes[i].toInt() and 0xFF
+            val hi = bytes[i + 1].toInt()
+            val s = (hi shl 8) or lo
+            sumSq += s.toDouble() * s.toDouble()
+            i += 2
+        }
+        return kotlin.math.sqrt(sumSq / samples)
     }
 
     class VoiceSession(
@@ -371,26 +404,61 @@ object ChatGeminiVoiceManager {
             recordThread = Thread({
                 val chunkBytes = ByteArray(3200) // 100ms @ 16kHz 16-bit mono
                 val startedAt = System.currentTimeMillis()
+                var lastSpeechAt = startedAt
+                var hasHeardSpeech = false
                 var lastSecUpdate = -1
+                val silenceLimitMs = config.silenceTimeoutSec.coerceIn(3, 30) * 1000L
+                val initialSilenceLimitMs = (config.silenceTimeoutSec.coerceIn(3, 30) + 4).coerceAtLeast(10) * 1000L
+                val maxRecordMs = config.maxRecordSec.coerceIn(15, 180) * 1000L
+                var autoStopReason: String? = null
+                var autoCancelReason: String? = null
                 try {
                     while (isRecording.get()) {
                         val read = recorder.read(chunkBytes, 0, chunkBytes.size)
+                        val now = System.currentTimeMillis()
                         if (read > 0) {
+                            val rms = computePcm16Rms(chunkBytes, read)
+                            if (rms >= SPEECH_RMS_THRESHOLD) {
+                                hasHeardSpeech = true
+                                lastSpeechAt = now
+                            } else if (useLiveWs && finalizedSegments.isNotEmpty()) {
+                                hasHeardSpeech = true
+                            }
                             val copy = chunkBytes.copyOf(read)
                             synchronized(pcmLock) {
-                                // Cap buffer at ~90 seconds (~2.88MB) to keep memory safe
-                                if (pcmBuffer.size() < 2_900_000) {
+                                // Cap buffer at ~180 seconds (~5.76MB) to keep memory safe
+                                if (pcmBuffer.size() < 5_800_000) {
                                     pcmBuffer.write(copy)
                                 }
                             }
                             if (useLiveWs) {
                                 sendOrQueueLiveChunk(copy)
                             } else {
-                                val sec = ((System.currentTimeMillis() - startedAt) / 1000L).toInt()
+                                val sec = ((now - startedAt) / 1000L).toInt()
                                 if (sec != lastSecUpdate) {
                                     lastSecUpdate = sec
-                                    postStatus("録音中 ${sec}秒…（もう一度タップで変換）")
+                                    postStatus("録音中 ${sec}秒 / 最大${config.maxRecordSec}秒…")
                                 }
+                            }
+                        }
+
+                        // Safety timers: silence auto-stop & hard max duration cap
+                        val elapsedMs = now - startedAt
+                        if (elapsedMs >= maxRecordMs) {
+                            if (hasHeardSpeech) {
+                                autoStopReason = "最大録音時間（${config.maxRecordSec}秒）に達したため自動変換します"
+                            } else {
+                                autoCancelReason = "音声が検出されなかったため録音を自動終了しました"
+                            }
+                            break
+                        }
+                        if (config.silenceAutoStopEnabled) {
+                            if (hasHeardSpeech && (now - lastSpeechAt) >= silenceLimitMs) {
+                                autoStopReason = "無音が${config.silenceTimeoutSec}秒続いたため自動変換します"
+                                break
+                            } else if (!hasHeardSpeech && elapsedMs >= initialSilenceLimitMs) {
+                                autoCancelReason = "無音が続いたため録音を自動キャンセルしました"
+                                break
                             }
                         }
                     }
@@ -404,6 +472,18 @@ object ChatGeminiVoiceManager {
                     try {
                         recorder.release()
                     } catch (_: Exception) {
+                    }
+                }
+                if (!isCancelled.get()) {
+                    val stopReason = autoStopReason
+                    val cancelReason = autoCancelReason
+                    if (stopReason != null) {
+                        mainHandler.post { callbacks.onAutoStopTriggered(stopReason) }
+                    } else if (cancelReason != null) {
+                        isCancelled.set(true)
+                        isRecording.set(false)
+                        closeWebSocket()
+                        mainHandler.post { callbacks.onAutoCancelled(cancelReason) }
                     }
                 }
             }, "GeminiVoiceRecord").apply { start() }

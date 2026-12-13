@@ -154,10 +154,7 @@ class ChatAdapter(
     private var bubbleOpacity: Int = 60
     private var bubbleWidth: Int = 670
     private var textStylePreset: ChatRichTextFormatter.Preset = ChatRichTextFormatter.Preset.NOVEL
-    private val REMOTE_FOCUS_INPUT_BOX = 3
     private var remoteFocusedSuggestionIndex: Int = -1
-    private var defaultChatInputBg: android.graphics.drawable.Drawable? = null
-    private var defaultChatInputBgSaved: Boolean = false
     private val manualReasoningOverrides = mutableMapOf<String, ChatReasoningPolicy.AccordionState>()
 
     fun setRemoteFocusedSuggestionIndex(index: Int) {
@@ -811,7 +808,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var remoteLastHoverY: Float = Float.NaN
     private var remoteLastHoverTimeMs: Long = 0L
     private var remoteUiHidden: Boolean = false
+    private val REMOTE_FOCUS_INPUT_BOX = 3
     private var remoteFocusedSuggestionIndex: Int = -1
+    private var defaultChatInputBg: android.graphics.drawable.Drawable? = null
+    private var defaultChatInputBgSaved: Boolean = false
     private val remoteHoverHandler = Handler(Looper.getMainLooper())
     private val remoteHoverRunnable = object : Runnable {
         override fun run() {
@@ -5388,6 +5388,27 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     updateVoiceMicVisual()
                     Toast.makeText(this@ChatOverlayActivity, message, Toast.LENGTH_LONG).show()
                 }
+
+                override fun onAutoStopTriggered(reason: String) {
+                    if (isFinishing || isDestroyed || !isVoiceRecording) return
+                    isVoiceRecording = false
+                    isVoiceProcessing = true
+                    updateVoiceMicVisual()
+                    chatInput.hint = "変換中…"
+                    Toast.makeText(this@ChatOverlayActivity, reason, Toast.LENGTH_SHORT).show()
+                    activeVoiceSession?.stopAndProcess()
+                }
+
+                override fun onAutoCancelled(reason: String) {
+                    if (isFinishing || isDestroyed) return
+                    isVoiceRecording = false
+                    isVoiceProcessing = false
+                    activeVoiceSession = null
+                    chatInput.hint = defaultChatInputHint
+                    updateVoiceMicVisual()
+                    updateInputBoxRemoteFocusVisual()
+                    Toast.makeText(this@ChatOverlayActivity, reason, Toast.LENGTH_SHORT).show()
+                }
             }
         )
         activeVoiceSession = session
@@ -5524,6 +5545,71 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             isChecked = cfg.autoSend
         }
         container.addView(swAutoSend)
+
+        // Safety timer section (prevents accidental billing on idle recording)
+        container.addView(sectionTitle("安全タイマー（無音・放置課金防止）"))
+        val swSilenceAutoStop = SwitchCompat(md3Context).apply {
+            text = "無音オートストップを有効にする（案1・案2共通）"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#E6E1E5"))
+            setPadding(0, 4.dp(), 0, 6.dp())
+            isChecked = cfg.silenceAutoStopEnabled
+        }
+        container.addView(swSilenceAutoStop)
+
+        val timerRow = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 6.dp())
+        }
+        val etSilenceSec = styledEditText("8").apply {
+            setText(cfg.silenceTimeoutSec.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 8.dp()
+            }
+        }
+        val etMaxRecordSec = styledEditText("60").apply {
+            setText(cfg.maxRecordSec.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val timerCol1 = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 8.dp()
+            }
+            addView(TextView(md3Context).apply {
+                text = "無音停止（秒: 3〜30）"
+                textSize = 11f
+                setTextColor(Color.parseColor("#9E98A6"))
+                setPadding(2.dp(), 0, 0, 3.dp())
+            })
+            addView(etSilenceSec.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            })
+        }
+        val timerCol2 = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addView(TextView(md3Context).apply {
+                text = "最大録音上限（秒: 15〜180）"
+                textSize = 11f
+                setTextColor(Color.parseColor("#9E98A6"))
+                setPadding(2.dp(), 0, 0, 3.dp())
+            })
+            addView(etMaxRecordSec.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            })
+        }
+        timerRow.addView(timerCol1)
+        timerRow.addView(timerCol2)
+        container.addView(timerRow)
 
         // 4. Style / Few-shot Presets
         container.addView(sectionTitle("スタイル・事前例文プリセット"))
@@ -5748,7 +5834,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     localHeartFallbackEnabled = swHeartFallback.isChecked,
                     localHeartKeywords = etHeartKeywords.text?.toString().orEmpty(),
                     customVocabulary = etVocab.text?.toString().orEmpty(),
-                    activePresetId = currentPresetId
+                    activePresetId = currentPresetId,
+                    silenceAutoStopEnabled = swSilenceAutoStop.isChecked,
+                    silenceTimeoutSec = etSilenceSec.text?.toString()?.trim()?.toIntOrNull()
+                        ?.coerceIn(3, 30) ?: ChatGeminiVoiceManager.DEFAULT_SILENCE_TIMEOUT_SEC,
+                    maxRecordSec = etMaxRecordSec.text?.toString()?.trim()?.toIntOrNull()
+                        ?.coerceIn(15, 180) ?: ChatGeminiVoiceManager.DEFAULT_MAX_RECORD_SEC
                 )
                 ChatGeminiVoiceManager.saveConfig(this, updatedCfg)
                 Toast.makeText(this, "Gemini 音声入力設定を保存しました。", Toast.LENGTH_SHORT).show()
