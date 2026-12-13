@@ -4482,8 +4482,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
             ChatRemoteController.Action.REGENERATE -> {
                 val lastAi = displayMessages.lastOrNull { !it.node.isUser }?.node
-                if (lastAi != null && !ChatGenerationManager.isGenerating) {
-                    regenerateAiResponse(lastAi)
+                if (lastAi != null && !ChatGenerationManager.isGenerating && ::recyclerView.isInitialized) {
+                    regenerateResponse(lastAi, recyclerView)
                 }
             }
             ChatRemoteController.Action.BRANCH_PREV -> {
