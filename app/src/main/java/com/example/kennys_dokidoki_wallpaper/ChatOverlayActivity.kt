@@ -224,7 +224,7 @@ class ChatAdapter(
         val ssb = SpannableStringBuilder("$orb $label\n$rawStatus")
         val firstLineEnd = ssb.indexOf("\n").coerceAtLeast(0)
         ssb.setSpan(ForegroundColorSpan(Color.parseColor(colorHex)), 0, firstLineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-        ssb.setSpan(StyleSpan(Typeface.BOLD), 0, firstLineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        ssb.setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, firstLineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         ssb.setSpan(RelativeSizeSpan(1.08f), 0, firstLineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         return ssb
     }
@@ -462,16 +462,18 @@ class ChatAdapter(
                 holder.layoutSuggestLoading.visibility = View.GONE
                 holder.btnSuggestRetry.visibility = View.GONE
                 holder.layoutSuggestChoices.visibility = View.VISIBLE
-                holder.btnSuggestA.text = node.suggestionA?.let { "A: $it" }.orEmpty()
-                holder.btnSuggestB.text = node.suggestionB?.let { "B: $it" }.orEmpty()
-                holder.btnSuggestC.text = node.suggestionC?.let { "C: $it" }.orEmpty()
+                val density = holder.itemView.context.resources.displayMetrics.density
+                val isCasinoStyle = textStylePreset == ChatRichTextFormatter.Preset.CASINO_FEVER
+                val isPachinkoStyle = textStylePreset == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+                holder.btnSuggestA.text = node.suggestionA?.let { ChatRichTextFormatter.formatSuggestionText("A", it, 0, textStylePreset, density) }.orEmpty()
+                holder.btnSuggestB.text = node.suggestionB?.let { ChatRichTextFormatter.formatSuggestionText("B", it, 1, textStylePreset, density) }.orEmpty()
+                holder.btnSuggestC.text = node.suggestionC?.let { ChatRichTextFormatter.formatSuggestionText("C", it, 2, textStylePreset, density) }.orEmpty()
                 holder.btnSuggestA.visibility = if (node.suggestionA.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestB.visibility = if (node.suggestionB.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestC.visibility = if (node.suggestionC.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestA.setOnClickListener { onSelectSuggestion(node.suggestionA ?: "") }
                 holder.btnSuggestB.setOnClickListener { onSelectSuggestion(node.suggestionB ?: "") }
                 holder.btnSuggestC.setOnClickListener { onSelectSuggestion(node.suggestionC ?: "") }
-                val density = holder.itemView.context.resources.displayMetrics.density
                 val chipPairs = listOf(
                     holder.btnSuggestA to holder.defaultSuggestBgA,
                     holder.btnSuggestB to holder.defaultSuggestBgB,
@@ -479,14 +481,90 @@ class ChatAdapter(
                 )
                 chipPairs.forEachIndexed { idx, (btn, origBg) ->
                     val focused = isLastMessage && remoteFocusedSuggestionIndex == idx
-                    if (focused) {
-                        btn.background = GradientDrawable().apply {
-                            cornerRadius = 14f * density
-                            setColor(Color.parseColor("#55FA2D48"))
-                            setStroke((2.5f * density).toInt().coerceAtLeast(3), Color.parseColor("#FA2D48"))
+                    when {
+                        isPachinkoStyle -> {
+                            btn.setShadowLayer(4f * density, 0f, 0f, Color.argb(190, 0, 0, 0))
+                            btn.scaleX = if (focused) 1.03f else 1f
+                            btn.scaleY = if (focused) 1.03f else 1f
+                            btn.background = if (focused) {
+                                GradientDrawable(
+                                    GradientDrawable.Orientation.LEFT_RIGHT,
+                                    intArrayOf(
+                                        Color.parseColor("#E6FF1744"),
+                                        Color.parseColor("#E6FFB800"),
+                                        Color.parseColor("#E600E5FF"),
+                                        Color.parseColor("#E6D500F9")
+                                    )
+                                ).apply {
+                                    cornerRadius = 14f * density
+                                    setStroke((3f * density).toInt().coerceAtLeast(4), Color.parseColor("#FFFFF59D"))
+                                }
+                            } else {
+                                when (idx) {
+                                    0 -> GradientDrawable(
+                                        GradientDrawable.Orientation.LEFT_RIGHT,
+                                        intArrayOf(Color.parseColor("#E62D0712"), Color.parseColor("#E65C0B22"))
+                                    ).apply {
+                                        cornerRadius = 14f * density
+                                        setStroke((1.8f * density).toInt().coerceAtLeast(2), Color.parseColor("#FFFF3B6B"))
+                                    }
+                                    1 -> GradientDrawable(
+                                        GradientDrawable.Orientation.LEFT_RIGHT,
+                                        intArrayOf(Color.parseColor("#E61E1404"), Color.parseColor("#E64F3600"))
+                                    ).apply {
+                                        cornerRadius = 14f * density
+                                        setStroke((2f * density).toInt().coerceAtLeast(3), Color.parseColor("#FFFFD700"))
+                                    }
+                                    else -> GradientDrawable(
+                                        GradientDrawable.Orientation.LEFT_RIGHT,
+                                        intArrayOf(Color.parseColor("#E6230838"), Color.parseColor("#E64E0B5E"))
+                                    ).apply {
+                                        cornerRadius = 14f * density
+                                        setStroke((2f * density).toInt().coerceAtLeast(3), Color.parseColor("#FF00E5FF"))
+                                    }
+                                }
+                            }
                         }
-                    } else {
-                        btn.background = origBg
+                        isCasinoStyle -> {
+                            btn.setShadowLayer(3.5f * density, 0f, 0f, Color.argb(180, 0, 0, 0))
+                            btn.scaleX = if (focused) 1.025f else 1f
+                            btn.scaleY = if (focused) 1.025f else 1f
+                            btn.background = if (focused) {
+                                GradientDrawable(
+                                    GradientDrawable.Orientation.LEFT_RIGHT,
+                                    intArrayOf(
+                                        Color.parseColor("#CCFF2A6D"),
+                                        Color.parseColor("#CCFFB800"),
+                                        Color.parseColor("#CC00D4FF")
+                                    )
+                                ).apply {
+                                    cornerRadius = 14f * density
+                                    setStroke((2.8f * density).toInt().coerceAtLeast(3), Color.parseColor("#FFFFF59D"))
+                                }
+                            } else {
+                                GradientDrawable(
+                                    GradientDrawable.Orientation.LEFT_RIGHT,
+                                    intArrayOf(Color.parseColor("#D9241226"), Color.parseColor("#D93D1A2B"))
+                                ).apply {
+                                    cornerRadius = 14f * density
+                                    setStroke((1.5f * density).toInt().coerceAtLeast(2), Color.parseColor("#E6FFD700"))
+                                }
+                            }
+                        }
+                        else -> {
+                            btn.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                            btn.scaleX = 1f
+                            btn.scaleY = 1f
+                            if (focused) {
+                                btn.background = GradientDrawable().apply {
+                                    cornerRadius = 14f * density
+                                    setColor(Color.parseColor("#55FA2D48"))
+                                    setStroke((2.5f * density).toInt().coerceAtLeast(3), Color.parseColor("#FA2D48"))
+                                }
+                            } else {
+                                btn.background = origBg
+                            }
+                        }
                     }
                 }
             }
@@ -3401,7 +3479,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 if (::recyclerView.isInitialized) {
                     val count = recyclerView.childCount
                     for (i in 0 until count) {
-                        recyclerView.getChildAt(i)?.findViewById<TextView>(R.id.text_message_ai)?.invalidate()
+                        val child = recyclerView.getChildAt(i) ?: continue
+                        child.findViewById<TextView>(R.id.text_message_ai)?.invalidate()
+                        child.findViewById<TextView>(R.id.btn_suggest_a)?.takeIf { it.visibility == View.VISIBLE }?.invalidate()
+                        child.findViewById<TextView>(R.id.btn_suggest_b)?.takeIf { it.visibility == View.VISIBLE }?.invalidate()
+                        child.findViewById<TextView>(R.id.btn_suggest_c)?.takeIf { it.visibility == View.VISIBLE }?.invalidate()
                     }
                 }
             }

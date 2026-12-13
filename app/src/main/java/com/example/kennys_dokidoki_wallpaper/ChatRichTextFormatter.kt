@@ -87,6 +87,58 @@ object ChatRichTextFormatter {
         }
     }
 
+    /** Formats the 3 reply suggestion buttons with Casino / Pachinko glittering styles when active. */
+    fun formatSuggestionText(
+        prefix: String,
+        body: String,
+        index: Int,
+        preset: Preset,
+        density: Float
+    ): CharSequence {
+        if (body.isBlank()) return ""
+        return when (preset) {
+            Preset.CASINO_FEVER -> {
+                val badge = "✦ $prefix ✦ "
+                val ssb = SpannableStringBuilder(badge).append(body)
+                ssb.setSpan(CasinoGoldShimmerTextSpan(density), 0, badge.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.setSpan(StyleSpan(Typeface.BOLD), 0, badge.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.setSpan(ForegroundColorSpan(Color.parseColor("#FFFDF4")), badge.length, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.setSpan(StyleSpan(Typeface.BOLD), badge.length, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb
+            }
+            Preset.PACHINKO_FEVER -> {
+                val ssb = SpannableStringBuilder()
+                when (index) {
+                    0 -> {
+                        val tag = "🔴 $prefix・チャンス "
+                        ssb.append(tag).append(body)
+                        ssb.setSpan(GlowTextSpan(Color.parseColor("#FF5C8A"), Color.parseColor("#EEFF1744"), 8f), 0, tag.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(StyleSpan(Typeface.BOLD), 0, tag.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(ForegroundColorSpan(Color.parseColor("#FFF5F7")), tag.length, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(StyleSpan(Typeface.BOLD), tag.length, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    1 -> {
+                        val tag = "⚡ $prefix・激アツ "
+                        ssb.append(tag).append(" ").append(body)
+                        ssb.setSpan(TigerStripeSparkleSpan(density), 0, tag.length - 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(ForegroundColorSpan(Color.parseColor("#FFFBE6")), tag.length + 1, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(StyleSpan(Typeface.BOLD), tag.length + 1, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    else -> {
+                        val tag = "🌈 $prefix・超激アツ "
+                        ssb.append(tag).append(body)
+                        ssb.setSpan(RainbowNeonSpan(density), 0, tag.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(StyleSpan(Typeface.BOLD), 0, tag.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(ForegroundColorSpan(Color.parseColor("#FFFFFF")), tag.length, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(StyleSpan(Typeface.BOLD), tag.length, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }
+                ssb
+            }
+            else -> "$prefix: $body"
+        }
+    }
+
     private data class Palette(
         val charDialogueColor: Int,
         val charDialogueScale: Float,
@@ -259,6 +311,7 @@ object ChatRichTextFormatter {
 
     fun markupPromptInstruction(): String = buildString {
         append("\n\n【テキスト演出マークアップ（自然な範囲で使用可）】\n")
+        append("・全てのセリフ（「...」や『...』）の直前には、キャラクターでもユーザー（ケニー）でも必ず話者名を明記すること（例：タマモクロス「…」、ケニー「…」）。名前を省略して「…」だけにしないこと。\n")
         append("・感情が強くこもった決めゼリフやドキッとする強調部分は **テキスト** で囲むと光って大きく表示される。\n")
         append("・耳元の囁きや小さな吐息・小声は ~テキスト~ で囲むと小さく斜体で表示される。\n")
         append("・特に視線を惹きつけたい艶めかしい単語は ==単語== で囲むとハイライト表示される。\n")
@@ -291,7 +344,7 @@ object ChatRichTextFormatter {
     private val REGEX_ITALIC = Regex("""(?<!\*)\*([^\n*]+?)\*(?!\*)""")
     private val REGEX_INLINE_QUOTE = Regex("""[「『]([^「」『』\n]+)[」』]""")
     private val REGEX_HEART = Regex("""[❤♥♡💕💗💓💖💘💝]+""")
-    private val REGEX_SPEAKER_QUOTE = Regex("""^([^\n「」『』：:]{1,12}?)(?:[：:]\s*)?([「『].*[」』])\s*$""")
+    private val REGEX_SPEAKER_QUOTE = Regex("""^([^\n「」『』：:]{1,22}?)(?:[：:]\s*)?([「『].*[」』])\s*$""")
     private val REGEX_THOUGHT_LINE = Regex("""^[（(].+[）)]\s*$""")
     private val REGEX_WHISPER_HINT = Regex("""(?:小声|ささや|囁|ボソッ|ぼそっ|吐息)""")
 
@@ -547,11 +600,15 @@ object ChatRichTextFormatter {
             }
             LineKind.NARRATION -> {
                 out.setSpan(ForegroundColorSpan(palette.narrationColor), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                // Highlight inline 「...」 quotes inside narration paragraphs as character dialogue
+                // Highlight inline 「...」 quotes inside narration paragraphs (distinguishing user vs character speaker prefix)
                 for (m in REGEX_INLINE_QUOTE.findAll(parsed.text)) {
                     val qs = lineStart + m.range.first
                     val qe = lineStart + m.range.last + 1
-                    applyBaseDialogueStyle(out, qs, qe, isUser = false, preset = preset, palette = palette, density = density)
+                    val beforeQuote = parsed.text.substring(0, m.range.first).trimEnd()
+                    val inlineUserMatch = userNames.any { u ->
+                        u.isNotEmpty() && (beforeQuote.endsWith(u, ignoreCase = true) || beforeQuote.endsWith("$u：", ignoreCase = true) || beforeQuote.endsWith("$u:", ignoreCase = true))
+                    }
+                    applyBaseDialogueStyle(out, qs, qe, isUser = inlineUserMatch, preset = preset, palette = palette, density = density)
                 }
             }
             LineKind.BLANK -> Unit
