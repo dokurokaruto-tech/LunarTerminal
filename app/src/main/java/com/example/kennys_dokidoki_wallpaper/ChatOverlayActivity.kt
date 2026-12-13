@@ -241,6 +241,355 @@ class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.
 
 // --- パチンコ激アツ専用：アナログTV電源OFF風「プチュン！」暗転収束アニメーションView ---
 /**
+ * パチンコ・スロット確定演出風の軽量3D漢字「激熱 突入!!」オーバーレイビュー。
+ * 激甘タップ判定がONになった瞬間に、放射状スピード集中線＋立体押し出し金属漢字＋光沢スキャン＋星形フレアを60fpsで描画する。
+ * タッチを一切ブロックしないため、演出中でも画面どこでも即タップして封印を砕ける。
+ */
+private class Pachinko3DKakuteiBannerView(context: Context) : View(context) {
+    private val density = context.resources.displayMetrics.density
+    private val camera = android.graphics.Camera()
+    private val matrix3D = android.graphics.Matrix()
+    private var progress: Float = 0f
+    private var animator: android.animation.ValueAnimator? = null
+
+    private data class Spark(
+        val angleRad: Float,
+        val speed: Float,
+        val size: Float,
+        val color: Int,
+        val phase: Float
+    )
+    private val sparks = ArrayList<Spark>(28)
+
+    private val rayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val sparkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD_ITALIC)
+    }
+    private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD_ITALIC)
+    }
+
+    init {
+        isClickable = false
+        isFocusable = false
+        visibility = GONE
+    }
+
+    fun playKakutei() {
+        animator?.cancel()
+        sparks.clear()
+        val palette = intArrayOf(
+            Color.parseColor("#FFFFFF"),
+            Color.parseColor("#FFF04D"),
+            Color.parseColor("#FF00CC"),
+            Color.parseColor("#00F0FF"),
+            Color.parseColor("#FF5500")
+        )
+        val rnd = java.util.Random(System.nanoTime())
+        for (i in 0 until 28) {
+            sparks.add(
+                Spark(
+                    angleRad = (rnd.nextFloat() * Math.PI * 2.0).toFloat(),
+                    speed = (0.35f + rnd.nextFloat() * 0.85f),
+                    size = (5f + rnd.nextFloat() * 10f) * density,
+                    color = palette[i % palette.size],
+                    phase = rnd.nextFloat() * 6.28f
+                )
+            )
+        }
+        progress = 0f
+        visibility = VISIBLE
+        alpha = 1f
+        animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1350L
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener {
+                progress = it.animatedValue as Float
+                invalidate()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    visibility = GONE
+                }
+            })
+            start()
+        }
+    }
+
+    fun dismissImmediate() {
+        animator?.cancel()
+        visibility = GONE
+    }
+
+    private fun drawStarFlare(canvas: Canvas, cx: Float, cy: Float, radius: Float, alphaInt: Int) {
+        if (alphaInt <= 0 || radius <= 1f) return
+        sparkPaint.shader = null
+        sparkPaint.color = Color.argb(alphaInt, 255, 255, 255)
+        // 4-point diamond star flare
+        val path = android.graphics.Path().apply {
+            moveTo(cx, cy - radius)
+            lineTo(cx + radius * 0.22f, cy - radius * 0.22f)
+            lineTo(cx + radius, cy)
+            lineTo(cx + radius * 0.22f, cy + radius * 0.22f)
+            lineTo(cx, cy + radius)
+            lineTo(cx - radius * 0.22f, cy + radius * 0.22f)
+            lineTo(cx - radius, cy)
+            lineTo(cx - radius * 0.22f, cy - radius * 0.22f)
+            close()
+        }
+        canvas.drawPath(path, sparkPaint)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val p = progress.coerceIn(0f, 1f)
+        val cx = w * 0.5f
+        val cy = h * 0.42f
+
+        // Overall alpha envelope: snappy fade-in, vibrant hold, smooth fade-out
+        val overallAlpha = when {
+            p < 0.08f -> (p / 0.08f)
+            p > 0.76f -> ((1f - p) / 0.24f).coerceIn(0f, 1f)
+            else -> 1f
+        }
+        if (overallAlpha <= 0.01f) return
+
+        // 1. Initial impact flash
+        if (p < 0.16f) {
+            val fAlpha = ((1f - p / 0.16f) * 185f).toInt().coerceIn(0, 185)
+            flashPaint.color = Color.argb(fAlpha, 255, 245, 220)
+            canvas.drawRect(0f, 0f, w, h, flashPaint)
+        }
+
+        // 2. High-energy Pachinko radial speed-lines (magenta / cyan / crimson / gold / white)
+        val rayCount = 24
+        val maxR = kotlin.math.hypot(w.toDouble(), h.toDouble()).toFloat() * 0.72f
+        val rayColors = intArrayOf(
+            Color.parseColor("#FF00AA"),
+            Color.parseColor("#00E5FF"),
+            Color.parseColor("#FF2A00"),
+            Color.parseColor("#FFD700"),
+            Color.parseColor("#FFFFFF")
+        )
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.rotate(p * 42f)
+        val rayPath = android.graphics.Path()
+        for (i in 0 until rayCount) {
+            val a0 = (i.toFloat() / rayCount) * 360f
+            val spread = if (i % 2 == 0) 5.5f else 3.2f
+            val baseCol = rayColors[i % rayColors.size]
+            val rAlpha = (overallAlpha * (if (i % 2 == 0) 130f else 85f)).toInt().coerceIn(0, 255)
+            rayPaint.color = Color.argb(rAlpha, Color.red(baseCol), Color.green(baseCol), Color.blue(baseCol))
+            rayPath.reset()
+            rayPath.moveTo(0f, 0f)
+            val rad1 = Math.toRadians((a0 - spread).toDouble())
+            val rad2 = Math.toRadians((a0 + spread).toDouble())
+            rayPath.lineTo((kotlin.math.cos(rad1) * maxR).toFloat(), (kotlin.math.sin(rad1) * maxR).toFloat())
+            rayPath.lineTo((kotlin.math.cos(rad2) * maxR).toFloat(), (kotlin.math.sin(rad2) * maxR).toFloat())
+            rayPath.close()
+            canvas.drawPath(rayPath, rayPaint)
+        }
+        canvas.restore()
+
+        // 3. Flying diamond sparks
+        for (sp in sparks) {
+            val dist = (0.14f + p * sp.speed) * (w.coerceAtMost(h) * 0.62f)
+            val sx = cx + kotlin.math.cos(sp.angleRad.toDouble()).toFloat() * dist
+            val sy = cy + kotlin.math.sin(sp.angleRad.toDouble()).toFloat() * dist
+            val twinkle = 0.55f + 0.45f * kotlin.math.sin((p * 18f + sp.phase).toDouble()).toFloat()
+            val sAlpha = (overallAlpha * twinkle * 245f).toInt().coerceIn(0, 255)
+            sparkPaint.shader = null
+            sparkPaint.color = Color.argb(sAlpha, Color.red(sp.color), Color.green(sp.color), Color.blue(sp.color))
+            val r = sp.size * (1f - p * 0.35f)
+            val dpPath = android.graphics.Path().apply {
+                moveTo(sx, sy - r)
+                lineTo(sx + r * 0.55f, sy)
+                lineTo(sx, sy + r)
+                lineTo(sx - r * 0.55f, sy)
+                close()
+            }
+            canvas.drawPath(dpPath, sparkPaint)
+        }
+
+        // 4. 3D Perspective Camera Transform (slam in from Z-depth with dynamic tilt)
+        val slamT = (p / 0.22f).coerceIn(0f, 1f)
+        // Overshoot curve for arcade slam
+        val easeScale = if (slamT < 1f) {
+            val inv = 1f - slamT
+            1f + inv * inv * 1.9f
+        } else {
+            val settle = ((p - 0.22f) / 0.14f).coerceIn(0f, 1f)
+            1f + kotlin.math.sin(settle * Math.PI).toFloat() * 0.08f
+        }
+        val rotY = when {
+            p < 0.22f -> -24f * (1f - slamT)
+            else -> kotlin.math.sin(((p - 0.22f) * 4.5f).toDouble()).toFloat() * 9f
+        }
+        val rotX = 10f - p * 6f
+        val rotZ = -5.5f + kotlin.math.sin((p * 6f).toDouble()).toFloat() * 1.5f
+
+        canvas.save()
+        camera.save()
+        camera.setLocation(0f, 0f, -12f)
+        camera.rotateX(rotX)
+        camera.rotateY(rotY)
+        camera.rotateZ(rotZ)
+        camera.getMatrix(matrix3D)
+        camera.restore()
+        matrix3D.preTranslate(-cx, -cy)
+        matrix3D.postScale(easeScale, easeScale, cx, cy)
+        matrix3D.postTranslate(cx, cy)
+        canvas.concat(matrix3D)
+
+        val alpha255 = (overallAlpha * 255f).toInt().coerceIn(0, 255)
+
+        // 4a. Top chrome/magenta arc title ("DOKIDOKI CHANCE")
+        val topLabel = "DOKIDOKI CHANCE"
+        subPaint.textSize = (24f * density).coerceAtMost(w * 0.068f)
+        val topY = cy - 66f * density
+        // Extrusion for top label
+        subPaint.shader = null
+        subPaint.style = Paint.Style.FILL_AND_STROKE
+        subPaint.strokeWidth = 6f * density
+        subPaint.color = Color.argb(alpha255, 24, 6, 48)
+        for (d in 5 downTo 1) {
+            canvas.drawText(topLabel, cx + d * 1.1f * density, topY + d * 1.3f * density, subPaint)
+        }
+        // Silver-white outline
+        subPaint.strokeWidth = 4.2f * density
+        subPaint.color = Color.argb(alpha255, 255, 255, 255)
+        canvas.drawText(topLabel, cx, topY, subPaint)
+        // Metallic violet-cyan-white face gradient
+        subPaint.style = Paint.Style.FILL
+        subPaint.shader = LinearGradient(
+            cx - 140f * density, topY - 22f * density,
+            cx + 140f * density, topY + 6f * density,
+            intArrayOf(
+                Color.argb(alpha255, 255, 255, 255),
+                Color.argb(alpha255, 230, 120, 255),
+                Color.argb(alpha255, 90, 240, 255),
+                Color.argb(alpha255, 255, 255, 255)
+            ),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawText(topLabel, cx, topY, subPaint)
+
+        // 4b. MASSIVE 3D Extruded Pachinko Kanji ("激熱突入")
+        val mainKanji = "激熱突入"
+        val kanjiSize = (78f * density).coerceAtMost(w * 0.21f)
+        textPaint.textSize = kanjiSize
+        val kanjiY = cy + 16f * density
+
+        // Deep 3D block extrusion (11 stacked depth layers: dark crimson -> bronze -> gold)
+        textPaint.shader = null
+        textPaint.style = Paint.Style.FILL_AND_STROKE
+        textPaint.strokeJoin = Paint.Join.ROUND
+        textPaint.strokeWidth = 10f * density
+        for (layer in 11 downTo 1) {
+            val t = layer / 11f
+            val rCol = (60 + (1f - t) * 150).toInt().coerceIn(0, 255)
+            val gCol = (12 + (1f - t) * 55).toInt().coerceIn(0, 255)
+            val bCol = (35 + t * 40).toInt().coerceIn(0, 255)
+            textPaint.color = Color.argb(alpha255, rCol, gCol, bCol)
+            canvas.drawText(
+                mainKanji,
+                cx + layer * 1.15f * density,
+                kanjiY + layer * 1.65f * density,
+                textPaint
+            )
+        }
+
+        // Outer chrome-silver rim (classic pachinko metallic edge)
+        textPaint.style = Paint.Style.STROKE
+        textPaint.strokeWidth = 11.5f * density
+        textPaint.color = Color.argb(alpha255, 255, 255, 255)
+        canvas.drawText(mainKanji, cx, kanjiY, textPaint)
+
+        // Inner dark contrast bevel
+        textPaint.strokeWidth = 5.5f * density
+        textPaint.color = Color.argb(alpha255, 45, 5, 20)
+        canvas.drawText(mainKanji, cx, kanjiY, textPaint)
+
+        // Fiery crimson -> blazing orange -> gold -> white-hot metallic face
+        textPaint.style = Paint.Style.FILL
+        textPaint.shader = LinearGradient(
+            cx, kanjiY - kanjiSize * 0.85f,
+            cx, kanjiY + kanjiSize * 0.15f,
+            intArrayOf(
+                Color.argb(alpha255, 255, 255, 210),
+                Color.argb(alpha255, 255, 210, 40),
+                Color.argb(alpha255, 255, 65, 10),
+                Color.argb(alpha255, 255, 0, 120),
+                Color.argb(alpha255, 255, 235, 110)
+            ),
+            floatArrayOf(0f, 0.25f, 0.55f, 0.80f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawText(mainKanji, cx, kanjiY, textPaint)
+
+        // Diagonal specular light sweep across the 3D Kanji
+        val sweepX = cx + ((p * 2.4f - 0.9f) * w * 0.65f)
+        textPaint.shader = LinearGradient(
+            sweepX - 55f * density, kanjiY - kanjiSize,
+            sweepX + 55f * density, kanjiY + 20f * density,
+            intArrayOf(
+                Color.TRANSPARENT,
+                Color.argb((overallAlpha * 235f).toInt().coerceIn(0, 255), 255, 255, 255),
+                Color.TRANSPARENT
+            ),
+            floatArrayOf(0f, 0.5f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawText(mainKanji, cx, kanjiY, textPaint)
+
+        // 4c. Bottom neon callout pill ("⚡ 画面どこでもタップで砕け!! ⚡")
+        val bottomLabel = "⚡ 画面どこでもタップで砕け!! ⚡"
+        subPaint.textSize = (15.5f * density).coerceAtMost(w * 0.044f)
+        val botY = kanjiY + 42f * density
+        val pillW = subPaint.measureText(bottomLabel) + 28f * density
+        val pillRect = RectF(cx - pillW * 0.5f, botY - 20f * density, cx + pillW * 0.5f, botY + 9f * density)
+        rayPaint.shader = LinearGradient(
+            pillRect.left, pillRect.top, pillRect.right, pillRect.bottom,
+            intArrayOf(
+                Color.argb((overallAlpha * 230f).toInt(), 210, 0, 110),
+                Color.argb((overallAlpha * 230f).toInt(), 255, 110, 0)
+            ),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(pillRect, 14f * density, 14f * density, rayPaint)
+        rayPaint.shader = null
+        rayPaint.style = Paint.Style.STROKE
+        rayPaint.strokeWidth = 2f * density
+        rayPaint.color = Color.argb(alpha255, 255, 240, 90)
+        canvas.drawRoundRect(pillRect, 14f * density, 14f * density, rayPaint)
+        rayPaint.style = Paint.Style.FILL
+
+        subPaint.shader = null
+        subPaint.style = Paint.Style.FILL
+        subPaint.color = Color.argb(alpha255, 255, 255, 235)
+        canvas.drawText(bottomLabel, cx, botY, subPaint)
+
+        // 4d. Gleaming 4-point star flares perched on the Kanji corners
+        val flarePulse = 0.65f + 0.35f * kotlin.math.sin((p * 24f).toDouble()).toFloat()
+        drawStarFlare(canvas, cx - kanjiSize * 1.45f, kanjiY - kanjiSize * 0.65f, 22f * density * flarePulse, alpha255)
+        drawStarFlare(canvas, cx + kanjiSize * 1.38f, kanjiY - kanjiSize * 0.52f, 26f * density * (1.25f - flarePulse * 0.4f), alpha255)
+        drawStarFlare(canvas, cx + kanjiSize * 0.35f, kanjiY + 8f * density, 18f * density * flarePulse, alpha255)
+
+        canvas.restore()
+    }
+}
+
+/**
  * パチンコ激アツの「3連タップでガラス・岩の封印を砕く」物理パーティクル演出ビュー。
  * 暗転を使わず、タップした封印エリアから衝撃波・飛び散るガラス片＆岩片（3D回転＋光沢反射＋重力落下）・
  * 細かい飛沫をリアルタイム60fpsで描画する。
@@ -1973,6 +2322,102 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         GestureDebugLog.extendWallpaperGestureSuppression(suppressWindowMs)
     }
 
+    /** 80%激甘ゾーンに封印が入った瞬間に3D確定演出を一度だけ再生するための記録 */
+    private val pachinkoArmedAnnouncedNodeIds = mutableSetOf<String>()
+    private var pachinko3DKakuteiView: Pachinko3DKakuteiBannerView? = null
+
+    /**
+     * チャット枠の可視領域（上部透明化フェード終了ライン〜下端）の中央80%（上下10%ずつ内側）に
+     * 未解放のパチンコ封印が少しでも触れているかを判定し、該当する封印ターゲットを返す。
+     */
+    private fun findArmedPachinkoSealInSweetSpot(): ChatRichTextFormatter.SealHitTarget? {
+        if (!::recyclerView.isInitialized) return null
+        if (ChatRichTextFormatter.currentPreset(this) != ChatRichTextFormatter.Preset.PACHINKO_FEVER) return null
+
+        val rvLoc = IntArray(2)
+        recyclerView.getLocationOnScreen(rvLoc)
+        val rvTop = rvLoc[1].toFloat()
+        val rvBottom = (rvLoc[1] + recyclerView.height).toFloat()
+        if (rvBottom <= rvTop) return null
+
+        val fadeLayout = findViewById<FadingLayout>(R.id.fade_layout)
+        val visibleTop = if (fadeLayout != null && fadeLayout.fadeEnabled) {
+            val flLoc = IntArray(2)
+            fadeLayout.getLocationOnScreen(flLoc)
+            (flLoc[1] + fadeLayout.fadeStart + fadeLayout.fadeHeight).coerceIn(rvTop, rvBottom)
+        } else {
+            rvTop
+        }
+        val visibleHeight = (rvBottom - visibleTop).coerceAtLeast(1f)
+        val margin = visibleHeight * 0.10f
+        val sweetTop = visibleTop + margin
+        val sweetBottom = rvBottom - margin
+
+        for (i in 0 until recyclerView.childCount) {
+            val child = recyclerView.getChildAt(i) ?: continue
+            val tv = child.findViewById<TextView>(R.id.text_message_ai) ?: continue
+            if (tv.visibility != View.VISIBLE) continue
+            val bounds = ChatRichTextFormatter.findFirstActiveSealBounds(tv) ?: continue
+            // 少しでも80%ゾーンに接触していれば激甘タップ判定ON
+            if (bounds.rectOnScreen.bottom >= sweetTop && bounds.rectOnScreen.top <= sweetBottom) {
+                return bounds.target
+            }
+        }
+        return null
+    }
+
+    /** スクロール・レイアウト更新時に激甘判定ONの瞬間を検知して3D漢字確定演出を発火する */
+    private fun checkPachinkoSweetSpotArming() {
+        val armed = findArmedPachinkoSealInSweetSpot() ?: return
+        if (pachinkoArmedAnnouncedNodeIds.add(armed.nodeId)) {
+            playPachinko3DKakuteiOverlay()
+            triggerPachinkoHaptics(heavy = true)
+            GestureDebugLog.log(
+                this,
+                "Chat.ARMED",
+                "SWEET_SPOT_ON node=${armed.nodeId.take(8)}"
+            )
+        }
+    }
+
+    /** 激甘判定ON時にパチンコ3D漢字「激熱突入」確定演出を再生する */
+    private fun playPachinko3DKakuteiOverlay() {
+        ensurePachinkoOverlays()
+        pachinko3DKakuteiView?.playKakutei()
+    }
+
+    /** 画面どこでもタップ時に、上部ボタンや下部入力バーなど操作UIへのタップだけは誤爆させない判定 */
+    private fun isTouchOnInteractiveChatControl(rawX: Float, rawY: Float): Boolean {
+        val loc = IntArray(2)
+        val protectedIds = intArrayOf(
+            R.id.btn_close_chat,
+            R.id.btn_options,
+            R.id.btn_chat_set_images,
+            R.id.btn_send,
+            R.id.chat_input,
+            R.id.btn_current_model,
+            R.id.btn_generate_first_user_line,
+            R.id.tv_openrouter_counter
+        )
+        for (id in protectedIds) {
+            val v = findViewById<View>(id) ?: continue
+            if (v.visibility != View.VISIBLE || v.width <= 0 || v.height <= 0) continue
+            v.getLocationOnScreen(loc)
+            if (rawX >= loc[0] && rawX <= loc[0] + v.width && rawY >= loc[1] && rawY <= loc[1] + v.height) {
+                return true
+            }
+        }
+        // 下部入力バー全体（送信・マイク・入力枠の行）も保護
+        if (::chatInput.isInitialized) {
+            val inputParent = chatInput.parent as? View
+            if (inputParent != null && inputParent.visibility == View.VISIBLE && inputParent.height > 0) {
+                inputParent.getLocationOnScreen(loc)
+                if (rawY >= loc[1]) return true
+            }
+        }
+        return false
+    }
+
     /** Finds an active (unrevealed) Pachinko frosted-glass seal under screen coordinates (rawX, rawY). */
     private fun findPachinkoSealAtScreenPos(rawX: Float, rawY: Float): ChatRichTextFormatter.SealHitTarget? {
         if (!::recyclerView.isInitialized) return null
@@ -2041,6 +2486,24 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         this,
                         "Chat.DOWN",
                         "raw=(${event.rawX.toInt()},${event.rawY.toInt()}) preset=${preset.code} SEAL_HIT=${sealHit.nodeId.take(8)} hits=${ChatRichTextFormatter.getSealHitCount(sealHit.nodeId)}"
+                    )
+                    return super.dispatchTouchEvent(event)
+                }
+                // 激甘判定: 封印がチャット可視領域の中央80%に少しでも入っていれば、操作ボタン以外の画面どこをタップしても砕ける
+                val armedSeal = findArmedPachinkoSealInSweetSpot()
+                if (armedSeal != null && !isTouchOnInteractiveChatControl(event.rawX, event.rawY)) {
+                    if (pachinkoArmedAnnouncedNodeIds.add(armedSeal.nodeId)) {
+                        playPachinko3DKakuteiOverlay()
+                    }
+                    activeSealTouchTarget = armedSeal
+                    sealTouchDownRawX = event.rawX
+                    sealTouchDownRawY = event.rawY
+                    sealTouchDownTimeMs = nowUptime
+                    cancelWallpaperTapGesture(suppressWindowMs = 2500L)
+                    GestureDebugLog.log(
+                        this,
+                        "Chat.DOWN",
+                        "raw=(${event.rawX.toInt()},${event.rawY.toInt()}) preset=${preset.code} SWEET_SPOT_HIT=${armedSeal.nodeId.take(8)} hits=${ChatRichTextFormatter.getSealHitCount(armedSeal.nodeId)}"
                     )
                     return super.dispatchTouchEvent(event)
                 }
@@ -2673,6 +3136,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         )
         recyclerView.adapter = adapter
 
+        recyclerView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            recyclerView.post { checkPachinkoSweetSpotArming() }
+        }
         recyclerView.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
                 when (newState) {
@@ -2726,6 +3192,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     cancelPendingBottomScroll()
                 }
                 chatStick.onUserMoved(chatDistanceFromBottomPx(), allowRejoin = false)
+                checkPachinkoSweetSpotArming()
             }
         })
 
@@ -3207,6 +3674,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         replySessionPinned = intent.getStringExtra(ChatReplyNotifications.EXTRA_SESSION)
         applyPinnedChatWindowCover()
         ChatRichTextFormatter.resetAllSeals()
+        pachinkoArmedAnnouncedNodeIds.clear()
         try {
             TagManager.loadTags(this)
             loadCurrentSession()
@@ -4885,6 +5353,15 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
             root.addView(pachinkoBlackoutView)
         }
+        if (pachinko3DKakuteiView == null) {
+            pachinko3DKakuteiView = Pachinko3DKakuteiBannerView(this).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            root.addView(pachinko3DKakuteiView)
+        }
         if (pachinkoShatterView == null) {
             pachinkoShatterView = PachinkoGlassShatterView(this).apply {
                 layoutParams = android.widget.FrameLayout.LayoutParams(
@@ -5163,6 +5640,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 triggerPachinkoCrackHaptics(stage = 3)
                 shakeChatScreen(intensityDp = 10.5f)
                 shatterView?.playGlassShatter(localRect)
+                pachinko3DKakuteiView?.dismissImmediate()
                 playPachinkoBlackoutAndCutin("💎 封印粉砕!! FEVER ×${pachinkoRushCount}!! 💎", withBlackout = false)
                 updatePachinkoRushBadge()
             }
@@ -5269,6 +5747,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         super.onStop()
         // ホーム画面へ戻る・他アプリ／別壁紙へ切り替えたタイミングでパチンコ封印をリセットし、再表示時に同じ場所へ再封印する
         ChatRichTextFormatter.resetAllSeals()
+        pachinkoArmedAnnouncedNodeIds.clear()
     }
 
     override fun onDestroy() {

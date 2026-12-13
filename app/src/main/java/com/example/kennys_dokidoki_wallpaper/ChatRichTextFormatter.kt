@@ -204,6 +204,59 @@ object ChatRichTextFormatter {
         return null
     }
 
+    /** Screen-space & window-space bounds of an active (unrevealed) Pachinko frosted-glass seal. */
+    data class ActiveSealBounds(
+        val target: SealHitTarget,
+        val rectOnScreen: RectF
+    )
+
+    /**
+     * Returns the first active (unrevealed) Pachinko frosted-glass seal inside [textView]
+     * along with both its window-space rect (for shatter animation) and screen-space rect
+     * (for 80% visible sweet-spot detection).
+     */
+    fun findFirstActiveSealBounds(textView: TextView): ActiveSealBounds? {
+        val spanned = textView.text as? android.text.Spanned ?: return null
+        val metaSpans = spanned.getSpans(0, spanned.length, PachinkoSealMetaSpan::class.java)
+        if (metaSpans.isEmpty()) return null
+        val layout = textView.layout ?: return null
+
+        val screenLoc = IntArray(2)
+        textView.getLocationOnScreen(screenLoc)
+        val winLoc = IntArray(2)
+        textView.getLocationInWindow(winLoc)
+
+        for (meta in metaSpans) {
+            if (isSealRevealed(meta.nodeId)) continue
+            val s = spanned.getSpanStart(meta)
+            val e = spanned.getSpanEnd(meta)
+            if (s < 0 || e <= s) continue
+            val startLine = layout.getLineForOffset(s.coerceIn(0, spanned.length))
+            val endLine = layout.getLineForOffset((e - 1).coerceIn(0, spanned.length))
+
+            val contentLeft = textView.totalPaddingLeft.toFloat() - textView.scrollX
+            val contentRight = (textView.width - textView.totalPaddingRight).toFloat() - textView.scrollX
+            val contentTop = textView.totalPaddingTop + layout.getLineTop(startLine).toFloat() - textView.scrollY
+            val contentBottom = textView.totalPaddingTop + layout.getLineBottom(endLine).toFloat() - textView.scrollY
+            if (contentBottom <= contentTop) continue
+
+            val rectOnScreen = RectF(
+                screenLoc[0] + contentLeft,
+                screenLoc[1] + contentTop,
+                screenLoc[0] + contentRight,
+                screenLoc[1] + contentBottom
+            )
+            val rectInWindow = RectF(
+                winLoc[0] + contentLeft,
+                winLoc[1] + contentTop,
+                winLoc[0] + contentRight,
+                winLoc[1] + contentBottom
+            )
+            return ActiveSealBounds(SealHitTarget(meta.nodeId, rectInWindow), rectOnScreen)
+        }
+        return null
+    }
+
     /** Returns true if [textView] currently contains any unrevealed Pachinko frosted-glass seal. */
     fun hasActiveSealInTextView(textView: TextView): Boolean {
         val spanned = textView.text as? android.text.Spanned ?: return false
