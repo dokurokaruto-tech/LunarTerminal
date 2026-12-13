@@ -493,10 +493,11 @@ internal class MusicWallpaperRenderer {
 
     fun release() {
         lastArtPreRounded = false
-        staticCacheBitmap?.recycle()
+        // RenderThread が前フレームのハードウェア描画で参照中の可能性があるため recycle() せず GC に委ねる
         staticCacheBitmap = null
         staticCacheKey = null
         staticCacheTheme = null
+        cachedFluidPalette = null
         fluidBgRenderer.release()
     }
 

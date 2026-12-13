@@ -2,7 +2,7 @@ package com.example.kennys_dokidoki_wallpaper
 
 import android.graphics.Bitmap
 import android.graphics.Color
-import java.util.concurrent.ConcurrentHashMap
+import android.util.LruCache
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -34,8 +34,8 @@ internal object MusicColorExtractor {
     private const val MAX_BG_VALUE = 0.42f
     private const val LIGHT_LUMA_THRESHOLD = 0.62f
 
-    private val cache = ConcurrentHashMap<String, Pair<Int, Int>>()
-    private val fluidCache = ConcurrentHashMap<String, MusicFluidPalette>()
+    private val cache = LruCache<String, Pair<Int, Int>>(128)
+    private val fluidCache = LruCache<String, MusicFluidPalette>(128)
 
     private const val FLUID_GRID = 48
     private const val FLUID_CLUSTER_K = 4
@@ -69,7 +69,7 @@ internal object MusicColorExtractor {
             )
         }
         if (!cacheKey.isNullOrBlank()) {
-            fluidCache[cacheKey]?.let { return it }
+            fluidCache.get(cacheKey)?.let { return it }
         }
 
         val sampled = sampleOpaquePixels(bitmap)
@@ -91,7 +91,7 @@ internal object MusicColorExtractor {
         }
 
         if (!cacheKey.isNullOrBlank()) {
-            fluidCache[cacheKey] = palette
+            fluidCache.put(cacheKey, palette)
         }
         return palette
     }
@@ -198,7 +198,7 @@ internal object MusicColorExtractor {
             return DEFAULT_BG to DEFAULT_ACCENT
         }
         if (!cacheKey.isNullOrBlank()) {
-            cache[cacheKey]?.let { return it }
+            cache.get(cacheKey)?.let { return it }
         }
 
         val hueWeights = FloatArray(HUE_BUCKETS)
@@ -277,7 +277,7 @@ internal object MusicColorExtractor {
         }
 
         if (!cacheKey.isNullOrBlank()) {
-            cache[cacheKey] = result
+            cache.put(cacheKey, result)
         }
         return result
     }

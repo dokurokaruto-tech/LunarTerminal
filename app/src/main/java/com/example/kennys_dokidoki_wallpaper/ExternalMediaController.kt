@@ -1,5 +1,6 @@
 package com.example.kennys_dokidoki_wallpaper
 
+import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -93,16 +94,24 @@ class ExternalMediaListenerService : NotificationListenerService() {
         ExternalMediaHub.onListenerDisconnected(applicationContext)
     }
 
+    private fun isRelevantMediaNotification(sbn: StatusBarNotification?): Boolean {
+        if (sbn == null || sbn.packageName == packageName) return false
+        val notif = sbn.notification
+        val isMedia = notif?.extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true ||
+            notif?.category == Notification.CATEGORY_TRANSPORT
+        return isMedia || ExternalMediaHub.isTrackedPackage(sbn.packageName)
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         super.onNotificationPosted(sbn)
-        if (sbn != null && sbn.packageName != packageName) {
+        if (isRelevantMediaNotification(sbn)) {
             ExternalMediaHub.scheduleRefresh(applicationContext)
         }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         super.onNotificationRemoved(sbn)
-        if (sbn != null && sbn.packageName != packageName) {
+        if (isRelevantMediaNotification(sbn)) {
             ExternalMediaHub.scheduleRefresh(applicationContext)
         }
     }
@@ -129,9 +138,24 @@ object ExternalMediaHub {
     private var selectedPackage: String? = null
     private var lastKnownPlayingPackages: Set<String> = emptySet()
 
+    private data class CachedControllerMeta(
+        val title: String,
+        val artist: String,
+        val album: String,
+        val durationMs: Long,
+        val inlineBitmap: Bitmap?,
+        val inlineSig: String?,
+        val artUri: String?
+    )
+
     private val trackedControllers = LinkedHashMap<String, MediaController>()
     private val controllerCallbacks = HashMap<String, MediaController.Callback>()
     private val preferredTokenByPkg = HashMap<String, MediaSession.Token>()
+    private val cachedMetaByToken = HashMap<MediaSession.Token, CachedControllerMeta>()
+    private val appLabelCache = HashMap<String, String>()
+
+    @Volatile
+    private var trackedPackagesSnapshot: Set<String> = emptySet()
 
     private val uriBitmapCache = object : LruCache<String, Bitmap>(8) {}
     private val inlineBitmapCache = object : LruCache<String, Bitmap>(8) {}
@@ -140,7 +164,16 @@ object ExternalMediaHub {
     @Volatile
     private var displayVisible: Boolean = true
     private var tickerJob: Job? = null
+    private val refreshRunnable = Runnable {
+        refreshPosted = false
+        appContext?.let { refresh(it) }
+    }
+    @Volatile
     private var refreshPosted: Boolean = false
+
+    fun isTrackedPackage(pkg: String?): Boolean {
+        return pkg != null && trackedPackagesSnapshot.contains(pkg)
+    }
 
     private val activeSessionsChangedListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
@@ -269,12 +302,10 @@ object ExternalMediaHub {
     fun scheduleRefresh(context: Context) {
         val app = context.applicationContext
         appContext = app
-        if (refreshPosted) return
+        val delayMs = if (displayVisible) 350L else 1200L
+        mainHandler.removeCallbacks(refreshRunnable)
         refreshPosted = true
-        mainHandler.postDelayed({
-            refreshPosted = false
-            refresh(app)
-        }, 220L)
+        mainHandler.postDelayed(refreshRunnable, delayMs)
     }
 
     fun refresh(context: Context) {
@@ -510,16 +541,24 @@ object ExternalMediaHub {
         }
         trackedControllers.clear()
         controllerCallbacks.clear()
+        cachedMetaByToken.clear()
+        trackedPackagesSnapshot = emptySet()
     }
 
     private fun scoreController(pkg: String, c: MediaController): Int {
-        val pbState = c.playbackState?.state ?: PlaybackState.STATE_NONE
-        val meta = c.metadata
-        val title = meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
-            ?.takeIf { it.isNotBlank() }
-            ?: meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+        val pbState = runCatching { c.playbackState?.state }.getOrNull() ?: PlaybackState.STATE_NONE
+        val token = c.sessionToken
+        val cachedTitle = cachedMetaByToken[token]?.title
+        val title = if (cachedTitle != null) {
+            cachedTitle
+        } else {
+            val meta = runCatching { c.metadata }.getOrNull()
+            meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
                 ?.takeIf { it.isNotBlank() }
-            ?: ""
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                    ?.takeIf { it.isNotBlank() }
+                ?: ""
+        }
         var score = 0
         if (isPlayingPlaybackState(pbState)) {
             score += 1000
@@ -529,7 +568,6 @@ object ExternalMediaHub {
         if (title.isNotBlank()) {
             score += 200
         }
-        val token = c.sessionToken
         if (preferredTokenByPkg[pkg] == token) {
             // 直前まで再生中だったセッションを最優先で維持（停止時に古い別曲へ戻るのを防ぐ）
             score += 160
@@ -544,7 +582,7 @@ object ExternalMediaHub {
         val incomingByPkg = LinkedHashMap<String, MediaController>()
         val bestScoreByPkg = HashMap<String, Int>()
         for (c in controllers) {
-            val pkg = c.packageName ?: continue
+            val pkg = runCatching { c.packageName }.getOrNull() ?: continue
             if (pkg == ownPkg) continue
             if (isControllerPlaying(c)) {
                 preferredTokenByPkg[pkg] = c.sessionToken
@@ -562,8 +600,11 @@ object ExternalMediaHub {
         for (pkg in removedPkgs) {
             val old = trackedControllers.remove(pkg)
             val cb = controllerCallbacks.remove(pkg)
-            if (old != null && cb != null) {
-                runCatching { old.unregisterCallback(cb) }
+            if (old != null) {
+                cachedMetaByToken.remove(old.sessionToken)
+                if (cb != null) {
+                    runCatching { old.unregisterCallback(cb) }
+                }
             }
         }
 
@@ -574,23 +615,30 @@ object ExternalMediaHub {
                 continue
             }
             if (existing != null) {
+                cachedMetaByToken.remove(existing.sessionToken)
                 controllerCallbacks.remove(pkg)?.let { oldCb ->
                     runCatching { existing.unregisterCallback(oldCb) }
                 }
             }
+            val token = controller.sessionToken
+            val initialMeta = runCatching { controller.metadata }.getOrNull()
+            cachedMetaByToken[token] = parseMetadata(pkg, initialMeta)
+
             val cb = object : MediaController.Callback() {
                 override fun onPlaybackStateChanged(state: PlaybackState?) {
                     if (state != null && isPlayingPlaybackState(state.state)) {
-                        preferredTokenByPkg[pkg] = controller.sessionToken
+                        preferredTokenByPkg[pkg] = token
                     }
                     rebuildState(context)
                 }
 
                 override fun onMetadataChanged(metadata: MediaMetadata?) {
+                    cachedMetaByToken[token] = parseMetadata(pkg, metadata)
                     rebuildState(context)
                 }
 
                 override fun onSessionDestroyed() {
+                    cachedMetaByToken.remove(token)
                     scheduleRefresh(context)
                 }
             }
@@ -601,7 +649,49 @@ object ExternalMediaHub {
             }
         }
 
+        // 追跡外トークンのキャッシュを掃除
+        val activeTokens = trackedControllers.values.map { it.sessionToken }.toSet()
+        cachedMetaByToken.keys.retainAll(activeTokens)
+        trackedPackagesSnapshot = trackedControllers.keys.toSet()
+
         rebuildState(context)
+    }
+
+    private fun isEffectivelySameSession(a: ExternalMediaSessionInfo?, b: ExternalMediaSessionInfo?): Boolean {
+        if (a === b) return true
+        if (a == null || b == null) return false
+        return a.packageName == b.packageName &&
+            a.title == b.title &&
+            a.artist == b.artist &&
+            a.album == b.album &&
+            a.artworkKey == b.artworkKey &&
+            a.isPlaying == b.isPlaying &&
+            a.durationMs == b.durationMs &&
+            a.canSkipNext == b.canSkipNext &&
+            a.canSkipPrevious == b.canSkipPrevious &&
+            a.canSeek == b.canSeek &&
+            kotlin.math.abs(a.positionMs - b.positionMs) < 500L
+    }
+
+    private fun isEffectivelySameState(prev: ExternalMediaState, next: ExternalMediaState): Boolean {
+        if (prev.enabled != next.enabled ||
+            prev.hasPermission != next.hasPermission ||
+            prev.preferLocalMode != next.preferLocalMode
+        ) {
+            return false
+        }
+        if (!isEffectivelySameSession(prev.activeSession, next.activeSession)) {
+            return false
+        }
+        if (prev.availableSessions.size != next.availableSessions.size) {
+            return false
+        }
+        for (i in prev.availableSessions.indices) {
+            if (!isEffectivelySameSession(prev.availableSessions[i], next.availableSessions[i])) {
+                return false
+            }
+        }
+        return true
     }
 
     private fun rebuildState(context: Context) {
@@ -616,7 +706,8 @@ object ExternalMediaHub {
         val newlyStartedPkg = nowPlayingPkgs.firstOrNull { it !in lastKnownPlayingPackages }
         lastKnownPlayingPackages = nowPlayingPkgs
 
-        var preferLocal = _state.value.preferLocalMode
+        val prevState = _state.value
+        var preferLocal = prevState.preferLocalMode
         if (newlyStartedPkg != null) {
             selectedPackage = newlyStartedPkg
             preferLocal = false
@@ -644,16 +735,22 @@ object ExternalMediaHub {
             preferLocal = false
         }
 
-        _state.value = ExternalMediaState(
-            enabled = isEnabled(context),
-            hasPermission = isNotificationAccessEnabled(context),
+        val enabled = isEnabled(context)
+        val hasPerm = isNotificationAccessEnabled(context)
+        val nextState = ExternalMediaState(
+            enabled = enabled,
+            hasPermission = hasPerm,
             activeSession = active,
             availableSessions = sessions,
             preferLocalMode = preferLocal,
-            tickNonce = SystemClock.elapsedRealtime()
+            tickNonce = prevState.tickNonce
         )
 
-        if (displayVisible && active != null && active.isPlaying && _state.value.enabled) {
+        if (!isEffectivelySameState(prevState, nextState)) {
+            _state.value = nextState.copy(tickNonce = SystemClock.elapsedRealtime())
+        }
+
+        if (displayVisible && active != null && active.isPlaying && enabled) {
             startTicker()
         } else {
             stopTicker()
@@ -687,25 +784,12 @@ object ExternalMediaHub {
         tickerJob = null
     }
 
-    private fun buildSessionInfo(
-        context: Context,
-        pkg: String,
-        controller: MediaController
-    ): ExternalMediaSessionInfo? {
-        val pb = controller.playbackState
-        val meta = controller.metadata
-        val pbState = pb?.state ?: PlaybackState.STATE_NONE
-
+    private fun parseMetadata(pkg: String, meta: MediaMetadata?): CachedControllerMeta {
         val title = meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
             ?.takeIf { it.isNotBlank() }
             ?: meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
                 ?.takeIf { it.isNotBlank() }
             ?: ""
-
-        // タイトルも再生状態も空のゴーストセッションは除外
-        if (title.isBlank() && (pbState == PlaybackState.STATE_NONE || pbState == PlaybackState.STATE_STOPPED)) {
-            return null
-        }
 
         val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
             ?.takeIf { it.isNotBlank() }
@@ -719,83 +803,160 @@ object ExternalMediaHub {
 
         val album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
         val durationMs = (meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
+        val inlinePair = extractSoftwareBitmapCached(pkg, meta)
+        val artUri = extractArtworkUri(meta)
+
+        return CachedControllerMeta(
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = durationMs,
+            inlineBitmap = inlinePair?.first,
+            inlineSig = inlinePair?.second,
+            artUri = artUri
+        )
+    }
+
+    private fun buildSessionInfo(
+        context: Context,
+        pkg: String,
+        controller: MediaController
+    ): ExternalMediaSessionInfo? {
+        val pb = runCatching { controller.playbackState }.getOrNull()
+        val pbState = pb?.state ?: PlaybackState.STATE_NONE
+        val token = controller.sessionToken
+        val cached = cachedMetaByToken[token] ?: run {
+            val fetched = parseMetadata(pkg, runCatching { controller.metadata }.getOrNull())
+            cachedMetaByToken[token] = fetched
+            fetched
+        }
+
+        // タイトルも再生状態も空のゴーストセッションは除外
+        if (cached.title.isBlank() && (pbState == PlaybackState.STATE_NONE || pbState == PlaybackState.STATE_STOPPED)) {
+            return null
+        }
+
         val rawPos = (pb?.position ?: 0L).coerceAtLeast(0L)
         val speed = pb?.playbackSpeed ?: 1.0f
         val lastUpdate = pb?.lastPositionUpdateTime?.takeIf { it > 0L } ?: SystemClock.elapsedRealtime()
         val isPlaying = isPlayingPlaybackState(pbState)
         val actions = pb?.actions ?: 0L
 
-        val inlinePair = extractSoftwareBitmapCached(pkg, meta)
-        val artUri = extractArtworkUri(meta)
         val resolvedBmp: Bitmap?
         val bmpSig: String
-        if (inlinePair != null) {
-            resolvedBmp = inlinePair.first
-            bmpSig = inlinePair.second
-        } else if (artUri != null) {
-            resolvedBmp = uriBitmapCache.get(artUri) ?: run {
-                requestAsyncUriBitmap(context, artUri)
+        val inlineBmp = cached.inlineBitmap?.takeIf { !it.isRecycled }
+        if (inlineBmp != null && cached.inlineSig != null) {
+            resolvedBmp = inlineBmp
+            bmpSig = cached.inlineSig
+        } else if (cached.artUri != null) {
+            val uri = cached.artUri
+            resolvedBmp = uriBitmapCache.get(uri)?.takeIf { !it.isRecycled } ?: run {
+                requestAsyncUriBitmap(context, uri)
                 null
             }
-            bmpSig = if (resolvedBmp != null) "uri:${artUri.hashCode()}" else "uri-pending:${artUri.hashCode()}"
+            bmpSig = if (resolvedBmp != null) "uri:${uri.hashCode()}" else "uri-pending:${uri.hashCode()}"
         } else {
             resolvedBmp = null
             bmpSig = "none"
         }
-        val artKey = "ext:$pkg:$title:$bmpSig"
+        val artKey = "ext:$pkg:${cached.title}:$bmpSig"
+        val appLabel = resolveFriendlyAppLabel(context, pkg)
 
         return ExternalMediaSessionInfo(
             packageName = pkg,
-            appLabel = resolveFriendlyAppLabel(context, pkg),
-            title = title.ifBlank { resolveFriendlyAppLabel(context, pkg) },
-            artist = artist,
-            album = album,
+            appLabel = appLabel,
+            title = cached.title.ifBlank { appLabel },
+            artist = cached.artist,
+            album = cached.album,
             artwork = resolvedBmp,
             artworkKey = artKey,
             isPlaying = isPlaying,
             positionMs = rawPos,
-            durationMs = durationMs,
+            durationMs = cached.durationMs,
             playbackSpeed = speed,
             lastUpdateElapsedMs = lastUpdate,
             canSkipNext = (actions and PlaybackState.ACTION_SKIP_TO_NEXT) != 0L,
             canSkipPrevious = (actions and PlaybackState.ACTION_SKIP_TO_PREVIOUS) != 0L,
-            canSeek = (actions and PlaybackState.ACTION_SEEK_TO) != 0L || durationMs > 0L
+            canSeek = (actions and PlaybackState.ACTION_SEEK_TO) != 0L || cached.durationMs > 0L
         )
+    }
+
+    private fun computeSamplePixelHash(bmp: Bitmap): Long {
+        val w = bmp.width
+        val h = bmp.height
+        var hash = -3750763034362895579L // FNV-1a 64-bit offset basis
+        hash = (hash xor w.toLong()) * 1099511628211L
+        hash = (hash xor h.toLong()) * 1099511628211L
+        val xs = intArrayOf(w / 6, w / 2, (w * 5) / 6)
+        val ys = intArrayOf(h / 6, h / 2, (h * 5) / 6)
+        for (y in ys) {
+            val cy = y.coerceIn(0, h - 1)
+            for (x in xs) {
+                val cx = x.coerceIn(0, w - 1)
+                val px = runCatching { bmp.getPixel(cx, cy) }.getOrDefault(0)
+                hash = (hash xor px.toLong()) * 1099511628211L
+            }
+        }
+        return hash
     }
 
     private fun extractSoftwareBitmapCached(pkg: String, meta: MediaMetadata?): Pair<Bitmap, String>? {
         if (meta == null) return null
-        val raw = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
-            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
-            ?: return null
+        val raw = runCatching {
+            meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                ?: meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        }.getOrNull() ?: return null
         if (raw.isRecycled || raw.width <= 0 || raw.height <= 0) return null
-        val sig = "${raw.width}x${raw.height}:${raw.generationId}"
-        val cacheKey = "$pkg:$sig"
-        inlineBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { cached ->
-            return cached to sig
+
+        val isHardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && raw.config == Bitmap.Config.HARDWARE
+        val rawDims = "${raw.width}x${raw.height}"
+
+        // ソフトウェア Bitmap ならコピー前に 9 ピクセルハッシュでキャッシュヒット判定（Binder の generationId 変動を完全回避）
+        val preSig: String? = if (!isHardware) {
+            val s = "$rawDims:${java.lang.Long.toHexString(computeSamplePixelHash(raw))}"
+            inlineBitmapCache.get("$pkg:$s")?.takeIf { !it.isRecycled }?.let { cached ->
+                return cached to s
+            }
+            s
+        } else {
+            null
         }
+
         val copied = runCatching {
             val maxDim = 720
             if (raw.width > maxDim || raw.height > maxDim) {
                 val scale = maxDim.toFloat() / kotlin.math.max(raw.width, raw.height).toFloat()
                 val sw = (raw.width * scale).toInt().coerceAtLeast(1)
                 val sh = (raw.height * scale).toInt().coerceAtLeast(1)
-                val soft = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && raw.config == Bitmap.Config.HARDWARE) {
+                val soft = if (isHardware) {
                     raw.copy(Bitmap.Config.ARGB_8888, false)
                 } else {
                     raw
                 }
-                Bitmap.createScaledBitmap(soft, sw, sh, true)
+                if (soft == null || soft.isRecycled) {
+                    null
+                } else {
+                    val scaled = Bitmap.createScaledBitmap(soft, sw, sh, true)
+                    if (soft !== raw && soft !== scaled) {
+                        soft.recycle()
+                    }
+                    scaled
+                }
             } else {
                 raw.copy(Bitmap.Config.ARGB_8888, false)
             }
-        }.getOrNull() ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && raw.config == Bitmap.Config.HARDWARE) {
-            null
-        } else {
-            raw
-        }
+        }.getOrNull() ?: if (isHardware) null else raw
+
         if (copied == null || copied.isRecycled) return null
+        val sig = preSig ?: "$rawDims:${java.lang.Long.toHexString(computeSamplePixelHash(copied))}"
+        val cacheKey = "$pkg:$sig"
+        inlineBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { cached ->
+            if (copied !== raw && copied !== cached) {
+                copied.recycle()
+            }
+            return cached to sig
+        }
         inlineBitmapCache.put(cacheKey, copied)
         return copied to sig
     }
@@ -865,7 +1026,7 @@ object ExternalMediaHub {
     }
 
     private fun isControllerPlaying(controller: MediaController): Boolean {
-        val st = controller.playbackState?.state ?: return false
+        val st = runCatching { controller.playbackState?.state }.getOrNull() ?: return false
         return isPlayingPlaybackState(st)
     }
 
@@ -874,7 +1035,8 @@ object ExternalMediaHub {
     }
 
     private fun resolveFriendlyAppLabel(context: Context, pkg: String): String {
-        return when {
+        appLabelCache[pkg]?.let { return it }
+        val resolved = when {
             pkg == "com.brave.browser" || pkg.startsWith("com.brave.") -> "Brave"
             pkg == "com.google.android.youtube" -> "YouTube"
             pkg == "com.google.android.apps.youtube.music" -> "YT Music"
@@ -889,5 +1051,7 @@ object ExternalMediaHub {
                 context.packageManager.getApplicationLabel(ai).toString().ifBlank { pkg }
             }.getOrDefault(pkg.substringAfterLast('.'))
         }
+        appLabelCache[pkg] = resolved
+        return resolved
     }
 }
