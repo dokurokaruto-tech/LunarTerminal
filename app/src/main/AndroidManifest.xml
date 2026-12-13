@@ -283,6 +283,18 @@
             </intent-filter>
         </service>
 
+
+        <!-- 外部アプリ（Brave / YouTube / Spotify等）のメディア連携用 通知リスナーサービス -->
+        <service
+            android:name=".ExternalMediaListenerService"
+            android:exported="true"
+            android:label="LunarTerminal 外部メディア連携"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <!-- LunarTerminal アプリ内 APK アップデート用 FileProvider -->
         <provider
             android:name="androidx.core.content.FileProvider"

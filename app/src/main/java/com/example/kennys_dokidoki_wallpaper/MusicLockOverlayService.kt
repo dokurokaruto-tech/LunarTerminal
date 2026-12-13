@@ -562,10 +562,15 @@ class MusicLockOverlayService : AccessibilityService() {
     }
 
     private fun dispatchHit(hit: MusicWallpaperHit) {
+        ExternalMediaHub.ensureStarted(applicationContext)
         val lockLayout = MusicWallpaperLayoutStore.activeLockLayout.value
+        val localState = MusicPlayerController.state.value
+        val extSession = ExternalMediaHub.activeDisplaySession(localState)
         when (hit) {
             MusicWallpaperHit.PlayPause -> {
-                if (MusicPlayerController.state.value.currentTrack == null) {
+                if (extSession != null) {
+                    ExternalMediaHub.togglePlayPause()
+                } else if (localState.currentTrack == null) {
                     val tracks = MusicLibraryStore.snapshot.value.tracks
                     if (tracks.isNotEmpty()) {
                         MusicPlayerController.playQueue(applicationContext, tracks, startIndex = 0)
@@ -576,21 +581,37 @@ class MusicLockOverlayService : AccessibilityService() {
                 MusicTapSoundPlayer.play(applicationContext, lockLayout.effectiveSfx(MusicTapSound.KEYPRESS), lockLayout.sfxVolume)
             }
             MusicWallpaperHit.Previous -> {
-                MusicPlayerController.previous(applicationContext)
+                if (extSession != null) {
+                    ExternalMediaHub.skipPrevious()
+                } else {
+                    MusicPlayerController.previous(applicationContext)
+                }
                 MusicTapSoundPlayer.play(applicationContext, lockLayout.effectiveSfx(MusicTapSound.KEYPRESS), lockLayout.sfxVolume)
             }
             MusicWallpaperHit.Next -> {
-                MusicPlayerController.next(applicationContext)
+                if (extSession != null) {
+                    ExternalMediaHub.skipNext()
+                } else {
+                    MusicPlayerController.next(applicationContext)
+                }
                 MusicTapSoundPlayer.play(applicationContext, lockLayout.effectiveSfx(MusicTapSound.KEYPRESS), lockLayout.sfxVolume)
             }
             MusicWallpaperHit.CyclePlayMode -> {
-                MusicPlayerController.cyclePlayMode()
+                if (extSession != null) {
+                    ExternalMediaHub.cycleSource(localState)
+                } else {
+                    MusicPlayerController.cyclePlayMode()
+                }
                 MusicTapSoundPlayer.play(applicationContext, lockLayout.effectiveSfx(MusicTapSound.KEYPRESS), lockLayout.sfxVolume)
             }
             MusicWallpaperHit.OpenQueue -> {
                 MusicTapSoundPlayer.play(applicationContext, lockLayout.effectiveSfx(MusicTapSound.NOTES), lockLayout.sfxVolume)
-                runCatching {
-                    startActivity(MusicQueueSheetActivity.createIntent(applicationContext))
+                if (extSession != null) {
+                    ExternalMediaHub.openActiveSourceApp(applicationContext)
+                } else {
+                    runCatching {
+                        startActivity(MusicQueueSheetActivity.createIntent(applicationContext))
+                    }
                 }
             }
             is MusicWallpaperHit.Seek -> applySeek(hit.fraction)
@@ -600,7 +621,16 @@ class MusicLockOverlayService : AccessibilityService() {
     }
 
     private fun applySeek(fraction: Float) {
-        val dur = MusicPlayerController.state.value.durationMs
+        val localState = MusicPlayerController.state.value
+        val extSession = ExternalMediaHub.activeDisplaySession(localState)
+        if (extSession != null) {
+            val dur = extSession.durationMs
+            if (dur > 0L) {
+                ExternalMediaHub.seekTo((dur * fraction).toLong())
+            }
+            return
+        }
+        val dur = localState.durationMs
         if (dur > 0L) {
             MusicPlayerController.seekTo((dur * fraction).toLong())
         }

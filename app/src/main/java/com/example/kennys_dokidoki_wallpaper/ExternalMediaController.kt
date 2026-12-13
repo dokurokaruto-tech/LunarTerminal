@@ -1,0 +1,797 @@
+package com.example.kennys_dokidoki_wallpaper
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.util.LruCache
+import android.widget.LinearLayout
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+
+data class ExternalMediaSessionInfo(
+    val packageName: String,
+    val appLabel: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val artwork: Bitmap?,
+    val artworkKey: String,
+    val isPlaying: Boolean,
+    val positionMs: Long,
+    val durationMs: Long,
+    val playbackSpeed: Float,
+    val lastUpdateElapsedMs: Long,
+    val canSkipNext: Boolean,
+    val canSkipPrevious: Boolean,
+    val canSeek: Boolean
+) {
+    fun computeLivePositionMs(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Long {
+        val base = positionMs.coerceAtLeast(0L)
+        if (!isPlaying) {
+            return if (durationMs > 0L) base.coerceAtMost(durationMs) else base
+        }
+        val elapsed = (nowElapsedMs - lastUpdateElapsedMs).coerceAtLeast(0L)
+        val speed = if (playbackSpeed > 0.05f) playbackSpeed else 1.0f
+        val computed = base + (elapsed * speed).toLong()
+        return if (durationMs > 0L) computed.coerceIn(0L, durationMs) else computed.coerceAtLeast(0L)
+    }
+}
+
+data class ExternalMediaState(
+    val enabled: Boolean = true,
+    val hasPermission: Boolean = false,
+    val activeSession: ExternalMediaSessionInfo? = null,
+    val availableSessions: List<ExternalMediaSessionInfo> = emptyList(),
+    val preferLocalMode: Boolean = false,
+    val tickNonce: Long = 0L
+)
+
+/**
+ * Android 標準の NotificationListenerService。
+ * MediaSessionManager.getActiveSessions(...) で Brave・YouTube・Spotify 等の
+ * 再生中メディアセッションを検知・操作するために使用する。
+ */
+class ExternalMediaListenerService : NotificationListenerService() {
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        ExternalMediaHub.onListenerConnected(applicationContext)
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        ExternalMediaHub.onListenerDisconnected(applicationContext)
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        super.onNotificationPosted(sbn)
+        if (sbn != null && sbn.packageName != packageName) {
+            ExternalMediaHub.scheduleRefresh(applicationContext)
+        }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        super.onNotificationRemoved(sbn)
+        if (sbn != null && sbn.packageName != packageName) {
+            ExternalMediaHub.scheduleRefresh(applicationContext)
+        }
+    }
+}
+
+/**
+ * 外部アプリ（Brave / YouTube / YouTube Music / Spotify 等）のメディアセッションを監視し、
+ * ホーム画面・ロック画面の音楽壁紙プレーヤーからリアルタイム表示＆操作できるようにするハブ。
+ */
+object ExternalMediaHub {
+
+    private const val PREFS_NAME = "external_media_prefs"
+    private const val KEY_ENABLED = "enabled"
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val _state = MutableStateFlow(ExternalMediaState())
+    val state: StateFlow<ExternalMediaState> = _state.asStateFlow()
+
+    private var appContext: Context? = null
+    private var sessionManager: MediaSessionManager? = null
+    private var sessionsListenerRegistered: Boolean = false
+    private var selectedPackage: String? = null
+    private var lastKnownPlayingPackages: Set<String> = emptySet()
+
+    private val trackedControllers = LinkedHashMap<String, MediaController>()
+    private val controllerCallbacks = HashMap<String, MediaController.Callback>()
+
+    private val uriBitmapCache = object : LruCache<String, Bitmap>(16) {}
+    private val pendingUriLoads = ConcurrentHashMap<String, Boolean>()
+
+    private var tickerJob: Job? = null
+    private var refreshPosted: Boolean = false
+
+    private val activeSessionsChangedListener =
+        MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+            mainHandler.post {
+                val ctx = appContext ?: return@post
+                syncControllers(ctx, controllers.orEmpty())
+            }
+        }
+
+    fun isNotificationAccessEnabled(context: Context): Boolean {
+        val flat = Settings.Secure.getString(
+            context.contentResolver,
+            "enabled_notification_listeners"
+        ).orEmpty()
+        if (flat.isBlank()) {
+            return false
+        }
+        val expected = ComponentName(context, ExternalMediaListenerService::class.java)
+        val full = expected.flattenToString()
+        val short = expected.flattenToShortString()
+        return flat.split(':').any { token ->
+            val trimmed = token.trim()
+            trimmed.equals(full, ignoreCase = true) ||
+                trimmed.equals(short, ignoreCase = true) ||
+                ComponentName.unflattenFromString(trimmed) == expected
+        }
+    }
+
+    fun openNotificationAccessSettings(context: Context) {
+        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching {
+            context.startActivity(intent)
+        }.onFailure {
+            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(fallback) }
+        }
+    }
+
+    fun isEnabled(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_ENABLED, true)
+    }
+
+    fun setEnabled(context: Context, enabled: Boolean) {
+        val app = context.applicationContext
+        app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ENABLED, enabled)
+            .apply()
+        _state.value = _state.value.copy(
+            enabled = enabled,
+            preferLocalMode = if (enabled) false else _state.value.preferLocalMode
+        )
+        if (enabled) {
+            ensureStarted(app)
+            refresh(app)
+        } else {
+            stopTicker()
+        }
+    }
+
+    fun ensureStarted(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        val enabled = isEnabled(app)
+        val hasPerm = isNotificationAccessEnabled(app)
+        if (_state.value.enabled != enabled || _state.value.hasPermission != hasPerm) {
+            _state.value = _state.value.copy(enabled = enabled, hasPermission = hasPerm)
+        }
+        if (!hasPerm) {
+            unregisterSessionListener()
+            clearTrackedControllers()
+            return
+        }
+        if (sessionManager == null) {
+            sessionManager = app.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+        }
+        val mgr = sessionManager ?: return
+        val component = ComponentName(app, ExternalMediaListenerService::class.java)
+        if (!sessionsListenerRegistered) {
+            runCatching {
+                mgr.addOnActiveSessionsChangedListener(activeSessionsChangedListener, component, mainHandler)
+                sessionsListenerRegistered = true
+            }
+        }
+        refresh(app)
+    }
+
+    fun onListenerConnected(context: Context) {
+        mainHandler.post {
+            ensureStarted(context)
+        }
+    }
+
+    fun onListenerDisconnected(context: Context) {
+        mainHandler.post {
+            val hasPerm = isNotificationAccessEnabled(context)
+            _state.value = _state.value.copy(hasPermission = hasPerm)
+            if (!hasPerm) {
+                unregisterSessionListener()
+                clearTrackedControllers()
+            }
+        }
+    }
+
+    fun scheduleRefresh(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        if (refreshPosted) return
+        refreshPosted = true
+        mainHandler.postDelayed({
+            refreshPosted = false
+            refresh(app)
+        }, 220L)
+    }
+
+    fun refresh(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        val enabled = isEnabled(app)
+        val hasPerm = isNotificationAccessEnabled(app)
+        if (!hasPerm) {
+            unregisterSessionListener()
+            clearTrackedControllers()
+            _state.value = ExternalMediaState(
+                enabled = enabled,
+                hasPermission = false,
+                activeSession = null,
+                availableSessions = emptyList(),
+                preferLocalMode = false
+            )
+            stopTicker()
+            return
+        }
+        if (sessionManager == null) {
+            sessionManager = app.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+        }
+        val mgr = sessionManager ?: return
+        val component = ComponentName(app, ExternalMediaListenerService::class.java)
+        if (!sessionsListenerRegistered) {
+            runCatching {
+                mgr.addOnActiveSessionsChangedListener(activeSessionsChangedListener, component, mainHandler)
+                sessionsListenerRegistered = true
+            }
+        }
+        val controllers = runCatching {
+            mgr.getActiveSessions(component)
+        }.getOrNull() ?: return
+        syncControllers(app, controllers)
+    }
+
+    /**
+     * 現在のホーム画面／ロック画面壁紙で外部メディアを表示・操作すべきかどうかを返す。
+     * LunarTune 自身が再生中のときは常に LunarTune を優先する。
+     */
+    fun shouldDisplayExternal(localState: MusicPlaybackState): Boolean {
+        val st = _state.value
+        if (!st.enabled || !st.hasPermission) return false
+        if (st.activeSession == null) return false
+        if (localState.isPlaying) return false
+        if (st.preferLocalMode) return false
+        return true
+    }
+
+    fun activeDisplaySession(localState: MusicPlaybackState): ExternalMediaSessionInfo? {
+        return if (shouldDisplayExternal(localState)) _state.value.activeSession else null
+    }
+
+    fun togglePlayPause(): Boolean {
+        val controller = resolveActiveController() ?: return false
+        val st = controller.playbackState?.state ?: PlaybackState.STATE_NONE
+        return runCatching {
+            if (isPlayingPlaybackState(st)) {
+                controller.transportControls.pause()
+            } else {
+                controller.transportControls.play()
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    fun skipNext(): Boolean {
+        val controller = resolveActiveController() ?: return false
+        return runCatching {
+            controller.transportControls.skipToNext()
+            true
+        }.getOrDefault(false)
+    }
+
+    fun skipPrevious(): Boolean {
+        val controller = resolveActiveController() ?: return false
+        return runCatching {
+            controller.transportControls.skipToPrevious()
+            true
+        }.getOrDefault(false)
+    }
+
+    fun seekTo(positionMs: Long): Boolean {
+        val controller = resolveActiveController() ?: return false
+        return runCatching {
+            controller.transportControls.seekTo(positionMs.coerceAtLeast(0L))
+            appContext?.let { scheduleRefresh(it) }
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 左ボタン（ソース切替）タップ時:
+     * 複数の外部アプリがあれば順に切り替え、最後に LunarTune（ローカル）へ戻る。
+     */
+    fun cycleSource(localState: MusicPlaybackState): String {
+        val st = _state.value
+        val sessions = st.availableSessions
+        if (sessions.isEmpty()) {
+            _state.value = st.copy(preferLocalMode = true)
+            return "LunarTune"
+        }
+        if (st.preferLocalMode || localState.isPlaying) {
+            selectedPackage = sessions.first().packageName
+            _state.value = st.copy(
+                activeSession = sessions.first(),
+                preferLocalMode = false
+            )
+            return sessions.first().appLabel
+        }
+        val currentPkg = st.activeSession?.packageName
+        val idx = sessions.indexOfFirst { it.packageName == currentPkg }
+        return if (idx in 0 until sessions.lastIndex) {
+            val next = sessions[idx + 1]
+            selectedPackage = next.packageName
+            _state.value = st.copy(
+                activeSession = next,
+                preferLocalMode = false
+            )
+            next.appLabel
+        } else {
+            // 外部ソースを一巡したら LunarTune に戻る
+            _state.value = st.copy(preferLocalMode = true)
+            "LunarTune"
+        }
+    }
+
+    fun openActiveSourceApp(context: Context): Boolean {
+        val controller = resolveActiveController()
+        if (controller != null) {
+            val pending = runCatching { controller.sessionActivity }.getOrNull()
+            if (pending != null) {
+                val sent = runCatching {
+                    pending.send()
+                    true
+                }.getOrDefault(false)
+                if (sent) return true
+            }
+        }
+        val pkg = _state.value.activeSession?.packageName ?: return false
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg) ?: return false
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            context.startActivity(launchIntent)
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * MusicActivity や WallpaperDesigner から開く外部メディア連携設定ダイアログ。
+     */
+    fun showSettingsDialog(context: Context) {
+        ensureStarted(context)
+        val hasPerm = isNotificationAccessEnabled(context)
+        val enabled = isEnabled(context)
+        val sessions = _state.value.availableSessions
+        val dp = context.resources.displayMetrics.density
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((22 * dp).toInt(), (14 * dp).toInt(), (22 * dp).toInt(), (6 * dp).toInt())
+        }
+
+        val statusView = TextView(context).apply {
+            textSize = 13.5f
+            text = buildString {
+                append("通知へのアクセス: ")
+                append(if (hasPerm) "許可済み ✅" else "未許可 ⚠️")
+                append("\n\nBrave・YouTube・Spotify などの他アプリで再生中のメディアを検知し、ホーム画面／ロック画面の音楽壁紙から直接表示・操作できます。")
+                if (hasPerm) {
+                    append("\n\n検知中の外部アプリ: ")
+                    if (sessions.isEmpty()) {
+                        append("なし（他アプリで再生すると自動で表示されます）")
+                    } else {
+                        append(sessions.joinToString(" / ") {
+                            val icon = if (it.isPlaying) "▶" else "⏸"
+                            "$icon ${it.appLabel}: ${it.title.ifBlank { "再生中" }}"
+                        })
+                    }
+                } else {
+                    append("\n\n下の「通知アクセス設定を開く」から LunarTerminal をONにするとすぐ使えるようになります。")
+                }
+            }
+        }
+        container.addView(statusView)
+
+        val toggle = Switch(context).apply {
+            text = "外部メディア自動連携を有効にする"
+            isChecked = enabled
+            setPadding(0, (14 * dp).toInt(), 0, (4 * dp).toInt())
+            setOnCheckedChangeListener { _, checked ->
+                setEnabled(context, checked)
+                Toast.makeText(
+                    context,
+                    if (checked) "外部メディア連携をONにしました" else "外部メディア連携をOFFにしました",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        container.addView(toggle)
+
+        val builder = MaterialAlertDialogBuilder(context)
+            .setTitle("外部メディア連携 (Brave / YouTube等)")
+            .setView(container)
+            .setPositiveButton("閉じる", null)
+
+        builder.setNeutralButton(if (hasPerm) "通知アクセス設定" else "通知アクセス設定を開く") { _, _ ->
+            openNotificationAccessSettings(context)
+        }
+        builder.show()
+    }
+
+    private fun resolveActiveController(): MediaController? {
+        val pkg = _state.value.activeSession?.packageName ?: return null
+        return trackedControllers[pkg]
+    }
+
+    private fun unregisterSessionListener() {
+        if (sessionsListenerRegistered) {
+            runCatching {
+                sessionManager?.removeOnActiveSessionsChangedListener(activeSessionsChangedListener)
+            }
+            sessionsListenerRegistered = false
+        }
+    }
+
+    private fun clearTrackedControllers() {
+        for ((pkg, controller) in trackedControllers) {
+            controllerCallbacks[pkg]?.let { cb ->
+                runCatching { controller.unregisterCallback(cb) }
+            }
+        }
+        trackedControllers.clear()
+        controllerCallbacks.clear()
+    }
+
+    private fun syncControllers(context: Context, controllers: List<MediaController>) {
+        val ownPkg = context.packageName
+        val incomingByPkg = LinkedHashMap<String, MediaController>()
+        for (c in controllers) {
+            val pkg = c.packageName ?: continue
+            if (pkg == ownPkg) continue
+            // 同一パッケージで複数セッションがある場合は再生中を優先
+            val existing = incomingByPkg[pkg]
+            if (existing == null || (!isControllerPlaying(existing) && isControllerPlaying(c))) {
+                incomingByPkg[pkg] = c
+            }
+        }
+
+        // 消えたコントローラのコールバック解除
+        val removedPkgs = trackedControllers.keys.filter { it !in incomingByPkg.keys }
+        for (pkg in removedPkgs) {
+            val old = trackedControllers.remove(pkg)
+            val cb = controllerCallbacks.remove(pkg)
+            if (old != null && cb != null) {
+                runCatching { old.unregisterCallback(cb) }
+            }
+        }
+
+        // 新規・更新コントローラへコールバック登録
+        for ((pkg, controller) in incomingByPkg) {
+            val existing = trackedControllers[pkg]
+            if (existing != null && existing.sessionToken == controller.sessionToken) {
+                continue
+            }
+            if (existing != null) {
+                controllerCallbacks.remove(pkg)?.let { oldCb ->
+                    runCatching { existing.unregisterCallback(oldCb) }
+                }
+            }
+            val cb = object : MediaController.Callback() {
+                override fun onPlaybackStateChanged(state: PlaybackState?) {
+                    rebuildState(context)
+                }
+
+                override fun onMetadataChanged(metadata: MediaMetadata?) {
+                    rebuildState(context)
+                }
+
+                override fun onSessionDestroyed() {
+                    scheduleRefresh(context)
+                }
+            }
+            runCatching {
+                controller.registerCallback(cb, mainHandler)
+                trackedControllers[pkg] = controller
+                controllerCallbacks[pkg] = cb
+            }
+        }
+
+        rebuildState(context)
+    }
+
+    private fun rebuildState(context: Context) {
+        val sessions = ArrayList<ExternalMediaSessionInfo>(trackedControllers.size)
+        for ((pkg, controller) in trackedControllers) {
+            val info = buildSessionInfo(context, pkg, controller) ?: continue
+            sessions.add(info)
+        }
+
+        // 新しく再生を開始した外部アプリがあれば preferLocalMode を自動解除
+        val nowPlayingPkgs = sessions.filter { it.isPlaying }.map { it.packageName }.toSet()
+        val newlyStartedPkg = nowPlayingPkgs.firstOrNull { it !in lastKnownPlayingPackages }
+        lastKnownPlayingPackages = nowPlayingPkgs
+
+        var preferLocal = _state.value.preferLocalMode
+        if (newlyStartedPkg != null) {
+            selectedPackage = newlyStartedPkg
+            preferLocal = false
+        }
+
+        val active: ExternalMediaSessionInfo? = when {
+            sessions.isEmpty() -> null
+            else -> {
+                val bySelected = selectedPackage?.let { sel -> sessions.firstOrNull { it.packageName == sel } }
+                val firstPlaying = sessions.firstOrNull { it.isPlaying }
+                when {
+                    bySelected != null && bySelected.isPlaying -> bySelected
+                    firstPlaying != null -> {
+                        selectedPackage = firstPlaying.packageName
+                        firstPlaying
+                    }
+                    bySelected != null -> bySelected
+                    else -> sessions.first()
+                }
+            }
+        }
+
+        if (active == null) {
+            selectedPackage = null
+            preferLocal = false
+        }
+
+        _state.value = ExternalMediaState(
+            enabled = isEnabled(context),
+            hasPermission = isNotificationAccessEnabled(context),
+            activeSession = active,
+            availableSessions = sessions,
+            preferLocalMode = preferLocal,
+            tickNonce = SystemClock.elapsedRealtime()
+        )
+
+        if (active != null && active.isPlaying && _state.value.enabled) {
+            startTicker()
+        } else {
+            stopTicker()
+        }
+    }
+
+    private fun startTicker() {
+        if (tickerJob?.isActive == true) return
+        tickerJob = scope.launch {
+            while (isActive) {
+                delay(1000L)
+                val st = _state.value
+                val active = st.activeSession
+                if (!st.enabled || active == null || !active.isPlaying) {
+                    break
+                }
+                val livePos = active.computeLivePositionMs()
+                _state.value = st.copy(
+                    activeSession = active.copy(
+                        positionMs = livePos,
+                        lastUpdateElapsedMs = SystemClock.elapsedRealtime()
+                    ),
+                    tickNonce = SystemClock.elapsedRealtime()
+                )
+            }
+        }
+    }
+
+    private fun stopTicker() {
+        tickerJob?.cancel()
+        tickerJob = null
+    }
+
+    private fun buildSessionInfo(
+        context: Context,
+        pkg: String,
+        controller: MediaController
+    ): ExternalMediaSessionInfo? {
+        val pb = controller.playbackState
+        val meta = controller.metadata
+        val pbState = pb?.state ?: PlaybackState.STATE_NONE
+
+        val title = meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+            ?.takeIf { it.isNotBlank() }
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?.takeIf { it.isNotBlank() }
+            ?: ""
+
+        // タイトルも再生状態も空のゴーストセッションは除外
+        if (title.isBlank() && (pbState == PlaybackState.STATE_NONE || pbState == PlaybackState.STATE_STOPPED)) {
+            return null
+        }
+
+        val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+            ?.takeIf { it.isNotBlank() }
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                ?.takeIf { it.isNotBlank() }
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
+                ?.takeIf { it.isNotBlank() }
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_AUTHOR)
+                ?.takeIf { it.isNotBlank() }
+            ?: ""
+
+        val album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
+        val durationMs = (meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
+        val rawPos = (pb?.position ?: 0L).coerceAtLeast(0L)
+        val speed = pb?.playbackSpeed ?: 1.0f
+        val lastUpdate = pb?.lastPositionUpdateTime?.takeIf { it > 0L } ?: SystemClock.elapsedRealtime()
+        val isPlaying = isPlayingPlaybackState(pbState)
+        val actions = pb?.actions ?: 0L
+
+        val inlineBmp = extractSoftwareBitmap(meta)
+        val artUri = extractArtworkUri(meta)
+        val resolvedBmp: Bitmap? = inlineBmp ?: artUri?.let { uri ->
+            uriBitmapCache.get(uri) ?: run {
+                requestAsyncUriBitmap(context, uri)
+                null
+            }
+        }
+
+        val bmpSig = resolvedBmp?.let { "${it.width}x${it.height}:${it.generationId}" } ?: (artUri ?: "none")
+        val artKey = "ext:$pkg:$title:$bmpSig"
+
+        return ExternalMediaSessionInfo(
+            packageName = pkg,
+            appLabel = resolveFriendlyAppLabel(context, pkg),
+            title = title.ifBlank { resolveFriendlyAppLabel(context, pkg) },
+            artist = artist,
+            album = album,
+            artwork = resolvedBmp,
+            artworkKey = artKey,
+            isPlaying = isPlaying,
+            positionMs = rawPos,
+            durationMs = durationMs,
+            playbackSpeed = speed,
+            lastUpdateElapsedMs = lastUpdate,
+            canSkipNext = (actions and PlaybackState.ACTION_SKIP_TO_NEXT) != 0L,
+            canSkipPrevious = (actions and PlaybackState.ACTION_SKIP_TO_PREVIOUS) != 0L,
+            canSeek = (actions and PlaybackState.ACTION_SEEK_TO) != 0L || durationMs > 0L
+        )
+    }
+
+    private fun extractSoftwareBitmap(meta: MediaMetadata?): Bitmap? {
+        if (meta == null) return null
+        val raw = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+            ?: return null
+        if (raw.isRecycled || raw.width <= 0 || raw.height <= 0) return null
+        return runCatching {
+            raw.copy(Bitmap.Config.ARGB_8888, false)
+        }.getOrNull() ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && raw.config == Bitmap.Config.HARDWARE) {
+            null
+        } else {
+            raw
+        }
+    }
+
+    private fun extractArtworkUri(meta: MediaMetadata?): String? {
+        if (meta == null) return null
+        return meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)?.takeIf { it.isNotBlank() }
+            ?: meta.getString(MediaMetadata.METADATA_KEY_ART_URI)?.takeIf { it.isNotBlank() }
+            ?: meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)?.takeIf { it.isNotBlank() }
+    }
+
+    private fun requestAsyncUriBitmap(context: Context, uriStr: String) {
+        if (pendingUriLoads.putIfAbsent(uriStr, true) != null) return
+        val app = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            try {
+                val bmp = loadBitmapFromUri(app, uriStr)
+                if (bmp != null) {
+                    uriBitmapCache.put(uriStr, bmp)
+                    mainHandler.post { rebuildState(app) }
+                }
+            } finally {
+                pendingUriLoads.remove(uriStr)
+            }
+        }
+    }
+
+    private fun loadBitmapFromUri(context: Context, uriStr: String): Bitmap? {
+        return runCatching {
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            if (uriStr.startsWith("http://", ignoreCase = true) || uriStr.startsWith("https://", ignoreCase = true)) {
+                val conn = (URL(uriStr).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 6000
+                    instanceFollowRedirects = true
+                }
+                try {
+                    if (conn.responseCode in 200..299) {
+                        conn.inputStream.use { BitmapFactory.decodeStream(it, null, opts) }
+                    } else {
+                        null
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } else {
+                context.contentResolver.openInputStream(Uri.parse(uriStr))?.use {
+                    BitmapFactory.decodeStream(it, null, opts)
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun isControllerPlaying(controller: MediaController): Boolean {
+        val st = controller.playbackState?.state ?: return false
+        return isPlayingPlaybackState(st)
+    }
+
+    private fun isPlayingPlaybackState(state: Int): Boolean {
+        return state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
+    }
+
+    private fun resolveFriendlyAppLabel(context: Context, pkg: String): String {
+        return when {
+            pkg == "com.brave.browser" || pkg.startsWith("com.brave.") -> "Brave"
+            pkg == "com.google.android.youtube" -> "YouTube"
+            pkg == "com.google.android.apps.youtube.music" -> "YT Music"
+            pkg == "com.spotify.music" -> "Spotify"
+            pkg == "com.android.chrome" -> "Chrome"
+            pkg.startsWith("org.mozilla.firefox") -> "Firefox"
+            pkg == "tv.twitch.android.app" -> "Twitch"
+            pkg == "com.soundcloud.android" -> "SoundCloud"
+            pkg == "jp.nicovideo.nicobox" || pkg == "jp.nicovideo.android" -> "ニコニコ"
+            else -> runCatching {
+                val ai = context.packageManager.getApplicationInfo(pkg, 0)
+                context.packageManager.getApplicationLabel(ai).toString().ifBlank { pkg }
+            }.getOrDefault(pkg.substringAfterLast('.'))
+        }
+    }
+}

@@ -1014,6 +1014,8 @@ class MyWallpaperService : WallpaperService() {
                     WallpaperSourceKind.IMAGES -> currentBitmap == null
                 }
                 if (activeSourceKind == WallpaperSourceKind.MUSIC) {
+                    ExternalMediaHub.ensureStarted(applicationContext)
+                    ExternalMediaHub.refresh(applicationContext)
                     val km = getSystemService(android.app.KeyguardManager::class.java)
                     if (km?.isKeyguardLocked == true) {
                         lockMorphAnimator?.cancel()
@@ -1210,13 +1212,15 @@ class MyWallpaperService : WallpaperService() {
                     val lockLayout = MusicWallpaperLayoutStore.activeLockLayout.value
                     val effectiveLayout = MusicWallpaperLayout.lerp(homeLayout, lockLayout, lockMorphProgress)
                     val isMorphing = lockMorphProgress > 0.001f && lockMorphProgress < 0.999f
+                    val localMusicState = MusicPlayerController.state.value
                     musicRenderer.draw(
                         canvas = canvas,
-                        state = MusicPlayerController.state.value,
+                        state = localMusicState,
                         library = MusicLibraryStore.snapshot.value,
                         layout = effectiveLayout,
                         visualizerBands = musicVizBands,
-                        renderMode = if (isMorphing) RenderCacheMode.DIRECT else RenderCacheMode.CACHED
+                        renderMode = if (isMorphing) RenderCacheMode.DIRECT else RenderCacheMode.CACHED,
+                        externalSession = ExternalMediaHub.activeDisplaySession(localMusicState)
                     )
                 } else if (isAnimating && previousBitmap != null && currentBitmap != null) {
                     val progress = animationProgress.coerceIn(0f, 1f)
@@ -1828,10 +1832,18 @@ class MyWallpaperService : WallpaperService() {
             MusicLibraryStore.ensureLoaded(applicationContext)
             MusicWallpaperLayoutStore.ensureLoaded(applicationContext)
             MusicTapSoundPlayer.preload(applicationContext)
+            ExternalMediaHub.ensureStarted(applicationContext)
             if (musicStateJob?.isActive != true) {
                 musicStateJob = engineScope.launch {
                     launch {
                         MusicPlayerController.state.collect {
+                            if (engineVisible && activeSourceKind == WallpaperSourceKind.MUSIC) {
+                                draw()
+                            }
+                        }
+                    }
+                    launch {
+                        ExternalMediaHub.state.collect {
                             if (engineVisible && activeSourceKind == WallpaperSourceKind.MUSIC) {
                                 draw()
                             }
@@ -2037,46 +2049,75 @@ class MyWallpaperService : WallpaperService() {
 
         private fun executeMusicHit(hit: MusicWallpaperHit): Boolean {
             val layout = MusicWallpaperLayoutStore.activeLayout.value
+            val localState = MusicPlayerController.state.value
+            val extSession = ExternalMediaHub.activeDisplaySession(localState)
             return when (hit) {
                 MusicWallpaperHit.PlayPause -> {
-                    MusicLibraryStore.ensureLoaded(applicationContext)
-                    if (MusicPlayerController.state.value.currentTrack == null) {
-                        val tracks = MusicLibraryStore.snapshot.value.tracks
-                        if (tracks.isNotEmpty()) {
-                            MusicPlayerController.playQueue(applicationContext, tracks, startIndex = 0)
-                        }
+                    if (extSession != null) {
+                        ExternalMediaHub.togglePlayPause()
                     } else {
-                        MusicPlayerController.togglePlayPause(applicationContext)
+                        MusicLibraryStore.ensureLoaded(applicationContext)
+                        if (localState.currentTrack == null) {
+                            val tracks = MusicLibraryStore.snapshot.value.tracks
+                            if (tracks.isNotEmpty()) {
+                                MusicPlayerController.playQueue(applicationContext, tracks, startIndex = 0)
+                            }
+                        } else {
+                            MusicPlayerController.togglePlayPause(applicationContext)
+                        }
                     }
                     MusicTapSoundPlayer.play(applicationContext, layout.effectiveSfx(MusicTapSound.KEYPRESS), layout.sfxVolume)
                     true
                 }
                 MusicWallpaperHit.Previous -> {
-                    MusicPlayerController.previous(applicationContext)
+                    if (extSession != null) {
+                        ExternalMediaHub.skipPrevious()
+                    } else {
+                        MusicPlayerController.previous(applicationContext)
+                    }
                     MusicTapSoundPlayer.play(applicationContext, layout.effectiveSfx(MusicTapSound.KEYPRESS), layout.sfxVolume)
                     true
                 }
                 MusicWallpaperHit.Next -> {
-                    MusicPlayerController.next(applicationContext)
+                    if (extSession != null) {
+                        ExternalMediaHub.skipNext()
+                    } else {
+                        MusicPlayerController.next(applicationContext)
+                    }
                     MusicTapSoundPlayer.play(applicationContext, layout.effectiveSfx(MusicTapSound.KEYPRESS), layout.sfxVolume)
                     true
                 }
                 MusicWallpaperHit.CyclePlayMode -> {
-                    MusicPlayerController.cyclePlayMode()
+                    if (extSession != null) {
+                        ExternalMediaHub.cycleSource(localState)
+                    } else {
+                        MusicPlayerController.cyclePlayMode()
+                    }
                     MusicTapSoundPlayer.play(applicationContext, layout.effectiveSfx(MusicTapSound.KEYPRESS), layout.sfxVolume)
                     true
                 }
                 MusicWallpaperHit.OpenQueue -> {
                     MusicTapSoundPlayer.play(applicationContext, layout.effectiveSfx(MusicTapSound.NOTES), layout.sfxVolume)
-                    runCatching {
-                        startActivity(MusicQueueSheetActivity.createIntent(applicationContext))
+                    if (extSession != null) {
+                        ExternalMediaHub.openActiveSourceApp(applicationContext)
+                    } else {
+                        runCatching {
+                            startActivity(MusicQueueSheetActivity.createIntent(applicationContext))
+                        }
                     }
                     true
                 }
                 is MusicWallpaperHit.Seek -> {
-                    val dur = MusicPlayerController.state.value.durationMs
-                    if (dur > 0L) {
-                        MusicPlayerController.seekTo((dur * hit.fraction).toLong())
+                    if (extSession != null) {
+                        val dur = extSession.durationMs
+                        if (dur > 0L) {
+                            ExternalMediaHub.seekTo((dur * hit.fraction).toLong())
+                        }
+                    } else {
+                        val dur = localState.durationMs
+                        if (dur > 0L) {
+                            MusicPlayerController.seekTo((dur * hit.fraction).toLong())
+                        }
                     }
                     true
                 }

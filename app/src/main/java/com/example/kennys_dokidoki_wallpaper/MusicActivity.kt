@@ -1160,15 +1160,22 @@ class MusicActivity : AppCompatActivity() {
     private fun showAddMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
         val lockStatus = if (MusicLockOverlayService.isEnabled(this)) "ON" else "OFF"
+        val extStatus = when {
+            !ExternalMediaHub.isNotificationAccessEnabled(this) -> "要権限"
+            ExternalMediaHub.isEnabled(this) -> "ON"
+            else -> "OFF"
+        }
         popup.menu.add(0, 5, 0, "Wallpaper Designer")
         popup.menu.add(0, 6, 1, "Lock Screen Controls ($lockStatus)")
-        popup.menu.add(0, 8, 2, "Artwork Manager")
-        popup.menu.add(0, 3, 3, "Add Local Audio")
-        popup.menu.add(0, 4, 4, "App Cloud & Storage Settings")
+        popup.menu.add(0, 9, 2, "外部メディア連携 ($extStatus)")
+        popup.menu.add(0, 8, 3, "Artwork Manager")
+        popup.menu.add(0, 3, 4, "Add Local Audio")
+        popup.menu.add(0, 4, 5, "App Cloud & Storage Settings")
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 5 -> startActivity(MusicWallpaperDesignerActivity.createIntent(this))
                 6 -> MusicLockOverlayService.openAccessibilitySettings(this)
+                9 -> ExternalMediaHub.showSettingsDialog(this)
                 8 -> MusicCoverManagerSheet.show(this)
                 3 -> localAudioPicker.launch(arrayOf("audio/*"))
                 4 -> AppCloudSyncSettingsDialog.show(this)

@@ -535,6 +535,23 @@ class MusicWallpaperDesignerActivity : AppCompatActivity() {
             }
         )
 
+        val btnExternalMedia = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            val statusLabel = when {
+                !ExternalMediaHub.isNotificationAccessEnabled(this@MusicWallpaperDesignerActivity) -> "権限が必要"
+                ExternalMediaHub.isEnabled(this@MusicWallpaperDesignerActivity) -> "ON"
+                else -> "OFF"
+            }
+            text = "外部メディア連携 (Brave / YouTube等): $statusLabel"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (10 * dp).toInt() }
+            setOnClickListener {
+                ExternalMediaHub.showSettingsDialog(this@MusicWallpaperDesignerActivity)
+            }
+        }
+        panel.addView(btnExternalMedia)
+
         btnBgColor = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
             text = "Edit Track Background Color"
             layoutParams = LinearLayout.LayoutParams(
@@ -612,8 +629,10 @@ class MusicWallpaperDesignerActivity : AppCompatActivity() {
     }
 
     private fun observeLivePreview() {
+        ExternalMediaHub.ensureStarted(this)
         lifecycleScope.launch {
             launch { MusicPlayerController.state.collect { previewView.invalidate() } }
+            launch { ExternalMediaHub.state.collect { previewView.invalidate() } }
             launch { MusicLibraryStore.snapshot.collect { previewView.invalidate() } }
             launch { MusicWallpaperLayoutStore.activeLayout.collect { previewView.invalidate() } }
             launch { MusicWallpaperLayoutStore.activeLockLayout.collect { previewView.invalidate() } }
@@ -997,13 +1016,15 @@ class MusicWallpaperDesignerActivity : AppCompatActivity() {
             } else {
                 false
             }
+            val localState = MusicPlayerController.state.value
             renderer.draw(
                 canvas = canvas,
-                state = MusicPlayerController.state.value,
+                state = localState,
                 library = MusicLibraryStore.snapshot.value,
                 layout = active,
                 visualizerBands = previewBands,
-                renderMode = if (morphPreviewLayout != null) RenderCacheMode.DIRECT else RenderCacheMode.CACHED
+                renderMode = if (morphPreviewLayout != null) RenderCacheMode.DIRECT else RenderCacheMode.CACHED,
+                externalSession = ExternalMediaHub.activeDisplaySession(localState)
             )
             if (keepGoing || active.backgroundStyle == MusicBackgroundStyle.FLUID_GRADIENT) {
                 postInvalidateOnAnimation()

@@ -185,6 +185,10 @@ internal class MusicWallpaperRenderer {
     private val pillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
+    private val extBadgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        textAlign = Paint.Align.CENTER
+    }
 
     private val artRect = RectF()
     private val paletteRect = RectF()
@@ -201,7 +205,8 @@ internal class MusicWallpaperRenderer {
         library: MusicLibrarySnapshot,
         layout: MusicWallpaperLayout = MusicWallpaperLayoutStore.activeLayout.value,
         visualizerBands: FloatArray = emptyBands,
-        renderMode: RenderCacheMode = RenderCacheMode.CACHED
+        renderMode: RenderCacheMode = RenderCacheMode.CACHED,
+        externalSession: ExternalMediaSessionInfo? = null
     ) {
         val cw = canvas.width
         val ch = canvas.height
@@ -211,18 +216,18 @@ internal class MusicWallpaperRenderer {
         val w = cw.toFloat()
         val h = ch.toFloat()
         val unit = min(w, h)
-        val track = state.currentTrack ?: library.tracks.firstOrNull()
+        val track = if (externalSession != null) null else (state.currentTrack ?: library.tracks.firstOrNull())
         val isFluid = layout.backgroundStyle == MusicBackgroundStyle.FLUID_GRADIENT
 
         // 1. 動くグラデーション背景（FLUID_GRADIENT 時のみ先に描画）
         val theme = if (renderMode == RenderCacheMode.DIRECT) {
-            drawStaticDirect(canvas, w, h, unit, track, layout, isFluid)
+            drawStaticDirect(canvas, w, h, unit, track, layout, isFluid, externalSession)
         } else {
-            drawOrReuseStaticLayer(canvas, cw, ch, unit, track, layout, isFluid)
+            drawOrReuseStaticLayer(canvas, cw, ch, unit, track, layout, isFluid, externalSession)
         }
 
         // 2. 実音声FFT連動ビジュアライザー（ONかつ残存バーがある間のみ描画）
-        if (layout.showVisualizer && hasVisibleVisualizer(visualizerBands)) {
+        if (externalSession == null && layout.showVisualizer && hasVisibleVisualizer(visualizerBands)) {
             val cornerPx = (layout.cornerRadiusDp * (unit / 360f)).coerceAtLeast(0f)
             drawAudioVisualizer(
                 canvas = canvas,
@@ -236,7 +241,7 @@ internal class MusicWallpaperRenderer {
         }
 
         // 3. 動的コントロール部（シークバー・再生時間・5ボタン）
-        drawDynamicControls(canvas, w, h, unit, layout, track, state, theme)
+        drawDynamicControls(canvas, w, h, unit, layout, track, state, theme, externalSession)
     }
 
     private fun drawStaticDirect(
@@ -246,7 +251,8 @@ internal class MusicWallpaperRenderer {
         unit: Float,
         track: MusicTrack?,
         layout: MusicWallpaperLayout,
-        isFluid: Boolean
+        isFluid: Boolean,
+        externalSession: ExternalMediaSessionInfo? = null
     ): MusicThemeColors {
         val artSize = w * layout.artScale.coerceIn(0.40f, 0.96f)
         val artCenterX = w * layout.artCenterX.coerceIn(0.15f, 0.85f)
@@ -255,13 +261,18 @@ internal class MusicWallpaperRenderer {
         val artTop = artCenterY - artSize / 2f
         artRect.set(artLeft, artTop, artLeft + artSize, artTop + artSize)
 
-        val artKey = track?.artPath ?: track?.thumbPath
-        val cornerPx = (layout.cornerRadiusDp * (unit / 360f)).coerceAtLeast(0f)
-        val artPx = artSize.roundToInt().coerceIn(64, MAX_ART_DECODE_PX)
-        MusicArtworkPreloadCache.updateTargetGeometry(artPx, cornerPx)
-        val cachedArt = MusicArtworkPreloadCache.getOrLoad(track, artKey, artPx, cornerPx)
-        val art = cachedArt?.bitmap
-        lastArtPreRounded = cachedArt != null
+        val artKey = externalSession?.artworkKey ?: (track?.artPath ?: track?.thumbPath)
+        val art: Bitmap? = if (externalSession != null) {
+            lastArtPreRounded = false
+            externalSession.artwork
+        } else {
+            val cornerPx = (layout.cornerRadiusDp * (unit / 360f)).coerceAtLeast(0f)
+            val artPx = artSize.roundToInt().coerceIn(64, MAX_ART_DECODE_PX)
+            MusicArtworkPreloadCache.updateTargetGeometry(artPx, cornerPx)
+            val cachedArt = MusicArtworkPreloadCache.getOrLoad(track, artKey, artPx, cornerPx)
+            lastArtPreRounded = cachedArt != null
+            cachedArt?.bitmap
+        }
         val baseTheme = MusicColorExtractor.resolve(track, art)
         val theme = if (isFluid) {
             baseTheme.copy(foregroundArgb = 0xFFFFFFFF.toInt(), mutedForegroundArgb = 0xB8FFFFFF.toInt())
@@ -272,7 +283,7 @@ internal class MusicWallpaperRenderer {
             val palette = MusicColorExtractor.extractFluidPalette(artKey, art)
             fluidBgRenderer.draw(canvas, w, h, palette)
         }
-        renderStaticElements(canvas, w, h, unit, track, art, layout, theme, drawSolidBg = !isFluid)
+        renderStaticElements(canvas, w, h, unit, track, art, layout, theme, drawSolidBg = !isFluid, externalSession = externalSession)
         return theme
     }
 
@@ -283,7 +294,8 @@ internal class MusicWallpaperRenderer {
         unit: Float,
         track: MusicTrack?,
         layout: MusicWallpaperLayout,
-        isFluid: Boolean
+        isFluid: Boolean,
+        externalSession: ExternalMediaSessionInfo? = null
     ): MusicThemeColors {
         val w = cw.toFloat()
         val h = ch.toFloat()
@@ -294,7 +306,11 @@ internal class MusicWallpaperRenderer {
         val artTop = artCenterY - artSize / 2f
         artRect.set(artLeft, artTop, artLeft + artSize, artTop + artSize)
 
-        val key = "$cw:$ch:${track?.id}:${track?.artPath}:${track?.thumbPath}:${track?.title}:${track?.bgColorArgb}:$layout"
+        val key = if (externalSession != null) {
+            "$cw:$ch:EXT:${externalSession.artworkKey}:${externalSession.appLabel}:${externalSession.title}:${externalSession.artist}:$layout"
+        } else {
+            "$cw:$ch:${track?.id}:${track?.artPath}:${track?.thumbPath}:${track?.title}:${track?.bgColorArgb}:$layout"
+        }
         val existingBmp = staticCacheBitmap
         val existingTheme = staticCacheTheme
         if (key == staticCacheKey && existingBmp != null && !existingBmp.isRecycled && existingTheme != null) {
@@ -305,13 +321,18 @@ internal class MusicWallpaperRenderer {
             return existingTheme
         }
 
-        val artKey = track?.artPath ?: track?.thumbPath
-        val cornerPx = (layout.cornerRadiusDp * (unit / 360f)).coerceAtLeast(0f)
-        val artPx = artSize.roundToInt().coerceIn(64, MAX_ART_DECODE_PX)
-        MusicArtworkPreloadCache.updateTargetGeometry(artPx, cornerPx)
-        val cachedArt = MusicArtworkPreloadCache.getOrLoad(track, artKey, artPx, cornerPx)
-        val art = cachedArt?.bitmap
-        lastArtPreRounded = cachedArt != null
+        val artKey = externalSession?.artworkKey ?: (track?.artPath ?: track?.thumbPath)
+        val art: Bitmap? = if (externalSession != null) {
+            lastArtPreRounded = false
+            externalSession.artwork
+        } else {
+            val cornerPx = (layout.cornerRadiusDp * (unit / 360f)).coerceAtLeast(0f)
+            val artPx = artSize.roundToInt().coerceIn(64, MAX_ART_DECODE_PX)
+            MusicArtworkPreloadCache.updateTargetGeometry(artPx, cornerPx)
+            val cachedArt = MusicArtworkPreloadCache.getOrLoad(track, artKey, artPx, cornerPx)
+            lastArtPreRounded = cachedArt != null
+            cachedArt?.bitmap
+        }
         val baseTheme = MusicColorExtractor.resolve(track, art)
         val theme = if (isFluid) {
             baseTheme.copy(foregroundArgb = 0xFFFFFFFF.toInt(), mutedForegroundArgb = 0xB8FFFFFF.toInt())
@@ -333,12 +354,12 @@ internal class MusicWallpaperRenderer {
             fluidBgRenderer.draw(canvas, w, h, fluidPalette)
         }
         if (targetBmp == null) {
-            renderStaticElements(canvas, w, h, unit, track, art, layout, theme, drawSolidBg = !isFluid)
+            renderStaticElements(canvas, w, h, unit, track, art, layout, theme, drawSolidBg = !isFluid, externalSession = externalSession)
             return theme
         }
 
         val cacheCanvas = Canvas(targetBmp)
-        renderStaticElements(cacheCanvas, w, h, unit, track, art, layout, theme, drawSolidBg = !isFluid)
+        renderStaticElements(cacheCanvas, w, h, unit, track, art, layout, theme, drawSolidBg = !isFluid, externalSession = externalSession)
         staticCacheBitmap = targetBmp
         staticCacheKey = key
         staticCacheTheme = theme
@@ -356,19 +377,20 @@ internal class MusicWallpaperRenderer {
         art: Bitmap?,
         layout: MusicWallpaperLayout,
         theme: MusicThemeColors,
-        drawSolidBg: Boolean
+        drawSolidBg: Boolean,
+        externalSession: ExternalMediaSessionInfo? = null
     ) {
         if (drawSolidBg) {
             canvas.drawColor(theme.backgroundArgb)
         }
-        if (layout.showPaletteIcon && layout.backgroundStyle == MusicBackgroundStyle.SOLID) {
+        if (externalSession == null && layout.showPaletteIcon && layout.backgroundStyle == MusicBackgroundStyle.SOLID) {
             drawPaletteButton(canvas, w, h, unit, layout, theme)
         } else {
             paletteRect.setEmpty()
         }
         val cornerPx = (layout.cornerRadiusDp * (unit / 360f)).coerceAtLeast(0f)
         drawAlbumArt(canvas, art, artRect, cornerPx, layout, theme)
-        drawStaticTitle(canvas, w, h, unit, layout, track, theme)
+        drawStaticTitle(canvas, w, h, unit, layout, track, theme, externalSession)
     }
 
     private fun drawStaticTitle(
@@ -378,7 +400,8 @@ internal class MusicWallpaperRenderer {
         unit: Float,
         layout: MusicWallpaperLayout,
         track: MusicTrack?,
-        theme: MusicThemeColors
+        theme: MusicThemeColors,
+        externalSession: ExternalMediaSessionInfo? = null
     ) {
         val safeMargin = w * layout.controlsMarginX.coerceIn(0.04f, 0.30f)
         val panelWidth = (w - safeMargin * 2f).coerceAtLeast(unit * 0.38f)
@@ -388,9 +411,45 @@ internal class MusicWallpaperRenderer {
         val seekY = controlsY - unit * 0.095f
         val titleY = seekY - unit * 0.064f
 
+        if (externalSession != null) {
+            val badgeLabel = buildString {
+                append("● ")
+                append(externalSession.appLabel)
+                if (externalSession.artist.isNotBlank() && externalSession.artist != externalSession.title) {
+                    append(" · ")
+                    append(externalSession.artist)
+                }
+            }
+            extBadgeTextPaint.textSize = unit * 0.026f
+            extBadgeTextPaint.color = theme.foregroundArgb
+            val maxBadgeW = panelWidth * 0.88f
+            val ellipsizedBadge = TextUtils.ellipsize(
+                badgeLabel,
+                extBadgeTextPaint,
+                maxBadgeW,
+                TextUtils.TruncateAt.END
+            ).toString()
+            val textW = extBadgeTextPaint.measureText(ellipsizedBadge)
+            val padH = unit * 0.024f
+            val pillH = unit * 0.044f
+            val pillCy = titleY - unit * 0.062f
+            pillBgPaint.color = withAlpha(theme.foregroundArgb, 38)
+            reusableOval.set(
+                panelCenterX - textW / 2f - padH,
+                pillCy - pillH / 2f,
+                panelCenterX + textW / 2f + padH,
+                pillCy + pillH / 2f
+            )
+            canvas.drawRoundRect(reusableOval, pillH / 2f, pillH / 2f, pillBgPaint)
+            val textBaseline = pillCy + extBadgeTextPaint.textSize * 0.35f
+            canvas.drawText(ellipsizedBadge, panelCenterX, textBaseline, extBadgeTextPaint)
+        }
+
         titlePaint.color = theme.foregroundArgb
         titlePaint.textSize = unit * 0.042f
-        val titleText = track?.title?.ifBlank { "No Title" } ?: "No Songs"
+        val titleText = externalSession?.title?.ifBlank { externalSession.appLabel }
+            ?: track?.title?.ifBlank { "No Title" }
+            ?: "No Songs"
         val ellipsizedTitle = TextUtils.ellipsize(
             titleText,
             titlePaint,
@@ -551,7 +610,8 @@ internal class MusicWallpaperRenderer {
         layout: MusicWallpaperLayout,
         track: MusicTrack?,
         state: MusicPlaybackState,
-        theme: MusicThemeColors
+        theme: MusicThemeColors,
+        externalSession: ExternalMediaSessionInfo? = null
     ) {
         val safeMargin = w * layout.controlsMarginX.coerceIn(0.04f, 0.30f)
         val panelWidth = (w - safeMargin * 2f).coerceAtLeast(unit * 0.38f)
@@ -566,9 +626,12 @@ internal class MusicWallpaperRenderer {
         timePaint.color = theme.mutedForegroundArgb
         timePaint.textSize = unit * 0.027f
 
-        val elapsedStr = MusicDrivePolicy.formatDuration(state.positionMs)
-        val durMs = if (state.durationMs > 0L) state.durationMs else (track?.durationMs ?: 0L)
-        val durStr = MusicDrivePolicy.formatDuration(durMs)
+        val effectivePosMs = externalSession?.computeLivePositionMs() ?: state.positionMs
+        val durMs = externalSession?.durationMs ?: (if (state.durationMs > 0L) state.durationMs else (track?.durationMs ?: 0L))
+        val effectiveIsPlaying = externalSession?.isPlaying ?: state.isPlaying
+
+        val elapsedStr = MusicDrivePolicy.formatDuration(effectivePosMs)
+        val durStr = if (durMs > 0L) MusicDrivePolicy.formatDuration(durMs) else if (externalSession != null) "LIVE" else "0:00"
 
         val timeBlockW = unit * 0.105f
         val barLeft = panelLeft + timeBlockW
@@ -586,7 +649,7 @@ internal class MusicWallpaperRenderer {
         barUnfilledPaint.color = withAlpha(theme.foregroundArgb, 220)
         canvas.drawRoundRect(seekBarRect, barRadius, barRadius, barUnfilledPaint)
 
-        val fraction = if (durMs > 0L) (state.positionMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+        val fraction = if (durMs > 0L) (effectivePosMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
         val thumbX = barLeft + seekBarRect.width() * fraction
         barFilledPaint.color = theme.accentArgb
         if (fraction > 0f) {
@@ -608,41 +671,45 @@ internal class MusicWallpaperRenderer {
         val fg = theme.foregroundArgb
         val strokeW = (unit * 0.0065f).coerceAtLeast(3f)
 
-        // 左ボタン: 統合再生モード (リスト繰り返し / 1曲無限リピート / シャッフル)
+        // 左ボタン: 外部モード時はソース切替アイコン (⇄)、通常時は再生モード
         pillBgPaint.color = withAlpha(fg, 46)
         canvas.drawCircle(modeRect.centerX(), modeRect.centerY(), half * 0.78f, pillBgPaint)
-        when (state.playbackMode) {
-            PlaybackMode.REPEAT_ALL -> drawRepeatIcon(
-                canvas,
-                modeRect.centerX(),
-                modeRect.centerY(),
-                half * 0.44f,
-                fg,
-                strokeW,
-                isOne = false
-            )
-            PlaybackMode.REPEAT_ONE -> drawRepeatIcon(
-                canvas,
-                modeRect.centerX(),
-                modeRect.centerY(),
-                half * 0.44f,
-                fg,
-                strokeW,
-                isOne = true
-            )
-            PlaybackMode.SHUFFLE -> drawShuffleIcon(
-                canvas,
-                modeRect.centerX(),
-                modeRect.centerY(),
-                half * 0.42f,
-                fg,
-                strokeW
-            )
+        if (externalSession != null) {
+            drawSourceSwitchIcon(canvas, modeRect.centerX(), modeRect.centerY(), half * 0.42f, fg, strokeW)
+        } else {
+            when (state.playbackMode) {
+                PlaybackMode.REPEAT_ALL -> drawRepeatIcon(
+                    canvas,
+                    modeRect.centerX(),
+                    modeRect.centerY(),
+                    half * 0.44f,
+                    fg,
+                    strokeW,
+                    isOne = false
+                )
+                PlaybackMode.REPEAT_ONE -> drawRepeatIcon(
+                    canvas,
+                    modeRect.centerX(),
+                    modeRect.centerY(),
+                    half * 0.44f,
+                    fg,
+                    strokeW,
+                    isOne = true
+                )
+                PlaybackMode.SHUFFLE -> drawShuffleIcon(
+                    canvas,
+                    modeRect.centerX(),
+                    modeRect.centerY(),
+                    half * 0.42f,
+                    fg,
+                    strokeW
+                )
+            }
         }
 
         drawDoubleChevron(canvas, prevRect.centerX(), prevRect.centerY(), half * 0.48f, fg, strokeW, isNext = false)
 
-        if (state.isPlaying) {
+        if (effectiveIsPlaying) {
             drawPauseBars(canvas, playPauseRect.centerX(), playPauseRect.centerY(), half * 0.56f, fg)
         } else {
             drawPlayTriangle(canvas, playPauseRect.centerX(), playPauseRect.centerY(), half * 0.58f, fg)
@@ -650,8 +717,44 @@ internal class MusicWallpaperRenderer {
 
         drawDoubleChevron(canvas, nextRect.centerX(), nextRect.centerY(), half * 0.48f, fg, strokeW, isNext = true)
 
-        // 右ボタン: 再生リスト (Queue) アイコン
-        drawQueueIcon(canvas, queueRect.centerX(), queueRect.centerY(), half * 0.44f, fg, strokeW)
+        // 右ボタン: 外部モード時は元アプリを開くアイコン (↗)、通常時は再生リスト (Queue)
+        if (externalSession != null) {
+            drawOpenAppIcon(canvas, queueRect.centerX(), queueRect.centerY(), half * 0.42f, fg, strokeW)
+        } else {
+            drawQueueIcon(canvas, queueRect.centerX(), queueRect.centerY(), half * 0.44f, fg, strokeW)
+        }
+    }
+
+    private fun drawSourceSwitchIcon(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, strokeW: Float) {
+        iconStrokePaint.color = color
+        iconStrokePaint.strokeWidth = strokeW
+        val topY = cy - r * 0.36f
+        val botY = cy + r * 0.36f
+        // 上向き右矢印
+        canvas.drawLine(cx - r * 0.85f, topY, cx + r * 0.85f, topY, iconStrokePaint)
+        canvas.drawLine(cx + r * 0.45f, topY - r * 0.34f, cx + r * 0.85f, topY, iconStrokePaint)
+        canvas.drawLine(cx + r * 0.45f, topY + r * 0.34f, cx + r * 0.85f, topY, iconStrokePaint)
+        // 下向き左矢印
+        canvas.drawLine(cx + r * 0.85f, botY, cx - r * 0.85f, botY, iconStrokePaint)
+        canvas.drawLine(cx - r * 0.45f, botY - r * 0.34f, cx - r * 0.85f, botY, iconStrokePaint)
+        canvas.drawLine(cx - r * 0.45f, botY + r * 0.34f, cx - r * 0.85f, botY, iconStrokePaint)
+    }
+
+    private fun drawOpenAppIcon(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, strokeW: Float) {
+        iconStrokePaint.color = color
+        iconStrokePaint.strokeWidth = strokeW
+        // 左下の角丸ボックス枠
+        reusablePath.reset()
+        reusablePath.moveTo(cx + r * 0.05f, cy - r * 0.72f)
+        reusablePath.lineTo(cx - r * 0.72f, cy - r * 0.72f)
+        reusablePath.lineTo(cx - r * 0.72f, cy + r * 0.72f)
+        reusablePath.lineTo(cx + r * 0.72f, cy + r * 0.72f)
+        reusablePath.lineTo(cx + r * 0.72f, cy - r * 0.05f)
+        canvas.drawPath(reusablePath, iconStrokePaint)
+        // 右上へ抜ける矢印
+        canvas.drawLine(cx - r * 0.12f, cy + r * 0.12f, cx + r * 0.78f, cy - r * 0.78f, iconStrokePaint)
+        canvas.drawLine(cx + r * 0.25f, cy - r * 0.78f, cx + r * 0.78f, cy - r * 0.78f, iconStrokePaint)
+        canvas.drawLine(cx + r * 0.78f, cy - r * 0.78f, cx + r * 0.78f, cy - r * 0.25f, iconStrokePaint)
     }
 
     private fun drawPlayTriangle(canvas: Canvas, cx: Float, cy: Float, s: Float, color: Int) {
