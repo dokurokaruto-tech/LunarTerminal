@@ -11,6 +11,10 @@ import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import java.util.concurrent.atomic.AtomicBoolean
+import com.bumptech.glide.Glide
+import android.content.pm.PackageInstaller
+import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Canvas
@@ -23,6 +27,8 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -103,7 +109,45 @@ internal data class CloudBuildRunInfo(
  * LunarTerminal のアプリ内ワンタップ更新センター。
  * 確認ボタンを押すとバックグラウンドで「ドライブ変更の反映 → クラウドビルド監視（時間制限付き自動ポーリング）→ 最新APK通知」まで実行します。
  */
-internal object LunarTerminalUpdater {
+internal /**
+ * PackageInstaller セッションコミット結果を受け取り、
+ * OS の更新確認画面を安全に開くレシーバー（One UI での自己上書き詰まり対策）。
+ */
+class LunarUpdateInstallReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirmIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+                if (confirmIntent != null) {
+                    confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(confirmIntent) }
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> {
+                Toast.makeText(context, "LunarTerminal のアップデートが完了しました", Toast.LENGTH_SHORT).show()
+            }
+            PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                // ユーザーキャンセル時は静かに終了
+            }
+            else -> {
+                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
+                Toast.makeText(
+                    context,
+                    if (msg.isNotBlank()) "インストール失敗: $msg" else "インストールを完了できませんでした (code=$status)",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+}
+
+object LunarTerminalUpdater {
 
     const val EXTRA_OPEN_UPDATE_CENTER = "extra_open_lunar_update_center"
 
@@ -885,6 +929,44 @@ internal object LunarTerminalUpdater {
         }
     }
 
+    private val stagingInstallActive = AtomicBoolean(false)
+
+    /**
+     * 自己上書きインストール直前に LunarTerminal の常駐フォアグラウンドサービスを停止し、
+     * 画像・音楽キャッシュを解放する（特に RAM 4GB タブレット／One UI での詰まり・遅延対策）。
+     */
+    private fun prepareForSelfUpdate(appContext: Context) {
+        runCatching { MusicPlayerController.stop() }
+        runCatching { MusicPlayerController.onLowMemory() }
+        val services = arrayOf(
+            MusicPlaybackService::class.java,
+            TerminalBridgeService::class.java,
+            MusicSyncForegroundService::class.java,
+            LlmForegroundService::class.java,
+            GenerationService::class.java
+        )
+        for (svc in services) {
+            runCatching { appContext.stopService(Intent(appContext, svc)) }
+        }
+        Handler(Looper.getMainLooper()).post {
+            runCatching { Glide.get(appContext).clearMemory() }
+        }
+    }
+
+    private fun launchLegacyViewInstaller(context: Context, apkFile: File) {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.updater.fileprovider",
+            apkFile
+        )
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }
+
     fun launchApkInstaller(context: Context, apkFile: File): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
             Toast.makeText(
@@ -899,17 +981,73 @@ internal object LunarTerminalUpdater {
             runCatching { context.startActivity(settingsIntent) }
             return false
         }
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.updater.fileprovider",
-            apkFile
-        )
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (!apkFile.isFile || apkFile.length() <= 0L) {
+            Toast.makeText(context, "APKファイルが見つかりません", Toast.LENGTH_SHORT).show()
+            return false
         }
-        context.startActivity(intent)
+        if (!stagingInstallActive.compareAndSet(false, true)) {
+            Toast.makeText(context, "インストールを準備中です…", Toast.LENGTH_SHORT).show()
+            return true
+        }
+
+        val appContext = context.applicationContext
+        Toast.makeText(appContext, "更新を準備中（サービス停止＆高速ステージング）…", Toast.LENGTH_SHORT).show()
+        prepareForSelfUpdate(appContext)
+
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                val installer = appContext.packageManager.packageInstaller
+                // 過去に途中で止まった未完了セッションを掃除して One UI の詰まりを防ぐ
+                runCatching {
+                    installer.mySessions.forEach { old ->
+                        runCatching { installer.abandonSession(old.sessionId) }
+                    }
+                }
+
+                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                    setSize(apkFile.length())
+                    setAppPackageName(appContext.packageName)
+                }
+                val sessionId = installer.createSession(params)
+                var committed = false
+                try {
+                    installer.openSession(sessionId).use { session ->
+                        session.openWrite("base.apk", 0L, apkFile.length()).use { out ->
+                            apkFile.inputStream().use { input ->
+                                val buf = ByteArray(256 * 1024)
+                                while (true) {
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    out.write(buf, 0, read)
+                                }
+                            }
+                            session.fsync(out)
+                        }
+                        val callbackIntent = Intent(appContext, LunarUpdateInstallReceiver::class.java)
+                        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+                        val pendingIntent = PendingIntent.getBroadcast(
+                            appContext,
+                            sessionId,
+                            callbackIntent,
+                            piFlags
+                        )
+                        session.commit(pendingIntent.intentSender)
+                        committed = true
+                    }
+                } finally {
+                    if (!committed) {
+                        runCatching { installer.abandonSession(sessionId) }
+                    }
+                }
+            } catch (_: Throwable) {
+                Handler(Looper.getMainLooper()).post {
+                    runCatching { launchLegacyViewInstaller(appContext, apkFile) }
+                }
+            } finally {
+                stagingInstallActive.set(false)
+            }
+        }
         return true
     }
 

@@ -295,6 +295,12 @@
             </intent-filter>
         </service>
 
+
+        <!-- PackageInstaller セッション方式の高速・安定アップデート結果レシーバー -->
+        <receiver
+            android:name=".LunarUpdateInstallReceiver"
+            android:exported="false" />
+
         <!-- LunarTerminal アプリ内 APK アップデート用 FileProvider -->
         <provider
             android:name="androidx.core.content.FileProvider"
