@@ -135,6 +135,107 @@ data class ChatDisplayItem(
     val siblingCount: Int
 )
 
+// --- パチンコ激アツ専用：ネオン周回枠＆背景ボケ玉パーティクル付き吹き出しDrawable ---
+internal class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.drawable.Drawable() {
+    var backdropAlpha: Int = 155
+    private val cornerPx = 16f * density
+    private val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.FILL
+        color = Color.parseColor("#16111F")
+    }
+    private val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.STROKE
+        strokeWidth = (1.8f * density).coerceAtLeast(2.2f)
+    }
+    private val particlePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.FILL
+    }
+    private val rect = android.graphics.RectF()
+    private val sweepMatrix = android.graphics.Matrix()
+    private var sweepShader: android.graphics.SweepGradient? = null
+    private var lastW = 0
+    private var lastH = 0
+
+    // Deterministic gentle bokeh/sparkle particle seeds (xRatio, yOffset, radiusDp, color)
+    private val particles = arrayOf(
+        floatArrayOf(0.12f, 0.15f, 3.2f, 0f),
+        floatArrayOf(0.28f, 0.62f, 2.4f, 1f),
+        floatArrayOf(0.45f, 0.35f, 3.8f, 2f),
+        floatArrayOf(0.64f, 0.78f, 2.6f, 0f),
+        floatArrayOf(0.79f, 0.24f, 3.4f, 1f),
+        floatArrayOf(0.91f, 0.55f, 2.2f, 2f),
+        floatArrayOf(0.19f, 0.88f, 2.8f, 2f),
+        floatArrayOf(0.55f, 0.10f, 2.5f, 0f)
+    )
+    private val particleColors = intArrayOf(
+        Color.parseColor("#38FFD700"),
+        Color.parseColor("#36FF4D8D"),
+        Color.parseColor("#3400E5FF")
+    )
+
+    override fun draw(canvas: android.graphics.Canvas) {
+        val b = bounds
+        val w = b.width()
+        val h = b.height()
+        if (w <= 0 || h <= 0) return
+
+        val inset = borderPaint.strokeWidth * 0.6f
+        rect.set(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset)
+
+        // 1. Dark glass backdrop respecting user's bubbleOpacity setting
+        bgPaint.alpha = backdropAlpha.coerceIn(25, 245)
+        canvas.drawRoundRect(rect, cornerPx, cornerPx, bgPaint)
+
+        // 2. Ultra-subtle floating bokeh particles behind the text (clipped inside bubble)
+        val phase = ChatRichTextFormatter.animationPhase
+        val save = canvas.save()
+        canvas.clipRect(rect)
+        for (p in particles) {
+            val px = rect.left + rect.width() * p[0]
+            val drift = (p[1] - phase * 0.55f + 1f) % 1f
+            val py = rect.top + rect.height() * drift
+            val r = p[2] * density
+            particlePaint.color = particleColors[p[3].toInt() % particleColors.size]
+            canvas.drawCircle(px, py, r, particlePaint)
+        }
+        canvas.restoreToCount(save)
+
+        // 3. Smoothly orbiting rainbow-gold neon border
+        if (sweepShader == null || lastW != w || lastH != h) {
+            lastW = w
+            lastH = h
+            sweepShader = android.graphics.SweepGradient(
+                rect.centerX(),
+                rect.centerY(),
+                intArrayOf(
+                    Color.parseColor("#44FFD700"),
+                    Color.parseColor("#E6FFD700"),
+                    Color.parseColor("#FFFF2A85"),
+                    Color.parseColor("#E600E5FF"),
+                    Color.parseColor("#66B84DFF"),
+                    Color.parseColor("#44FFD700")
+                ),
+                null
+            )
+            borderPaint.shader = sweepShader
+        }
+        sweepMatrix.setRotate(phase * 360f, rect.centerX(), rect.centerY())
+        sweepShader?.setLocalMatrix(sweepMatrix)
+        canvas.drawRoundRect(rect, cornerPx, cornerPx, borderPaint)
+    }
+
+    override fun setAlpha(alpha: Int) {
+        backdropAlpha = alpha
+    }
+
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+        bgPaint.colorFilter = colorFilter
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+}
+
 // --- アダプター ---
 class ChatAdapter(
     private val messages: List<ChatDisplayItem>,
@@ -620,6 +721,8 @@ class ChatAdapter(
     class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
         val containerAi: LinearLayout = view.findViewById(R.id.container_ai)
         val bubbleAi: LinearLayout = view.findViewById(R.id.bubble_ai)
+        val defaultBubbleAiBg: android.graphics.drawable.Drawable? = bubbleAi.background
+        var pachinkoBubbleBg: PachinkoBubbleNeonDrawable? = null
         val layoutReasoningSection: LinearLayout = view.findViewById(R.id.layout_reasoning_section)
         val btnReasoningHeader: LinearLayout = view.findViewById(R.id.btn_reasoning_header)
         val tvReasoningHeader: TextView = view.findViewById(R.id.tv_reasoning_header)
@@ -792,7 +895,20 @@ class ChatAdapter(
                 holder.textAi.visibility = View.VISIBLE
                 applyRichAiText(holder.textAi, displayText, node.modelName, node)
             }
-            holder.bubbleAi.background.alpha = alpha
+            if (textStylePreset == ChatRichTextFormatter.Preset.PACHINKO_FEVER) {
+                val bg = holder.pachinkoBubbleBg ?: PachinkoBubbleNeonDrawable(
+                    holder.itemView.context.resources.displayMetrics.density
+                ).also { holder.pachinkoBubbleBg = it }
+                bg.backdropAlpha = alpha
+                if (holder.bubbleAi.background !== bg) {
+                    holder.bubbleAi.background = bg
+                }
+            } else {
+                if (holder.defaultBubbleAiBg != null && holder.bubbleAi.background !== holder.defaultBubbleAiBg) {
+                    holder.bubbleAi.background = holder.defaultBubbleAiBg
+                }
+                holder.bubbleAi.background?.alpha = alpha
+            }
             
             holder.textAi.maxWidth = maxWidthPx
             holder.textAi.minWidth = maxWidthPx
@@ -3477,6 +3593,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 lastFeverInvalidateMs = now
                 ChatRichTextFormatter.animationPhase = anim.animatedValue as Float
                 if (::recyclerView.isInitialized) {
+                    val isPachinko = ChatRichTextFormatter.currentPreset(this@ChatOverlayActivity) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+                    val rvH = recyclerView.height.toFloat().coerceAtLeast(1f)
+                    val eyeLineY = rvH * 0.45f
                     val count = recyclerView.childCount
                     for (i in 0 until count) {
                         val child = recyclerView.getChildAt(i) ?: continue
@@ -3484,6 +3603,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         child.findViewById<TextView>(R.id.btn_suggest_a)?.takeIf { it.visibility == View.VISIBLE }?.invalidate()
                         child.findViewById<TextView>(R.id.btn_suggest_b)?.takeIf { it.visibility == View.VISIBLE }?.invalidate()
                         child.findViewById<TextView>(R.id.btn_suggest_c)?.takeIf { it.visibility == View.VISIBLE }?.invalidate()
+                        if (isPachinko) {
+                            child.findViewById<View>(R.id.bubble_ai)?.invalidate()
+                            // Feature 4: Subtle reading-line spotlight (center = 1.0f, far edges ease to 0.80f)
+                            val childCenterY = (child.top + child.bottom) * 0.5f
+                            val distNorm = (kotlin.math.abs(childCenterY - eyeLineY) / (rvH * 0.65f)).coerceIn(0f, 1f)
+                            val targetAlpha = 1.0f - 0.20f * distNorm * distNorm
+                            if (kotlin.math.abs(child.alpha - targetAlpha) > 0.01f) {
+                                child.alpha = targetAlpha
+                            }
+                        } else if (child.alpha != 1f) {
+                            child.alpha = 1f
+                        }
                     }
                 }
             }
@@ -3494,6 +3625,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private fun stopRichTextFeverAnimation() {
         richTextFeverAnimator?.cancel()
         richTextFeverAnimator = null
+        if (::recyclerView.isInitialized) {
+            for (i in 0 until recyclerView.childCount) {
+                val child = recyclerView.getChildAt(i) ?: continue
+                if (child.alpha != 1f) child.alpha = 1f
+            }
+        }
     }
 
     // --- パチンコ激アツ演出エンジン（封印PUSH解放・先バレ・プチュン暗転・画面シェイク・RUSHカウンター） ---

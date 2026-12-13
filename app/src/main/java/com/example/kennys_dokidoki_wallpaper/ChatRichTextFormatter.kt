@@ -23,6 +23,7 @@ import android.text.style.ClickableSpan
 import android.view.View
 import android.text.style.ForegroundColorSpan
 import android.text.style.LeadingMarginSpan
+import android.text.style.LineBackgroundSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.ReplacementSpan
 import android.text.style.StyleSpan
@@ -460,6 +461,14 @@ object ChatRichTextFormatter {
                     lineEnd,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                 )
+                if (preset == Preset.PACHINKO_FEVER) {
+                    result.setSpan(
+                        PachinkoThoughtGlassSpan(density),
+                        lineStart,
+                        lineEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
             }
 
             prevKind = kind
@@ -668,6 +677,9 @@ object ChatRichTextFormatter {
                 out.setSpan(ForegroundColorSpan(palette.whisperColor), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 out.setSpan(StyleSpan(Typeface.ITALIC), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 out.setSpan(RelativeSizeSpan(palette.whisperScale), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (preset == Preset.PACHINKO_FEVER) {
+                    out.setSpan(PachinkoLetterSpacingSpan(0.14f), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
             }
             isStrongPunchline -> {
                 out.setSpan(StyleSpan(Typeface.BOLD), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -838,6 +850,9 @@ object ChatRichTextFormatter {
                     out.setSpan(ForegroundColorSpan(palette.whisperColor), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     out.setSpan(StyleSpan(Typeface.ITALIC), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     out.setSpan(RelativeSizeSpan(palette.whisperScale), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (isPachinko) {
+                        out.setSpan(PachinkoLetterSpacingSpan(0.14f), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
                 }
                 TokenKind.MARKER -> {
                     if (isPachinko && (e - s) <= 18) {
@@ -1287,14 +1302,34 @@ object ChatRichTextFormatter {
             val glowColor = Color.HSVToColor(240, hsv)
             paint.setShadowLayer((11f * density).coerceAtMost(24f), 0f, 0f, glowColor)
 
-            // Draw each character with a lively micro-wave so it feels alive & ecstatic
+            // Feature 1: Crisp black stroke outline + outer rainbow neon glow for ultra-legibility over any wallpaper
+            val prevStyle = paint.style
+            val prevStroke = paint.strokeWidth
             var cx = x
             for (i in start until end) {
-                val chWave = sin(phase * 6.0 * PI + i * 0.85).toFloat() * (1.8f * density)
-                val chTremble = cos(phase * 14.0 * PI + i * 1.7).toFloat() * (0.5f * density)
-                canvas.drawText(text, i, i + 1, cx + chTremble, y.toFloat() + chWave, paint)
+                val chWave = sin(phase * 6.0 * PI + i * 0.85).toFloat() * (1.6f * density)
+                val chTremble = cos(phase * 14.0 * PI + i * 1.7).toFloat() * (0.45f * density)
+                val drawX = cx + chTremble
+                val drawY = y.toFloat() + chWave
+
+                // Pass 1: crisp dark outline behind glyph
+                paint.shader = null
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = (2.6f * density).coerceAtLeast(3f)
+                paint.color = Color.argb(235, 10, 8, 18)
+                paint.clearShadowLayer()
+                canvas.drawText(text, i, i + 1, drawX, drawY, paint)
+
+                // Pass 2: rainbow gradient fill + outer neon glow
+                paint.style = Paint.Style.FILL
+                paint.shader = shader
+                paint.setShadowLayer((11f * density).coerceAtMost(24f), 0f, 0f, glowColor)
+                canvas.drawText(text, i, i + 1, drawX, drawY, paint)
+
                 cx += paint.measureText(text, i, i + 1)
             }
+            paint.style = prevStyle
+            paint.strokeWidth = prevStroke
 
             paint.shader = prevShader
             paint.color = prevColor
@@ -1379,11 +1414,33 @@ object ChatRichTextFormatter {
             borderPaint.color = if (shimmer > 0.65f) Color.parseColor("#FFFFF0A0") else Color.parseColor("#FFFFB800")
             canvas.drawRoundRect(rect, cornerPx, cornerPx, borderPaint)
 
-            // Crisp white-gold text with dark outline glow
+            // Feature 2: Intermittent holographic sheen (rests 62% of cycle, then flashes across cleanly)
+            if (phase >= 0.62f && phase <= 0.94f) {
+                val t = (phase - 0.62f) / 0.32f
+                val save = canvas.save()
+                canvas.clipRect(rect)
+                val glintX = x - pillWidth * 0.25f + t * pillWidth * 1.4f
+                sparklePaint.alpha = 115
+                canvas.drawRect(glintX, rectTop, glintX + 16f * density, rectBottom, sparklePaint)
+                canvas.restoreToCount(save)
+            }
+
+            // Feature 1: Crisp black stroke outline + pure white-gold core
+            val prevStyle = paint.style
+            val prevStroke = paint.strokeWidth
             paint.shader = null
-            paint.color = Color.parseColor("#FFFFFF")
-            paint.setShadowLayer((5f * density).coerceAtMost(14f), 0f, 0f, Color.argb(245, 0, 0, 0))
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = (2.2f * density).coerceAtLeast(2.5f)
+            paint.color = Color.argb(240, 8, 6, 12)
+            paint.clearShadowLayer()
             canvas.drawText(text, start, end, x + padHPx, y.toFloat(), paint)
+
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#FFFFFF")
+            paint.setShadowLayer((4.5f * density).coerceAtMost(12f), 0f, 0f, Color.argb(220, 255, 215, 0))
+            canvas.drawText(text, start, end, x + padHPx, y.toFloat(), paint)
+            paint.style = prevStyle
+            paint.strokeWidth = prevStroke
 
             // Twinkling corner stars
             val s1 = (0.4f + 0.6f * ((sin(phase * 6.0 * PI) + 1.0) * 0.5).toFloat())
@@ -1502,12 +1559,15 @@ object ChatRichTextFormatter {
 
             canvas.drawRoundRect(rect, cornerPx, cornerPx, bgPaint)
 
-            // Sweeping light sheen
-            val save = canvas.save()
-            canvas.clipRect(rect)
-            val sweepX = x - pillW * 0.3f + ((phase * 2.2f) % 1.6f) * pillW
-            canvas.drawRect(sweepX, rectTop, sweepX + 24f * density, rectBottom, sheenPaint)
-            canvas.restoreToCount(save)
+            // Intermittent hologram glint sweep (rests cleanly, then flashes "キラッ!")
+            if (phase >= 0.55f && phase <= 0.92f) {
+                val t = (phase - 0.55f) / 0.37f
+                val save = canvas.save()
+                canvas.clipRect(rect)
+                val sweepX = x - pillW * 0.25f + t * pillW * 1.4f
+                canvas.drawRect(sweepX, rectTop, sweepX + 26f * density, rectBottom, sheenPaint)
+                canvas.restoreToCount(save)
+            }
 
             borderPaint.strokeWidth = (2.0f + 1.1f * pulse) * density
             canvas.drawRoundRect(rect, cornerPx, cornerPx, borderPaint)
@@ -1521,6 +1581,39 @@ object ChatRichTextFormatter {
             paint.color = prevColor
             paint.isFakeBoldText = prevBold
             paint.clearShadowLayer()
+        }
+    }
+
+    /** Adjusts letter spacing for breathy whispers / tight punchlines in PACHINKO_FEVER mode. */
+    private class PachinkoLetterSpacingSpan(private val spacing: Float) : CharacterStyle(), UpdateAppearance {
+        override fun updateDrawState(tp: TextPaint) {
+            tp.letterSpacing = spacing
+        }
+    }
+
+    /** Draws a sleek translucent plum-glass backing band behind inner-thought paragraphs in PACHINKO_FEVER mode. */
+    private class PachinkoThoughtGlassSpan(private val density: Float) : LineBackgroundSpan {
+        private val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#4D18082B")
+        }
+        private val bgRect = RectF()
+
+        override fun drawBackground(
+            canvas: Canvas,
+            paint: Paint,
+            left: Int,
+            right: Int,
+            top: Int,
+            baseline: Int,
+            bottom: Int,
+            text: CharSequence,
+            start: Int,
+            end: Int,
+            lineNumber: Int
+        ) {
+            bgRect.set(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
+            canvas.drawRoundRect(bgRect, 4f * density, 4f * density, glassPaint)
         }
     }
 }
