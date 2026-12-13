@@ -136,7 +136,7 @@ data class ChatDisplayItem(
 )
 
 // --- パチンコ激アツ専用：ネオン周回枠＆背景ボケ玉パーティクル付き吹き出しDrawable ---
-internal class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.drawable.Drawable() {
+class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.drawable.Drawable() {
     var backdropAlpha: Int = 155
     private val cornerPx = 16f * density
     private val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
@@ -234,6 +234,132 @@ internal class PachinkoBubbleNeonDrawable(private val density: Float) : android.
 
     @Deprecated("Deprecated in Java")
     override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+}
+
+// --- パチンコ激アツ専用：アナログTV電源OFF風「プチュン！」暗転収束アニメーションView ---
+class PachinkoCrtPuchunView(context: Context) : View(context) {
+    private val density = context.resources.displayMetrics.density
+    private var progress: Float = 1f
+    private var animator: android.animation.ValueAnimator? = null
+
+    private val blackPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.FILL
+        color = Color.BLACK
+    }
+    private val glowPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.FILL
+        color = Color.parseColor("#CC7DF9FF")
+    }
+    private val corePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.FILL
+        color = Color.WHITE
+    }
+    private val rect = android.graphics.RectF()
+
+    init {
+        isClickable = false
+        isFocusable = false
+        visibility = GONE
+    }
+
+    fun playPuchun() {
+        animator?.cancel()
+        progress = 0f
+        visibility = VISIBLE
+        alpha = 1f
+        animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 430L
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener { anim ->
+                progress = anim.animatedValue as Float
+                invalidate()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    visibility = GONE
+                    alpha = 0f
+                }
+            })
+            start()
+        }
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val p = progress
+
+        when {
+            // Phase 1 (0.00..0.34): 画面全体が上下から黒に潰れ、中央へ横一線の白い光線が収束
+            p < 0.34f -> {
+                val t = (p / 0.34f).coerceIn(0f, 1f)
+                val eased = t * t
+                blackPaint.alpha = (180 + (75 * t).toInt()).coerceIn(0, 255)
+                val bandHalfH = ((1f - eased) * h * 0.5f).coerceAtLeast(2.2f * density)
+                // 上下の黒シャッター
+                canvas.drawRect(0f, 0f, w, (cy - bandHalfH).coerceAtLeast(0f), blackPaint)
+                canvas.drawRect(0f, (cy + bandHalfH).coerceAtMost(h), w, h, blackPaint)
+                // 中央の眩しい白い光帯（潰れるほど明るく鋭くなる）
+                val glowHalfH = (bandHalfH * 1.45f).coerceAtMost(24f * density)
+                glowPaint.alpha = (40 + (190 * eased).toInt()).coerceIn(0, 235)
+                rect.set(0f, cy - glowHalfH, w, cy + glowHalfH)
+                canvas.drawRect(rect, glowPaint)
+
+                corePaint.alpha = (90 + (165 * eased).toInt()).coerceIn(0, 255)
+                val coreHalfH = (bandHalfH * 0.55f).coerceAtLeast(1.8f * density).coerceAtMost(10f * density)
+                rect.set(0f, cy - coreHalfH, w, cy + coreHalfH)
+                canvas.drawRect(rect, corePaint)
+            }
+            // Phase 2 (0.34..0.64): 横一線の光が画面ど真ん中の1点に向かって吸い込まれ、星型に閃く
+            p < 0.64f -> {
+                val t = ((p - 0.34f) / 0.30f).coerceIn(0f, 1f)
+                val eased = 1f - (1f - t) * (1f - t)
+                blackPaint.alpha = 250
+                canvas.drawRect(0f, 0f, w, h, blackPaint)
+
+                val halfW = ((1f - eased) * cx).coerceAtLeast(3f * density)
+                val halfH = ((1f - eased * 0.65f) * 3.5f * density).coerceAtLeast(1.6f * density)
+
+                // 外側シアン〜白の光彩ライン
+                glowPaint.alpha = (220 * (1f - t * 0.3f)).toInt().coerceIn(0, 255)
+                rect.set(cx - halfW - 6f * density, cy - halfH * 2.4f, cx + halfW + 6f * density, cy + halfH * 2.4f)
+                canvas.drawRoundRect(rect, halfH * 2f, halfH * 2f, glowPaint)
+
+                // 真っ白な中心光線
+                corePaint.alpha = 255
+                rect.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
+                canvas.drawRoundRect(rect, halfH, halfH, corePaint)
+
+                // 中心点の閃光（吸い込まれた瞬間にパチッと光る）
+                val dotRadius = ((10f + 14f * kotlin.math.sin(t * kotlin.math.PI).toFloat()) * density) * (1f - t * 0.65f)
+                glowPaint.alpha = (210 * (1f - t * 0.45f)).toInt().coerceIn(0, 255)
+                canvas.drawCircle(cx, cy, dotRadius * 1.45f, glowPaint)
+                corePaint.alpha = (255 * (1f - t * 0.35f)).toInt().coerceIn(0, 255)
+                canvas.drawCircle(cx, cy, dotRadius * 0.7f, corePaint)
+            }
+            // Phase 3 (0.64..0.80): 中心の点が消えた一瞬の完全暗転の「間」
+            p < 0.80f -> {
+                val t = ((p - 0.64f) / 0.16f).coerceIn(0f, 1f)
+                blackPaint.alpha = 250
+                canvas.drawRect(0f, 0f, w, h, blackPaint)
+                // 余韻の極小残光がフッと消える
+                if (t < 0.5f) {
+                    val fade = 1f - (t / 0.5f)
+                    corePaint.alpha = (200 * fade).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(cx, cy, 4f * density * fade, corePaint)
+                }
+            }
+            // Phase 4 (0.80..1.00): 暗転がパッと晴れて解放へ！
+            else -> {
+                val t = ((p - 0.80f) / 0.20f).coerceIn(0f, 1f)
+                blackPaint.alpha = (250 * (1f - t)).toInt().coerceIn(0, 255)
+                canvas.drawRect(0f, 0f, w, h, blackPaint)
+            }
+        }
+    }
 }
 
 // --- アダプター ---
@@ -3635,7 +3761,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     // --- パチンコ激アツ演出エンジン（封印PUSH解放・先バレ・プチュン暗転・画面シェイク・RUSHカウンター） ---
     private var pachinkoRushCount: Int = 0
-    private var pachinkoBlackoutView: View? = null
+    private var pachinkoBlackoutView: PachinkoCrtPuchunView? = null
     private var pachinkoCutinBanner: TextView? = null
     private var pachinkoRushBadge: TextView? = null
     private var pachinkoNeonFrame: View? = null
@@ -3657,16 +3783,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             root.addView(pachinkoNeonFrame)
         }
         if (pachinkoBlackoutView == null) {
-            pachinkoBlackoutView = View(this).apply {
+            pachinkoBlackoutView = PachinkoCrtPuchunView(this).apply {
                 layoutParams = android.widget.FrameLayout.LayoutParams(
                     android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
                     android.widget.FrameLayout.LayoutParams.MATCH_PARENT
                 )
-                setBackgroundColor(Color.BLACK)
-                isClickable = false
-                isFocusable = false
-                alpha = 0f
-                visibility = View.GONE
             }
             root.addView(pachinkoBlackoutView)
         }
@@ -3809,16 +3930,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private fun playPachinkoBlackoutAndCutin(bannerText: String, withBlackout: Boolean) {
         ensurePachinkoOverlays()
         if (withBlackout) {
-            pachinkoBlackoutView?.apply {
-                animate().cancel()
-                visibility = View.VISIBLE
-                alpha = 0f
-                animate().alpha(0.86f).setDuration(90L).withEndAction {
-                    animate().alpha(0f).setDuration(190L).withEndAction {
-                        visibility = View.GONE
-                    }.start()
-                }.start()
-            }
+            pachinkoBlackoutView?.playPuchun()
         }
         pachinkoCutinBanner?.apply {
             animate().cancel()

@@ -1,6 +1,7 @@
 package com.example.kennys_dokidoki_wallpaper
 
 import android.content.Context
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -410,11 +411,31 @@ object ChatRichTextFormatter {
 
             if (index == sealedLineIndex && nodeId != null) {
                 val sealStart = result.length
-                val label = "⚡ PUSH!! 激アツ核心を解放 ⚡"
-                result.append(label)
-                val sealEnd = result.length
+                // Compact interactive badge at start of the frosted line so user knows to tap/push
+                val badge = "🔒 PUSHで解放 "
+                result.append(badge)
+                val badgeEnd = result.length
                 result.setSpan(
                     PachinkoSealPushSpan(density),
+                    sealStart,
+                    badgeEnd - 1,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+
+                // Keep the ACTUAL text uncollapsed so its full length & silhouette peek through frosted glass!
+                val textStart = result.length
+                val parsedSeal = parseInlineMarkup(rawLine)
+                result.append(parsedSeal.text)
+                val sealEnd = result.length
+
+                result.setSpan(
+                    PachinkoFrostedGlassTextSpan(density),
+                    textStart,
+                    sealEnd,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                result.setSpan(
+                    PachinkoFrostedGlassLineBgSpan(density),
                     sealStart,
                     sealEnd,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
@@ -687,7 +708,7 @@ object ChatRichTextFormatter {
                 if (preset == Preset.PACHINKO_FEVER && (end - start) <= 20) {
                     out.setSpan(PachinkoRainbowShakeSpan(density), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 } else if (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) {
-                    out.setSpan(RainbowNeonSpan(density), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    out.setSpan(RainbowNeonSpan(density, withUnderline = (preset == Preset.PACHINKO_FEVER)), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
             }
             else -> {
@@ -836,7 +857,7 @@ object ChatRichTextFormatter {
                     if (isPachinko && (e - s) <= 20) {
                         out.setSpan(PachinkoRainbowShakeSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     } else if (isCasino || isPachinko) {
-                        out.setSpan(RainbowNeonSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        out.setSpan(RainbowNeonSpan(density, withUnderline = isPachinko), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     } else {
                         out.setSpan(
                             GlowTextSpan(palette.emphasisColor, palette.emphasisGlowColor, palette.emphasisGlowRadius),
@@ -1018,7 +1039,7 @@ object ChatRichTextFormatter {
      * Smoothly scrolls a multi-stop rainbow LinearGradient with a cycling neon outer glow.
      * Pre-allocates gradient/matrix/HSV buffer to avoid per-frame GC allocations.
      */
-    private class RainbowNeonSpan(private val density: Float) : CharacterStyle(), UpdateAppearance {
+    private class RainbowNeonSpan(private val density: Float, private val withUnderline: Boolean = false) : CharacterStyle(), UpdateAppearance {
         private val cycleWidthPx = (165f * density).coerceAtLeast(180f)
         private val shader = LinearGradient(
             0f, 0f, cycleWidthPx, 0f,
@@ -1046,6 +1067,9 @@ object ChatRichTextFormatter {
             val glowColor = Color.HSVToColor(235, hsv)
             val pulse = 0.85f + 0.25f * sin(phase * 2.0 * PI).toFloat()
             tp.setShadowLayer((10f * density * pulse).coerceAtMost(24f), 0f, 0f, glowColor)
+            if (withUnderline) {
+                tp.isUnderlineText = true
+            }
         }
     }
 
@@ -1328,6 +1352,22 @@ object ChatRichTextFormatter {
 
                 cx += paint.measureText(text, i, i + 1)
             }
+            // Rightward-flowing rainbow guided underline below the emphasized phrase
+            val underlineTop = y + 3.2f * density
+            val underlineBottom = underlineTop + (2.6f * density).coerceAtLeast(3f)
+            paint.style = Paint.Style.FILL
+            paint.shader = shader
+            paint.setShadowLayer((6f * density).coerceAtMost(14f), 0f, 0f, glowColor)
+            canvas.drawRoundRect(
+                x,
+                underlineTop,
+                cx,
+                underlineBottom,
+                1.5f * density,
+                1.5f * density,
+                paint
+            )
+
             paint.style = prevStyle
             paint.strokeWidth = prevStroke
 
@@ -1614,6 +1654,72 @@ object ChatRichTextFormatter {
         ) {
             bgRect.set(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
             canvas.drawRoundRect(bgRect, 4f * density, 4f * density, glassPaint)
+        }
+    }
+
+    /**
+     * Renders concealed climax text as a tantalizing frosted-glass silhouette
+     * (soft blur + translucent lavender tint + diffused glow) without collapsing the line.
+     */
+    private class PachinkoFrostedGlassTextSpan(private val density: Float) : CharacterStyle(), UpdateAppearance {
+        private val blurFilter = BlurMaskFilter((6.5f * density).coerceAtLeast(8f), BlurMaskFilter.Blur.NORMAL)
+
+        override fun updateDrawState(tp: TextPaint) {
+            tp.maskFilter = blurFilter
+            tp.color = Color.argb(120, 238, 224, 255)
+            tp.setShadowLayer((11f * density).coerceAtMost(24f), 0f, 0f, Color.argb(215, 224, 195, 255))
+        }
+    }
+
+    /**
+     * Draws a frosted-glass pane overlay behind concealed lines with an intermittent holographic sheen
+     * and glowing neon top/bottom glass rim.
+     */
+    private class PachinkoFrostedGlassLineBgSpan(private val density: Float) : LineBackgroundSpan {
+        private val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#8828143D")
+        }
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1.2f * density).coerceAtLeast(1.5f)
+            color = Color.parseColor("#99E8D5FF")
+        }
+        private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(75, 255, 250, 230)
+        }
+        private val bgRect = RectF()
+
+        override fun drawBackground(
+            canvas: Canvas,
+            paint: Paint,
+            left: Int,
+            right: Int,
+            top: Int,
+            baseline: Int,
+            bottom: Int,
+            text: CharSequence,
+            start: Int,
+            end: Int,
+            lineNumber: Int
+        ) {
+            bgRect.set(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
+            canvas.drawRoundRect(bgRect, 8f * density, 8f * density, glassPaint)
+
+            // Intermittent holographic glass glint sweeping left-to-right
+            val phase = animationPhase
+            if (phase >= 0.55f && phase <= 0.92f) {
+                val t = (phase - 0.55f) / 0.37f
+                val w = (right - left).toFloat().coerceAtLeast(1f)
+                val save = canvas.save()
+                canvas.clipRect(bgRect)
+                val glintX = left - w * 0.2f + t * w * 1.35f
+                canvas.drawRect(glintX, top.toFloat(), glintX + 32f * density, bottom.toFloat(), sheenPaint)
+                canvas.restoreToCount(save)
+            }
+
+            canvas.drawRoundRect(bgRect, 8f * density, 8f * density, rimPaint)
         }
     }
 }
