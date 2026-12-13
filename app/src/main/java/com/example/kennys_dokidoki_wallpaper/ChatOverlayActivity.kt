@@ -1769,10 +1769,16 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 val dx = if (kotlin.math.abs(relX) > 0.01f) relX else ev.x
                 val sign = if (p.hoverInvertDirection) -1f else 1f
                 val multiplier = (p.hoverSpeedDp / 10f).coerceIn(0.4f, 3.2f)
-                val useHorizontal = p.scrollAxis() == ChatRemoteController.HoverScrollAxis.HORIZONTAL
-                val primary = if (useHorizontal) dx else dy
-                val secondary = if (useHorizontal) dy else dx
-                if (kotlin.math.abs(primary) >= 0.3f && kotlin.math.abs(secondary) <= kotlin.math.abs(primary) * 2.0f && ::recyclerView.isInitialized) {
+                val axis = p.scrollAxis()
+                val primary = when (axis) {
+                    ChatRemoteController.HoverScrollAxis.HORIZONTAL -> dx
+                    ChatRemoteController.HoverScrollAxis.BOTH -> if (kotlin.math.abs(dx) >= kotlin.math.abs(dy)) dx else dy
+                    ChatRemoteController.HoverScrollAxis.VERTICAL -> dy
+                }
+                val secondary = if (axis == ChatRemoteController.HoverScrollAxis.HORIZONTAL) dy else dx
+                val allowAxis = axis == ChatRemoteController.HoverScrollAxis.BOTH ||
+                    kotlin.math.abs(secondary) <= kotlin.math.abs(primary) * 2.0f
+                if (kotlin.math.abs(primary) >= 0.3f && allowAxis && ::recyclerView.isInitialized) {
                     val scrollPx = (primary * multiplier * sign).toInt()
                     if (scrollPx != 0) {
                         recyclerView.scrollBy(0, scrollPx)
@@ -6583,17 +6589,21 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (ChatRemoteController.isEnabled(this) && !remoteUiHidden) {
             val profile = ChatRemoteController.activeProfile(this)
-            val useHorizontal = profile.scrollAxis() == ChatRemoteController.HoverScrollAxis.HORIZONTAL
+            val scrollAxis = profile.scrollAxis()
+            val useHorizontal = scrollAxis == ChatRemoteController.HoverScrollAxis.HORIZONTAL
+            val useBoth = scrollAxis == ChatRemoteController.HoverScrollAxis.BOTH
 
             // ゲームパッド等の純粋なアナログスティック入力（SOURCE_JOYSTICK）にも対応
             if (profile.hoverMode() != ChatRemoteController.HoverScrollMode.OFF &&
                 ev.actionMasked == MotionEvent.ACTION_MOVE &&
                 ev.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)
             ) {
-                val axisVal = if (useHorizontal) {
-                    ev.getAxisValue(MotionEvent.AXIS_X)
-                } else {
-                    ev.getAxisValue(MotionEvent.AXIS_Y)
+                val ax = ev.getAxisValue(MotionEvent.AXIS_X)
+                val ay = ev.getAxisValue(MotionEvent.AXIS_Y)
+                val axisVal = when (scrollAxis) {
+                    ChatRemoteController.HoverScrollAxis.HORIZONTAL -> ax
+                    ChatRemoteController.HoverScrollAxis.BOTH -> if (kotlin.math.abs(ax) >= kotlin.math.abs(ay)) ax else ay
+                    ChatRemoteController.HoverScrollAxis.VERTICAL -> ay
                 }
                 val deadZone = 0.22f
                 when {
@@ -6638,18 +6648,23 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                                 val relY = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
                                 val dx = if (kotlin.math.abs(relX) > 0.01f) relX else (x - remoteLastHoverX)
                                 val dy = if (kotlin.math.abs(relY) > 0.01f) relY else (y - remoteLastHoverY)
+                                val primary = when (scrollAxis) {
+                                    ChatRemoteController.HoverScrollAxis.HORIZONTAL -> dx
+                                    ChatRemoteController.HoverScrollAxis.BOTH -> if (kotlin.math.abs(dx) >= kotlin.math.abs(dy)) dx else dy
+                                    ChatRemoteController.HoverScrollAxis.VERTICAL -> dy
+                                }
+                                val secondary = if (useHorizontal) dy else dx
                                 remoteLastHoverX = x
                                 remoteLastHoverY = y
-                                remoteLastHoverDy = if (useHorizontal) dx else dy
+                                remoteLastHoverDy = primary
                                 remoteLastHoverTimeMs = now
 
                                 val sign = if (profile.hoverInvertDirection) -1f else 1f
                                 val multiplier = (profile.hoverSpeedDp / 10f).coerceIn(0.4f, 3.2f)
-                                val primary = if (useHorizontal) dx else dy
-                                val secondary = if (useHorizontal) dy else dx
                                 if (kotlin.math.abs(primary) >= 0.5f) {
-                                    // 非主軸メインの移動（ボタン選択など）ではブレを抑える
-                                    if (kotlin.math.abs(secondary) <= kotlin.math.abs(primary) * 1.6f && ::recyclerView.isInitialized) {
+                                    // 非主軸メインの移動（ボタン選択など）ではブレを抑える（両方モードは常に許可）
+                                    val allowAxis = useBoth || kotlin.math.abs(secondary) <= kotlin.math.abs(primary) * 1.6f
+                                    if (allowAxis && ::recyclerView.isInitialized) {
                                         val scrollPx = (primary * multiplier * sign).toInt()
                                         if (scrollPx != 0) {
                                             recyclerView.scrollBy(0, scrollPx)
@@ -6659,16 +6674,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                                     // カーソルが画面端に張り付いた状態でスティックを倒し続けた場合もそのまま送る
                                     val edgePx = (24f * resources.displayMetrics.density).coerceAtLeast(20f)
                                     val edgeStep = (profile.hoverSpeedDp * resources.displayMetrics.density * 0.9f).toInt().coerceAtLeast(6)
-                                    if (kotlin.math.abs(secondary) < edgePx && ::recyclerView.isInitialized) {
-                                        if (useHorizontal) {
-                                            val rootW = window.decorView.width.toFloat().coerceAtLeast(1f)
-                                            when {
+                                    if ((useBoth || kotlin.math.abs(secondary) < edgePx) && ::recyclerView.isInitialized) {
+                                        val rootW = window.decorView.width.toFloat().coerceAtLeast(1f)
+                                        val rootH = window.decorView.height.toFloat().coerceAtLeast(1f)
+                                        when {
+                                            useBoth -> when {
+                                                y <= topSafeEdge || x <= edgePx -> recyclerView.scrollBy(0, (-edgeStep * sign).toInt())
+                                                y >= rootH - edgePx || x >= rootW - edgePx -> recyclerView.scrollBy(0, (edgeStep * sign).toInt())
+                                            }
+                                            useHorizontal -> when {
                                                 x <= edgePx -> recyclerView.scrollBy(0, (-edgeStep * sign).toInt())
                                                 x >= rootW - edgePx -> recyclerView.scrollBy(0, (edgeStep * sign).toInt())
                                             }
-                                        } else {
-                                            val rootH = window.decorView.height.toFloat().coerceAtLeast(1f)
-                                            when {
+                                            else -> when {
                                                 y <= topSafeEdge -> recyclerView.scrollBy(0, (-edgeStep * sign).toInt())
                                                 y >= rootH - edgePx -> recyclerView.scrollBy(0, (edgeStep * sign).toInt())
                                             }
@@ -6697,17 +6715,26 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 ChatRemoteController.HoverScrollMode.EDGE -> {
                     when (ev.actionMasked) {
                         MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
-                            val ratio = if (useHorizontal) {
-                                val rootW = window.decorView.width.toFloat().coerceAtLeast(1f)
-                                ev.rawX / rootW
-                            } else {
-                                val rootH = window.decorView.height.toFloat().coerceAtLeast(1f)
-                                ev.rawY / rootH
-                            }
-                            when {
-                                ratio < 0.20f -> updateRemoteHoverScroll(-1)
-                                ratio > 0.80f -> updateRemoteHoverScroll(1)
-                                else -> updateRemoteHoverScroll(0)
+                            val rootW = window.decorView.width.toFloat().coerceAtLeast(1f)
+                            val rootH = window.decorView.height.toFloat().coerceAtLeast(1f)
+                            val ratioX = ev.rawX / rootW
+                            val ratioY = ev.rawY / rootH
+                            when (scrollAxis) {
+                                ChatRemoteController.HoverScrollAxis.BOTH -> when {
+                                    ratioY < 0.20f || ratioX < 0.20f -> updateRemoteHoverScroll(-1)
+                                    ratioY > 0.80f || ratioX > 0.80f -> updateRemoteHoverScroll(1)
+                                    else -> updateRemoteHoverScroll(0)
+                                }
+                                ChatRemoteController.HoverScrollAxis.HORIZONTAL -> when {
+                                    ratioX < 0.20f -> updateRemoteHoverScroll(-1)
+                                    ratioX > 0.80f -> updateRemoteHoverScroll(1)
+                                    else -> updateRemoteHoverScroll(0)
+                                }
+                                ChatRemoteController.HoverScrollAxis.VERTICAL -> when {
+                                    ratioY < 0.20f -> updateRemoteHoverScroll(-1)
+                                    ratioY > 0.80f -> updateRemoteHoverScroll(1)
+                                    else -> updateRemoteHoverScroll(0)
+                                }
                             }
                         }
                         MotionEvent.ACTION_HOVER_EXIT -> stopRemoteHoverScroll()
@@ -7190,17 +7217,22 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 hoverAxisRow.addView(axisChip)
             }
 
-            val isHoriz = curAxis == ChatRemoteController.HoverScrollAxis.HORIZONTAL
             hoverHint.text = when (curMode) {
-                ChatRemoteController.HoverScrollMode.FOLLOW -> if (isHoriz) {
-                    "スティック／カーソルを左に動かすとチャットが上へ、右に動かすと下へスクロールします（離すと即停止／左右端でも継続）"
-                } else {
-                    "カーソルを上に動かすと上へ、下に動かすと下へそのままスクロールします（スティックを離すと即停止／上下端でも継続）"
+                ChatRemoteController.HoverScrollMode.FOLLOW -> when (curAxis) {
+                    ChatRemoteController.HoverScrollAxis.BOTH ->
+                        "スティック／カーソルを上・左に動かすとチャットが上へ、下・右に動かすと下へスクロールします（上下左右どちらでも操作可）"
+                    ChatRemoteController.HoverScrollAxis.HORIZONTAL ->
+                        "スティック／カーソルを左に動かすとチャットが上へ、右に動かすと下へスクロールします（離すと即停止／左右端でも継続）"
+                    ChatRemoteController.HoverScrollAxis.VERTICAL ->
+                        "カーソルを上に動かすと上へ、下に動かすと下へそのままスクロールします（スティックを離すと即停止／上下端でも継続）"
                 }
-                ChatRemoteController.HoverScrollMode.EDGE -> if (isHoriz) {
-                    "カーソルを画面の左端／右端 20% へ寄せている間だけ上／下へ自動スクロールします（中央で停止）"
-                } else {
-                    "カーソルを画面の上端／下端 20% へ寄せている間だけ自動スクロールします（中央で停止）"
+                ChatRemoteController.HoverScrollMode.EDGE -> when (curAxis) {
+                    ChatRemoteController.HoverScrollAxis.BOTH ->
+                        "カーソルを画面の上端・左端 20% へ寄せると上へ、下端・右端 20% へ寄せると下へ自動スクロールします（中央で停止）"
+                    ChatRemoteController.HoverScrollAxis.HORIZONTAL ->
+                        "カーソルを画面の左端／右端 20% へ寄せている間だけ上／下へ自動スクロールします（中央で停止）"
+                    ChatRemoteController.HoverScrollAxis.VERTICAL ->
+                        "カーソルを画面の上端／下端 20% へ寄せている間だけ上／下へ自動スクロールします（中央で停止）"
                 }
                 ChatRemoteController.HoverScrollMode.OFF ->
                     "カーソル／スティックによる自動スクロールは無効です（ボタン割り当てのみ使用）"

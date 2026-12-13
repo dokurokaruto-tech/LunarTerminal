@@ -29,8 +29,9 @@ object ChatRemoteController {
     }
 
     enum class HoverScrollAxis(val id: String, val label: String) {
-        VERTICAL("vertical", "上下（上↑ / 下↓）"),
-        HORIZONTAL("horizontal", "左右（左↑ / 右↓）");
+        VERTICAL("vertical", "上下"),
+        HORIZONTAL("horizontal", "左右"),
+        BOTH("both", "両方（上下＆左右）");
 
         companion object {
             fun fromId(id: String?): HoverScrollAxis =
