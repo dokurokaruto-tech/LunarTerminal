@@ -80,8 +80,12 @@ object ChatRealtimeCloudSync {
         "chat_suggest_reply"
     )
 
+    private val CHAT_SETTINGS_INT_KEYS = listOf(
+        ChatReplyLengthPolicy.PREF_KEY
+    )
+
     val WATCHED_SETTINGS_KEYS: Set<String> =
-        (CHAT_SETTINGS_STRING_KEYS + CHAT_SETTINGS_BOOLEAN_KEYS).toSet()
+        (CHAT_SETTINGS_STRING_KEYS + CHAT_SETTINGS_BOOLEAN_KEYS + CHAT_SETTINGS_INT_KEYS).toSet()
 
     val WATCHED_PERSONA_KEYS: Set<String> = PERSONA_STRING_KEYS.toSet()
 
@@ -814,6 +818,11 @@ object ChatRealtimeCloudSync {
                 chatSettingsObj.put(key, settingsPrefs.getBoolean(key, true))
             }
         }
+        for (key in CHAT_SETTINGS_INT_KEYS) {
+            if (settingsPrefs.contains(key)) {
+                chatSettingsObj.put(key, settingsPrefs.getInt(key, 0))
+            }
+        }
 
         return JSONObject().apply {
             put("version", 1)
@@ -863,6 +872,12 @@ object ChatRealtimeCloudSync {
                 for (key in CHAT_SETTINGS_BOOLEAN_KEYS) {
                     if (chatSettingsObj.has(key)) {
                         editor.putBoolean(key, chatSettingsObj.optBoolean(key, true))
+                        changed = true
+                    }
+                }
+                for (key in CHAT_SETTINGS_INT_KEYS) {
+                    if (chatSettingsObj.has(key)) {
+                        editor.putInt(key, chatSettingsObj.optInt(key, 0))
                         changed = true
                     }
                 }

@@ -405,7 +405,7 @@ object ChatGenerationManager {
                                     aiNode.reasoningDurationMs = (android.os.SystemClock.elapsedRealtime() - reasoningStartedAt).coerceAtLeast(1L)
                                 }
                             }
-                            val visible = extracted.visibleContent
+                            val visible = ChatReplyLengthPolicy.stripPartTags(extracted.visibleContent, isStreaming = true)
                             if (!visibleStarted) {
                                 if (visible.isBlank()) {
                                     if (extracted.phase != ChatReasoningPolicy.Phase.NONE) {
@@ -441,7 +441,7 @@ object ChatGenerationManager {
                             } else {
                                 aiNode.reasoningPhase = ChatReasoningPolicy.Phase.NONE
                             }
-                            aiNode.text = extracted.visibleContent
+                            aiNode.text = ChatReplyLengthPolicy.stripPartTags(extracted.visibleContent, isStreaming = false)
                             aiNode.modelName = LlmInferenceEngine.loadedModelName
                             saveAndNotify(epoch, context, sessionId, chatTree, aiNode, isComplete = true)
                             LlmForegroundService.updateNotification(context, "推論完了 ✅ (${tokenCount}トークン)")
@@ -527,15 +527,22 @@ object ChatGenerationManager {
 
             val history = getRecentHistory(chatTree, aiNode.parentId)
             val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
+            val targetReplyChars = ChatReplyLengthPolicy.fromPrefs(prefs)
             
             val jsonArray = JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", systemPrompt))
             }
             for (i in history.indices) {
                 val msg = history[i]
+                val isLatestUser = i == history.lastIndex && msg.isUser
+                val baseUserText = if (isLatestUser) {
+                    ChatReplyLengthPolicy.applyToUserText(msg.text, targetReplyChars)
+                } else {
+                    msg.text
+                }
                 val contentText = ChatInstructionPolicy.applySuggestToUserText(
-                    msg.text,
-                    isSuggestEnabled && i == history.lastIndex && msg.isUser,
+                    baseUserText,
+                    isSuggestEnabled && isLatestUser,
                     prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
                     prefs.getString("chat_suggest_custom_instructions", "") ?: ""
                 )
@@ -547,6 +554,7 @@ object ChatGenerationManager {
                 put("model", modelName)
                 put("stream", true)
                 if (provider == "OPENROUTER") {
+                    put("max_tokens", ChatReplyLengthPolicy.OPENROUTER_MAX_TOKENS)
                     OpenRouterRouting.apply(prefs, modelName, this)
                     ChatReasoningPolicy.applyOpenRouter(prefs, modelName, this)
                 }
@@ -673,7 +681,7 @@ object ChatGenerationManager {
                                                 } else {
                                                     null
                                                 }
-                                                val visible = extracted.visibleContent
+                                                val visible = ChatReplyLengthPolicy.stripPartTags(extracted.visibleContent, isStreaming = true)
                                                 if (!visibleStarted) {
                                                     if (visible.isBlank()) {
                                                         if (extracted.phase != ChatReasoningPolicy.Phase.NONE) {
@@ -765,7 +773,7 @@ object ChatGenerationManager {
                 }
 
                 if (attemptOutcome != null) {
-                    val replyText = attemptOutcome.first.visibleContent
+                    val replyText = ChatReplyLengthPolicy.stripPartTags(attemptOutcome.first.visibleContent, isStreaming = false)
                     if (stream.completed(replyText)) {
                         cloudOutcome = attemptOutcome
                         break
@@ -808,7 +816,7 @@ object ChatGenerationManager {
                 } else {
                     aiNode.reasoningPhase = ChatReasoningPolicy.Phase.NONE
                 }
-                val fullReply = finalExtracted.visibleContent
+                val fullReply = ChatReplyLengthPolicy.stripPartTags(finalExtracted.visibleContent, isStreaming = false)
                 aiNode.text = fullReply
                 aiNode.modelName = modelName
                 val error = if (finalStream.completed(fullReply)) {

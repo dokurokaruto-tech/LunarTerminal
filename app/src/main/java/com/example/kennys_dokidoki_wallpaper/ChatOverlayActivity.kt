@@ -728,6 +728,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var userScrollingChat = false
     private var bottomScrollSeq = 0
     private var viewportRestoreSeq = 0
+    private var pendingGrowthCompensationView: View? = null
+    private var pendingGrowthBaselineHeight: Int = -1
+    private var pendingGrowthCompensationSeq: Int = -1
+    private var pendingGrowthPreDrawListener: android.view.ViewTreeObserver.OnPreDrawListener? = null
 
     /** チャット画面のダイアログ類だけ本物の Material Design 3（Google公式アプリ風）を当てるためのコンテキスト */
     private val md3Context: Context by lazy {
@@ -1187,31 +1191,70 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
      * 慣性スクロール中も打ち消す：指を離したあとのフリングで残り速度がある状態で改行が
      * 来ても、RecyclerView 側でフリングが継続するので、見ている文は動かない。
      */
+    private fun clearPendingGrowthCompensation() {
+        val listener = pendingGrowthPreDrawListener
+        if (listener != null && ::recyclerView.isInitialized) {
+            val vto = recyclerView.viewTreeObserver
+            if (vto.isAlive) {
+                vto.removeOnPreDrawListener(listener)
+            }
+        }
+        pendingGrowthPreDrawListener = null
+        pendingGrowthCompensationView = null
+        pendingGrowthBaselineHeight = -1
+        pendingGrowthCompensationSeq = -1
+    }
+
     private fun compensateStreamingGrowth(holder: RecyclerView.ViewHolder, preHeight: Int) {
         if (!::recyclerView.isInitialized) return
         val view = holder.itemView
+        // 同一フレーム内で複数トークンが連続到着しても、最初の基準高さを保ったまま
+        // 描画直前（onPreDraw）で合算分を一度に打ち消すことで取りこぼしとガクつきを防ぐ。
+        if (pendingGrowthPreDrawListener != null &&
+            pendingGrowthCompensationView === view &&
+            pendingGrowthCompensationSeq == viewportRestoreSeq
+        ) {
+            return
+        }
+        clearPendingGrowthCompensation()
         val seq = ++viewportRestoreSeq
-        val listener = object : View.OnLayoutChangeListener {
-            override fun onLayoutChange(
-                v: View?, left: Int, top: Int, right: Int, bottom: Int,
-                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
-            ) {
-                view.removeOnLayoutChangeListener(this)
-                if (seq != viewportRestoreSeq) return
-                val growth = view.height - preHeight
-                if (!ChatAutoScrollPolicy.shouldCompensateStreamingGrowth(growth)) return
+        pendingGrowthCompensationView = view
+        pendingGrowthBaselineHeight = preHeight
+        pendingGrowthCompensationSeq = seq
+
+        val listener = object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                val targetView = pendingGrowthCompensationView
+                val baselineHeight = pendingGrowthBaselineHeight
+                val targetSeq = pendingGrowthCompensationSeq
+                clearPendingGrowthCompensation()
+
+                if (targetSeq != viewportRestoreSeq) return true
+                if (!::recyclerView.isInitialized || targetView == null || !targetView.isAttachedToWindow) {
+                    return true
+                }
+                val growth = targetView.height - baselineHeight
+                if (!ChatAutoScrollPolicy.shouldCompensateStreamingGrowth(growth)) return true
+
                 if (!recyclerView.isComputingLayout) {
                     recyclerView.scrollBy(0, -growth)
-                } else {
-                    recyclerView.post {
-                        if (seq != viewportRestoreSeq) return@post
-                        if (!::recyclerView.isInitialized || recyclerView.isComputingLayout) return@post
-                        recyclerView.scrollBy(0, -growth)
-                    }
+                    return false
                 }
+                recyclerView.post {
+                    if (targetSeq != viewportRestoreSeq) return@post
+                    if (!::recyclerView.isInitialized || recyclerView.isComputingLayout) return@post
+                    recyclerView.scrollBy(0, -growth)
+                }
+                return true
             }
         }
-        view.addOnLayoutChangeListener(listener)
+        pendingGrowthPreDrawListener = listener
+        val vto = recyclerView.viewTreeObserver
+        if (vto.isAlive) {
+            vto.addOnPreDrawListener(listener)
+        } else {
+            clearPendingGrowthCompensation()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -2723,6 +2766,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 showModelMenu()
             }
         }
+
+        addMenuIcon(grid, ChatReplyLengthPolicy.shortLabel(prefs), R.drawable.ic_md3_tune) {
+            showReplyLengthSliderDialog { showModelMenu() }
+        }
     }
 
     private fun addMenuIcon(grid: GridLayout, label: String, iconRes: Int, onClick: () -> Unit) {
@@ -3015,6 +3062,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     override fun onDestroy() {
+        clearPendingGrowthCompensation()
         cancelFirstLine()
         ChatReplyNotifications.leave(replyNoticeOwner)
         super.onDestroy()
@@ -3584,6 +3632,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             add("エラー時の自動再試行回数（現在: $retryShort）" to {
                 ChatGenerationManager.showAutoRetryCountDialog(md3Context)
             })
+            val lengthSummary = ChatReplyLengthPolicy.summary(prefs)
+            add("返信の目標文字数（現在: $lengthSummary）" to {
+                showReplyLengthSliderDialog()
+            })
             if (supportsReasoning) {
                 val reasoningSummary = ChatReasoningPolicy.currentSummary(prefs)
                 add("推論・エフォート設定（現在: $reasoningSummary）" to { showReasoningOptions() })
@@ -3626,6 +3678,132 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 onUpdated?.invoke()
             }
             .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    private fun showReplyLengthSliderDialog(onUpdated: (() -> Unit)? = null) {
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        var selectedChars = ChatReplyLengthPolicy.fromPrefs(prefs)
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        val container = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(8))
+        }
+
+        val tvValue = TextView(md3Context).apply {
+            textSize = 20f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+        }
+        val tvDetail = TextView(md3Context).apply {
+            textSize = 12f
+            setTextColor(android.graphics.Color.parseColor("#CAC4D0"))
+            setPadding(0, dp(4), 0, dp(16))
+        }
+
+        val seekBar = SeekBar(md3Context).apply {
+            max = ChatReplyLengthPolicy.MAX_PROGRESS
+            progress = ChatReplyLengthPolicy.progressFromChars(selectedChars)
+        }
+
+        val rangeRow = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(12))
+            addView(TextView(md3Context).apply {
+                text = "OFF"
+                textSize = 11f
+                setTextColor(android.graphics.Color.parseColor("#938F99"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(TextView(md3Context).apply {
+                text = "3,000字"
+                textSize = 11f
+                gravity = android.view.Gravity.CENTER_HORIZONTAL
+                setTextColor(android.graphics.Color.parseColor("#938F99"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(TextView(md3Context).apply {
+                text = "6,000字"
+                textSize = 11f
+                gravity = android.view.Gravity.END
+                setTextColor(android.graphics.Color.parseColor("#938F99"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+        }
+
+        fun updateLabels(chars: Int) {
+            selectedChars = ChatReplyLengthPolicy.normalize(chars)
+            if (selectedChars <= 0) {
+                tvValue.text = "OFF（モデルにお任せ）"
+                tvDetail.text = "文字数指定を注入しません（OpenRouter max_tokens: ${ChatReplyLengthPolicy.OPENROUTER_MAX_TOKENS}）"
+            } else {
+                val parts = ChatReplyLengthPolicy.partCountFor(selectedChars)
+                tvValue.text = "目標：約 ${String.format("%,d", selectedChars)} 文字"
+                tvDetail.text = if (parts <= 1) {
+                    "1クエリ内で簡潔に生成（OpenRouter max_tokens: ${ChatReplyLengthPolicy.OPENROUTER_MAX_TOKENS}）"
+                } else {
+                    "1クエリ内で全${parts}パート構成を自動指示（OpenRouter max_tokens: ${ChatReplyLengthPolicy.OPENROUTER_MAX_TOKENS}）"
+                }
+            }
+        }
+
+        updateLabels(selectedChars)
+
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, progress: Int, fromUser: Boolean) {
+                updateLabels(ChatReplyLengthPolicy.charsFromProgress(progress))
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+
+        val presetRow = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        val presets = listOf(0 to "OFF", 1000 to "1000", 2000 to "2000", 3000 to "3000", 4000 to "4000")
+        for ((presetChars, presetLabel) in presets) {
+            val btn = MaterialButton(md3Context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = presetLabel
+                textSize = 11f
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+                insetTop = 0
+                insetBottom = 0
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(4)
+                }
+                setOnClickListener {
+                    seekBar.progress = ChatReplyLengthPolicy.progressFromChars(presetChars)
+                    updateLabels(presetChars)
+                }
+            }
+            presetRow.addView(btn)
+        }
+
+        container.addView(tvValue)
+        container.addView(tvDetail)
+        container.addView(seekBar)
+        container.addView(rangeRow)
+        container.addView(presetRow)
+
+        MaterialAlertDialogBuilder(md3Context)
+            .setTitle("返信の目標文字数")
+            .setView(container)
+            .setPositiveButton("保存") { _, _ ->
+                val saved = ChatReplyLengthPolicy.save(prefs, selectedChars)
+                val msg = if (saved <= 0) {
+                    "返信の目標文字数をOFFにしました。"
+                } else {
+                    "返信の目標文字数を約${saved}文字に設定しました。"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                onUpdated?.invoke()
+            }
+            .setNegativeButton("キャンセル", null)
             .show()
     }
 
