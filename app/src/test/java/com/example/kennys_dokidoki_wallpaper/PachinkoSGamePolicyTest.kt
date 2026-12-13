@@ -222,4 +222,32 @@ class PachinkoSGamePolicyTest {
         assertTrue(s3.hasCompletedLv3Climax)
         assertEquals("", s3.activePresetId)
     }
+
+    @Test
+    fun rushEndedAppliesOneTurnCooldownWhenEnabledAndSkipsWhenDisabled() {
+        val cfgOn = PachinkoSGamePolicy.Config(
+            hitRatePercent = 100,
+            rushContinueRatePercent = 10,
+            superHitRatePercent = 0,
+            cooldownAfterRushEnded = true
+        )
+        val (hitState, _) = PachinkoSGamePolicy.evaluateRoll(cfgOn, PachinkoSGamePolicy.State(), rollPercent = 0, superRollPercent = 99)
+        assertEquals(0, hitState.cCooldownTurns)
+
+        // 継続抽選失敗 (roll=99 >= 10) -> RUSH_ENDED で cCooldownTurns = 1
+        val (endedState, endedRes) = PachinkoSGamePolicy.evaluateRoll(cfgOn, hitState, rollPercent = 99, superRollPercent = 99)
+        assertEquals(PachinkoSGamePolicy.Outcome.RUSH_ENDED, endedRes.outcome)
+        assertEquals(1, endedState.cCooldownTurns)
+        assertEquals(0, endedState.bCooldownTurns)
+        assertEquals(endedState, PachinkoSGamePolicy.parseStateJson(PachinkoSGamePolicy.serializeStateJson(endedState)))
+
+        // 別ルート(B)を1回回すと C のクールダウンが 0 に戻る
+        val (afterOtherTurn, _) = PachinkoSGamePolicy.evaluateRoll(cfgOn, endedState, rollPercent = 99, superRollPercent = 99, route = PachinkoSGamePolicy.Route.POSSESSIVE)
+        assertEquals(0, afterOtherTurn.cCooldownTurns)
+
+        // OFF のときはクールダウンが付かない
+        val cfgOff = cfgOn.copy(cooldownAfterRushEnded = false)
+        val (endedOff, _) = PachinkoSGamePolicy.evaluateRoll(cfgOff, hitState, rollPercent = 99, superRollPercent = 99)
+        assertEquals(0, endedOff.cCooldownTurns)
+    }
 }

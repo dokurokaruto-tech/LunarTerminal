@@ -72,7 +72,9 @@ internal object PachinkoSGamePolicy {
         val postLv3SuggestRule: String = DEFAULT_POST_LV3_SUGGEST_RULE,
         val postLv3AftercareDirective: String = DEFAULT_POST_LV3_AFTERCARE_DIRECTIVE,
         // S-RUSH ランダム抽選用プリセット一覧（ONのルートから初当たり時にランダム選択・Driveから自由に追加可能）
-        val sRushPresets: List<SRushPreset> = defaultSRushPresets()
+        val sRushPresets: List<SRushPreset> = defaultSRushPresets(),
+        // RUSH継続失敗で終了した直後、次の1ターンだけその抽選ルートを送信不可（クールダウン）にする
+        val cooldownAfterRushEnded: Boolean = true
     )
 
     data class State(
@@ -84,11 +86,16 @@ internal object PachinkoSGamePolicy {
         val totalSpins: Int = 0,
         val totalHits: Int = 0,
         val hasCompletedLv3Climax: Boolean = false,
-        val activePresetId: String = ""
+        val activePresetId: String = "",
+        val bCooldownTurns: Int = 0,
+        val cCooldownTurns: Int = 0
     ) {
         val isInRush: Boolean get() = rushRemainingTurns > 0 && rushLevel > 0
 
         fun isInRouteRush(route: Route): Boolean = isInRush && activeRushRoute == route
+
+        fun cooldownFor(route: Route): Int =
+            if (route == Route.POSSESSIVE) bCooldownTurns else cCooldownTurns
 
         fun missStreakFor(route: Route): Int = when (route) {
             Route.SADISTIC -> missStreak
@@ -429,7 +436,8 @@ internal object PachinkoSGamePolicy {
             preSadisticNoMazoRule = obj.optString("preSadisticNoMazoRule", "").trim().ifEmpty { def.preSadisticNoMazoRule },
             postLv3SuggestRule = obj.optString("postLv3SuggestRule", "").trim().ifEmpty { def.postLv3SuggestRule },
             postLv3AftercareDirective = obj.optString("postLv3AftercareDirective", "").trim().ifEmpty { def.postLv3AftercareDirective },
-            sRushPresets = finalPresets
+            sRushPresets = finalPresets,
+            cooldownAfterRushEnded = obj.optBoolean("cooldownAfterRushEnded", def.cooldownAfterRushEnded)
         )
     }
 
@@ -473,6 +481,7 @@ internal object PachinkoSGamePolicy {
                 })
             }
         })
+        put("cooldownAfterRushEnded", config.cooldownAfterRushEnded)
     }.toString()
 
     fun parseStateJson(raw: String?): State {
@@ -489,7 +498,9 @@ internal object PachinkoSGamePolicy {
             totalSpins = obj.optInt("totalSpins", 0).coerceAtLeast(0),
             totalHits = obj.optInt("totalHits", 0).coerceAtLeast(0),
             hasCompletedLv3Climax = obj.optBoolean("hasCompletedLv3Climax", false),
-            activePresetId = obj.optString("activePresetId", "").trim()
+            activePresetId = obj.optString("activePresetId", "").trim(),
+            bCooldownTurns = obj.optInt("bCooldownTurns", 0).coerceAtLeast(0),
+            cCooldownTurns = obj.optInt("cCooldownTurns", 0).coerceAtLeast(0)
         )
     }
 
@@ -503,6 +514,8 @@ internal object PachinkoSGamePolicy {
         put("totalHits", state.totalHits)
         put("hasCompletedLv3Climax", state.hasCompletedLv3Climax)
         put("activePresetId", state.activePresetId)
+        put("bCooldownTurns", state.bCooldownTurns)
+        put("cCooldownTurns", state.cCooldownTurns)
     }.toString()
 
     fun directiveForLevel(
@@ -608,11 +621,15 @@ internal object PachinkoSGamePolicy {
                 )
             } else {
                 val nextMiss = 1
+                val nextBCooldown = if (route == Route.POSSESSIVE && config.cooldownAfterRushEnded) 1 else (state.bCooldownTurns - 1).coerceAtLeast(0)
+                val nextCCooldown = if (route == Route.SADISTIC && config.cooldownAfterRushEnded) 1 else (state.cCooldownTurns - 1).coerceAtLeast(0)
                 val nextState = state.withRouteMiss(route, nextMiss).copy(
                     rushRemainingTurns = 0,
                     rushLevel = 0,
                     totalSpins = state.totalSpins + 1,
-                    activePresetId = ""
+                    activePresetId = "",
+                    bCooldownTurns = nextBCooldown,
+                    cCooldownTurns = nextCCooldown
                 )
                 val ceilHint = ceilingHintText(ceilingCount, nextMiss)
                 val nextEffRate = effectiveHitRatePercent(config, nextState, route)
@@ -658,7 +675,9 @@ internal object PachinkoSGamePolicy {
                 activeRushRoute = route,
                 totalSpins = state.totalSpins + 1,
                 totalHits = state.totalHits + 1,
-                activePresetId = presetId
+                activePresetId = presetId,
+                bCooldownTurns = (state.bCooldownTurns - 1).coerceAtLeast(0),
+                cCooldownTurns = (state.cCooldownTurns - 1).coerceAtLeast(0)
             )
             val rarity = rarityForLevel(nextLevel)
             val outcome = when {
@@ -693,7 +712,9 @@ internal object PachinkoSGamePolicy {
             val nextState = state.withRouteMiss(route, nextMiss).copy(
                 rushRemainingTurns = 0,
                 rushLevel = 0,
-                totalSpins = state.totalSpins + 1
+                totalSpins = state.totalSpins + 1,
+                bCooldownTurns = (state.bCooldownTurns - 1).coerceAtLeast(0),
+                cCooldownTurns = (state.cCooldownTurns - 1).coerceAtLeast(0)
             )
             val ceilHint = ceilingHintText(ceilingCount, nextMiss)
             val nextEffRate = effectiveHitRatePercent(config, nextState, route)
@@ -755,6 +776,7 @@ internal object PachinkoSGamePolicy {
         return if (state.isInRush) {
             consumeOngoingRushDirective(prefs, scopeKey)
         } else {
+            tickCooldownsIfNeeded(prefs, state, scopeKey)
             config.affectionateDirective
         }
     }
@@ -767,7 +789,10 @@ internal object PachinkoSGamePolicy {
         val config = loadConfig(prefs)
         if (!config.enabled) return ""
         val state = loadState(prefs, scopeKey)
-        if (!state.isInRush) return ""
+        if (!state.isInRush) {
+            tickCooldownsIfNeeded(prefs, state, scopeKey)
+            return ""
+        }
         val remainingAfterThis = (state.rushRemainingTurns - 1).coerceAtLeast(0)
         val nextState = state.copy(
             rushRemainingTurns = remainingAfterThis,
@@ -776,6 +801,25 @@ internal object PachinkoSGamePolicy {
         )
         saveState(prefs, nextState, scopeKey)
         return directiveForLevel(config, state.rushLevel, remainingAfterThis, state.activeRushRoute, state.activePresetId)
+    }
+
+
+    fun isRouteOnCooldown(prefs: SharedPreferences, route: Route, scopeKey: String? = null): Boolean {
+        val config = loadConfig(prefs)
+        if (!config.enabled || !config.cooldownAfterRushEnded) return false
+        return loadState(prefs, scopeKey).cooldownFor(route) > 0
+    }
+
+    private fun tickCooldownsIfNeeded(prefs: SharedPreferences, state: State, scopeKey: String?) {
+        if (state.bCooldownTurns <= 0 && state.cCooldownTurns <= 0) return
+        saveState(
+            prefs,
+            state.copy(
+                bCooldownTurns = (state.bCooldownTurns - 1).coerceAtLeast(0),
+                cCooldownTurns = (state.cCooldownTurns - 1).coerceAtLeast(0)
+            ),
+            scopeKey
+        )
     }
 
     /** サジェストAボタンの先頭に付けるバッジ文言 */
@@ -803,6 +847,9 @@ internal object PachinkoSGamePolicy {
         val config = loadConfig(prefs)
         if (!config.enabled) return ""
         val state = loadState(prefs, scopeKey)
+        if (config.cooldownAfterRushEnded && state.bCooldownTurns > 0) {
+            return "⏳ クールダウン中（RUSH終了直後のためあと${state.bCooldownTurns}ターン待機）\n"
+        }
         return if (state.isInRouteRush(Route.POSSESSIVE)) {
             "🔥 独占欲RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.yRushContinueRatePercent}%）\n"
         } else {
@@ -825,6 +872,9 @@ internal object PachinkoSGamePolicy {
         val state = loadState(prefs, scopeKey)
         if (state.hasCompletedLv3Climax) {
             return "🌙 ピロートーク（振り返り・抽選なし）\n"
+        }
+        if (config.cooldownAfterRushEnded && state.cCooldownTurns > 0) {
+            return "⏳ クールダウン中（RUSH終了直後のためあと${state.cCooldownTurns}ターン待機）\n"
         }
         return if (state.isInRouteRush(Route.SADISTIC)) {
             val pName = findPresetById(config, state.activePresetId)?.let { "【${it.name}】" } ?: ""
