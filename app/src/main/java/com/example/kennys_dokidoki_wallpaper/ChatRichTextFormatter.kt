@@ -67,38 +67,116 @@ object ChatRichTextFormatter {
         sealHitCounts.clear()
     }
 
+    /** Marker span attached to active Pachinko frosted-glass seal ranges for reliable full-width hit-testing. */
+    private class PachinkoSealMetaSpan(val nodeId: String)
+
+    /** Result of hit-testing a touch against an active Pachinko frosted-glass seal in a TextView. */
+    data class SealHitTarget(
+        val nodeId: String,
+        val rectInWindow: RectF
+    )
+
+    /**
+     * Checks whether screen coordinates (rawX, rawY) land inside an active (unrevealed) Pachinko seal
+     * within [textView] (using full bubble width + generous vertical padding so taps never miss or leak
+     * to wallpaper multi-tap gestures).
+     */
+    fun findActiveSealAt(textView: TextView, rawX: Float, rawY: Float): SealHitTarget? {
+        val spanned = textView.text as? android.text.Spanned ?: return null
+        val metaSpans = spanned.getSpans(0, spanned.length, PachinkoSealMetaSpan::class.java)
+        if (metaSpans.isEmpty()) return null
+        val layout = textView.layout ?: return null
+
+        val screenLoc = IntArray(2)
+        textView.getLocationOnScreen(screenLoc)
+        val winLoc = IntArray(2)
+        textView.getLocationInWindow(winLoc)
+        val density = textView.resources.displayMetrics.density
+        val padY = 14f * density
+        val padX = 12f * density
+
+        for (meta in metaSpans) {
+            if (isSealRevealed(meta.nodeId)) continue
+            val s = spanned.getSpanStart(meta)
+            val e = spanned.getSpanEnd(meta)
+            if (s < 0 || e <= s) continue
+            val startLine = layout.getLineForOffset(s.coerceIn(0, spanned.length))
+            val endLine = layout.getLineForOffset((e - 1).coerceIn(0, spanned.length))
+
+            val contentLeft = textView.totalPaddingLeft.toFloat() - textView.scrollX
+            val contentRight = (textView.width - textView.totalPaddingRight).toFloat() - textView.scrollX
+            val contentTop = textView.totalPaddingTop + layout.getLineTop(startLine).toFloat() - textView.scrollY
+            val contentBottom = textView.totalPaddingTop + layout.getLineBottom(endLine).toFloat() - textView.scrollY
+
+            val hitLeft = screenLoc[0] + contentLeft - padX
+            val hitRight = screenLoc[0] + contentRight + padX
+            val hitTop = screenLoc[1] + contentTop - padY
+            val hitBottom = screenLoc[1] + contentBottom + padY
+
+            if (rawX in hitLeft..hitRight && rawY in hitTop..hitBottom) {
+                val rectInWindow = RectF(
+                    winLoc[0] + contentLeft,
+                    winLoc[1] + contentTop,
+                    winLoc[0] + contentRight,
+                    winLoc[1] + contentBottom
+                )
+                return SealHitTarget(meta.nodeId, rectInWindow)
+            }
+        }
+        return null
+    }
+
+    const val PACHINKO_COLOR_RAINBOW_KEY = "RAINBOW"
+
     /** Customizable text color slots for the PACHINKO_FEVER preset. */
     enum class PachinkoColorSlot(
         val prefKey: String,
         val label: String,
         val sampleText: String,
-        val defaultHex: String
+        val defaultHex: String,
+        val defaultRainbow: Boolean = false
     ) {
+        UNLOCKED_TEXT("pachinko_color_unlocked", "3回タップ解放文字", "超激アツ!! 封印解放クライマックス!!", "#FFFFFF", defaultRainbow = true),
         CHAR_DIALOGUE("pachinko_color_char_dialogue", "キャラのセリフ", "「ねえ、もっとこっち見てよ！」", "#FFFFFF"),
         THOUGHT("pachinko_color_thought", "キャラの心の声", "（ドキドキして止まらない…！）", "#FF00E6"),
         NARRATION("pachinko_color_narration", "地の文・描写", "光が弾けて距離が一気に縮まる。", "#FFF04D"),
         USER_DIALOGUE("pachinko_color_user_dialogue", "ユーザーのセリフ", "ケニー「わかった、任せろ」", "#00FFFF"),
-        EMPHASIS("pachinko_color_emphasis", "強調（**太字**）", "超激アツ確定!!", "#FFFF00"),
+        EMPHASIS("pachinko_color_emphasis", "強調（**太字**）", "超激アツ確定!!", "#FFFF00", defaultRainbow = true),
         WHISPER("pachinko_color_whisper", "ささやき（~小声~）", "…二人だけの秘密だよ", "#00FF66"),
         QUOTE_ACCENT("pachinko_color_quote", "キャラ名・括弧アクセント", "キャラ名「…」", "#FFFF00"),
         HEART("pachinko_color_heart", "ハート（❤♡）", "❤❤♡", "#FF0033")
     }
 
     private val pachinkoColorOverrides = mutableMapOf<PachinkoColorSlot, Int>()
+    private val pachinkoRainbowOverrides = mutableMapOf<PachinkoColorSlot, Boolean>()
     private var pachinkoColorsLoaded: Boolean = false
 
     fun loadPachinkoColors(context: Context) {
         val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
         pachinkoColorOverrides.clear()
+        pachinkoRainbowOverrides.clear()
         for (slot in PachinkoColorSlot.entries) {
-            val hex = prefs.getString(slot.prefKey, null)?.trim()
-            if (!hex.isNullOrEmpty()) {
-                runCatching { Color.parseColor(hex) }.getOrNull()?.let { colorInt ->
-                    pachinkoColorOverrides[slot] = colorInt
+            val raw = prefs.getString(slot.prefKey, null)?.trim()
+            if (!raw.isNullOrEmpty()) {
+                if (raw.equals(PACHINKO_COLOR_RAINBOW_KEY, ignoreCase = true)) {
+                    pachinkoRainbowOverrides[slot] = true
+                } else {
+                    runCatching { Color.parseColor(raw) }.getOrNull()?.let { colorInt ->
+                        pachinkoColorOverrides[slot] = (colorInt or (0xFF shl 24))
+                        pachinkoRainbowOverrides[slot] = false
+                    }
                 }
             }
         }
         pachinkoColorsLoaded = true
+    }
+
+    private fun isSlotRainbowInternal(slot: PachinkoColorSlot): Boolean =
+        pachinkoRainbowOverrides[slot] ?: slot.defaultRainbow
+
+    fun isPachinkoColorRainbow(context: Context, slot: PachinkoColorSlot): Boolean {
+        if (!pachinkoColorsLoaded) loadPachinkoColors(context)
+        return isSlotRainbowInternal(slot)
     }
 
     fun getPachinkoColor(context: Context, slot: PachinkoColorSlot): Int {
@@ -113,6 +191,17 @@ object ChatRichTextFormatter {
             .putString(slot.prefKey, hex)
             .apply()
         pachinkoColorOverrides[slot] = (colorInt or (0xFF shl 24))
+        pachinkoRainbowOverrides[slot] = false
+        pachinkoColorsLoaded = true
+    }
+
+    fun setPachinkoColorRainbow(context: Context, slot: PachinkoColorSlot) {
+        context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .edit()
+            .putString(slot.prefKey, PACHINKO_COLOR_RAINBOW_KEY)
+            .apply()
+        pachinkoColorOverrides.remove(slot)
+        pachinkoRainbowOverrides[slot] = true
         pachinkoColorsLoaded = true
     }
 
@@ -123,6 +212,7 @@ object ChatRichTextFormatter {
         }
         editor.apply()
         pachinkoColorOverrides.clear()
+        pachinkoRainbowOverrides.clear()
         pachinkoColorsLoaded = true
     }
 
@@ -534,6 +624,12 @@ object ChatRichTextFormatter {
                     val sealStart = blockSealStart
                     val sealEnd = result.length
                     result.setSpan(
+                        PachinkoSealMetaSpan(nodeId),
+                        sealStart,
+                        sealEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    result.setSpan(
                         PachinkoFrostedGlassLineBgSpan(density, hitCount),
                         sealStart,
                         sealEnd,
@@ -569,10 +665,16 @@ object ChatRichTextFormatter {
             val lineEnd = result.length
 
             if (unlockedRange != null && index in unlockedRange && lineEnd > lineStart) {
-                // 3回タップで解放された特別ブロック：特大サイズ＋バカバカしいほどキラキラ＋右へ流れる定規直線レインボー下線
+                // 3回タップで解放された特別ブロック：特大サイズ＋キラキラ（虹色または選択色）＋右へ流れる定規直線レインボー下線
                 result.setSpan(RelativeSizeSpan(1.26f), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 result.setSpan(StyleSpan(Typeface.BOLD), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                result.setSpan(PachinkoUnlockedSparkleTextSpan(density), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (isSlotRainbowInternal(PachinkoColorSlot.UNLOCKED_TEXT)) {
+                    result.setSpan(PachinkoUnlockedSparkleTextSpan(density), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else {
+                    val customUnlockedColor = pachinkoColorOverrides[PachinkoColorSlot.UNLOCKED_TEXT]
+                        ?: Color.parseColor(PachinkoColorSlot.UNLOCKED_TEXT.defaultHex)
+                    result.setSpan(PachinkoUnlockedSolidGlowSpan(density, customUnlockedColor), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
                 result.setSpan(PachinkoUnlockedRainbowRuleSpan(density), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
 
@@ -827,7 +929,11 @@ object ChatRichTextFormatter {
                 )
                 out.setSpan(RelativeSizeSpan(0.84f), badgeStart, badgeEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             } else {
-                out.setSpan(ForegroundColorSpan(palette.quoteAccentColor), badgeStart, badgeEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (preset == Preset.PACHINKO_FEVER && isSlotRainbowInternal(PachinkoColorSlot.QUOTE_ACCENT)) {
+                    out.setSpan(RainbowNeonSpan(density), badgeStart, badgeEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else {
+                    out.setSpan(ForegroundColorSpan(palette.quoteAccentColor), badgeStart, badgeEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
                 out.setSpan(StyleSpan(Typeface.BOLD), badgeStart, badgeEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             out.append(" ")
@@ -857,15 +963,19 @@ object ChatRichTextFormatter {
             }
             LineKind.THOUGHT -> {
                 if (preset == Preset.PACHINKO_FEVER) {
-                    val thoughtGlow = if (pachinkoColorOverrides.containsKey(PachinkoColorSlot.THOUGHT)) {
-                        palette.thoughtColor
+                    if (isSlotRainbowInternal(PachinkoColorSlot.THOUGHT)) {
+                        out.setSpan(RainbowNeonSpan(density), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     } else {
-                        Color.parseColor("#FFFF0055")
+                        val thoughtGlow = if (pachinkoColorOverrides.containsKey(PachinkoColorSlot.THOUGHT)) {
+                            palette.thoughtColor
+                        } else {
+                            Color.parseColor("#FFFF0055")
+                        }
+                        out.setSpan(
+                            GlowTextSpan(palette.thoughtColor, thoughtGlow, (10f * density).coerceAtMost(20f)),
+                            lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
                     }
-                    out.setSpan(
-                        GlowTextSpan(palette.thoughtColor, thoughtGlow, (10f * density).coerceAtMost(20f)),
-                        lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
                     out.setSpan(StyleSpan(Typeface.BOLD_ITALIC), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     out.setSpan(RelativeSizeSpan(0.98f), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 } else {
@@ -875,7 +985,11 @@ object ChatRichTextFormatter {
                 }
             }
             LineKind.NARRATION -> {
-                out.setSpan(ForegroundColorSpan(palette.narrationColor), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (preset == Preset.PACHINKO_FEVER && isSlotRainbowInternal(PachinkoColorSlot.NARRATION)) {
+                    out.setSpan(RainbowNeonSpan(density), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else {
+                    out.setSpan(ForegroundColorSpan(palette.narrationColor), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
                 // Highlight inline 「...」 quotes inside narration paragraphs (distinguishing user vs character speaker prefix)
                 for (m in REGEX_INLINE_QUOTE.findAll(parsed.text)) {
                     val qs = lineStart + m.range.first
@@ -913,8 +1027,13 @@ object ChatRichTextFormatter {
     ) {
         if (end <= start) return
         val text = out.subSequence(start, end).toString()
-        val color = if (isUser) palette.userDialogueColor else palette.charDialogueColor
-        out.setSpan(ForegroundColorSpan(color), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val dialogueSlot = if (isUser) PachinkoColorSlot.USER_DIALOGUE else PachinkoColorSlot.CHAR_DIALOGUE
+        if (preset == Preset.PACHINKO_FEVER && isSlotRainbowInternal(dialogueSlot)) {
+            out.setSpan(RainbowNeonSpan(density), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        } else {
+            val color = if (isUser) palette.userDialogueColor else palette.charDialogueColor
+            out.setSpan(ForegroundColorSpan(color), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
 
         // Subtle whisper auto-detection for soft ellipsis-heavy or whisper-hinted lines
         val isAutoWhisper = !isUser &&
@@ -926,7 +1045,11 @@ object ChatRichTextFormatter {
 
         when {
             isAutoWhisper -> {
-                out.setSpan(ForegroundColorSpan(palette.whisperColor), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (preset == Preset.PACHINKO_FEVER && isSlotRainbowInternal(PachinkoColorSlot.WHISPER)) {
+                    out.setSpan(RainbowNeonSpan(density), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else {
+                    out.setSpan(ForegroundColorSpan(palette.whisperColor), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
                 out.setSpan(StyleSpan(Typeface.ITALIC), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 out.setSpan(RelativeSizeSpan(palette.whisperScale), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 if (preset == Preset.PACHINKO_FEVER) {
@@ -954,20 +1077,21 @@ object ChatRichTextFormatter {
         if (!isUser && end - start >= 2) {
             val first = out[start]
             val last = out[end - 1]
+            val quoteRainbow = (preset == Preset.PACHINKO_FEVER && isSlotRainbowInternal(PachinkoColorSlot.QUOTE_ACCENT))
             val useCustomQuoteColor = (preset == Preset.PACHINKO_FEVER && pachinkoColorOverrides.containsKey(PachinkoColorSlot.QUOTE_ACCENT))
             if (first == '「' || first == '『') {
-                val qSpan: Any = if ((preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) && !useCustomQuoteColor) {
-                    CasinoGoldShimmerTextSpan(density)
-                } else {
-                    ForegroundColorSpan(palette.quoteAccentColor)
+                val qSpan: Any = when {
+                    quoteRainbow -> RainbowNeonSpan(density)
+                    (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) && !useCustomQuoteColor -> CasinoGoldShimmerTextSpan(density)
+                    else -> ForegroundColorSpan(palette.quoteAccentColor)
                 }
                 out.setSpan(qSpan, start, start + 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             if (last == '」' || last == '』') {
-                val qSpan: Any = if ((preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) && !useCustomQuoteColor) {
-                    CasinoGoldShimmerTextSpan(density)
-                } else {
-                    ForegroundColorSpan(palette.quoteAccentColor)
+                val qSpan: Any = when {
+                    quoteRainbow -> RainbowNeonSpan(density)
+                    (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) && !useCustomQuoteColor -> CasinoGoldShimmerTextSpan(density)
+                    else -> ForegroundColorSpan(palette.quoteAccentColor)
                 }
                 out.setSpan(qSpan, end - 1, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
@@ -1086,10 +1210,21 @@ object ChatRichTextFormatter {
             if (s < 0 || e > out.length || e <= s) continue
             when (token.kind) {
                 TokenKind.EMPHASIS -> {
-                    if (isPachinko && (e - s) <= 20) {
-                        out.setSpan(PachinkoRainbowShakeSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    } else if (isCasino || isPachinko) {
-                        out.setSpan(RainbowNeonSpan(density, withUnderline = isPachinko), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (isPachinko) {
+                        if (isSlotRainbowInternal(PachinkoColorSlot.EMPHASIS)) {
+                            if ((e - s) <= 20) {
+                                out.setSpan(PachinkoRainbowShakeSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            } else {
+                                out.setSpan(RainbowNeonSpan(density, withUnderline = true), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            }
+                        } else {
+                            out.setSpan(
+                                GlowTextSpan(palette.emphasisColor, palette.emphasisColor, (9f * density).coerceAtMost(18f)),
+                                s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                            )
+                        }
+                    } else if (isCasino) {
+                        out.setSpan(RainbowNeonSpan(density, withUnderline = false), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     } else {
                         out.setSpan(
                             GlowTextSpan(palette.emphasisColor, palette.emphasisGlowColor, palette.emphasisGlowRadius),
@@ -1100,7 +1235,11 @@ object ChatRichTextFormatter {
                     out.setSpan(RelativeSizeSpan(palette.emphasisScale), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
                 TokenKind.WHISPER -> {
-                    out.setSpan(ForegroundColorSpan(palette.whisperColor), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (isPachinko && isSlotRainbowInternal(PachinkoColorSlot.WHISPER)) {
+                        out.setSpan(RainbowNeonSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    } else {
+                        out.setSpan(ForegroundColorSpan(palette.whisperColor), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
                     out.setSpan(StyleSpan(Typeface.ITALIC), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     out.setSpan(RelativeSizeSpan(palette.whisperScale), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     if (isPachinko) {
@@ -1147,7 +1286,14 @@ object ChatRichTextFormatter {
         for (m in REGEX_HEART.findAll(segment)) {
             val hs = start + m.range.first
             val he = start + m.range.last + 1
-            if (isCasino) {
+            if (preset == Preset.PACHINKO_FEVER && isSlotRainbowInternal(PachinkoColorSlot.HEART)) {
+                out.setSpan(RainbowNeonSpan(density), hs, he, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            } else if (preset == Preset.PACHINKO_FEVER && pachinkoColorOverrides.containsKey(PachinkoColorSlot.HEART)) {
+                out.setSpan(
+                    GlowTextSpan(palette.heartColor, palette.heartColor, (8f * density).coerceAtMost(16f)),
+                    hs, he, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            } else if (isCasino) {
                 out.setSpan(PulsingHeartSpan(density), hs, he, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             } else {
                 out.setSpan(
@@ -1166,6 +1312,7 @@ object ChatRichTextFormatter {
         private val glowRadius: Float
     ) : CharacterStyle(), UpdateAppearance {
         override fun updateDrawState(tp: TextPaint) {
+            tp.shader = null
             tp.color = textColor
             if (glowRadius > 0f && glowColor != Color.TRANSPARENT) {
                 tp.setShadowLayer(glowRadius, 0f, 0f, glowColor)
@@ -2253,6 +2400,23 @@ object ChatRichTextFormatter {
             val glowColor = Color.HSVToColor(245, hsv)
             val pulse = 0.85f + 0.30f * sin(phase * 6.0 * PI).toFloat()
             tp.setShadowLayer((13f * density * pulse).coerceAtMost(25f), 0f, 0f, glowColor)
+        }
+    }
+
+    /**
+     * Custom solid-color sparkling glow for 3-tap unlocked climax text when the user picks a
+     * specific solid color instead of Rainbow in Pachinko color settings.
+     */
+    private class PachinkoUnlockedSolidGlowSpan(
+        private val density: Float,
+        private val textColor: Int
+    ) : CharacterStyle(), UpdateAppearance {
+        override fun updateDrawState(tp: TextPaint) {
+            val phase = animationPhase
+            tp.shader = null
+            tp.color = textColor
+            val pulse = 0.85f + 0.30f * sin(phase * 6.0 * PI).toFloat()
+            tp.setShadowLayer((13f * density * pulse).coerceAtMost(25f), 0f, 0f, textColor)
         }
     }
 

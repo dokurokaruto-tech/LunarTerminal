@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -58,6 +59,8 @@ object MusicPlayerController {
     private const val LOCAL_BUFFER_FOR_PLAYBACK_MS = 100
     private const val LOCAL_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 250
     private const val DUCK_VOLUME = 0.25f
+    private const val FOCUS_TRANSIENT_RESUME_TTL_MS = 45_000L
+    private const val FOCUS_GAIN_RESUME_GRACE_MS = 500L
     private const val LOOP_PREROLL_SOURCE_COUNT = 2
     private const val INITIAL_MEDIA_ITEM_INDEX = 0
     private const val LOOP_FIRST_PREROLL_INDEX = 1
@@ -142,38 +145,102 @@ object MusicPlayerController {
         }
     }
     private var resumeOnFocusGain: Boolean = false
+    private var transientFocusLostAtMs: Long = 0L
     private val restoreLock = Any()
     private var hasRestored: Boolean = false
+
+    private val staleTransientFocusRunnable = Runnable {
+        if (resumeOnFocusGain && !_state.value.isPlaying && !isExoPlayingSafe()) {
+            resumeOnFocusGain = false
+            transientFocusLostAtMs = 0L
+            abandonAudioFocus()
+        }
+    }
+
+    private val pendingFocusResumeRunnable = Runnable {
+        if (!resumeOnFocusGain) return@Runnable
+        val elapsed = SystemClock.elapsedRealtime() - transientFocusLostAtMs
+        val externalActive = ExternalMediaHub.isAnyExternalPlaying()
+        val otherAudioActive = runCatching {
+            val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.isMusicActive == true && !isExoPlayingSafe()
+        }.getOrDefault(false)
+
+        if (elapsed > FOCUS_TRANSIENT_RESUME_TTL_MS || externalActive || otherAudioActive) {
+            resumeOnFocusGain = false
+            transientFocusLostAtMs = 0L
+            abandonAudioFocus()
+            return@Runnable
+        }
+
+        resumeOnFocusGain = false
+        transientFocusLostAtMs = 0L
+        val exo = exoPlayer
+        if (exo != null && activeSlot != null) {
+            resumeInternal(exo, FocusAcquireMode.ALREADY_HELD)
+        } else {
+            val idx = _state.value.queueIndex
+            if (idx in _state.value.queue.indices) {
+                startTrackAt(idx, HistoryMode.SKIP)
+            }
+        }
+    }
+
+    /** 外部メディア（Brave / YouTube等）の再生開始や手動停止時に、遅延フォーカス自動再開を確実にキャンセルする */
+    fun cancelPendingFocusResume(abandonStaleFocus: Boolean = false) {
+        runOnMain {
+            val hadPending = resumeOnFocusGain
+            resumeOnFocusGain = false
+            transientFocusLostAtMs = 0L
+            mainHandler.removeCallbacks(pendingFocusResumeRunnable)
+            mainHandler.removeCallbacks(staleTransientFocusRunnable)
+            if (abandonStaleFocus && hadPending && !_state.value.isPlaying && !isExoPlayingSafe()) {
+                abandonAudioFocus()
+            }
+        }
+    }
+
+    private fun clearTransientFocusTimers() {
+        mainHandler.removeCallbacks(pendingFocusResumeRunnable)
+        mainHandler.removeCallbacks(staleTransientFocusRunnable)
+        transientFocusLostAtMs = 0L
+    }
 
     private val focusHelper = MusicAudioFocusHelper(
         mainHandler = mainHandler,
         callbacks = object : AudioFocusCallbacks {
             override fun onFocusLoss() {
                 resumeOnFocusGain = false
+                clearTransientFocusTimers()
                 pauseInternal(PauseMode.IMMEDIATE, FocusReleaseMode.ABANDON_FOCUS)
             }
 
             override fun onFocusLossTransient() {
+                mainHandler.removeCallbacks(pendingFocusResumeRunnable)
                 val wasPlaying = _state.value.isPlaying || isExoPlayingSafe()
                 if (wasPlaying) {
                     resumeOnFocusGain = true
+                    transientFocusLostAtMs = SystemClock.elapsedRealtime()
+                    mainHandler.removeCallbacks(staleTransientFocusRunnable)
+                    mainHandler.postDelayed(staleTransientFocusRunnable, FOCUS_TRANSIENT_RESUME_TTL_MS)
                 }
-                // 一時中断（OK Google・通話等）ではフォーカスを放棄せず保持し、終了時の AUDIOFOCUS_GAIN で自動再開する
+                // 一時中断（音声入力・通話等）ではフォーカスを保持するが、一定時間経過または外部メディア開始時は自動放棄する
                 pauseInternal(PauseMode.IMMEDIATE, FocusReleaseMode.KEEP_FOCUS)
             }
 
             override fun onFocusGain() {
+                mainHandler.removeCallbacks(staleTransientFocusRunnable)
                 if (resumeOnFocusGain) {
-                    resumeOnFocusGain = false
-                    val exo = exoPlayer
-                    if (exo != null && activeSlot != null) {
-                        resumeInternal(exo, FocusAcquireMode.ALREADY_HELD)
-                    } else {
-                        val idx = _state.value.queueIndex
-                        if (idx in _state.value.queue.indices) {
-                            startTrackAt(idx, HistoryMode.SKIP)
-                        }
+                    val elapsed = SystemClock.elapsedRealtime() - transientFocusLostAtMs
+                    if (elapsed > FOCUS_TRANSIENT_RESUME_TTL_MS || ExternalMediaHub.isAnyExternalPlaying()) {
+                        resumeOnFocusGain = false
+                        transientFocusLostAtMs = 0L
+                        abandonAudioFocus()
+                        return
                     }
+                    // Gemini 音声入力終了→Brave 切替直後の遅延フォーカス返還で他アプリを乗っ取らないよう 500ms 猶予を設ける
+                    mainHandler.removeCallbacks(pendingFocusResumeRunnable)
+                    mainHandler.postDelayed(pendingFocusResumeRunnable, FOCUS_GAIN_RESUME_GRACE_MS)
                 } else {
                     currentVolume = MusicPlaybackFadePolicy.FULL_VOLUME
                     applyExoVolume(MusicPlaybackFadePolicy.FULL_VOLUME)
@@ -187,6 +254,7 @@ object MusicPlayerController {
 
             override fun onBecomingNoisy() {
                 resumeOnFocusGain = false
+                clearTransientFocusTimers()
                 val playing = _state.value.isPlaying || isExoPlayingSafe()
                 if (playing) {
                     pauseInternal(PauseMode.IMMEDIATE, FocusReleaseMode.ABANDON_FOCUS)
@@ -323,6 +391,7 @@ object MusicPlayerController {
                 return@runOnMain
             }
             resumeOnFocusGain = false
+            clearTransientFocusTimers()
             pauseInternal(PauseMode.FADE_OUT, FocusReleaseMode.ABANDON_FOCUS)
         }
     }
@@ -1235,6 +1304,7 @@ object MusicPlayerController {
     fun stop() {
         runOnMain {
             resumeOnFocusGain = false
+            clearTransientFocusTimers()
             cancelIdleStandbyRelease()
             cancelPendingPrepare()
             stopTicker()

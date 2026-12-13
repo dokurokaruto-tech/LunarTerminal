@@ -1945,35 +1945,109 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var downTime = 0L
     private val TOUCH_TOLERANCE = 50f
     private var suppressWallpaperTapUntilMs: Long = 0L
+    private var activeSealTouchTarget: ChatRichTextFormatter.SealHitTarget? = null
+    private var sealTouchDownRawX: Float = 0f
+    private var sealTouchDownRawY: Float = 0f
+    private var sealTouchDownTimeMs: Long = 0L
+    private var sealRevealDispatchSeq: Int = 0
 
-    private fun cancelWallpaperTapGesture(suppressWindowMs: Long = 900L) {
+    private fun cancelWallpaperTapGesture(suppressWindowMs: Long = 1500L) {
         tapTimeoutHandler.removeCallbacks(tapRunnable)
         holdRunnable?.let { tapTimeoutHandler.removeCallbacks(it); holdRunnable = null }
         longPressRunnable?.let { tapTimeoutHandler.removeCallbacks(it); longPressRunnable = null }
         tapCount = 0
         lastTapTime = 0L
-        suppressWallpaperTapUntilMs = android.os.SystemClock.uptimeMillis() + suppressWindowMs
+        val targetUntil = android.os.SystemClock.uptimeMillis() + suppressWindowMs
+        if (targetUntil > suppressWallpaperTapUntilMs) {
+            suppressWallpaperTapUntilMs = targetUntil
+        }
+    }
+
+    /** Finds an active (unrevealed) Pachinko frosted-glass seal under screen coordinates (rawX, rawY). */
+    private fun findPachinkoSealAtScreenPos(rawX: Float, rawY: Float): ChatRichTextFormatter.SealHitTarget? {
+        if (!::recyclerView.isInitialized) return null
+        if (ChatRichTextFormatter.currentPreset(this) != ChatRichTextFormatter.Preset.PACHINKO_FEVER) return null
+        for (i in 0 until recyclerView.childCount) {
+            val child = recyclerView.getChildAt(i) ?: continue
+            val tv = child.findViewById<TextView>(R.id.text_message_ai) ?: continue
+            if (tv.visibility != View.VISIBLE) continue
+            val hit = ChatRichTextFormatter.findActiveSealAt(tv, rawX, rawY)
+            if (hit != null) return hit
+        }
+        return null
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        val event = ev ?: return super.dispatchTouchEvent(null)
         val nowUptime = android.os.SystemClock.uptimeMillis()
-        val tapSuppressed = nowUptime < suppressWallpaperTapUntilMs
-        ev?.let {
-            when (it.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    if (tapSuppressed) {
-                        tapTimeoutHandler.removeCallbacks(tapRunnable)
-                        tapCount = 0
-                        return@let
+
+        // 1) Proactive Pachinko seal hit-test: ANY touch on an active frosted-glass seal immediately
+        //    suppresses wallpaper multi-tap/hold gestures BEFORE counting taps, and also provides a
+        //    full-width fallback tap trigger if LinkMovementMethod misses (e.g. right edge or mid-shake).
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val sealHit = findPachinkoSealAtScreenPos(event.rawX, event.rawY)
+                if (sealHit != null) {
+                    activeSealTouchTarget = sealHit
+                    sealTouchDownRawX = event.rawX
+                    sealTouchDownRawY = event.rawY
+                    sealTouchDownTimeMs = nowUptime
+                    cancelWallpaperTapGesture(suppressWindowMs = 1500L)
+                    return super.dispatchTouchEvent(event)
+                }
+                activeSealTouchTarget = null
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (activeSealTouchTarget != null) {
+                    return super.dispatchTouchEvent(event)
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val sealTarget = activeSealTouchTarget
+                if (sealTarget != null) {
+                    activeSealTouchTarget = null
+                    cancelWallpaperTapGesture(suppressWindowMs = 1500L)
+                    val seqBefore = sealRevealDispatchSeq
+                    val handled = super.dispatchTouchEvent(event)
+                    // If LinkMovementMethod didn't fire ClickableSpan (e.g., user tapped empty right side
+                    // of the frosted glass or RecyclerView was shaking from Tap 1/2), fire the seal hit cleanly.
+                    if (sealRevealDispatchSeq == seqBefore && !ChatRichTextFormatter.isSealRevealed(sealTarget.nodeId)) {
+                        val dx = event.rawX - sealTouchDownRawX
+                        val dy = event.rawY - sealTouchDownRawY
+                        val dist = Math.sqrt((dx * dx + dy * dy).toDouble()).toFloat()
+                        val elapsed = nowUptime - sealTouchDownTimeMs
+                        if (dist <= TOUCH_TOLERANCE * 1.4f && elapsed < 550L) {
+                            val newHits = ChatRichTextFormatter.registerSealHit(sealTarget.nodeId)
+                            triggerPachinkoSealReveal(sealTarget.nodeId, newHits, sealTarget.rectInWindow)
+                        }
                     }
+                    return handled
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (activeSealTouchTarget != null) {
+                    activeSealTouchTarget = null
+                    cancelWallpaperTapGesture(suppressWindowMs = 1500L)
+                    return super.dispatchTouchEvent(event)
+                }
+            }
+        }
+
+        val tapSuppressed = nowUptime < suppressWallpaperTapUntilMs
+        when (event.action) {
+            MotionEvent.ACTION_DOWN -> {
+                if (tapSuppressed) {
+                    tapTimeoutHandler.removeCallbacks(tapRunnable)
+                    tapCount = 0
+                } else {
                     val intent = Intent("com.example.kennys_dokidoki_wallpaper.ACTION_SHOW_SET_NAME")
                     intent.setPackage(packageName)
                     sendBroadcast(intent)
 
                     tapTimeoutHandler.removeCallbacks(tapRunnable)
-                    
-                    downX = it.x
-                    downY = it.y
+
+                    downX = event.x
+                    downY = event.y
                     downTime = System.currentTimeMillis()
 
                     if (tapCount == 1 && (downTime - lastTapTime) <= tapTimeout) {
@@ -2007,39 +2081,39 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         }
                     }
                 }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = it.x - downX
-                    val dy = it.y - downY
-                    val distance = Math.sqrt((dx * dx + dy * dy).toDouble()).toFloat()
-                    if (distance > TOUCH_TOLERANCE) {
-                        holdRunnable?.let { r -> tapTimeoutHandler.removeCallbacks(r); holdRunnable = null }
-                        longPressRunnable?.let { r -> tapTimeoutHandler.removeCallbacks(r); longPressRunnable = null }
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.x - downX
+                val dy = event.y - downY
+                val distance = Math.sqrt((dx * dx + dy * dy).toDouble()).toFloat()
+                if (distance > TOUCH_TOLERANCE) {
                     holdRunnable?.let { r -> tapTimeoutHandler.removeCallbacks(r); holdRunnable = null }
                     longPressRunnable?.let { r -> tapTimeoutHandler.removeCallbacks(r); longPressRunnable = null }
-                    if (it.action == MotionEvent.ACTION_UP && !tapSuppressed) {
-                        val dx = it.x - downX
-                        val dy = it.y - downY
-                        val distance = Math.sqrt((dx * dx + dy * dy).toDouble()).toFloat()
-                        
-                        if (distance <= TOUCH_TOLERANCE && (System.currentTimeMillis() - downTime) < 300L) {
-                            val currentTime = System.currentTimeMillis()
-                            if (currentTime - lastTapTime > tapTimeout) {
-                                tapCount = 1
-                            } else {
-                                tapCount++
-                            }
-                            lastTapTime = currentTime
-                            tapTimeoutHandler.postDelayed(tapRunnable, tapTimeout)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                holdRunnable?.let { r -> tapTimeoutHandler.removeCallbacks(r); holdRunnable = null }
+                longPressRunnable?.let { r -> tapTimeoutHandler.removeCallbacks(r); longPressRunnable = null }
+                if (event.action == MotionEvent.ACTION_UP && !tapSuppressed) {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    val distance = Math.sqrt((dx * dx + dy * dy).toDouble()).toFloat()
+
+                    if (distance <= TOUCH_TOLERANCE && (System.currentTimeMillis() - downTime) < 300L) {
+                        val currentTime = System.currentTimeMillis()
+                        if (currentTime - lastTapTime > tapTimeout) {
+                            tapCount = 1
+                        } else {
+                            tapCount++
                         }
+                        lastTapTime = currentTime
+                        tapTimeoutHandler.postDelayed(tapRunnable, tapTimeout)
                     }
                 }
-                else -> {}
             }
+            else -> {}
         }
-        return super.dispatchTouchEvent(ev)
+        return super.dispatchTouchEvent(event)
     }
 
     private fun executeTapAction(count: Int) {
@@ -4247,21 +4321,68 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             swatchScroll.addView(swatchRow)
             card.addView(swatchScroll)
 
+            val rainbowGradientColors = intArrayOf(
+                Color.parseColor("#FF0000"),
+                Color.parseColor("#FFFF00"),
+                Color.parseColor("#00FF66"),
+                Color.parseColor("#00FFFF"),
+                Color.parseColor("#FF00FF")
+            )
+
             val dotViews = mutableListOf<Pair<Int, View>>()
+            var rainbowBtn: TextView? = null
 
             fun refreshRow() {
+                val isRainbow = ChatRichTextFormatter.isPachinkoColorRainbow(this@ChatOverlayActivity, slot)
                 val curColor = ChatRichTextFormatter.getPachinkoColor(this@ChatOverlayActivity, slot)
-                val curHex = String.format("#%06X", 0xFFFFFF and curColor)
-                hexTv.text = curHex
-                hexTv.setTextColor(curColor)
-                sampleTv.setTextColor(curColor)
-                swatchPreview.background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(curColor)
-                    setStroke(1.5f.let { (it * density).toInt() }, Color.WHITE)
+                if (isRainbow) {
+                    hexTv.text = "🌈 虹色発光"
+                    hexTv.setTextColor(Color.parseColor("#00FFFF"))
+                    sampleTv.setTextColor(Color.WHITE)
+                    sampleTv.paint.shader = android.graphics.LinearGradient(
+                        0f, 0f, 180f * density, 0f,
+                        rainbowGradientColors,
+                        null,
+                        android.graphics.Shader.TileMode.CLAMP
+                    )
+                    sampleTv.invalidate()
+                    swatchPreview.background = GradientDrawable(
+                        GradientDrawable.Orientation.LEFT_RIGHT,
+                        rainbowGradientColors
+                    ).apply {
+                        shape = GradientDrawable.OVAL
+                        setStroke((1.8f * density).toInt(), Color.WHITE)
+                    }
+                } else {
+                    val curHex = String.format("#%06X", 0xFFFFFF and curColor)
+                    hexTv.text = curHex
+                    hexTv.setTextColor(curColor)
+                    sampleTv.paint.shader = null
+                    sampleTv.setTextColor(curColor)
+                    sampleTv.invalidate()
+                    swatchPreview.background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(curColor)
+                        setStroke((1.5f * density).toInt(), Color.WHITE)
+                    }
                 }
+                rainbowBtn?.let { btn ->
+                    btn.background = GradientDrawable(
+                        GradientDrawable.Orientation.LEFT_RIGHT,
+                        rainbowGradientColors
+                    ).apply {
+                        cornerRadius = 13.dp().toFloat()
+                        setStroke(
+                            (if (isRainbow) 2.6f else 1.0f).let { (it * density).toInt() },
+                            if (isRainbow) Color.WHITE else Color.parseColor("#66FFFFFF")
+                        )
+                    }
+                    btn.scaleX = if (isRainbow) 1.08f else 1f
+                    btn.scaleY = if (isRainbow) 1.08f else 1f
+                }
+
                 for ((dotColor, dotView) in dotViews) {
-                    val selected = (dotColor and 0xFFFFFF) == (curColor and 0xFFFFFF)
+                    val selected = !isRainbow && (dotColor and 0xFFFFFF) == (curColor and 0xFFFFFF)
                     dotView.background = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
                         setColor(dotColor)
@@ -4275,6 +4396,28 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             rowUpdaters.add(::refreshRow)
+
+            rainbowBtn = TextView(dialogContext).apply {
+                text = "🌈虹"
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                setShadowLayer(3f, 0f, 1f, Color.BLACK)
+                gravity = android.view.Gravity.CENTER
+                setPadding(8.dp(), 0, 8.dp(), 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    26.dp()
+                ).apply {
+                    marginEnd = 8.dp()
+                }
+                setOnClickListener {
+                    ChatRichTextFormatter.setPachinkoColorRainbow(this@ChatOverlayActivity, slot)
+                    refreshRow()
+                    applyVisualConfigs()
+                }
+            }
+            rainbowBtn?.let { swatchRow.addView(it) }
 
             for (hex in vividSwatches) {
                 val c = Color.parseColor(hex)
@@ -4694,8 +4837,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     /** Called on each tap (1 -> 2 -> 3) of a Pachinko frosted-glass seal: cracks then shatters like rock/crystal without blackout! */
     private fun triggerPachinkoSealReveal(nodeId: String, hitCount: Int, sealRectInWindow: RectF?) {
+        sealRevealDispatchSeq++
         // 封印ガラスを連打したときに壁紙のダブル/トリプルタップ（イメージセット切替等）が誤発火するのを完全に抑止
-        cancelWallpaperTapGesture(suppressWindowMs = 950L)
+        cancelWallpaperTapGesture(suppressWindowMs = 1500L)
         ensurePachinkoOverlays()
         val shatterView = pachinkoShatterView
         val localRect = if (shatterView != null && sealRectInWindow != null) {

@@ -360,6 +360,11 @@ object ExternalMediaHub {
         return if (shouldDisplayExternal(localState)) _state.value.activeSession else null
     }
 
+    /** Brave / YouTube などの外部アプリが現在メディアを再生中かどうかを返す */
+    fun isAnyExternalPlaying(): Boolean {
+        return _state.value.availableSessions.any { it.isPlaying }
+    }
+
     fun togglePlayPause(): Boolean {
         val controller = resolveActiveController() ?: return false
         val st = controller.playbackState?.state ?: PlaybackState.STATE_NONE
@@ -711,6 +716,8 @@ object ExternalMediaHub {
         if (newlyStartedPkg != null) {
             selectedPackage = newlyStartedPkg
             preferLocal = false
+            // 外部メディアが再生開始したら LunarTune 側の古い一時停止復帰予約を即破棄して割り込み再生を防ぐ
+            MusicPlayerController.cancelPendingFocusResume(abandonStaleFocus = true)
         }
 
         val active: ExternalMediaSessionInfo? = when {
