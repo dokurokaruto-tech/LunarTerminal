@@ -62,6 +62,70 @@ object ChatRichTextFormatter {
         return next
     }
 
+    /** Resets all shattered/cracked seals so revisiting the image or returning from home re-applies the exact same seals. */
+    fun resetAllSeals() {
+        sealHitCounts.clear()
+    }
+
+    /** Customizable text color slots for the PACHINKO_FEVER preset. */
+    enum class PachinkoColorSlot(
+        val prefKey: String,
+        val label: String,
+        val sampleText: String,
+        val defaultHex: String
+    ) {
+        CHAR_DIALOGUE("pachinko_color_char_dialogue", "キャラのセリフ", "「ねえ、もっとこっち見てよ！」", "#FFFFFF"),
+        THOUGHT("pachinko_color_thought", "キャラの心の声", "（ドキドキして止まらない…！）", "#FF00E6"),
+        NARRATION("pachinko_color_narration", "地の文・描写", "光が弾けて距離が一気に縮まる。", "#FFF04D"),
+        USER_DIALOGUE("pachinko_color_user_dialogue", "ユーザーのセリフ", "ケニー「わかった、任せろ」", "#00FFFF"),
+        EMPHASIS("pachinko_color_emphasis", "強調（**太字**）", "超激アツ確定!!", "#FFFF00"),
+        WHISPER("pachinko_color_whisper", "ささやき（~小声~）", "…二人だけの秘密だよ", "#00FF66"),
+        QUOTE_ACCENT("pachinko_color_quote", "キャラ名・括弧アクセント", "キャラ名「…」", "#FFFF00"),
+        HEART("pachinko_color_heart", "ハート（❤♡）", "❤❤♡", "#FF0033")
+    }
+
+    private val pachinkoColorOverrides = mutableMapOf<PachinkoColorSlot, Int>()
+    private var pachinkoColorsLoaded: Boolean = false
+
+    fun loadPachinkoColors(context: Context) {
+        val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        pachinkoColorOverrides.clear()
+        for (slot in PachinkoColorSlot.entries) {
+            val hex = prefs.getString(slot.prefKey, null)?.trim()
+            if (!hex.isNullOrEmpty()) {
+                runCatching { Color.parseColor(hex) }.getOrNull()?.let { colorInt ->
+                    pachinkoColorOverrides[slot] = colorInt
+                }
+            }
+        }
+        pachinkoColorsLoaded = true
+    }
+
+    fun getPachinkoColor(context: Context, slot: PachinkoColorSlot): Int {
+        if (!pachinkoColorsLoaded) loadPachinkoColors(context)
+        return pachinkoColorOverrides[slot] ?: Color.parseColor(slot.defaultHex)
+    }
+
+    fun setPachinkoColor(context: Context, slot: PachinkoColorSlot, colorInt: Int) {
+        val hex = String.format("#%06X", 0xFFFFFF and colorInt)
+        context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .edit()
+            .putString(slot.prefKey, hex)
+            .apply()
+        pachinkoColorOverrides[slot] = (colorInt or (0xFF shl 24))
+        pachinkoColorsLoaded = true
+    }
+
+    fun resetPachinkoColors(context: Context) {
+        val editor = context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+        for (slot in PachinkoColorSlot.entries) {
+            editor.remove(slot.prefKey)
+        }
+        editor.apply()
+        pachinkoColorOverrides.clear()
+        pachinkoColorsLoaded = true
+    }
+
     enum class Preset(val code: String, val label: String) {
         NOVEL("novel", "ノベル風"),
         POP_SWEET("pop_sweet", "ポップ＆甘々"),
@@ -289,28 +353,33 @@ object ChatRichTextFormatter {
             markerBgColor = Color.parseColor("#66FFD700"),
             markerTextColor = Color.parseColor("#FFFBE6")
         )
-        Preset.PACHINKO_FEVER -> Palette(
-            charDialogueColor = Color.parseColor("#FFFFFF"),
-            charDialogueScale = 1.10f,
-            quoteAccentColor = Color.parseColor("#FFFF00"),
-            userDialogueColor = Color.parseColor("#00FFFF"),
-            userBadgeBg = Color.parseColor("#CC0066FF"),
-            userBadgeText = Color.parseColor("#FFFFFF"),
-            narrationColor = Color.parseColor("#FFF04D"),
-            thoughtColor = Color.parseColor("#FF00E6"),
-            thoughtBarColor = Color.parseColor("#FF0000"),
-            emphasisColor = Color.parseColor("#FFFF00"),
-            emphasisGlowColor = Color.parseColor("#FFFF0000"),
-            emphasisGlowRadius = 16f,
-            emphasisScale = 1.32f,
-            whisperColor = Color.parseColor("#00FF66"),
-            whisperScale = 0.90f,
-            heartColor = Color.parseColor("#FF0033"),
-            heartGlowColor = Color.parseColor("#FFFF0044"),
-            heartScale = 1.28f,
-            markerBgColor = Color.parseColor("#CCFF0000"),
-            markerTextColor = Color.parseColor("#FFFF00")
-        )
+        Preset.PACHINKO_FEVER -> {
+            fun pColor(slot: PachinkoColorSlot): Int =
+                pachinkoColorOverrides[slot] ?: Color.parseColor(slot.defaultHex)
+            val heartCol = pColor(PachinkoColorSlot.HEART)
+            Palette(
+                charDialogueColor = pColor(PachinkoColorSlot.CHAR_DIALOGUE),
+                charDialogueScale = 1.10f,
+                quoteAccentColor = pColor(PachinkoColorSlot.QUOTE_ACCENT),
+                userDialogueColor = pColor(PachinkoColorSlot.USER_DIALOGUE),
+                userBadgeBg = Color.parseColor("#CC0066FF"),
+                userBadgeText = Color.parseColor("#FFFFFF"),
+                narrationColor = pColor(PachinkoColorSlot.NARRATION),
+                thoughtColor = pColor(PachinkoColorSlot.THOUGHT),
+                thoughtBarColor = Color.parseColor("#FF0000"),
+                emphasisColor = pColor(PachinkoColorSlot.EMPHASIS),
+                emphasisGlowColor = Color.parseColor("#FFFF0000"),
+                emphasisGlowRadius = 16f,
+                emphasisScale = 1.32f,
+                whisperColor = pColor(PachinkoColorSlot.WHISPER),
+                whisperScale = 0.90f,
+                heartColor = heartCol,
+                heartGlowColor = heartCol,
+                heartScale = 1.28f,
+                markerBgColor = Color.parseColor("#CCFF0000"),
+                markerTextColor = pColor(PachinkoColorSlot.EMPHASIS)
+            )
+        }
     }
 
     fun currentPreset(context: Context): Preset {
@@ -383,27 +452,29 @@ object ChatRichTextFormatter {
 
         val lines = rawText.replace("\r\n", "\n").split("\n")
 
-        // For PACHINKO_FEVER, pick at most 1 climax/sensual line to conceal behind an interactive PUSH seal
-        val sealedLineIndex: Int = if (preset == Preset.PACHINKO_FEVER && nodeId != null && !isSealRevealed(nodeId)) {
-            pickPachinkoSealLineIndex(lines, normalizedUserNames)
+        // For PACHINKO_FEVER, pick a contiguous multi-line block (excluding Kenny/user dialogue) to conceal behind white frosted glass
+        val sealedRange: IntRange? = if (preset == Preset.PACHINKO_FEVER && nodeId != null && !isSealRevealed(nodeId)) {
+            pickPachinkoSealRange(lines, normalizedUserNames)
         } else {
-            -1
+            null
         }
 
         val result = SpannableStringBuilder()
         var prevKind = LineKind.BLANK
+        var blockSealStart = -1
 
         for (index in lines.indices) {
             val rawLineOriginal = lines[index]
             val rawLine = rawLineOriginal.replace(REGEX_SEAL) { it.groupValues[1] }
             val trimmed = rawLine.trim()
             val kind = classifyLine(trimmed, normalizedUserNames)
+            val inSealedBlock = (sealedRange != null && nodeId != null && index in sealedRange)
 
             if (index > 0) {
                 val sepStart = result.length
                 result.append("\n")
                 // Add subtle breathing room when transitioning between dialogue / narration / thought
-                if (prevKind != LineKind.BLANK && kind != LineKind.BLANK && prevKind != kind) {
+                if (!inSealedBlock && prevKind != LineKind.BLANK && kind != LineKind.BLANK && prevKind != kind) {
                     result.append("\n")
                     result.setSpan(
                         RelativeSizeSpan(0.42f),
@@ -414,63 +485,71 @@ object ChatRichTextFormatter {
                 }
             }
 
-            if (kind == LineKind.BLANK) {
-                prevKind = LineKind.BLANK
+            if (inSealedBlock && sealedRange != null && nodeId != null) {
+                val hitCount = getSealHitCount(nodeId).coerceIn(0, PACHINKO_SEAL_MAX_HITS - 1)
+                if (index == sealedRange.first) {
+                    val remaining = (PACHINKO_SEAL_MAX_HITS - hitCount).coerceAtLeast(1)
+                    blockSealStart = result.length
+                    val badge = when (hitCount) {
+                        0 -> "🔒 タップで砕く(あと${remaining}回)"
+                        1 -> "⚡ ヒビ割れ！(あと${remaining}回)"
+                        else -> "💥 もう一撃で粉砕！(あと1回)"
+                    }
+                    result.append(badge)
+                    val badgeEnd = result.length
+                    result.setSpan(
+                        PachinkoSealPushSpan(density, hitCount),
+                        blockSealStart,
+                        badgeEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    result.append("\n")
+                }
+
+                if (kind != LineKind.BLANK) {
+                    val textStart = result.length
+                    val parsedSeal = parseInlineMarkup(rawLine)
+                    result.append(parsedSeal.text)
+                    val textEnd = result.length
+                    result.setSpan(
+                        PachinkoFrostedGlassTextSpan(density, hitCount),
+                        textStart,
+                        textEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+
+                if (index == sealedRange.last && blockSealStart >= 0) {
+                    val sealStart = blockSealStart
+                    val sealEnd = result.length
+                    result.setSpan(
+                        PachinkoFrostedGlassLineBgSpan(density, hitCount),
+                        sealStart,
+                        sealEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    result.setSpan(
+                        object : ClickableSpan() {
+                            override fun onClick(widget: View) {
+                                val rectInWin = computeSealScreenRect(widget, sealStart, sealEnd)
+                                val newHits = registerSealHit(nodeId)
+                                onRevealSeal?.invoke(nodeId, newHits, rectInWin)
+                            }
+                            override fun updateDrawState(ds: TextPaint) {
+                                ds.isUnderlineText = false
+                            }
+                        },
+                        sealStart,
+                        sealEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+                prevKind = kind
                 continue
             }
 
-            if (index == sealedLineIndex && nodeId != null) {
-                val hitCount = getSealHitCount(nodeId).coerceIn(0, PACHINKO_SEAL_MAX_HITS - 1)
-                val remaining = (PACHINKO_SEAL_MAX_HITS - hitCount).coerceAtLeast(1)
-                val sealStart = result.length
-                val badge = when (hitCount) {
-                    0 -> "🔒 タップで砕く(あと${remaining}回) "
-                    1 -> "⚡ ヒビ割れ！(あと${remaining}回) "
-                    else -> "💥 もう一撃で粉砕！(あと1回) "
-                }
-                result.append(badge)
-                val badgeEnd = result.length
-                result.setSpan(
-                    PachinkoSealPushSpan(density, hitCount),
-                    sealStart,
-                    badgeEnd - 1,
-                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-
-                // Keep the ACTUAL text uncollapsed so its full length & silhouette peek through frosted glass!
-                val textStart = result.length
-                val parsedSeal = parseInlineMarkup(rawLine)
-                result.append(parsedSeal.text)
-                val sealEnd = result.length
-
-                result.setSpan(
-                    PachinkoFrostedGlassTextSpan(density, hitCount),
-                    textStart,
-                    sealEnd,
-                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-                result.setSpan(
-                    PachinkoFrostedGlassLineBgSpan(density, hitCount),
-                    sealStart,
-                    sealEnd,
-                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-                result.setSpan(
-                    object : ClickableSpan() {
-                        override fun onClick(widget: View) {
-                            val rectInWin = computeSealScreenRect(widget, sealStart, sealEnd)
-                            val newHits = registerSealHit(nodeId)
-                            onRevealSeal?.invoke(nodeId, newHits, rectInWin)
-                        }
-                        override fun updateDrawState(ds: TextPaint) {
-                            ds.isUnderlineText = false
-                        }
-                    },
-                    sealStart,
-                    sealEnd,
-                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-                prevKind = kind
+            if (kind == LineKind.BLANK) {
+                prevKind = LineKind.BLANK
                 continue
             }
 
@@ -515,41 +594,143 @@ object ChatRichTextFormatter {
         return result
     }
 
-    /** Picks the single most dramatic/sensual line in a reply to conceal behind a Pachinko PUSH seal. */
-    private fun pickPachinkoSealLineIndex(lines: List<String>, userNames: List<String>): Int {
-        // Priority 1: explicit ||...|| spoiler/climax markup from AI
-        val explicitIdx = lines.indexOfFirst { REGEX_SEAL.containsMatchIn(it) }
-        if (explicitIdx >= 0) return explicitIdx
-
-        // Priority 2: auto-pick the hottest non-user line (supports speaker-prefixed lines & sensory words)
-        var bestIdx = -1
-        var bestScore = 0
-        var lastCharDialogueIdx = -1
-        val nonBlankCount = lines.count { it.trim().length >= 6 }
-
-        for (i in lines.indices) {
-            val t = lines[i].trim()
-            if (t.length < 6) continue
-            val kind = classifyLine(t, userNames)
-            if (kind == LineKind.USER_DIALOGUE) continue
-            if (kind == LineKind.CHAR_DIALOGUE) lastCharDialogueIdx = i
-
-            var score = 0
-            if (REGEX_EMPHASIS.containsMatchIn(t)) score += 5
-            if (REGEX_HEART.containsMatchIn(t)) score += 4
-            if (t.contains("！！") || t.contains("っ！") || t.contains("ッ！")) score += 4
-            else if (t.contains("！")) score += 2
-            if (REGEX_MARKER.containsMatchIn(t)) score += 3
-            if (REGEX_SENSORY_CLIMAX.containsMatchIn(t)) score += 3
-            if (kind == LineKind.CHAR_DIALOGUE) score += 2
-            if (score >= 3 && score >= bestScore) {
-                bestScore = score
-                bestIdx = i
+    /** Returns true if the line belongs to the user (e.g. Kenny's dialogue/action) so we never seal Kenny-only lines. */
+    private fun isUserOrKennyLine(trimmed: String, userNames: List<String>): Boolean {
+        if (trimmed.isEmpty()) return false
+        if (classifyLine(trimmed, userNames) == LineKind.USER_DIALOGUE) return true
+        for (u in userNames) {
+            if (u.isNotBlank() && trimmed.startsWith(u, ignoreCase = true)) {
+                val after = trimmed.substring(u.length).trimStart()
+                if (after.startsWith("「") || after.startsWith("『") ||
+                    after.startsWith("：") || after.startsWith(":") ||
+                    after.startsWith("（") || after.startsWith("(")
+                ) {
+                    return true
+                }
             }
         }
-        if (bestIdx >= 0) return bestIdx
-        // Fallback for multi-line replies in PACHINKO_FEVER: seal the final character dialogue line so PUSH is always fun
-        return if (nonBlankCount >= 3 && lastCharDialogueIdx >= 0) lastCharDialogueIdx else -1
+        return false
+    }
+
+    /**
+     * Picks a contiguous multi-line block (typically 2-3 adjacent lines) around the most dramatic
+     * non-user/non-Kenny line to conceal behind the white frosted-glass PUSH seal.
+     * Deterministic for identical text so re-opening the same image seals the exact same lines.
+     */
+    private fun pickPachinkoSealRange(lines: List<String>, userNames: List<String>): IntRange? {
+        val nonBlankIndices = lines.indices.filter { lines[it].trim().isNotEmpty() }
+        if (nonBlankIndices.isEmpty()) return null
+
+        // Priority 1: explicit ||...|| spoiler/climax markup from AI (skip if user/Kenny line)
+        var anchorIdx = lines.indexOfFirst {
+            val t = it.trim()
+            REGEX_SEAL.containsMatchIn(t) && !isUserOrKennyLine(t, userNames)
+        }
+
+        // Priority 2: auto-pick the hottest non-user/non-Kenny line
+        if (anchorIdx < 0) {
+            var bestIdx = -1
+            var bestScore = 0
+            var lastCharDialogueIdx = -1
+            var lastNonUserIdx = -1
+            val substantialCount = lines.count { it.trim().length >= 6 }
+
+            for (i in lines.indices) {
+                val t = lines[i].trim()
+                if (t.length < 6) continue
+                if (isUserOrKennyLine(t, userNames)) continue
+                val kind = classifyLine(t, userNames)
+                lastNonUserIdx = i
+                if (kind == LineKind.CHAR_DIALOGUE) lastCharDialogueIdx = i
+
+                var score = 0
+                if (REGEX_EMPHASIS.containsMatchIn(t)) score += 5
+                if (REGEX_HEART.containsMatchIn(t)) score += 4
+                if (t.contains("！！") || t.contains("っ！") || t.contains("ッ！")) score += 4
+                else if (t.contains("！")) score += 2
+                if (REGEX_MARKER.containsMatchIn(t)) score += 3
+                if (REGEX_SENSORY_CLIMAX.containsMatchIn(t)) score += 3
+                if (kind == LineKind.CHAR_DIALOGUE) score += 2
+                if (kind == LineKind.THOUGHT) score += 1
+                if (score >= 3 && score >= bestScore) {
+                    bestScore = score
+                    bestIdx = i
+                }
+            }
+            anchorIdx = when {
+                bestIdx >= 0 -> bestIdx
+                substantialCount >= 2 && lastCharDialogueIdx >= 0 -> lastCharDialogueIdx
+                substantialCount >= 3 && lastNonUserIdx >= 0 -> lastNonUserIdx
+                else -> -1
+            }
+        }
+        if (anchorIdx < 0) return null
+
+        // Expand around anchorIdx to lock 2-3 adjacent non-blank lines (up to ~180 chars), never crossing into Kenny's lines
+        val totalNonBlank = nonBlankIndices.size
+        val targetLocked = when {
+            totalNonBlank >= 5 -> 3
+            totalNonBlank >= 3 -> 2
+            totalNonBlank == 2 -> 2
+            else -> 1
+        }
+
+        var startIdx = anchorIdx
+        var endIdx = anchorIdx
+        var lockedNonBlank = 1
+        var lockedChars = lines[anchorIdx].trim().length
+
+        fun canIncludeLine(idx: Int): Boolean {
+            if (idx !in lines.indices) return false
+            val t = lines[idx].trim()
+            if (t.isEmpty()) return false
+            if (isUserOrKennyLine(t, userNames)) return false
+            return true
+        }
+
+        fun tryExpandForward(): Boolean {
+            var next = endIdx + 1
+            if (next in lines.indices && lines[next].trim().isEmpty()) {
+                next++
+            }
+            if (!canIncludeLine(next)) return false
+            if (lockedChars + lines[next].trim().length > 210 && lockedNonBlank >= 2) return false
+            endIdx = next
+            lockedNonBlank++
+            lockedChars += lines[next].trim().length
+            return true
+        }
+
+        fun tryExpandBackward(): Boolean {
+            var prev = startIdx - 1
+            if (prev in lines.indices && lines[prev].trim().isEmpty()) {
+                prev--
+            }
+            if (!canIncludeLine(prev)) return false
+            if (lockedChars + lines[prev].trim().length > 210 && lockedNonBlank >= 2) return false
+            startIdx = prev
+            lockedNonBlank++
+            lockedChars += lines[prev].trim().length
+            return true
+        }
+
+        while (lockedNonBlank < targetLocked) {
+            val grewFwd = tryExpandForward()
+            if (lockedNonBlank >= targetLocked) break
+            val grewBwd = tryExpandBackward()
+            if (!grewFwd && !grewBwd) break
+        }
+
+        // Trim any accidental leading/trailing blanks
+        while (startIdx < endIdx && lines[startIdx].trim().isEmpty()) startIdx++
+        while (endIdx > startIdx && lines[endIdx].trim().isEmpty()) endIdx--
+
+        // Final guarantee: never seal a range that consists only of user/Kenny lines
+        val hasNonUser = (startIdx..endIdx).any {
+            val t = lines[it].trim()
+            t.isNotEmpty() && !isUserOrKennyLine(t, userNames)
+        }
+        return if (hasNonUser) startIdx..endIdx else null
     }
 
     private fun classifyLine(trimmed: String, userNames: List<String>): LineKind {
@@ -657,8 +838,13 @@ object ChatRichTextFormatter {
             }
             LineKind.THOUGHT -> {
                 if (preset == Preset.PACHINKO_FEVER) {
+                    val thoughtGlow = if (pachinkoColorOverrides.containsKey(PachinkoColorSlot.THOUGHT)) {
+                        palette.thoughtColor
+                    } else {
+                        Color.parseColor("#FFFF0055")
+                    }
                     out.setSpan(
-                        GlowTextSpan(palette.thoughtColor, Color.parseColor("#FFFF0055"), (10f * density).coerceAtMost(20f)),
+                        GlowTextSpan(palette.thoughtColor, thoughtGlow, (10f * density).coerceAtMost(20f)),
                         lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                     )
                     out.setSpan(StyleSpan(Typeface.BOLD_ITALIC), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -749,8 +935,9 @@ object ChatRichTextFormatter {
         if (!isUser && end - start >= 2) {
             val first = out[start]
             val last = out[end - 1]
+            val useCustomQuoteColor = (preset == Preset.PACHINKO_FEVER && pachinkoColorOverrides.containsKey(PachinkoColorSlot.QUOTE_ACCENT))
             if (first == '「' || first == '『') {
-                val qSpan: Any = if (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) {
+                val qSpan: Any = if ((preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) && !useCustomQuoteColor) {
                     CasinoGoldShimmerTextSpan(density)
                 } else {
                     ForegroundColorSpan(palette.quoteAccentColor)
@@ -758,7 +945,7 @@ object ChatRichTextFormatter {
                 out.setSpan(qSpan, start, start + 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             if (last == '」' || last == '』') {
-                val qSpan: Any = if (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) {
+                val qSpan: Any = if ((preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) && !useCustomQuoteColor) {
                     CasinoGoldShimmerTextSpan(density)
                 } else {
                     ForegroundColorSpan(palette.quoteAccentColor)
@@ -1787,8 +1974,8 @@ object ChatRichTextFormatter {
 
         override fun updateDrawState(tp: TextPaint) {
             tp.maskFilter = blurFilter
-            tp.color = Color.argb(textAlpha, 240, 228, 255)
-            val glowColor = if (hitCount >= 2) Color.argb(235, 255, 224, 150) else Color.argb(215, 224, 195, 255)
+            tp.color = Color.argb(textAlpha, 255, 255, 255)
+            val glowColor = Color.argb(if (hitCount >= 2) 235 else 215, 255, 255, 255)
             tp.setShadowLayer((11f * density).coerceAtMost(24f), 0f, 0f, glowColor)
         }
     }
@@ -1804,41 +1991,41 @@ object ChatRichTextFormatter {
         private val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = when (hitCount) {
-                0 -> Color.parseColor("#A64A0028")
-                1 -> Color.parseColor("#A66B0018")
-                else -> Color.parseColor("#A68A2400")
+                0 -> Color.argb(148, 255, 255, 255)
+                1 -> Color.argb(126, 255, 255, 255)
+                else -> Color.argb(104, 255, 255, 255)
             }
         }
         private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = ((1.8f + hitCount * 0.45f) * density).coerceAtLeast(2.2f)
             color = when (hitCount) {
-                0 -> Color.parseColor("#FFFF00CC")
-                1 -> Color.parseColor("#FFFF3300")
-                else -> Color.parseColor("#FFFFFF00")
+                0 -> Color.argb(225, 255, 255, 255)
+                1 -> Color.argb(242, 255, 255, 255)
+                else -> Color.argb(255, 255, 255, 255)
             }
         }
         private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(72, 255, 250, 232)
+            color = Color.argb(105, 255, 255, 255)
         }
         private val crackShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.BEVEL
-            color = Color.argb(185, 8, 4, 18)
+            color = Color.argb(180, 24, 26, 30)
         }
         private val crackGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.BEVEL
-            color = Color.argb(195, 255, 214, 102)
+            color = Color.argb(215, 255, 255, 255)
         }
         private val crackHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.BEVEL
-            color = Color.argb(235, 244, 250, 255)
+            color = Color.argb(250, 255, 255, 255)
         }
         private val chipFacetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -1922,9 +2109,9 @@ object ChatRichTextFormatter {
                     facetPath.lineTo(cx + f[4] * facetR, cy + f[5] * facetR)
                     facetPath.close()
                     chipFacetPaint.color = if (fi % 2 == 0) {
-                        Color.argb(120, 12, 6, 24)
+                        Color.argb(95, 32, 36, 42)
                     } else {
-                        Color.argb(78, 255, 244, 214)
+                        Color.argb(125, 255, 255, 255)
                     }
                     canvas.drawPath(facetPath, chipFacetPaint)
                 }

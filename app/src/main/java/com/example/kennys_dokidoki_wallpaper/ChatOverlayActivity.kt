@@ -558,16 +558,16 @@ class PachinkoGlassShatterView(context: Context) : View(context) {
     private fun pickShardFillColor(isRock: Boolean, intense: Boolean): Int {
         return if (isRock) {
             when (rng.nextInt(3)) {
-                0 -> Color.argb(228, 62, 34, 92)
-                1 -> Color.argb(220, 88, 52, 128)
-                else -> Color.argb(215, 44, 24, 68)
+                0 -> Color.argb(232, 224, 228, 234)
+                1 -> Color.argb(226, 198, 204, 212)
+                else -> Color.argb(224, 242, 245, 250)
             }
         } else {
             when (rng.nextInt(4)) {
-                0 -> Color.argb(if (intense) 215 else 195, 224, 210, 255)
-                1 -> Color.argb(if (intense) 205 else 185, 198, 238, 255)
-                2 -> Color.argb(if (intense) 210 else 190, 255, 236, 192)
-                else -> Color.argb(if (intense) 195 else 175, 248, 200, 235)
+                0 -> Color.argb(if (intense) 235 else 210, 255, 255, 255)
+                1 -> Color.argb(if (intense) 225 else 200, 244, 248, 255)
+                2 -> Color.argb(if (intense) 220 else 195, 235, 240, 248)
+                else -> Color.argb(if (intense) 230 else 205, 250, 252, 255)
             }
         }
     }
@@ -1944,11 +1944,28 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var downY = 0f
     private var downTime = 0L
     private val TOUCH_TOLERANCE = 50f
+    private var suppressWallpaperTapUntilMs: Long = 0L
+
+    private fun cancelWallpaperTapGesture(suppressWindowMs: Long = 900L) {
+        tapTimeoutHandler.removeCallbacks(tapRunnable)
+        holdRunnable?.let { tapTimeoutHandler.removeCallbacks(it); holdRunnable = null }
+        longPressRunnable?.let { tapTimeoutHandler.removeCallbacks(it); longPressRunnable = null }
+        tapCount = 0
+        lastTapTime = 0L
+        suppressWallpaperTapUntilMs = android.os.SystemClock.uptimeMillis() + suppressWindowMs
+    }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        val nowUptime = android.os.SystemClock.uptimeMillis()
+        val tapSuppressed = nowUptime < suppressWallpaperTapUntilMs
         ev?.let {
             when (it.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (tapSuppressed) {
+                        tapTimeoutHandler.removeCallbacks(tapRunnable)
+                        tapCount = 0
+                        return@let
+                    }
                     val intent = Intent("com.example.kennys_dokidoki_wallpaper.ACTION_SHOW_SET_NAME")
                     intent.setPackage(packageName)
                     sendBroadcast(intent)
@@ -2002,7 +2019,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     holdRunnable?.let { r -> tapTimeoutHandler.removeCallbacks(r); holdRunnable = null }
                     longPressRunnable?.let { r -> tapTimeoutHandler.removeCallbacks(r); longPressRunnable = null }
-                    if (it.action == MotionEvent.ACTION_UP) {
+                    if (it.action == MotionEvent.ACTION_UP && !tapSuppressed) {
                         val dx = it.x - downX
                         val dy = it.y - downY
                         val distance = Math.sqrt((dx * dx + dy * dy).toDouble()).toFloat()
@@ -3020,6 +3037,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         setIntent(intent)
         replySessionPinned = intent.getStringExtra(ChatReplyNotifications.EXTRA_SESSION)
         applyPinnedChatWindowCover()
+        ChatRichTextFormatter.resetAllSeals()
         try {
             TagManager.loadTags(this)
             loadCurrentSession()
@@ -4144,7 +4162,198 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         dimOverlay.alpha = (100 - wallpaperOpacity) / 100f
     }
 
+    /** パチンコ激アツプリセットの文字色カスタマイズダイアログ */
+    private fun showPachinkoColorSettingsDialog(dialogContext: Context) {
+        ChatRichTextFormatter.loadPachinkoColors(this)
+        val density = resources.displayMetrics.density
+        fun Int.dp(): Int = (this * density).toInt()
+
+        val vividSwatches = listOf(
+            "#FF0000", "#FF00E6", "#FF6600", "#FFFF00", "#FFF04D",
+            "#00FF00", "#00FF66", "#00FFFF", "#0066FF", "#AA00FF", "#FFFFFF"
+        )
+
+        val scroll = android.widget.ScrollView(dialogContext)
+        val container = LinearLayout(dialogContext).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16.dp(), 12.dp(), 16.dp(), 8.dp())
+        }
+        scroll.addView(container)
+
+        val hint = TextView(dialogContext).apply {
+            text = "各テキスト要素に使う色をタップで即反映できます（右端の「#」で自由なカラーコード指定も可）"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#C8C2D4"))
+            setPadding(0, 0, 0, 10.dp())
+        }
+        container.addView(hint)
+
+        val rowUpdaters = mutableListOf<() -> Unit>()
+
+        for (slot in ChatRichTextFormatter.PachinkoColorSlot.entries) {
+            val card = LinearLayout(dialogContext).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
+                background = GradientDrawable().apply {
+                    cornerRadius = 10.dp().toFloat()
+                    setColor(Color.parseColor("#1B1722"))
+                    setStroke(1.dp(), Color.parseColor("#383146"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 9.dp() }
+            }
+
+            val topRow = LinearLayout(dialogContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            val labelTv = TextView(dialogContext).apply {
+                text = slot.label
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val hexTv = TextView(dialogContext).apply {
+                textSize = 11.5f
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                setPadding(0, 0, 8.dp(), 0)
+            }
+            val swatchPreview = View(dialogContext).apply {
+                layoutParams = LinearLayout.LayoutParams(20.dp(), 20.dp())
+            }
+            topRow.addView(labelTv)
+            topRow.addView(hexTv)
+            topRow.addView(swatchPreview)
+            card.addView(topRow)
+
+            val sampleTv = TextView(dialogContext).apply {
+                text = slot.sampleText
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(0, 4.dp(), 0, 8.dp())
+            }
+            card.addView(sampleTv)
+
+            val swatchScroll = android.widget.HorizontalScrollView(dialogContext).apply {
+                isHorizontalScrollBarEnabled = false
+            }
+            val swatchRow = LinearLayout(dialogContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            swatchScroll.addView(swatchRow)
+            card.addView(swatchScroll)
+
+            val dotViews = mutableListOf<Pair<Int, View>>()
+
+            fun refreshRow() {
+                val curColor = ChatRichTextFormatter.getPachinkoColor(this@ChatOverlayActivity, slot)
+                val curHex = String.format("#%06X", 0xFFFFFF and curColor)
+                hexTv.text = curHex
+                hexTv.setTextColor(curColor)
+                sampleTv.setTextColor(curColor)
+                swatchPreview.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(curColor)
+                    setStroke(1.5f.let { (it * density).toInt() }, Color.WHITE)
+                }
+                for ((dotColor, dotView) in dotViews) {
+                    val selected = (dotColor and 0xFFFFFF) == (curColor and 0xFFFFFF)
+                    dotView.background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(dotColor)
+                        setStroke(
+                            (if (selected) 2.6f else 1.0f).let { (it * density).toInt() },
+                            if (selected) Color.WHITE else Color.parseColor("#55FFFFFF")
+                        )
+                    }
+                    dotView.scaleX = if (selected) 1.16f else 1f
+                    dotView.scaleY = if (selected) 1.16f else 1f
+                }
+            }
+            rowUpdaters.add(::refreshRow)
+
+            for (hex in vividSwatches) {
+                val c = Color.parseColor(hex)
+                val dot = View(dialogContext).apply {
+                    layoutParams = LinearLayout.LayoutParams(26.dp(), 26.dp()).apply {
+                        marginEnd = 7.dp()
+                    }
+                    setOnClickListener {
+                        ChatRichTextFormatter.setPachinkoColor(this@ChatOverlayActivity, slot, c)
+                        refreshRow()
+                        applyVisualConfigs()
+                    }
+                }
+                dotViews.add(c to dot)
+                swatchRow.addView(dot)
+            }
+
+            val customHexBtn = TextView(dialogContext).apply {
+                text = "#"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                gravity = android.view.Gravity.CENTER
+                setTextColor(Color.WHITE)
+                background = GradientDrawable().apply {
+                    cornerRadius = 6.dp().toFloat()
+                    setColor(Color.parseColor("#352E42"))
+                    setStroke(1.dp(), Color.parseColor("#99FFFFFF"))
+                }
+                layoutParams = LinearLayout.LayoutParams(28.dp(), 26.dp())
+                setOnClickListener {
+                    val curHex = String.format(
+                        "#%06X",
+                        0xFFFFFF and ChatRichTextFormatter.getPachinkoColor(this@ChatOverlayActivity, slot)
+                    )
+                    val input = android.widget.EditText(dialogContext).apply {
+                        setText(curHex)
+                        hint = "#FF00E6"
+                        setSingleLine(true)
+                        setSelection(text.length)
+                    }
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+                        .setTitle("${slot.label} のカラーコード")
+                        .setView(input)
+                        .setPositiveButton("適用") { _, _ ->
+                            val raw = input.text?.toString()?.trim().orEmpty()
+                            val normalized = if (raw.startsWith("#")) raw else "#$raw"
+                            val parsed = runCatching { Color.parseColor(normalized) }.getOrNull()
+                            if (parsed != null) {
+                                ChatRichTextFormatter.setPachinkoColor(this@ChatOverlayActivity, slot, parsed)
+                                refreshRow()
+                                applyVisualConfigs()
+                            } else {
+                                Toast.makeText(this@ChatOverlayActivity, "例: #FF00E6 の形式で入力してください", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        .setNegativeButton("キャンセル", null)
+                        .show()
+                }
+            }
+            swatchRow.addView(customHexBtn)
+            refreshRow()
+            container.addView(card)
+        }
+
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+            .setTitle("⚡ パチンコ激アツ 文字色設定")
+            .setView(scroll)
+            .setNeutralButton("初期の原色に戻す") { _, _ ->
+                ChatRichTextFormatter.resetPachinkoColors(this)
+                rowUpdaters.forEach { it() }
+                applyVisualConfigs()
+                Toast.makeText(this, "パチンコ激アツの文字色を初期原色に戻しました", Toast.LENGTH_SHORT).show()
+            }
+            .setPositiveButton("閉じる", null)
+            .show()
+    }
+
     private fun applyVisualConfigs() {
+        ChatRichTextFormatter.loadPachinkoColors(this)
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         applyChatBackgroundDim()
         if (!::adapter.isInitialized) return
@@ -4485,6 +4694,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     /** Called on each tap (1 -> 2 -> 3) of a Pachinko frosted-glass seal: cracks then shatters like rock/crystal without blackout! */
     private fun triggerPachinkoSealReveal(nodeId: String, hitCount: Int, sealRectInWindow: RectF?) {
+        // 封印ガラスを連打したときに壁紙のダブル/トリプルタップ（イメージセット切替等）が誤発火するのを完全に抑止
+        cancelWallpaperTapGesture(suppressWindowMs = 950L)
         ensurePachinkoOverlays()
         val shatterView = pachinkoShatterView
         val localRect = if (shatterView != null && sealRectInWindow != null) {
@@ -4585,6 +4796,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         ChatGenerationManager.registerListener(this)
         applyStatusBarVisibility()
         updateRichTextFeverAnimation()
+        if (::adapter.isInitialized &&
+            ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+        ) {
+            adapter.notifyDataSetChanged()
+        }
         triggerCloudSync(force = false, showFeedback = false)
     }
 
@@ -4608,6 +4824,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         cancelActiveVoiceSession()
         stopLiveWatch()
         ChatRealtimeCloudSync.flushPendingPushesAsync(this)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // ホーム画面へ戻る・他アプリ／別壁紙へ切り替えたタイミングでパチンコ封印をリセットし、再表示時に同じ場所へ再封印する
+        ChatRichTextFormatter.resetAllSeals()
     }
 
     override fun onDestroy() {
@@ -5749,13 +5971,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
             val allPresets = ChatRichTextFormatter.Preset.entries
             allPresets.forEachIndexed { idx, preset ->
+                val isPachinkoPreset = (preset == ChatRichTextFormatter.Preset.PACHINKO_FEVER)
                 val btn = TextView(md3Context).apply {
                     text = preset.label
                     textSize = 12.5f
                     gravity = android.view.Gravity.CENTER
                     setPadding(6.dp(), 9.dp(), 6.dp(), 9.dp())
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (idx % 2 == 1) marginStart = 8.dp()
+                    layoutParams = if (isPachinkoPreset) {
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    } else {
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (idx % 2 == 1) marginStart = 8.dp()
+                        }
                     }
                     setOnClickListener {
                         selectedPreset = preset
@@ -5765,10 +5992,41 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     }
                 }
                 presetButtons.add(preset to btn)
+                val itemView: View = if (isPachinkoPreset) {
+                    LinearLayout(md3Context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (idx % 2 == 1) marginStart = 8.dp()
+                        }
+                        addView(btn)
+                        val gearSize = 34.dp()
+                        val gearBtn = TextView(md3Context).apply {
+                            text = "⚙"
+                            textSize = 15f
+                            gravity = android.view.Gravity.CENTER
+                            setTextColor(Color.parseColor("#FFFF00"))
+                            background = GradientDrawable().apply {
+                                cornerRadius = 8.dp().toFloat()
+                                setColor(Color.parseColor("#2A2230"))
+                                setStroke(1.dp(), Color.parseColor("#FFFF0066"))
+                            }
+                            layoutParams = LinearLayout.LayoutParams(gearSize, gearSize).apply {
+                                marginStart = 4.dp()
+                            }
+                            setOnClickListener {
+                                showPachinkoColorSettingsDialog(md3Context)
+                            }
+                        }
+                        addView(gearBtn)
+                    }
+                } else {
+                    btn
+                }
                 when {
-                    idx < 2 -> presetRow1.addView(btn)
-                    idx < 4 -> presetRow2.addView(btn)
-                    else -> presetRow3.addView(btn)
+                    idx < 2 -> presetRow1.addView(itemView)
+                    idx < 4 -> presetRow2.addView(itemView)
+                    else -> presetRow3.addView(itemView)
                 }
             }
             refreshPresetButtons()
