@@ -3278,6 +3278,45 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         recyclerView.clipToPadding = false
         fadeLayout.invalidate()
+        updateRichTextFeverAnimation()
+    }
+
+    private var richTextFeverAnimator: android.animation.ValueAnimator? = null
+    private var lastFeverInvalidateMs: Long = 0L
+
+    private fun updateRichTextFeverAnimation() {
+        val shouldRun = replyChatResumed &&
+            ChatRichTextFormatter.needsAnimation(ChatRichTextFormatter.currentPreset(this))
+        if (!shouldRun) {
+            stopRichTextFeverAnimation()
+            return
+        }
+        if (richTextFeverAnimator?.isRunning == true) return
+        stopRichTextFeverAnimation()
+        richTextFeverAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 2400L
+            repeatCount = android.animation.ValueAnimator.INFINITE
+            repeatMode = android.animation.ValueAnimator.RESTART
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener { anim ->
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - lastFeverInvalidateMs < 33L) return@addUpdateListener
+                lastFeverInvalidateMs = now
+                ChatRichTextFormatter.animationPhase = anim.animatedValue as Float
+                if (::recyclerView.isInitialized) {
+                    val count = recyclerView.childCount
+                    for (i in 0 until count) {
+                        recyclerView.getChildAt(i)?.findViewById<TextView>(R.id.text_message_ai)?.invalidate()
+                    }
+                }
+            }
+            start()
+        }
+    }
+
+    private fun stopRichTextFeverAnimation() {
+        richTextFeverAnimator?.cancel()
+        richTextFeverAnimator = null
     }
 
     override fun onResume() {
@@ -3303,6 +3342,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
         }
         ChatGenerationManager.registerListener(this)
+        updateRichTextFeverAnimation()
         triggerCloudSync(force = false, showFeedback = false)
     }
 
@@ -3322,6 +3362,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         settingsPrefs.edit().putBoolean("is_chat_active", false).apply()
         ChatGenerationManager.unregisterListener(this)
         stopRemoteHoverScroll()
+        stopRichTextFeverAnimation()
         cancelActiveVoiceSession()
         stopLiveWatch()
         ChatRealtimeCloudSync.flushPendingPushesAsync(this)
@@ -3329,6 +3370,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     override fun onDestroy() {
         stopRemoteHoverScroll()
+        stopRichTextFeverAnimation()
         cancelActiveVoiceSession()
         clearPendingGrowthCompensation()
         cancelFirstLine()
@@ -4399,27 +4441,64 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             var selectedPreset = ChatRichTextFormatter.currentPreset(this)
             val presetButtons = mutableListOf<Pair<ChatRichTextFormatter.Preset, TextView>>()
 
+            val presetRow3 = LinearLayout(md3Context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = 8.dp() }
+            }
+
             fun refreshPresetButtons() {
                 for ((preset, btn) in presetButtons) {
                     val active = preset == selectedPreset
-                    btn.background = GradientDrawable().apply {
-                        cornerRadius = 10.dp().toFloat()
-                        setColor(if (active) Color.parseColor("#FA2D48") else Color.parseColor("#2A2A30"))
+                    val isCasino = preset == ChatRichTextFormatter.Preset.CASINO_FEVER
+                    btn.background = if (isCasino && active) {
+                        GradientDrawable(
+                            GradientDrawable.Orientation.LEFT_RIGHT,
+                            intArrayOf(
+                                Color.parseColor("#FF2A6D"),
+                                Color.parseColor("#FFB800"),
+                                Color.parseColor("#00D4FF"),
+                                Color.parseColor("#B84DFF")
+                            )
+                        ).apply {
+                            cornerRadius = 10.dp().toFloat()
+                        }
+                    } else {
+                        GradientDrawable().apply {
+                            cornerRadius = 10.dp().toFloat()
+                            setColor(if (active) Color.parseColor("#FA2D48") else Color.parseColor("#2A2A30"))
+                            if (isCasino) {
+                                setStroke(1.dp(), Color.parseColor("#CCFFD700"))
+                            }
+                        }
                     }
-                    btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#CAC4D0"))
-                    btn.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+                    btn.setTextColor(
+                        when {
+                            active -> Color.WHITE
+                            isCasino -> Color.parseColor("#FFE27A")
+                            else -> Color.parseColor("#CAC4D0")
+                        }
+                    )
+                    btn.setTypeface(null, if (active || isCasino) Typeface.BOLD else Typeface.NORMAL)
                 }
             }
 
             val allPresets = ChatRichTextFormatter.Preset.entries
             allPresets.forEachIndexed { idx, preset ->
+                val isFeaturedRow = idx >= 4
                 val btn = TextView(md3Context).apply {
-                    text = preset.label
+                    text = if (preset == ChatRichTextFormatter.Preset.CASINO_FEVER) {
+                        "🎰 カジノ＆虹演出（キラキラ・レインボー発光）"
+                    } else {
+                        preset.label
+                    }
                     textSize = 12.5f
                     gravity = android.view.Gravity.CENTER
                     setPadding(6.dp(), 9.dp(), 6.dp(), 9.dp())
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (idx % 2 == 1) marginStart = 8.dp()
+                        if (!isFeaturedRow && idx % 2 == 1) marginStart = 8.dp()
                     }
                     setOnClickListener {
                         selectedPreset = preset
@@ -4429,11 +4508,16 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     }
                 }
                 presetButtons.add(preset to btn)
-                if (idx < 2) presetRow1.addView(btn) else presetRow2.addView(btn)
+                when {
+                    idx < 2 -> presetRow1.addView(btn)
+                    idx < 4 -> presetRow2.addView(btn)
+                    else -> presetRow3.addView(btn)
+                }
             }
             refreshPresetButtons()
             rootContainer.addView(presetRow1)
             rootContainer.addView(presetRow2)
+            if (presetRow3.childCount > 0) rootContainer.addView(presetRow3)
 
             val swMarkup = SwitchCompat(md3Context).apply {
                 text = "AIに強調・囁きタグを使わせる"
@@ -4448,7 +4532,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             rootContainer.addView(swMarkup)
 
             val styleHint = TextView(md3Context).apply {
-                text = "セリフ・地の文・心の声・ハートを自動色分け。ONにするとAIが **強調** / ~囁き~ / ==ハイライト== も使って演出します。"
+                text = "セリフ・地の文・心の声・ハートを自動色分け。🎰カジノ＆虹演出では **強調** や決めゼリフが虹色に発光し、==ハイライト== が金色にキラキラ光ります。"
                 textSize = 11.5f
                 setTextColor(Color.parseColor("#9E98A6"))
                 setPadding(0, 2.dp(), 0, 6.dp())
