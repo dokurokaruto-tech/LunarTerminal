@@ -4180,13 +4180,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         scroll.addView(container)
 
-        val hint = TextView(dialogContext).apply {
+        val hintTv = TextView(dialogContext).apply {
             text = "各テキスト要素に使う色をタップで即反映できます（右端の「#」で自由なカラーコード指定も可）"
             textSize = 11.5f
             setTextColor(Color.parseColor("#C8C2D4"))
             setPadding(0, 0, 0, 10.dp())
         }
-        container.addView(hint)
+        container.addView(hintTv)
 
         val rowUpdaters = mutableListOf<() -> Unit>()
 
@@ -4311,7 +4311,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     )
                     val input = android.widget.EditText(dialogContext).apply {
                         setText(curHex)
-                        hint = "#FF00E6"
+                        setHint("#FF00E6")
                         setSingleLine(true)
                         setSelection(text.length)
                     }

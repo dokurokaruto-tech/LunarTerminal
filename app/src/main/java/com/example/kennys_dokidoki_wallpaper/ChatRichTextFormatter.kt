@@ -452,9 +452,20 @@ object ChatRichTextFormatter {
 
         val lines = rawText.replace("\r\n", "\n").split("\n")
 
-        // For PACHINKO_FEVER, pick a contiguous multi-line block (excluding Kenny/user dialogue) to conceal behind white frosted glass
-        val sealedRange: IntRange? = if (preset == Preset.PACHINKO_FEVER && nodeId != null && !isSealRevealed(nodeId)) {
+        // For PACHINKO_FEVER, pick a contiguous multi-line block (excluding Kenny/user dialogue)
+        // Before 3 taps: sealed behind white frosted glass. After 3 taps: SUPER UNLOCKED rainbow-ruler sparkle climax!
+        val targetSealRange: IntRange? = if (preset == Preset.PACHINKO_FEVER && nodeId != null) {
             pickPachinkoSealRange(lines, normalizedUserNames)
+        } else {
+            null
+        }
+        val sealedRange: IntRange? = if (targetSealRange != null && nodeId != null && !isSealRevealed(nodeId)) {
+            targetSealRange
+        } else {
+            null
+        }
+        val unlockedRange: IntRange? = if (targetSealRange != null && nodeId != null && isSealRevealed(nodeId)) {
+            targetSealRange
         } else {
             null
         }
@@ -556,6 +567,14 @@ object ChatRichTextFormatter {
             val lineStart = result.length
             appendStyledLine(result, rawLine, trimmed, kind, preset, palette, density, normalizedUserNames)
             val lineEnd = result.length
+
+            if (unlockedRange != null && index in unlockedRange && lineEnd > lineStart) {
+                // 3回タップで解放された特別ブロック：特大サイズ＋バカバカしいほどキラキラ＋右へ流れる定規直線レインボー下線
+                result.setSpan(RelativeSizeSpan(1.26f), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                result.setSpan(StyleSpan(Typeface.BOLD), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                result.setSpan(PachinkoUnlockedSparkleTextSpan(density), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                result.setSpan(PachinkoUnlockedRainbowRuleSpan(density), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
 
             if (kind == LineKind.THOUGHT && lineEnd > lineStart) {
                 val barSpan: LeadingMarginSpan = if (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) {
@@ -2198,6 +2217,198 @@ object ChatRichTextFormatter {
             // Impact epicenter white star
             chipFacetPaint.color = Color.argb(if (stage == 1) 190 else 240, 255, 255, 255)
             canvas.drawCircle(cx, cy, (if (stage == 1) 2.4f else 3.8f) * density, chipFacetPaint)
+        }
+    }
+
+    /**
+     * Ultra-dazzling unlocked climax text span: sweeping bright gold-white-rainbow iridescent shimmer
+     * gliding left-to-right + intense pulsing neon glow.
+     */
+    private class PachinkoUnlockedSparkleTextSpan(private val density: Float) : CharacterStyle(), UpdateAppearance {
+        private val cycleWidthPx = (240f * density).coerceAtLeast(240f)
+        private val shader = LinearGradient(
+            0f, 0f, cycleWidthPx, 0f,
+            intArrayOf(
+                Color.parseColor("#FFFFFF"),
+                Color.parseColor("#FFFF00"),
+                Color.parseColor("#FFFFFF"),
+                Color.parseColor("#00FFFF"),
+                Color.parseColor("#FF00FF"),
+                Color.parseColor("#FFFF00"),
+                Color.parseColor("#FFFFFF")
+            ),
+            null,
+            Shader.TileMode.REPEAT
+        )
+        private val matrix = Matrix()
+        private val hsv = floatArrayOf(0f, 1.0f, 1.0f)
+
+        override fun updateDrawState(tp: TextPaint) {
+            val phase = animationPhase
+            // Positive translation glides the iridescent shimmer strictly to the right
+            matrix.setTranslate(phase * cycleWidthPx, 0f)
+            shader.setLocalMatrix(matrix)
+            tp.shader = shader
+            hsv[0] = ((1f - phase) * 360f) % 360f
+            val glowColor = Color.HSVToColor(245, hsv)
+            val pulse = 0.85f + 0.30f * sin(phase * 6.0 * PI).toFloat()
+            tp.setShadowLayer((13f * density * pulse).coerceAtMost(25f), 0f, 0f, glowColor)
+        }
+    }
+
+    /**
+     * Draws a ruler-straight rainbow underline beneath every character of the unlocked climax text,
+     * with a vivid rainbow beam & bright comet gliding left-to-right for eye guidance,
+     * plus extravagant twinkling 4-point sparkle stars!
+     */
+    private class PachinkoUnlockedRainbowRuleSpan(private val density: Float) : LineBackgroundSpan {
+        private val cycleWidthPx = (220f * density).coerceAtLeast(220f)
+        private val rainbowShader = LinearGradient(
+            0f, 0f, cycleWidthPx, 0f,
+            intArrayOf(
+                Color.parseColor("#FF0000"),
+                Color.parseColor("#FF8800"),
+                Color.parseColor("#FFFF00"),
+                Color.parseColor("#00FF00"),
+                Color.parseColor("#00FFFF"),
+                Color.parseColor("#0066FF"),
+                Color.parseColor("#FF00FF"),
+                Color.parseColor("#FF0000")
+            ),
+            null,
+            Shader.TileMode.REPEAT
+        )
+        private val shaderMatrix = Matrix()
+
+        private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(38, 255, 230, 80)
+        }
+        private val ruleGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.BUTT
+            strokeWidth = (6.8f * density).coerceAtLeast(7f)
+            alpha = 115
+        }
+        private val rulePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.BUTT
+            strokeWidth = (3.2f * density).coerceAtLeast(3.5f)
+        }
+        private val cometPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.WHITE
+        }
+        private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val starPath = Path()
+        private val auraRect = RectF()
+        private val starColors = intArrayOf(
+            Color.parseColor("#FFFFFF"),
+            Color.parseColor("#FFFF00"),
+            Color.parseColor("#00FFFF"),
+            Color.parseColor("#FF00FF"),
+            Color.parseColor("#00FF66"),
+            Color.parseColor("#FF0033")
+        )
+
+        override fun drawBackground(
+            canvas: Canvas,
+            paint: Paint,
+            left: Int,
+            right: Int,
+            top: Int,
+            baseline: Int,
+            bottom: Int,
+            text: CharSequence,
+            start: Int,
+            end: Int,
+            lineNumber: Int
+        ) {
+            var trimEnd = end
+            while (trimEnd > start && (text[trimEnd - 1] == '\n' || text[trimEnd - 1] == ' ')) {
+                trimEnd--
+            }
+            if (trimEnd <= start) return
+
+            val l = left.toFloat()
+            val r = right.toFloat()
+            val maxW = (r - l).coerceAtLeast(1f)
+            val isWrappedLine = end < text.length && text[end - 1] != '\n'
+            val lineEndX = if (isWrappedLine) {
+                r
+            } else {
+                val measured = runCatching { paint.measureText(text, start, trimEnd) }.getOrDefault(maxW) * 1.28f
+                (l + measured).coerceIn(l + (20f * density).coerceAtMost(maxW), r)
+            }
+            val lineW = (lineEndX - l).coerceAtLeast(1f)
+
+            // Subtle golden celebration aura behind the unlocked line
+            auraRect.set(l, top.toFloat(), lineEndX, bottom.toFloat())
+            canvas.drawRoundRect(auraRect, 5f * density, 5f * density, auraPaint)
+
+            // Ruler-straight rainbow underline gliding strictly to the RIGHT (+dx) for eye guidance
+            val phase = animationPhase
+            shaderMatrix.setTranslate(phase * cycleWidthPx * 1.35f, 0f)
+            rainbowShader.setLocalMatrix(shaderMatrix)
+            ruleGlowPaint.shader = rainbowShader
+            rulePaint.shader = rainbowShader
+
+            val lineY = (baseline + 4.5f * density).coerceAtMost(bottom.toFloat() - 1.5f * density)
+            canvas.drawLine(l, lineY, lineEndX, lineY, ruleGlowPaint)
+            canvas.drawLine(l, lineY, lineEndX, lineY, rulePaint)
+
+            // Bright white-gold comet gliding left -> right along the ruler line to guide the reader's gaze
+            val cometProg = (phase * 1.45f + (lineNumber * 0.21f)) % 1f
+            val cometX = l + lineW * cometProg
+            val cometHalf = (14f * density).coerceAtMost(lineW * 0.25f)
+            cometPaint.alpha = 230
+            canvas.drawRoundRect(
+                (cometX - cometHalf).coerceAtLeast(l),
+                lineY - 2.2f * density,
+                (cometX + cometHalf).coerceAtMost(lineEndX),
+                lineY + 2.2f * density,
+                2.2f * density,
+                2.2f * density,
+                cometPaint
+            )
+
+            // Extravagant twinkling 4-point sparkle stars across the line & underline
+            val h = (bottom - top).toFloat().coerceAtLeast(1f)
+            val starCount = 7
+            for (i in 0 until starCount) {
+                val seed = (lineNumber * 53 + i * 29 + 11) % 100
+                val xFrac = ((seed / 100f) + phase * 0.18f) % 1f
+                val sx = l + lineW * xFrac
+                val sy = when (i % 3) {
+                    0 -> lineY
+                    1 -> top.toFloat() + h * (0.14f + (seed % 22) / 100f)
+                    else -> top.toFloat() + h * (0.52f + (seed % 28) / 100f)
+                }
+                val twinkle = (0.25f + 0.75f * ((sin((phase * 8.0 + i * 1.3 + lineNumber * 0.7) * PI) + 1.0) * 0.5).toFloat())
+                val radius = ((if (i % 2 == 0) 5.8f else 4.2f) * density * twinkle)
+                val color = starColors[(i + lineNumber) % starColors.size]
+                drawSparkleStar(canvas, sx, sy, radius, color, (150 + (105 * twinkle).toInt()).coerceIn(120, 255))
+            }
+        }
+
+        private fun drawSparkleStar(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
+            if (r <= 0.6f) return
+            val inner = r * 0.24f
+            starPath.reset()
+            starPath.moveTo(cx, cy - r)
+            starPath.lineTo(cx + inner, cy - inner)
+            starPath.lineTo(cx + r, cy)
+            starPath.lineTo(cx + inner, cy + inner)
+            starPath.lineTo(cx, cy + r)
+            starPath.lineTo(cx - inner, cy + inner)
+            starPath.lineTo(cx - r, cy)
+            starPath.lineTo(cx - inner, cy - inner)
+            starPath.close()
+            starPaint.color = color
+            starPaint.alpha = alpha
+            canvas.drawPath(starPath, starPaint)
         }
     }
 }
