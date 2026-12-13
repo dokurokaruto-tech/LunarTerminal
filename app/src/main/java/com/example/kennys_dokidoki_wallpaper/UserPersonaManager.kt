@@ -163,10 +163,15 @@ object UserPersonaManager {
         syncWithRegistry(context)
     }
 
-    private fun alignWithPool(context: Context, legacyCategory: Map<String, String>, defaultOn: Boolean) {
+    private fun alignWithPool(
+        context: Context,
+        legacyCategory: Map<String, String>,
+        defaultOn: Boolean,
+        forceSave: Boolean = false
+    ) {
         val result = PersonaLineAligner.align(PersonaPool.working(), personas, legacyCategory, defaultOn)
         PersonaPool.replace(context, PersonaPool.working())
-        if (result.personasChanged) {
+        if (result.personasChanged || forceSave) {
             savePersonas(context)
         }
     }
@@ -247,7 +252,7 @@ object UserPersonaManager {
         if (newItems != null) {
             persona.items = newItems.toMutableList()
         }
-        syncWithRegistry(context)
+        alignWithPool(context, emptyMap(), defaultOn = true, forceSave = true)
     }
 
     fun updatePersona(context: Context, updated: UserPersona) {
