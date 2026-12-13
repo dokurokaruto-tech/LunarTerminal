@@ -4287,6 +4287,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         if (ChatRichTextFormatter.isMarkupPromptEnabled(this)) {
             systemPrompt += ChatRichTextFormatter.markupPromptInstruction()
         }
+        systemPrompt += ChatRichTextFormatter.pachinkoClimaxPromptInstruction(this)
         val sessionId = currentChatId ?: ""
         
         ChatGenerationManager.startGeneration(this, engine, sessionId, systemPrompt, chatTree, userNode, newAiNode, currentImageEntry?.uri?.toString())
@@ -4342,6 +4343,100 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             setPadding(16.dp(), 12.dp(), 16.dp(), 8.dp())
         }
         scroll.addView(container)
+
+        // --- 激アツ文章構成プロンプト設定（パチンコ激アツ選択時のみ自動適用） ---
+        val climaxCard = LinearLayout(dialogContext).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(12.dp(), 11.dp(), 12.dp(), 11.dp())
+            background = GradientDrawable().apply {
+                cornerRadius = 10.dp().toFloat()
+                setColor(Color.parseColor("#241524"))
+                setStroke(1.dp(), Color.parseColor("#8A3D7A"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 12.dp() }
+        }
+        val climaxHeaderRow = LinearLayout(dialogContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        val climaxTitleTv = TextView(dialogContext).apply {
+            text = "🔥 激アツ文章構成プロンプト"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFE082"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val climaxEnabledInitial = ChatRichTextFormatter.isPachinkoClimaxPromptEnabled(this)
+        val climaxSwitch = SwitchCompat(dialogContext).apply {
+            isChecked = climaxEnabledInitial
+        }
+        climaxHeaderRow.addView(climaxTitleTv)
+        climaxHeaderRow.addView(climaxSwitch)
+        climaxCard.addView(climaxHeaderRow)
+
+        val climaxSubTv = TextView(dialogContext).apply {
+            text = "パチンコ激アツ選択時のみ自動追加されます（前兆→タメ→封印クライマックスの構成を指示／他プリセットやペルソナ本体には影響しません）"
+            textSize = 11f
+            setTextColor(Color.parseColor("#D6C6DC"))
+            setPadding(0, 4.dp(), 0, 8.dp())
+        }
+        climaxCard.addView(climaxSubTv)
+
+        val climaxInput = EditText(dialogContext).apply {
+            setText(ChatRichTextFormatter.getPachinkoClimaxPromptText(this@ChatOverlayActivity))
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#F5F0FA"))
+            setHintTextColor(Color.parseColor("#8C7E96"))
+            hint = "パチンコ激アツ選択時だけ追加する構成指示を入力…"
+            minLines = 4
+            maxLines = 8
+            gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            setPadding(10.dp(), 8.dp(), 10.dp(), 8.dp())
+            background = GradientDrawable().apply {
+                cornerRadius = 8.dp().toFloat()
+                setColor(Color.parseColor("#140D18"))
+                setStroke(1.dp(), Color.parseColor("#4D3554"))
+            }
+            isEnabled = climaxEnabledInitial
+            alpha = if (climaxEnabledInitial) 1.0f else 0.48f
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    ChatRichTextFormatter.setPachinkoClimaxPromptText(
+                        this@ChatOverlayActivity,
+                        s?.toString().orEmpty()
+                    )
+                }
+            })
+        }
+        climaxCard.addView(climaxInput)
+
+        val climaxResetBtn = TextView(dialogContext).apply {
+            text = "↺ 構成プロンプトを初期文面に戻す"
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFCC80"))
+            gravity = android.view.Gravity.END
+            setPadding(4.dp(), 7.dp(), 2.dp(), 2.dp())
+            setOnClickListener {
+                ChatRichTextFormatter.resetPachinkoClimaxPromptText(this@ChatOverlayActivity)
+                climaxInput.setText(ChatRichTextFormatter.defaultPachinkoClimaxPrompt())
+                Toast.makeText(this@ChatOverlayActivity, "激アツ構成プロンプトを初期文面に戻しました", Toast.LENGTH_SHORT).show()
+            }
+        }
+        climaxCard.addView(climaxResetBtn)
+
+        climaxSwitch.setOnCheckedChangeListener { _, isChecked ->
+            ChatRichTextFormatter.setPachinkoClimaxPromptEnabled(this@ChatOverlayActivity, isChecked)
+            climaxInput.isEnabled = isChecked
+            climaxInput.alpha = if (isChecked) 1.0f else 0.48f
+        }
+
+        container.addView(climaxCard)
 
         val hintTv = TextView(dialogContext).apply {
             text = "各テキスト要素に使う色をタップで即反映できます（右端の「#」で自由なカラーコード指定も可）"
@@ -4597,7 +4692,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         container.addView(logBtn)
 
         com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
-            .setTitle("⚡ パチンコ激アツ 文字色設定")
+            .setTitle("⚡ パチンコ激アツ 設定")
             .setView(scroll)
             .setNeutralButton("初期の原色に戻す") { _, _ ->
                 ChatRichTextFormatter.resetPachinkoColors(this)
@@ -4837,7 +4932,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
                     android.view.Gravity.TOP or android.view.Gravity.END
                 ).apply {
-                    topMargin = (46f * density).toInt()
+                    topMargin = (108f * density).toInt()
                     marginEnd = (12f * density).toInt()
                 }
                 textSize = 12f
@@ -4856,6 +4951,43 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 visibility = View.GONE
             }
             root.addView(pachinkoRushBadge)
+            pachinkoRushBadge?.post { positionPachinkoRushBadge() }
+        }
+    }
+
+    /** 右上のケバブメニュー・画像ボタンの下に RUSH バッジを配置し重なりを防ぐ */
+    private fun positionPachinkoRushBadge() {
+        val badge = pachinkoRushBadge ?: return
+        val root = findViewById<android.view.ViewGroup>(android.R.id.content) ?: return
+        val density = resources.displayMetrics.density
+        val rootLoc = IntArray(2)
+        root.getLocationInWindow(rootLoc)
+
+        var maxButtonBottom = 0
+        val topButtons = listOfNotNull(
+            findViewById<View>(R.id.btn_options),
+            findViewById<View>(R.id.btn_chat_set_images),
+            findViewById<View>(R.id.btn_close_chat)
+        )
+        for (btn in topButtons) {
+            if (btn.visibility != View.VISIBLE || btn.height <= 0) continue
+            val loc = IntArray(2)
+            btn.getLocationInWindow(loc)
+            val bottomInRoot = (loc[1] - rootLoc[1]) + btn.height
+            if (bottomInRoot > maxButtonBottom) {
+                maxButtonBottom = bottomInRoot
+            }
+        }
+        val safeTopMargin = if (maxButtonBottom > 0) {
+            maxButtonBottom + (8f * density).toInt()
+        } else {
+            (108f * density).toInt()
+        }
+        val lp = badge.layoutParams as? android.widget.FrameLayout.LayoutParams ?: return
+        if (lp.topMargin != safeTopMargin) {
+            lp.topMargin = safeTopMargin
+            lp.marginEnd = (12f * density).toInt()
+            badge.layoutParams = lp
         }
     }
 
@@ -4867,6 +4999,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             return
         }
         ensurePachinkoOverlays()
+        positionPachinkoRushBadge()
         val density = resources.displayMetrics.density
         pachinkoRushBadge?.apply {
             text = when {
@@ -8331,6 +8464,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         if (ChatRichTextFormatter.isMarkupPromptEnabled(this)) {
             systemPrompt += ChatRichTextFormatter.markupPromptInstruction()
         }
+        systemPrompt += ChatRichTextFormatter.pachinkoClimaxPromptInstruction(this)
 
         val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
         if (isSuggestEnabled) {

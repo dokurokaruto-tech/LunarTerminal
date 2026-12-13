@@ -604,6 +604,65 @@ object ChatRichTextFormatter {
         append("・キャラクターの心の声（モノローグ）は独立した行で（...）のように丸括弧で囲むと見やすく演出される。")
     }
 
+    private const val PREF_PACHINKO_CLIMAX_PROMPT_ENABLED = "pachinko_climax_prompt_enabled"
+    private const val PREF_PACHINKO_CLIMAX_PROMPT_TEXT = "pachinko_climax_prompt_text"
+
+    fun isPachinkoClimaxPromptEnabled(context: Context): Boolean {
+        return context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .getBoolean(PREF_PACHINKO_CLIMAX_PROMPT_ENABLED, true)
+    }
+
+    fun setPachinkoClimaxPromptEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_PACHINKO_CLIMAX_PROMPT_ENABLED, enabled)
+            .apply()
+    }
+
+    fun defaultPachinkoClimaxPrompt(): String = buildString {
+        append("・この返信は「パチンコ激アツ演出」モード用の構成で書くこと。\n")
+        append("・文章全体を【前兆 → 焦らし（リーチ） → 激アツ解放（封印クライマックス）】の明確なメリハリで組み立てること。\n")
+        append("・前半は地の文・キャラのセリフ・（心の声）でじわじわ距離を詰め、期待感を高めること。\n")
+        append("・クライマックス直前には、~耳元のささやき~ や視線・吐息などの短い「タメの1行」を置いて焦らすこと。\n")
+        append("・最も濃密で艶めかしいクライマックスの核心（決めゼリフ＋描写）だけを2〜3行に凝縮して ||...|| で囲み、その中の決定的な一言を **...** で強調すること（1返信につき1箇所のみ）。")
+    }
+
+    fun getPachinkoClimaxPromptText(context: Context): String {
+        val saved = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .getString(PREF_PACHINKO_CLIMAX_PROMPT_TEXT, null)
+        return if (saved.isNullOrBlank()) defaultPachinkoClimaxPrompt() else saved
+    }
+
+    fun setPachinkoClimaxPromptText(context: Context, text: String) {
+        val trimmed = text.trim()
+        val editor = context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+        if (trimmed.isEmpty() || trimmed == defaultPachinkoClimaxPrompt().trim()) {
+            editor.remove(PREF_PACHINKO_CLIMAX_PROMPT_TEXT)
+        } else {
+            editor.putString(PREF_PACHINKO_CLIMAX_PROMPT_TEXT, text)
+        }
+        editor.apply()
+    }
+
+    fun resetPachinkoClimaxPromptText(context: Context) {
+        context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .edit()
+            .remove(PREF_PACHINKO_CLIMAX_PROMPT_TEXT)
+            .apply()
+    }
+
+    /**
+     * パチンコ激アツプリセット選択中かつ専用プロンプトONのときだけシステムプロンプトへ自動注入する指示文。
+     * 他プリセット選択時は空文字を返すためペルソナ本体に影響しない。
+     */
+    fun pachinkoClimaxPromptInstruction(context: Context): String {
+        if (currentPreset(context) != Preset.PACHINKO_FEVER) return ""
+        if (!isPachinkoClimaxPromptEnabled(context)) return ""
+        val body = getPachinkoClimaxPromptText(context).trim()
+        if (body.isEmpty()) return ""
+        return "\n\n【パチンコ激アツ演出・クライマックス構成指示】\n" + body
+    }
+
     /** Strips lightweight markup symbols so copied plain text stays clean. */
     fun stripMarkup(raw: String): String {
         return raw
