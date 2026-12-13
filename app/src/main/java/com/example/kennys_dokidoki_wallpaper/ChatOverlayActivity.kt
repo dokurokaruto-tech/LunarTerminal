@@ -18,6 +18,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Shader
@@ -237,6 +239,482 @@ class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.
 }
 
 // --- パチンコ激アツ専用：アナログTV電源OFF風「プチュン！」暗転収束アニメーションView ---
+/**
+ * パチンコ激アツの「3連タップでガラス・岩の封印を砕く」物理パーティクル演出ビュー。
+ * 暗転を使わず、タップした封印エリアから衝撃波・飛び散るガラス片＆岩片（3D回転＋光沢反射＋重力落下）・
+ * 細かい飛沫をリアルタイム60fpsで描画する。
+ */
+class PachinkoGlassShatterView(context: Context) : View(context) {
+
+    private class GlassShard(
+        var x: Float,
+        var y: Float,
+        var vx: Float,
+        var vy: Float,
+        val gravity: Float,
+        var rotation: Float,
+        val rotSpeed: Float,
+        var tumblePhase: Float,
+        val tumbleSpeed: Float,
+        val verts: FloatArray,
+        val fillColor: Int,
+        val rimColor: Int,
+        val isRockChunk: Boolean,
+        var life: Float,
+        val maxLife: Float
+    )
+
+    private class DustParticle(
+        var x: Float,
+        var y: Float,
+        var vx: Float,
+        var vy: Float,
+        val gravity: Float,
+        val radius: Float,
+        val color: Int,
+        var life: Float,
+        val maxLife: Float
+    )
+
+    private class ShockRing(
+        val cx: Float,
+        val cy: Float,
+        val maxRadius: Float,
+        val color: Int,
+        val strokeWidth: Float,
+        val rayCount: Int,
+        var life: Float,
+        val maxLife: Float
+    )
+
+    private val density = context.resources.displayMetrics.density
+    private val shards = ArrayList<GlassShard>(72)
+    private val dust = ArrayList<DustParticle>(64)
+    private val rings = ArrayList<ShockRing>(4)
+
+    private var flashRect: RectF? = null
+    private var flashLife: Float = 0f
+    private var flashMaxLife: Float = 0.22f
+    private var flashColor: Int = Color.WHITE
+
+    private var lastFrameNanos: Long = 0L
+    private var running: Boolean = false
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(120, 8, 4, 20)
+    }
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.BEVEL
+    }
+    private val glintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+    }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val polyPath = Path()
+    private val rng = java.util.Random()
+
+    private val frameCallback = object : android.view.Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!running) return
+            val dt = if (lastFrameNanos == 0L) {
+                0.016f
+            } else {
+                ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.004f, 0.045f)
+            }
+            lastFrameNanos = frameTimeNanos
+            stepSimulation(dt)
+            invalidate()
+            if (shards.isEmpty() && dust.isEmpty() && rings.isEmpty() && flashLife <= 0f) {
+                running = false
+                visibility = GONE
+            } else {
+                android.view.Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+    }
+
+    init {
+        isClickable = false
+        isFocusable = false
+        visibility = GONE
+    }
+
+    fun playGlassCrack(originRect: RectF, stage: Int) {
+        val cx = originRect.centerX()
+        val cy = originRect.centerY()
+        val isStage2 = stage >= 2
+
+        // Crisp localized impact ring + fracture spikes
+        rings.add(
+            ShockRing(
+                cx = cx,
+                cy = cy,
+                maxRadius = (if (isStage2) 105f else 68f) * density,
+                color = if (isStage2) Color.parseColor("#FFE082") else Color.parseColor("#E1F5FE"),
+                strokeWidth = (if (isStage2) 3.4f else 2.2f) * density,
+                rayCount = if (isStage2) 10 else 6,
+                life = 0f,
+                maxLife = if (isStage2) 0.30f else 0.22f
+            )
+        )
+        if (isStage2) {
+            rings.add(
+                ShockRing(
+                    cx = cx,
+                    cy = cy,
+                    maxRadius = 148f * density,
+                    color = Color.parseColor("#FF80AB"),
+                    strokeWidth = 1.8f * density,
+                    rayCount = 0,
+                    life = 0f,
+                    maxLife = 0.36f
+                )
+            )
+            flashRect = RectF(originRect)
+            flashColor = Color.parseColor("#FFF59D")
+            flashLife = 0.16f
+            flashMaxLife = 0.16f
+        }
+
+        val shardCount = if (isStage2) 28 else 15
+        for (i in 0 until shardCount) {
+            val spawnX = cx + (rng.nextFloat() - 0.5f) * originRect.width() * (if (isStage2) 0.55f else 0.30f)
+            val spawnY = cy + (rng.nextFloat() - 0.5f) * originRect.height() * 0.55f
+            val angle = rng.nextFloat() * (2.0 * Math.PI)
+            val speed = ((if (isStage2) 190f else 130f) + rng.nextFloat() * (if (isStage2) 320f else 210f)) * density
+            val size = ((if (isStage2) 5.5f else 3.8f) + rng.nextFloat() * (if (isStage2) 8.5f else 5.8f)) * density
+            val isRock = rng.nextFloat() < 0.38f
+            shards.add(
+                GlassShard(
+                    x = spawnX,
+                    y = spawnY,
+                    vx = kotlin.math.cos(angle).toFloat() * speed,
+                    vy = kotlin.math.sin(angle).toFloat() * speed - (110f + rng.nextFloat() * 140f) * density,
+                    gravity = (1550f + rng.nextFloat() * 450f) * density,
+                    rotation = rng.nextFloat() * 360f,
+                    rotSpeed = (rng.nextFloat() - 0.5f) * 820f,
+                    tumblePhase = rng.nextFloat() * 6.28f,
+                    tumbleSpeed = 6f + rng.nextFloat() * 12f,
+                    verts = buildIrregularPolygon(size, if (isRock) 5 else 4),
+                    fillColor = pickShardFillColor(isRock, isStage2),
+                    rimColor = if (isStage2 && rng.nextFloat() < 0.35f) Color.parseColor("#FFF59D") else Color.parseColor("#F5FBFF"),
+                    isRockChunk = isRock,
+                    life = 0f,
+                    maxLife = 0.52f + rng.nextFloat() * 0.36f
+                )
+            )
+        }
+
+        val dustCount = if (isStage2) 26 else 14
+        spawnDust(originRect, dustCount, intense = isStage2)
+        ensureAnimating()
+    }
+
+    fun playGlassShatter(originRect: RectF) {
+        val cx = originRect.centerX()
+        val cy = originRect.centerY()
+
+        // Localized luminous crystal burst (NO screen blackout!)
+        flashRect = RectF(originRect).apply { inset(-8f * density, -6f * density) }
+        flashColor = Color.parseColor("#FFFDF2")
+        flashLife = 0.24f
+        flashMaxLife = 0.24f
+
+        rings.add(
+            ShockRing(
+                cx = cx,
+                cy = cy,
+                maxRadius = 175f * density,
+                color = Color.parseColor("#FFFFFF"),
+                strokeWidth = 4.2f * density,
+                rayCount = 14,
+                life = 0f,
+                maxLife = 0.34f
+            )
+        )
+        rings.add(
+            ShockRing(
+                cx = cx,
+                cy = cy,
+                maxRadius = 240f * density,
+                color = Color.parseColor("#FFD54F"),
+                strokeWidth = 2.6f * density,
+                rayCount = 8,
+                life = 0f,
+                maxLife = 0.44f
+            )
+        )
+
+        // Generate 52 weighty glass slabs & angular rock-like crystal chunks spanning the entire sealed glass pane
+        val w = originRect.width().coerceAtLeast(60f * density)
+        val h = originRect.height().coerceAtLeast(28f * density)
+        for (i in 0 until 52) {
+            val fracX = (i % 13 + rng.nextFloat()) / 13f
+            val fracY = (i / 13 + rng.nextFloat()) / 4f
+            val spawnX = originRect.left + fracX * w
+            val spawnY = originRect.top + fracY * h
+
+            val dx = spawnX - cx
+            val dy = spawnY - cy
+            val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+            val dirX = dx / dist
+            val dirY = dy / dist
+
+            val radialSpeed = (160f + rng.nextFloat() * 440f) * density
+            val vx = dirX * radialSpeed + (rng.nextFloat() - 0.5f) * 180f * density
+            val vy = dirY * radialSpeed * 0.65f - (180f + rng.nextFloat() * 280f) * density
+
+            val isRock = rng.nextFloat() < 0.42f
+            val baseSize = (if (isRock) 7.5f else 8.5f) + rng.nextFloat() * (if (isRock) 11.5f else 13.5f)
+            shards.add(
+                GlassShard(
+                    x = spawnX,
+                    y = spawnY,
+                    vx = vx,
+                    vy = vy,
+                    gravity = (1650f + rng.nextFloat() * 620f) * density,
+                    rotation = rng.nextFloat() * 360f,
+                    rotSpeed = (rng.nextFloat() - 0.5f) * 960f,
+                    tumblePhase = rng.nextFloat() * 6.28f,
+                    tumbleSpeed = 7f + rng.nextFloat() * 14f,
+                    verts = buildIrregularPolygon(baseSize * density, if (isRock) 5 else 3 + rng.nextInt(2)),
+                    fillColor = pickShardFillColor(isRock, intense = true),
+                    rimColor = when (i % 4) {
+                        0 -> Color.parseColor("#FFFFFF")
+                        1 -> Color.parseColor("#FFE082")
+                        2 -> Color.parseColor("#80D8FF")
+                        else -> Color.parseColor("#F8BBD0")
+                    },
+                    isRockChunk = isRock,
+                    life = 0f,
+                    maxLife = 0.72f + rng.nextFloat() * 0.48f
+                )
+            )
+        }
+
+        spawnDust(originRect, 44, intense = true)
+        ensureAnimating()
+    }
+
+    private fun spawnDust(originRect: RectF, count: Int, intense: Boolean) {
+        val cx = originRect.centerX()
+        val cy = originRect.centerY()
+        val colors = intArrayOf(
+            Color.parseColor("#FFFFFF"),
+            Color.parseColor("#FFE57F"),
+            Color.parseColor("#80D8FF"),
+            Color.parseColor("#EA80FC")
+        )
+        for (i in 0 until count) {
+            val sx = originRect.left + rng.nextFloat() * originRect.width().coerceAtLeast(1f)
+            val sy = originRect.top + rng.nextFloat() * originRect.height().coerceAtLeast(1f)
+            val angle = kotlin.math.atan2((sy - cy).toDouble(), (sx - cx).toDouble()) + (rng.nextFloat() - 0.5f) * 1.1
+            val speed = ((if (intense) 120f else 70f) + rng.nextFloat() * (if (intense) 360f else 190f)) * density
+            dust.add(
+                DustParticle(
+                    x = sx,
+                    y = sy,
+                    vx = kotlin.math.cos(angle).toFloat() * speed,
+                    vy = kotlin.math.sin(angle).toFloat() * speed - (60f + rng.nextFloat() * 150f) * density,
+                    gravity = (680f + rng.nextFloat() * 520f) * density,
+                    radius = (1.3f + rng.nextFloat() * (if (intense) 2.6f else 1.8f)) * density,
+                    color = colors[i % colors.size],
+                    life = 0f,
+                    maxLife = 0.42f + rng.nextFloat() * 0.46f
+                )
+            )
+        }
+    }
+
+    private fun buildIrregularPolygon(radiusPx: Float, vertexCount: Int): FloatArray {
+        val out = FloatArray(vertexCount * 2)
+        val step = (2.0 * Math.PI) / vertexCount
+        for (i in 0 until vertexCount) {
+            val a = i * step + (rng.nextFloat() - 0.5f) * step * 0.45
+            val r = radiusPx * (0.52f + rng.nextFloat() * 0.62f)
+            out[i * 2] = kotlin.math.cos(a).toFloat() * r
+            out[i * 2 + 1] = kotlin.math.sin(a).toFloat() * r
+        }
+        return out
+    }
+
+    private fun pickShardFillColor(isRock: Boolean, intense: Boolean): Int {
+        return if (isRock) {
+            when (rng.nextInt(3)) {
+                0 -> Color.argb(228, 62, 34, 92)
+                1 -> Color.argb(220, 88, 52, 128)
+                else -> Color.argb(215, 44, 24, 68)
+            }
+        } else {
+            when (rng.nextInt(4)) {
+                0 -> Color.argb(if (intense) 215 else 195, 224, 210, 255)
+                1 -> Color.argb(if (intense) 205 else 185, 198, 238, 255)
+                2 -> Color.argb(if (intense) 210 else 190, 255, 236, 192)
+                else -> Color.argb(if (intense) 195 else 175, 248, 200, 235)
+            }
+        }
+    }
+
+    private fun ensureAnimating() {
+        visibility = VISIBLE
+        if (!running) {
+            running = true
+            lastFrameNanos = 0L
+            android.view.Choreographer.getInstance().postFrameCallback(frameCallback)
+        }
+    }
+
+    private fun stepSimulation(dt: Float) {
+        if (flashLife > 0f) {
+            flashLife = (flashLife - dt).coerceAtLeast(0f)
+        }
+        val ringIter = rings.iterator()
+        while (ringIter.hasNext()) {
+            val r = ringIter.next()
+            r.life += dt
+            if (r.life >= r.maxLife) ringIter.remove()
+        }
+        val shardIter = shards.iterator()
+        while (shardIter.hasNext()) {
+            val s = shardIter.next()
+            s.life += dt
+            if (s.life >= s.maxLife) {
+                shardIter.remove()
+                continue
+            }
+            s.vy += s.gravity * dt
+            s.vx *= (1f - 0.45f * dt).coerceAtLeast(0.85f)
+            s.x += s.vx * dt
+            s.y += s.vy * dt
+            s.rotation += s.rotSpeed * dt
+            s.tumblePhase += s.tumbleSpeed * dt
+        }
+        val dustIter = dust.iterator()
+        while (dustIter.hasNext()) {
+            val d = dustIter.next()
+            d.life += dt
+            if (d.life >= d.maxLife) {
+                dustIter.remove()
+                continue
+            }
+            d.vy += d.gravity * dt
+            d.vx *= (1f - 1.2f * dt).coerceAtLeast(0.75f)
+            d.x += d.vx * dt
+            d.y += d.vy * dt
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+
+        // 1. Localized crystal flash right where the glass broke
+        val fRect = flashRect
+        if (fRect != null && flashLife > 0f) {
+            val t = (flashLife / flashMaxLife).coerceIn(0f, 1f)
+            fillPaint.color = flashColor
+            fillPaint.alpha = (210 * t * t).toInt().coerceIn(0, 220)
+            canvas.drawRoundRect(fRect, 12f * density, 12f * density, fillPaint)
+        }
+
+        // 2. Expanding shockwave rings + radial impact spikes
+        for (r in rings) {
+            val p = (r.life / r.maxLife).coerceIn(0f, 1f)
+            val ease = 1f - (1f - p) * (1f - p)
+            val radius = r.maxRadius * ease
+            val alpha = ((1f - p) * 230).toInt().coerceIn(0, 230)
+            ringPaint.color = r.color
+            ringPaint.alpha = alpha
+            ringPaint.strokeWidth = r.strokeWidth * (1f - p * 0.65f)
+            canvas.drawCircle(r.cx, r.cy, radius, ringPaint)
+
+            if (r.rayCount > 0 && p < 0.72f) {
+                val rayAlpha = (((0.72f - p) / 0.72f) * 235).toInt().coerceIn(0, 235)
+                ringPaint.alpha = rayAlpha
+                ringPaint.strokeWidth = (1.8f * density) * (1f - p)
+                val innerR = radius * 0.45f
+                val outerR = radius * 1.18f
+                for (k in 0 until r.rayCount) {
+                    val a = (k.toDouble() / r.rayCount) * 2.0 * Math.PI + 0.25
+                    val cosA = kotlin.math.cos(a).toFloat()
+                    val sinA = kotlin.math.sin(a).toFloat()
+                    canvas.drawLine(
+                        r.cx + cosA * innerR,
+                        r.cy + sinA * innerR,
+                        r.cx + cosA * outerR,
+                        r.cy + sinA * outerR,
+                        ringPaint
+                    )
+                }
+            }
+        }
+
+        // 3. 3D-tumbling polygonal glass slabs & angular rock chunks
+        for (s in shards) {
+            val p = (s.life / s.maxLife).coerceIn(0f, 1f)
+            val fade = if (p < 0.65f) 1f else ((1f - p) / 0.35f).coerceIn(0f, 1f)
+            val tumbleScale = kotlin.math.cos(s.tumblePhase.toDouble()).toFloat()
+            val absTumble = kotlin.math.abs(tumbleScale).coerceAtLeast(0.18f)
+
+            polyPath.reset()
+            polyPath.moveTo(s.verts[0], s.verts[1])
+            var vi = 2
+            while (vi < s.verts.size) {
+                polyPath.lineTo(s.verts[vi], s.verts[vi + 1])
+                vi += 2
+            }
+            polyPath.close()
+
+            canvas.save()
+            canvas.translate(s.x, s.y)
+            canvas.rotate(s.rotation)
+            canvas.scale(if (tumbleScale >= 0f) absTumble else -absTumble, 1f)
+
+            // Beveled depth shadow for weighty crystal/rock feel
+            canvas.save()
+            canvas.translate(1.4f * density, 1.8f * density)
+            shadowPaint.alpha = (115 * fade).toInt().coerceIn(0, 130)
+            canvas.drawPath(polyPath, shadowPaint)
+            canvas.restore()
+
+            // Main shard body
+            fillPaint.color = s.fillColor
+            fillPaint.alpha = (Color.alpha(s.fillColor) * fade).toInt().coerceIn(0, 255)
+            canvas.drawPath(polyPath, fillPaint)
+
+            // Specular glint flash when shard face catches the light mid-tumble!
+            if (absTumble > 0.84f && !s.isRockChunk) {
+                val glintIntensity = ((absTumble - 0.84f) / 0.16f) * fade
+                glintPaint.alpha = (190 * glintIntensity).toInt().coerceIn(0, 210)
+                canvas.drawPath(polyPath, glintPaint)
+            }
+
+            // Crisp fractured glass/crystal rim
+            rimPaint.color = s.rimColor
+            rimPaint.alpha = (235 * fade).toInt().coerceIn(0, 240)
+            rimPaint.strokeWidth = (if (s.isRockChunk) 1.5f else 1.15f) * density
+            canvas.drawPath(polyPath, rimPaint)
+
+            canvas.restore()
+        }
+
+        // 4. Sparkling glass dust & rock grit particles
+        for (d in dust) {
+            val p = (d.life / d.maxLife).coerceIn(0f, 1f)
+            val fade = (1f - p).coerceIn(0f, 1f)
+            fillPaint.color = d.color
+            fillPaint.alpha = (240 * fade).toInt().coerceIn(0, 245)
+            canvas.drawCircle(d.x, d.y, d.radius * (0.4f + 0.6f * fade), fillPaint)
+        }
+    }
+}
+
 class PachinkoCrtPuchunView(context: Context) : View(context) {
     private val density = context.resources.displayMetrics.density
     private var progress: Float = 1f
@@ -370,7 +848,7 @@ class ChatAdapter(
     private val onNavigateBranch: (ChatNode, Int) -> Unit,
     private val onSelectSuggestion: (String) -> Unit,
     private val onRetrySuggestions: (ChatNode) -> Unit,
-    private val onRevealSeal: (String) -> Unit = {}
+    private val onRevealSeal: (String, Int, RectF?) -> Unit = { _, _, _ -> }
 ) : RecyclerView.Adapter<ChatAdapter.ViewHolder>() {
 
     /** 再生成を押されてから結果が返るまでのノードID。この間はローディング表示にする。 */
@@ -508,7 +986,7 @@ class ChatAdapter(
             density = density,
             userNames = activeUserSpeakerNames(),
             nodeId = node?.id,
-            onRevealSeal = { revealedId -> onRevealSeal(revealedId) }
+            onRevealSeal = { revealedId, hitCount, sealRect -> onRevealSeal(revealedId, hitCount, sealRect) }
         )
         if (textStylePreset == ChatRichTextFormatter.Preset.PACHINKO_FEVER) {
             textView.movementMethod = android.text.method.LinkMovementMethod.getInstance()
@@ -1992,8 +2470,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             onRetrySuggestions = { node ->
                 retrySuggestions(node)
             },
-            onRevealSeal = { nodeId ->
-                triggerPachinkoSealReveal(nodeId)
+            onRevealSeal = { nodeId, hitCount, sealRect ->
+                triggerPachinkoSealReveal(nodeId, hitCount, sealRect)
             }
         )
         recyclerView.adapter = adapter
@@ -3762,6 +4240,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     // --- パチンコ激アツ演出エンジン（封印PUSH解放・先バレ・プチュン暗転・画面シェイク・RUSHカウンター） ---
     private var pachinkoRushCount: Int = 0
     private var pachinkoBlackoutView: PachinkoCrtPuchunView? = null
+    private var pachinkoShatterView: PachinkoGlassShatterView? = null
     private var pachinkoCutinBanner: TextView? = null
     private var pachinkoRushBadge: TextView? = null
     private var pachinkoNeonFrame: View? = null
@@ -3790,6 +4269,15 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 )
             }
             root.addView(pachinkoBlackoutView)
+        }
+        if (pachinkoShatterView == null) {
+            pachinkoShatterView = PachinkoGlassShatterView(this).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            root.addView(pachinkoShatterView)
         }
         if (pachinkoCutinBanner == null) {
             pachinkoCutinBanner = TextView(this).apply {
@@ -3957,13 +4445,71 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
     }
 
-    /** Called when user taps/clicks a concealed Pachinko PUSH seal inside a chat bubble. */
-    private fun triggerPachinkoSealReveal(nodeId: String) {
-        pachinkoRushCount++
-        triggerPachinkoHaptics(heavy = true)
-        shakeChatScreen(intensityDp = 10f)
-        playPachinkoBlackoutAndCutin("⚡ 封印解放!! FEVER ×${pachinkoRushCount}!! ⚡", withBlackout = true)
-        updatePachinkoRushBadge()
+    private fun triggerPachinkoCrackHaptics(stage: Int) {
+        try {
+            window?.decorView?.performHapticFeedback(
+                if (stage >= 3) android.view.HapticFeedbackConstants.LONG_PRESS
+                else android.view.HapticFeedbackConstants.VIRTUAL_KEY,
+                android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+            )
+        } catch (_: Throwable) {}
+        try {
+            val vibrator = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? android.os.VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+            }
+            if (vibrator?.hasVibrator() == true) {
+                val (pattern, amps) = when (stage) {
+                    1 -> longArrayOf(0L, 26L) to intArrayOf(0, 165)
+                    2 -> longArrayOf(0L, 34L, 28L, 48L) to intArrayOf(0, 195, 0, 230)
+                    else -> longArrayOf(0L, 30L, 22L, 55L, 25L, 110L) to intArrayOf(0, 175, 0, 225, 0, 255)
+                }
+                vibrator.vibrate(android.os.VibrationEffect.createWaveform(pattern, amps, -1))
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /** Called on each tap (1 -> 2 -> 3) of a Pachinko frosted-glass seal: cracks then shatters like rock/crystal without blackout! */
+    private fun triggerPachinkoSealReveal(nodeId: String, hitCount: Int, sealRectInWindow: RectF?) {
+        ensurePachinkoOverlays()
+        val shatterView = pachinkoShatterView
+        val localRect = if (shatterView != null && sealRectInWindow != null) {
+            val vLoc = IntArray(2)
+            shatterView.getLocationInWindow(vLoc)
+            RectF(
+                sealRectInWindow.left - vLoc[0],
+                sealRectInWindow.top - vLoc[1],
+                sealRectInWindow.right - vLoc[0],
+                sealRectInWindow.bottom - vLoc[1]
+            )
+        } else {
+            val dm = resources.displayMetrics
+            RectF(dm.widthPixels * 0.15f, dm.heightPixels * 0.45f, dm.widthPixels * 0.85f, dm.heightPixels * 0.55f)
+        }
+
+        when {
+            hitCount <= 1 -> {
+                triggerPachinkoCrackHaptics(stage = 1)
+                shakeChatScreen(intensityDp = 3.5f)
+                shatterView?.playGlassCrack(localRect, stage = 1)
+            }
+            hitCount == 2 -> {
+                triggerPachinkoCrackHaptics(stage = 2)
+                shakeChatScreen(intensityDp = 6.5f)
+                shatterView?.playGlassCrack(localRect, stage = 2)
+            }
+            else -> {
+                pachinkoRushCount++
+                triggerPachinkoCrackHaptics(stage = 3)
+                shakeChatScreen(intensityDp = 10.5f)
+                shatterView?.playGlassShatter(localRect)
+                playPachinkoBlackoutAndCutin("💎 封印粉砕!! FEVER ×${pachinkoRushCount}!! 💎", withBlackout = false)
+                updatePachinkoRushBadge()
+            }
+        }
+
         val idx = displayMessages.indexOfLast { it.node.id == nodeId }
         if (idx >= 0 && ::adapter.isInitialized) {
             adapter.notifyItemChanged(idx)

@@ -22,6 +22,7 @@ import android.text.style.BackgroundColorSpan
 import android.text.style.CharacterStyle
 import android.text.style.ClickableSpan
 import android.view.View
+import android.widget.TextView
 import android.text.style.ForegroundColorSpan
 import android.text.style.LeadingMarginSpan
 import android.text.style.LineBackgroundSpan
@@ -43,13 +44,22 @@ object ChatRichTextFormatter {
     @Volatile
     var animationPhase: Float = 0f
 
-    /** Tracks node IDs whose Pachinko seal (||...|| / climax block) has already been unlocked. */
-    private val revealedSealNodes = mutableSetOf<String>()
+    /** Tracks tap hit counts (0..3) for Pachinko frosted-glass seals; 3 hits shatters & reveals. */
+    private val sealHitCounts = mutableMapOf<String, Int>()
+    const val PACHINKO_SEAL_MAX_HITS = 3
 
-    fun isSealRevealed(nodeId: String?): Boolean = nodeId != null && revealedSealNodes.contains(nodeId)
+    fun getSealHitCount(nodeId: String?): Int = if (nodeId == null) 0 else (sealHitCounts[nodeId] ?: 0)
+
+    fun isSealRevealed(nodeId: String?): Boolean = getSealHitCount(nodeId) >= PACHINKO_SEAL_MAX_HITS
 
     fun markSealRevealed(nodeId: String) {
-        revealedSealNodes.add(nodeId)
+        sealHitCounts[nodeId] = PACHINKO_SEAL_MAX_HITS
+    }
+
+    fun registerSealHit(nodeId: String): Int {
+        val next = ((sealHitCounts[nodeId] ?: 0) + 1).coerceAtMost(PACHINKO_SEAL_MAX_HITS)
+        sealHitCounts[nodeId] = next
+        return next
     }
 
     enum class Preset(val code: String, val label: String) {
@@ -360,7 +370,7 @@ object ChatRichTextFormatter {
         density: Float,
         userNames: List<String> = listOf("ケニー"),
         nodeId: String? = null,
-        onRevealSeal: ((String) -> Unit)? = null
+        onRevealSeal: ((String, Int, RectF?) -> Unit)? = null
     ): CharSequence {
         if (rawText.isEmpty() || preset == Preset.PLAIN) {
             return stripMarkup(rawText)
@@ -410,13 +420,18 @@ object ChatRichTextFormatter {
             }
 
             if (index == sealedLineIndex && nodeId != null) {
+                val hitCount = getSealHitCount(nodeId).coerceIn(0, PACHINKO_SEAL_MAX_HITS - 1)
+                val remaining = (PACHINKO_SEAL_MAX_HITS - hitCount).coerceAtLeast(1)
                 val sealStart = result.length
-                // Compact interactive badge at start of the frosted line so user knows to tap/push
-                val badge = "🔒 PUSHで解放 "
+                val badge = when (hitCount) {
+                    0 -> "🔒 タップで砕く(あと${remaining}回) "
+                    1 -> "⚡ ヒビ割れ！(あと${remaining}回) "
+                    else -> "💥 もう一撃で粉砕！(あと1回) "
+                }
                 result.append(badge)
                 val badgeEnd = result.length
                 result.setSpan(
-                    PachinkoSealPushSpan(density),
+                    PachinkoSealPushSpan(density, hitCount),
                     sealStart,
                     badgeEnd - 1,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
@@ -429,13 +444,13 @@ object ChatRichTextFormatter {
                 val sealEnd = result.length
 
                 result.setSpan(
-                    PachinkoFrostedGlassTextSpan(density),
+                    PachinkoFrostedGlassTextSpan(density, hitCount),
                     textStart,
                     sealEnd,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                 )
                 result.setSpan(
-                    PachinkoFrostedGlassLineBgSpan(density),
+                    PachinkoFrostedGlassLineBgSpan(density, hitCount),
                     sealStart,
                     sealEnd,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
@@ -443,8 +458,9 @@ object ChatRichTextFormatter {
                 result.setSpan(
                     object : ClickableSpan() {
                         override fun onClick(widget: View) {
-                            markSealRevealed(nodeId)
-                            onRevealSeal?.invoke(nodeId)
+                            val rectInWin = computeSealScreenRect(widget, sealStart, sealEnd)
+                            val newHits = registerSealHit(nodeId)
+                            onRevealSeal?.invoke(nodeId, newHits, rectInWin)
                         }
                         override fun updateDrawState(ds: TextPaint) {
                             ds.isUnderlineText = false
@@ -1512,35 +1528,96 @@ object ChatRichTextFormatter {
         }
     }
 
+    /** Computes the exact window-space RectF of a sealed line inside a TextView for glass-shatter effects. */
+    private fun computeSealScreenRect(widget: View, sealStart: Int, sealEnd: Int): RectF? {
+        val loc = IntArray(2)
+        widget.getLocationInWindow(loc)
+        val tv = widget as? TextView
+        val layout = tv?.layout
+        if (tv != null && layout != null && tv.text.isNotEmpty()) {
+            val safeStart = sealStart.coerceIn(0, tv.text.length - 1)
+            val safeEnd = (sealEnd - 1).coerceIn(safeStart, tv.text.length - 1)
+            val startLine = layout.getLineForOffset(safeStart)
+            val endLine = layout.getLineForOffset(safeEnd)
+            val top = loc[1] + tv.totalPaddingTop + layout.getLineTop(startLine) - tv.scrollY
+            val bottom = loc[1] + tv.totalPaddingTop + layout.getLineBottom(endLine) - tv.scrollY
+            val left = loc[0] + tv.totalPaddingLeft
+            val right = loc[0] + tv.width - tv.totalPaddingRight
+            if (right > left && bottom > top) {
+                return RectF(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
+            }
+        }
+        return RectF(
+            loc[0].toFloat(),
+            loc[1].toFloat(),
+            (loc[0] + widget.width).toFloat(),
+            (loc[1] + widget.height).toFloat()
+        )
+    }
+
     /**
-     * Interactive Pachinko PUSH seal banner concealing a climax/sensual paragraph until tapped or pushed.
+     * Interactive Pachinko PUSH seal banner concealing a climax/sensual paragraph until tapped 3 times.
+     * Escalates visual heat across hitCount 0 -> 1 -> 2.
      */
-    private class PachinkoSealPushSpan(private val density: Float) : ReplacementSpan() {
-        private val padHPx = 12f * density
-        private val padVPx = 6f * density
+    private class PachinkoSealPushSpan(
+        private val density: Float,
+        private val hitCount: Int = 0
+    ) : ReplacementSpan() {
+        private val padHPx = 11f * density
+        private val padVPx = 5.5f * density
         private val cornerPx = 10f * density
         private val cyclePx = (220f * density).coerceAtLeast(240f)
         private val bgShader = LinearGradient(
             0f, 0f, cyclePx, 0f,
-            intArrayOf(
-                Color.parseColor("#E62A081E"),
-                Color.parseColor("#E65C1030"),
-                Color.parseColor("#E68A4B00"),
-                Color.parseColor("#E63B0A4A"),
-                Color.parseColor("#E62A081E")
-            ),
+            when (hitCount) {
+                0 -> intArrayOf(
+                    Color.parseColor("#E6220B2E"),
+                    Color.parseColor("#E64A1238"),
+                    Color.parseColor("#E67A4508"),
+                    Color.parseColor("#E6320B48"),
+                    Color.parseColor("#E6220B2E")
+                )
+                1 -> intArrayOf(
+                    Color.parseColor("#EE4C1028"),
+                    Color.parseColor("#EE8A2E08"),
+                    Color.parseColor("#EEB85C00"),
+                    Color.parseColor("#EE6B103A"),
+                    Color.parseColor("#EE4C1028")
+                )
+                else -> intArrayOf(
+                    Color.parseColor("#F58A0024"),
+                    Color.parseColor("#F5D84315"),
+                    Color.parseColor("#F5FFB300"),
+                    Color.parseColor("#F5AD1457"),
+                    Color.parseColor("#F58A0024")
+                )
+            },
             null,
             Shader.TileMode.REPEAT
         )
         private val borderShader = LinearGradient(
             0f, 0f, cyclePx, 0f,
-            intArrayOf(
-                Color.parseColor("#FF2A6D"),
-                Color.parseColor("#FFD700"),
-                Color.parseColor("#00E5FF"),
-                Color.parseColor("#D500F9"),
-                Color.parseColor("#FF2A6D")
-            ),
+            when (hitCount) {
+                0 -> intArrayOf(
+                    Color.parseColor("#B3E5FC"),
+                    Color.parseColor("#FFD700"),
+                    Color.parseColor("#E040FB"),
+                    Color.parseColor("#B3E5FC")
+                )
+                1 -> intArrayOf(
+                    Color.parseColor("#FFD54F"),
+                    Color.parseColor("#FF5252"),
+                    Color.parseColor("#00E5FF"),
+                    Color.parseColor("#FFD54F")
+                )
+                else -> intArrayOf(
+                    Color.parseColor("#FFFFFF"),
+                    Color.parseColor("#FFD700"),
+                    Color.parseColor("#FF1744"),
+                    Color.parseColor("#00E5FF"),
+                    Color.parseColor("#FFFFFF")
+                )
+            },
             null,
             Shader.TileMode.REPEAT
         )
@@ -1556,7 +1633,7 @@ object ChatRichTextFormatter {
         }
         private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(90, 255, 250, 200)
+            color = Color.argb(95, 255, 250, 210)
         }
         private val rect = RectF()
 
@@ -1587,19 +1664,20 @@ object ChatRichTextFormatter {
             paint.isFakeBoldText = true
             val textWidth = paint.measureText(text, start, end)
             val fm = paint.fontMetrics
-            val pulse = 0.85f + 0.15f * sin(phase * 6.0 * PI).toFloat()
+            val pulseFreq = when (hitCount) { 0 -> 4.0; 1 -> 8.0; else -> 14.0 }
+            val pulse = 0.84f + 0.16f * sin(phase * pulseFreq * PI).toFloat()
             val rectTop = y + fm.ascent - padVPx * 0.7f
             val rectBottom = y + fm.descent + padVPx * 0.7f
             val pillW = textWidth + padHPx * 2f
             rect.set(x, rectTop, x + pillW, rectBottom)
 
-            matrix.setTranslate(phase * cyclePx, 0f)
+            val speedMul = 1f + hitCount * 0.65f
+            matrix.setTranslate((phase * speedMul) * cyclePx, 0f)
             bgShader.setLocalMatrix(matrix)
             borderShader.setLocalMatrix(matrix)
 
             canvas.drawRoundRect(rect, cornerPx, cornerPx, bgPaint)
 
-            // Intermittent hologram glint sweep (rests cleanly, then flashes "キラッ!")
             if (phase >= 0.55f && phase <= 0.92f) {
                 val t = (phase - 0.55f) / 0.37f
                 val save = canvas.save()
@@ -1609,12 +1687,12 @@ object ChatRichTextFormatter {
                 canvas.restoreToCount(save)
             }
 
-            borderPaint.strokeWidth = (2.0f + 1.1f * pulse) * density
+            borderPaint.strokeWidth = (1.9f + hitCount * 0.5f + 1.0f * pulse) * density
             canvas.drawRoundRect(rect, cornerPx, cornerPx, borderPaint)
 
             paint.shader = null
-            paint.color = Color.parseColor("#FFF8C4")
-            paint.setShadowLayer((7f * density * pulse).coerceAtMost(18f), 0f, 0f, Color.argb(235, 255, 200, 0))
+            paint.color = if (hitCount >= 2) Color.parseColor("#FFFFFF") else Color.parseColor("#FFF8C4")
+            paint.setShadowLayer((7f * density * pulse).coerceAtMost(18f), 0f, 0f, Color.argb(235, 255, 190, 0))
             canvas.drawText(text, start, end, x + padHPx, y.toFloat(), paint)
 
             paint.shader = prevShader
@@ -1659,37 +1737,85 @@ object ChatRichTextFormatter {
 
     /**
      * Renders concealed climax text as a tantalizing frosted-glass silhouette
-     * (soft blur + translucent lavender tint + diffused glow) without collapsing the line.
+     * that gradually sharpens slightly as the glass cracks (hitCount 0 -> 1 -> 2).
      */
-    private class PachinkoFrostedGlassTextSpan(private val density: Float) : CharacterStyle(), UpdateAppearance {
-        private val blurFilter = BlurMaskFilter((6.5f * density).coerceAtLeast(8f), BlurMaskFilter.Blur.NORMAL)
+    private class PachinkoFrostedGlassTextSpan(
+        private val density: Float,
+        private val hitCount: Int = 0
+    ) : CharacterStyle(), UpdateAppearance {
+        private val blurRadius = when (hitCount) {
+            0 -> (6.8f * density).coerceAtLeast(8.5f)
+            1 -> (4.9f * density).coerceAtLeast(6.0f)
+            else -> (3.1f * density).coerceAtLeast(3.8f)
+        }
+        private val blurFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
+        private val textAlpha = when (hitCount) {
+            0 -> 112
+            1 -> 148
+            else -> 186
+        }
 
         override fun updateDrawState(tp: TextPaint) {
             tp.maskFilter = blurFilter
-            tp.color = Color.argb(120, 238, 224, 255)
-            tp.setShadowLayer((11f * density).coerceAtMost(24f), 0f, 0f, Color.argb(215, 224, 195, 255))
+            tp.color = Color.argb(textAlpha, 240, 228, 255)
+            val glowColor = if (hitCount >= 2) Color.argb(235, 255, 224, 150) else Color.argb(215, 224, 195, 255)
+            tp.setShadowLayer((11f * density).coerceAtMost(24f), 0f, 0f, glowColor)
         }
     }
 
     /**
-     * Draws a frosted-glass pane overlay behind concealed lines with an intermittent holographic sheen
-     * and glowing neon top/bottom glass rim.
+     * Draws a thick crystal/frosted-glass pane behind concealed lines,
+     * with progressive spiderweb glass & rock-like fracture cracks at hitCount 1 and 2.
      */
-    private class PachinkoFrostedGlassLineBgSpan(private val density: Float) : LineBackgroundSpan {
+    private class PachinkoFrostedGlassLineBgSpan(
+        private val density: Float,
+        private val hitCount: Int = 0
+    ) : LineBackgroundSpan {
         private val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.parseColor("#8828143D")
+            color = when (hitCount) {
+                0 -> Color.parseColor("#92241338")
+                1 -> Color.parseColor("#882E1842")
+                else -> Color.parseColor("#7D3A1A48")
+            }
         }
         private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = (1.2f * density).coerceAtLeast(1.5f)
-            color = Color.parseColor("#99E8D5FF")
+            strokeWidth = ((1.2f + hitCount * 0.35f) * density).coerceAtLeast(1.5f)
+            color = when (hitCount) {
+                0 -> Color.parseColor("#99E4D5FF")
+                1 -> Color.parseColor("#BBE8F5FF")
+                else -> Color.parseColor("#E6FFE082")
+            }
         }
         private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(75, 255, 250, 230)
+            color = Color.argb(72, 255, 250, 232)
+        }
+        private val crackShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.BEVEL
+            color = Color.argb(185, 8, 4, 18)
+        }
+        private val crackGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.BEVEL
+            color = Color.argb(195, 255, 214, 102)
+        }
+        private val crackHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.BEVEL
+            color = Color.argb(235, 244, 250, 255)
+        }
+        private val chipFacetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
         }
         private val bgRect = RectF()
+        private val crackPath = Path()
+        private val facetPath = Path()
 
         override fun drawBackground(
             canvas: Canvas,
@@ -1704,22 +1830,157 @@ object ChatRichTextFormatter {
             end: Int,
             lineNumber: Int
         ) {
-            bgRect.set(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
+            val l = left.toFloat()
+            val r = right.toFloat()
+            val t = top.toFloat()
+            val b = bottom.toFloat()
+            val w = (r - l).coerceAtLeast(1f)
+            val h = (b - t).coerceAtLeast(1f)
+            bgRect.set(l, t, r, b)
+
             canvas.drawRoundRect(bgRect, 8f * density, 8f * density, glassPaint)
 
             // Intermittent holographic glass glint sweeping left-to-right
             val phase = animationPhase
             if (phase >= 0.55f && phase <= 0.92f) {
-                val t = (phase - 0.55f) / 0.37f
-                val w = (right - left).toFloat().coerceAtLeast(1f)
+                val prog = (phase - 0.55f) / 0.37f
                 val save = canvas.save()
                 canvas.clipRect(bgRect)
-                val glintX = left - w * 0.2f + t * w * 1.35f
-                canvas.drawRect(glintX, top.toFloat(), glintX + 32f * density, bottom.toFloat(), sheenPaint)
+                val glintX = l - w * 0.2f + prog * w * 1.35f
+                canvas.drawRect(glintX, t, glintX + 32f * density, b, sheenPaint)
+                canvas.restoreToCount(save)
+            }
+
+            if (hitCount >= 1) {
+                val save = canvas.save()
+                canvas.clipRect(bgRect)
+                drawGlassCracks(canvas, l, t, w, h, lineNumber, hitCount)
                 canvas.restoreToCount(save)
             }
 
             canvas.drawRoundRect(bgRect, 8f * density, 8f * density, rimPaint)
+        }
+
+        private fun drawGlassCracks(
+            canvas: Canvas,
+            l: Float,
+            t: Float,
+            w: Float,
+            h: Float,
+            lineNumber: Int,
+            stage: Int
+        ) {
+            // Deterministic impact epicenter per line so cracks feel anchored to the physical glass
+            val seed = (lineNumber * 37 + 13) % 100
+            val cx = l + w * (0.34f + (seed % 32) / 100f)
+            val cy = t + h * (0.42f + ((seed / 7) % 20) / 100f)
+
+            // Stage 2: chipped dark & bright crystal facets around epicenter (like struck rock/glass)
+            if (stage >= 2) {
+                val facetR = (h * 0.34f).coerceAtLeast(8f * density)
+                val facetOffsets = arrayOf(
+                    floatArrayOf(-0.2f, -0.1f, -0.95f, -0.65f, -0.35f, -0.92f),
+                    floatArrayOf(0.15f, 0.05f, 1.05f, -0.45f, 0.72f, 0.62f),
+                    floatArrayOf(-0.1f, 0.2f, -0.78f, 0.85f, 0.22f, 0.95f),
+                    floatArrayOf(0.25f, -0.2f, 0.82f, -0.88f, 1.25f, -0.18f)
+                )
+                for (fi in facetOffsets.indices) {
+                    val f = facetOffsets[fi]
+                    facetPath.reset()
+                    facetPath.moveTo(cx + f[0] * facetR, cy + f[1] * facetR)
+                    facetPath.lineTo(cx + f[2] * facetR, cy + f[3] * facetR)
+                    facetPath.lineTo(cx + f[4] * facetR, cy + f[5] * facetR)
+                    facetPath.close()
+                    chipFacetPaint.color = if (fi % 2 == 0) {
+                        Color.argb(120, 12, 6, 24)
+                    } else {
+                        Color.argb(78, 255, 244, 214)
+                    }
+                    canvas.drawPath(facetPath, chipFacetPaint)
+                }
+            }
+
+            // Build branching jagged fracture network
+            val rayAnglesDeg = if (stage == 1) {
+                floatArrayOf(-158f, -112f, -42f, 14f, 68f, 142f)
+            } else {
+                floatArrayOf(-172f, -145f, -115f, -78f, -42f, -12f, 16f, 48f, 82f, 118f, 152f)
+            }
+            val maxReach = (w * (if (stage == 1) 0.28f else 0.48f)).coerceAtLeast(h * 1.4f)
+
+            crackPath.reset()
+            for (idx in rayAnglesDeg.indices) {
+                val baseAngle = (rayAnglesDeg[idx] + ((seed + idx * 19) % 14 - 7)) * (PI / 180.0)
+                val segs = if (stage == 1) 3 else 4
+                var px = cx
+                var py = cy
+                crackPath.moveTo(px, py)
+                for (s in 1..segs) {
+                    val stepLen = (maxReach / segs) * (0.72f + ((seed + idx * 11 + s * 23) % 45) / 100f)
+                    val jitter = (((seed + idx * 7 + s * 31) % 28) - 14) * (PI / 180.0)
+                    val nx = px + kotlin.math.cos(baseAngle + jitter).toFloat() * stepLen
+                    val ny = py + kotlin.math.sin(baseAngle + jitter).toFloat() * stepLen * 0.42f
+                    crackPath.lineTo(nx, ny)
+
+                    // Secondary forked splinter on mid-segments
+                    if ((stage >= 2 && s == 2) || (stage == 1 && s == 2 && idx % 2 == 0)) {
+                        val forkDir = if ((idx + s) % 2 == 0) 0.52 else -0.52
+                        val forkLen = stepLen * 0.62f
+                        val fx = nx + kotlin.math.cos(baseAngle + forkDir).toFloat() * forkLen
+                        val fy = ny + kotlin.math.sin(baseAngle + forkDir).toFloat() * forkLen * 0.45f
+                        crackPath.moveTo(nx, ny)
+                        crackPath.lineTo(fx, fy)
+                        crackPath.moveTo(nx, ny)
+                    }
+                    px = nx
+                    py = ny
+                }
+            }
+
+            // Concentric stress ring fracture connecting rays (spiderweb look)
+            val ringCount = if (stage == 1) 1 else 2
+            for (ring in 1..ringCount) {
+                val rx = h * (0.28f * ring) + (if (ring == 2) w * 0.08f else 0f)
+                val ry = h * (0.22f * ring)
+                val steps = 8
+                for (k in 0 until steps) {
+                    val a1 = (k.toDouble() / steps) * 2.0 * PI
+                    val a2 = ((k + 1).toDouble() / steps) * 2.0 * PI
+                    val rJ1 = 0.85f + ((seed + k * 13 + ring * 7) % 30) / 100f
+                    val rJ2 = 0.85f + ((seed + (k + 1) * 13 + ring * 7) % 30) / 100f
+                    crackPath.moveTo(
+                        cx + kotlin.math.cos(a1).toFloat() * rx * rJ1,
+                        cy + kotlin.math.sin(a1).toFloat() * ry * rJ1
+                    )
+                    crackPath.lineTo(
+                        cx + kotlin.math.cos(a2).toFloat() * rx * rJ2,
+                        cy + kotlin.math.sin(a2).toFloat() * ry * rJ2
+                    )
+                }
+            }
+
+            // Layer 1: deep shadow under-crack for thick 3D rock/glass depth
+            crackShadowPaint.strokeWidth = ((if (stage == 1) 2.3f else 3.2f) * density)
+            canvas.save()
+            canvas.translate(0.9f * density, 1.1f * density)
+            canvas.drawPath(crackPath, crackShadowPaint)
+            canvas.restore()
+
+            // Layer 2 (Stage 2): golden energy light bleeding through the deep fissures!
+            if (stage >= 2) {
+                val pulse = 0.72f + 0.28f * sin(animationPhase * 10.0 * PI).toFloat()
+                crackGlowPaint.alpha = (210 * pulse).toInt().coerceIn(90, 235)
+                crackGlowPaint.strokeWidth = 2.6f * density
+                canvas.drawPath(crackPath, crackGlowPaint)
+            }
+
+            // Layer 3: razor-sharp specular white glass fracture line
+            crackHighlightPaint.strokeWidth = ((if (stage == 1) 1.15f else 1.45f) * density)
+            canvas.drawPath(crackPath, crackHighlightPaint)
+
+            // Impact epicenter white star
+            chipFacetPaint.color = Color.argb(if (stage == 1) 190 else 240, 255, 255, 255)
+            canvas.drawCircle(cx, cy, (if (stage == 1) 2.4f else 3.8f) * density, chipFacetPaint)
         }
     }
 }
