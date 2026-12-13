@@ -54,6 +54,7 @@ object ChatRemoteController {
         val hoverScrollEnabled: Boolean = true,
         val hoverScrollMode: String = HoverScrollMode.FOLLOW.id,
         val hoverInvertDirection: Boolean = false,
+        val pointerCaptureEnabled: Boolean = false,
         val hoverSpeedDp: Int = 14,
         val scrollStepPercent: Int = 45,
         val bindings: Map<String, Int> = emptyMap()
@@ -140,6 +141,7 @@ object ChatRemoteController {
                             if (hoverEnabled) HoverScrollMode.FOLLOW.id else HoverScrollMode.OFF.id
                         }
                         val invertDir = obj.optBoolean("hoverInvertDirection", false)
+                        val pointerCapture = obj.optBoolean("pointerCaptureEnabled", false)
                         val hoverSpeed = obj.optInt("hoverSpeedDp", 14).coerceIn(4, 32)
                         val scrollStep = obj.optInt("scrollStepPercent", 45).coerceIn(15, 90)
                         val bindObj = obj.optJSONObject("bindings")
@@ -161,6 +163,7 @@ object ChatRemoteController {
                                 hoverScrollEnabled = hoverMode != HoverScrollMode.OFF.id,
                                 hoverScrollMode = hoverMode,
                                 hoverInvertDirection = invertDir,
+                                pointerCaptureEnabled = pointerCapture,
                                 hoverSpeedDp = hoverSpeed,
                                 scrollStepPercent = scrollStep,
                                 bindings = map
@@ -203,6 +206,7 @@ object ChatRemoteController {
                     put("hoverScrollEnabled", p.hoverMode() != HoverScrollMode.OFF)
                     put("hoverScrollMode", p.hoverMode().id)
                     put("hoverInvertDirection", p.hoverInvertDirection)
+                    put("pointerCaptureEnabled", p.pointerCaptureEnabled)
                     put("hoverSpeedDp", p.hoverSpeedDp)
                     put("scrollStepPercent", p.scrollStepPercent)
                     put("bindings", bindObj)
