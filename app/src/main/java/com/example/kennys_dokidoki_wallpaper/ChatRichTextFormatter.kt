@@ -19,6 +19,8 @@ import android.text.SpannableStringBuilder
 import android.text.TextPaint
 import android.text.style.BackgroundColorSpan
 import android.text.style.CharacterStyle
+import android.text.style.ClickableSpan
+import android.view.View
 import android.text.style.ForegroundColorSpan
 import android.text.style.LeadingMarginSpan
 import android.text.style.RelativeSizeSpan
@@ -39,12 +41,22 @@ object ChatRichTextFormatter {
     @Volatile
     var animationPhase: Float = 0f
 
+    /** Tracks node IDs whose Pachinko seal (||...|| / climax block) has already been unlocked. */
+    private val revealedSealNodes = mutableSetOf<String>()
+
+    fun isSealRevealed(nodeId: String?): Boolean = nodeId != null && revealedSealNodes.contains(nodeId)
+
+    fun markSealRevealed(nodeId: String) {
+        revealedSealNodes.add(nodeId)
+    }
+
     enum class Preset(val code: String, val label: String) {
         NOVEL("novel", "ノベル風"),
         POP_SWEET("pop_sweet", "ポップ＆甘々"),
         HIGH_CONTRAST("high_contrast", "くっきり"),
         PLAIN("plain", "シンプル白"),
-        CASINO_FEVER("casino_fever", "🎰 カジノ＆虹演出");
+        CASINO_FEVER("casino_fever", "🎰 カジノ＆虹演出"),
+        PACHINKO_FEVER("pachinko_fever", "⚡ パチンコ激アツ");
 
         companion object {
             fun fromCode(code: String?): Preset =
@@ -52,7 +64,28 @@ object ChatRichTextFormatter {
         }
     }
 
-    fun needsAnimation(preset: Preset): Boolean = preset == Preset.CASINO_FEVER
+    fun needsAnimation(preset: Preset): Boolean =
+        preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER
+
+    /**
+     * Evaluates how "hot" an AI reply is for Pachinko pre-alert / RUSH combo scoring.
+     * 0 = normal, 1 = 熱い(赤), 2 = 激アツ(金), 3 = 超激アツ(虹確定)
+     */
+    fun scoreHeatLevel(rawText: String): Int {
+        if (rawText.isBlank()) return 0
+        var pts = 0
+        if (REGEX_SEAL.containsMatchIn(rawText)) pts += 4
+        pts += REGEX_EMPHASIS.findAll(rawText).count() * 2
+        pts += REGEX_HEART.findAll(rawText).count()
+        pts += REGEX_MARKER.findAll(rawText).count()
+        if (rawText.contains("！！") || rawText.contains("っ！") || rawText.contains("ッ！")) pts += 2
+        return when {
+            pts >= 6 -> 3
+            pts >= 3 -> 2
+            pts >= 1 -> 1
+            else -> 0
+        }
+    }
 
     private data class Palette(
         val charDialogueColor: Int,
@@ -188,6 +221,28 @@ object ChatRichTextFormatter {
             markerBgColor = Color.parseColor("#66FFD700"),
             markerTextColor = Color.parseColor("#FFFBE6")
         )
+        Preset.PACHINKO_FEVER -> Palette(
+            charDialogueColor = Color.parseColor("#FFFFFF"),
+            charDialogueScale = 1.09f,
+            quoteAccentColor = Color.parseColor("#FFD700"),
+            userDialogueColor = Color.parseColor("#7BF2FF"),
+            userBadgeBg = Color.parseColor("#5500D4FF"),
+            userBadgeText = Color.parseColor("#E8FCFF"),
+            narrationColor = Color.parseColor("#D0C8DE"),
+            thoughtColor = Color.parseColor("#FFB8F5"),
+            thoughtBarColor = Color.parseColor("#FFD700"),
+            emphasisColor = Color.parseColor("#FFD700"),
+            emphasisGlowColor = Color.parseColor("#FFFF1744"),
+            emphasisGlowRadius = 14f,
+            emphasisScale = 1.30f,
+            whisperColor = Color.parseColor("#FFB8E0"),
+            whisperScale = 0.88f,
+            heartColor = Color.parseColor("#FF1770"),
+            heartGlowColor = Color.parseColor("#FFFF1770"),
+            heartScale = 1.26f,
+            markerBgColor = Color.parseColor("#80FFD700"),
+            markerTextColor = Color.parseColor("#FFFDE7")
+        )
     }
 
     fun currentPreset(context: Context): Preset {
@@ -204,15 +259,17 @@ object ChatRichTextFormatter {
 
     fun markupPromptInstruction(): String = buildString {
         append("\n\n【テキスト演出マークアップ（自然な範囲で使用可）】\n")
-        append("・感情が強くこもった決めゼリフやドキッとする強調部分は **テキスト** で囲むと赤く光って大きく表示される。\n")
+        append("・感情が強くこもった決めゼリフやドキッとする強調部分は **テキスト** で囲むと光って大きく表示される。\n")
         append("・耳元の囁きや小さな吐息・小声は ~テキスト~ で囲むと小さく斜体で表示される。\n")
         append("・特に視線を惹きつけたい艶めかしい単語は ==単語== で囲むとハイライト表示される。\n")
+        append("・物語の核心や特に官能的なクライマックスの1段落だけ ||テキスト|| で囲むと、封印シールで焦らした後にタップで激アツ解放演出が発動する（1返信につき最大1箇所まで）。\n")
         append("・キャラクターの心の声（モノローグ）は独立した行で（...）のように丸括弧で囲むと見やすく演出される。")
     }
 
     /** Strips lightweight markup symbols so copied plain text stays clean. */
     fun stripMarkup(raw: String): String {
         return raw
+            .replace(REGEX_SEAL) { it.groupValues[1] }
             .replace(REGEX_EMPHASIS) { it.groupValues[1] }
             .replace(REGEX_MARKER) { it.groupValues[1].ifEmpty { it.groupValues[2].ifEmpty { it.groupValues[3] } } }
             .replace(REGEX_WHISPER) { it.groupValues[1] }
@@ -227,6 +284,7 @@ object ChatRichTextFormatter {
         BLANK
     }
 
+    private val REGEX_SEAL = Regex("""\|\|([^\n|]+?)\|\|""")
     private val REGEX_EMPHASIS = Regex("""\*\*([^\n*]+?)\*\*""")
     private val REGEX_MARKER = Regex("""==([^\n=]+?)==|(?<![=\s])=([^\n=\s][^\n=]{0,24}?)=|`([^\n`]{1,30}?)`""")
     private val REGEX_WHISPER = Regex("""~~?([^\n~]+?)~~?""")
@@ -241,7 +299,9 @@ object ChatRichTextFormatter {
         rawText: String,
         preset: Preset,
         density: Float,
-        userNames: List<String> = listOf("ケニー")
+        userNames: List<String> = listOf("ケニー"),
+        nodeId: String? = null,
+        onRevealSeal: ((String) -> Unit)? = null
     ): CharSequence {
         if (rawText.isEmpty() || preset == Preset.PLAIN) {
             return stripMarkup(rawText)
@@ -253,11 +313,20 @@ object ChatRichTextFormatter {
             .ifEmpty { listOf("ケニー") }
 
         val lines = rawText.replace("\r\n", "\n").split("\n")
+
+        // For PACHINKO_FEVER, pick at most 1 climax/sensual line to conceal behind an interactive PUSH seal
+        val sealedLineIndex: Int = if (preset == Preset.PACHINKO_FEVER && nodeId != null && !isSealRevealed(nodeId)) {
+            pickPachinkoSealLineIndex(lines)
+        } else {
+            -1
+        }
+
         val result = SpannableStringBuilder()
         var prevKind = LineKind.BLANK
 
         for (index in lines.indices) {
-            val rawLine = lines[index]
+            val rawLineOriginal = lines[index]
+            val rawLine = rawLineOriginal.replace(REGEX_SEAL) { it.groupValues[1] }
             val trimmed = rawLine.trim()
             val kind = classifyLine(trimmed, normalizedUserNames)
 
@@ -281,12 +350,41 @@ object ChatRichTextFormatter {
                 continue
             }
 
+            if (index == sealedLineIndex && nodeId != null) {
+                val sealStart = result.length
+                val label = "⚡ TAP / PUSH で激アツ核心を解放 ⚡"
+                result.append(label)
+                val sealEnd = result.length
+                result.setSpan(
+                    PachinkoSealPushSpan(density),
+                    sealStart,
+                    sealEnd,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                result.setSpan(
+                    object : ClickableSpan() {
+                        override fun onClick(widget: View) {
+                            markSealRevealed(nodeId)
+                            onRevealSeal?.invoke(nodeId)
+                        }
+                        override fun updateDrawState(ds: TextPaint) {
+                            ds.isUnderlineText = false
+                        }
+                    },
+                    sealStart,
+                    sealEnd,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                prevKind = kind
+                continue
+            }
+
             val lineStart = result.length
             appendStyledLine(result, rawLine, trimmed, kind, preset, palette, density, normalizedUserNames)
             val lineEnd = result.length
 
             if (kind == LineKind.THOUGHT && lineEnd > lineStart) {
-                val barSpan: LeadingMarginSpan = if (preset == Preset.CASINO_FEVER) {
+                val barSpan: LeadingMarginSpan = if (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) {
                     CasinoThoughtBarSpan(
                         barWidthPx = (3.5f * density).coerceAtLeast(4f),
                         gapPx = (9f * density).toInt(),
@@ -311,6 +409,32 @@ object ChatRichTextFormatter {
         }
 
         return result
+    }
+
+    /** Picks the single most dramatic/sensual line in a reply to conceal behind a Pachinko PUSH seal. */
+    private fun pickPachinkoSealLineIndex(lines: List<String>): Int {
+        // Priority 1: explicit ||...|| spoiler/climax markup from AI
+        val explicitIdx = lines.indexOfFirst { REGEX_SEAL.containsMatchIn(it) }
+        if (explicitIdx >= 0) return explicitIdx
+
+        // Priority 2: auto-pick the hottest line (for replies without explicit ||...|| or past logs)
+        var bestIdx = -1
+        var bestScore = 0
+        for (i in lines.indices) {
+            val t = lines[i].trim()
+            if (t.length < 8) continue
+            var score = 0
+            if (REGEX_EMPHASIS.containsMatchIn(t)) score += 4
+            if (REGEX_HEART.containsMatchIn(t)) score += 3
+            if (t.contains("！！") || t.contains("っ！") || t.contains("ッ！")) score += 3
+            if (REGEX_MARKER.containsMatchIn(t)) score += 2
+            if (t.startsWith("「") || t.startsWith("『")) score += 1
+            if (score >= 4 && score >= bestScore) {
+                bestScore = score
+                bestIdx = i
+            }
+        }
+        return bestIdx
     }
 
     private fun classifyLine(trimmed: String, userNames: List<String>): LineKind {
@@ -476,7 +600,9 @@ object ChatRichTextFormatter {
             isStrongPunchline -> {
                 out.setSpan(StyleSpan(Typeface.BOLD), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 out.setSpan(RelativeSizeSpan(palette.charDialogueScale + 0.08f), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                if (preset == Preset.CASINO_FEVER) {
+                if (preset == Preset.PACHINKO_FEVER && (end - start) <= 20) {
+                    out.setSpan(PachinkoRainbowShakeSpan(density), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else if (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) {
                     out.setSpan(RainbowNeonSpan(density), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
             }
@@ -493,7 +619,7 @@ object ChatRichTextFormatter {
             val first = out[start]
             val last = out[end - 1]
             if (first == '「' || first == '『') {
-                val qSpan: Any = if (preset == Preset.CASINO_FEVER) {
+                val qSpan: Any = if (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) {
                     CasinoGoldShimmerTextSpan(density)
                 } else {
                     ForegroundColorSpan(palette.quoteAccentColor)
@@ -501,7 +627,7 @@ object ChatRichTextFormatter {
                 out.setSpan(qSpan, start, start + 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             if (last == '」' || last == '』') {
-                val qSpan: Any = if (preset == Preset.CASINO_FEVER) {
+                val qSpan: Any = if (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) {
                     CasinoGoldShimmerTextSpan(density)
                 } else {
                     ForegroundColorSpan(palette.quoteAccentColor)
@@ -616,13 +742,16 @@ object ChatRichTextFormatter {
         density: Float
     ) {
         val isCasino = (preset == Preset.CASINO_FEVER)
+        val isPachinko = (preset == Preset.PACHINKO_FEVER)
         for (token in tokens) {
             val s = baseOffset + token.start
             val e = baseOffset + token.end
             if (s < 0 || e > out.length || e <= s) continue
             when (token.kind) {
                 TokenKind.EMPHASIS -> {
-                    if (isCasino) {
+                    if (isPachinko && (e - s) <= 20) {
+                        out.setSpan(PachinkoRainbowShakeSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    } else if (isCasino || isPachinko) {
                         out.setSpan(RainbowNeonSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     } else {
                         out.setSpan(
@@ -639,9 +768,11 @@ object ChatRichTextFormatter {
                     out.setSpan(RelativeSizeSpan(palette.whisperScale), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
                 TokenKind.MARKER -> {
-                    if (isCasino && (e - s) <= 18) {
+                    if (isPachinko && (e - s) <= 18) {
+                        out.setSpan(TigerStripeSparkleSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    } else if (isCasino && (e - s) <= 18) {
                         out.setSpan(CasinoGoldSparkleSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    } else if (isCasino) {
+                    } else if (isCasino || isPachinko) {
                         out.setSpan(BackgroundColorSpan(Color.parseColor("#40FFD700")), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                         out.setSpan(CasinoGoldShimmerTextSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                         out.setSpan(StyleSpan(Typeface.BOLD), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -670,7 +801,7 @@ object ChatRichTextFormatter {
     ) {
         if (end <= start) return
         val segment = out.subSequence(start, end).toString()
-        val isCasino = (preset == Preset.CASINO_FEVER)
+        val isCasino = (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER)
 
         // Hearts get rose-pink glow & slight scale up (pulsing neon in CASINO_FEVER)
         for (m in REGEX_HEART.findAll(segment)) {
@@ -1033,6 +1164,291 @@ object ChatRichTextFormatter {
             val right = left + dir * barWidthPx
             barRect.set(minOf(left, right), top.toFloat(), maxOf(left, right), bottom.toFloat())
             c.drawRoundRect(barRect, barWidthPx / 2f, barWidthPx / 2f, barPaint)
+        }
+    }
+
+    /**
+     * Pachinko fever rainbow text with subtle live wave/tremble vibration for short emphasis spans.
+     */
+    private class PachinkoRainbowShakeSpan(private val density: Float) : ReplacementSpan() {
+        private val cycleWidthPx = (150f * density).coerceAtLeast(160f)
+        private val shader = LinearGradient(
+            0f, 0f, cycleWidthPx, 0f,
+            intArrayOf(
+                Color.parseColor("#FF1744"),
+                Color.parseColor("#FF9100"),
+                Color.parseColor("#FFEE00"),
+                Color.parseColor("#00E676"),
+                Color.parseColor("#00E5FF"),
+                Color.parseColor("#D500F9"),
+                Color.parseColor("#FF1744")
+            ),
+            null,
+            Shader.TileMode.REPEAT
+        )
+        private val matrix = Matrix()
+        private val hsv = floatArrayOf(0f, 0.9f, 1f)
+
+        override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+            val prevBold = paint.isFakeBoldText
+            paint.isFakeBoldText = true
+            val w = paint.measureText(text, start, end).toInt()
+            paint.isFakeBoldText = prevBold
+            return w
+        }
+
+        override fun draw(
+            canvas: Canvas, text: CharSequence, start: Int, end: Int,
+            x: Float, top: Int, y: Int, bottom: Int, paint: Paint
+        ) {
+            val phase = animationPhase
+            val prevShader = paint.shader
+            val prevColor = paint.color
+            val prevBold = paint.isFakeBoldText
+
+            paint.isFakeBoldText = true
+            matrix.setTranslate(phase * cycleWidthPx, 0f)
+            shader.setLocalMatrix(matrix)
+            paint.shader = shader
+
+            hsv[0] = (phase * 360f) % 360f
+            val glowColor = Color.HSVToColor(240, hsv)
+            paint.setShadowLayer((11f * density).coerceAtMost(24f), 0f, 0f, glowColor)
+
+            // Draw each character with a lively micro-wave so it feels alive & ecstatic
+            var cx = x
+            for (i in start until end) {
+                val chWave = sin(phase * 6.0 * PI + i * 0.85).toFloat() * (1.8f * density)
+                val chTremble = cos(phase * 14.0 * PI + i * 1.7).toFloat() * (0.5f * density)
+                canvas.drawText(text, i, i + 1, cx + chTremble, y.toFloat() + chWave, paint)
+                cx += paint.measureText(text, i, i + 1)
+            }
+
+            paint.shader = prevShader
+            paint.color = prevColor
+            paint.isFakeBoldText = prevBold
+            paint.clearShadowLayer()
+        }
+    }
+
+    /**
+     * Pachinko "激アツ 虎柄 (Tiger-Stripe)" animated badge with scrolling gold-black stripes and sparkles.
+     */
+    private class TigerStripeSparkleSpan(private val density: Float) : ReplacementSpan() {
+        private val padHPx = 8f * density
+        private val cornerPx = 7f * density
+        private val stripeCyclePx = (24f * density).coerceAtLeast(24f)
+        private val stripeShader = LinearGradient(
+            0f, 0f, stripeCyclePx, stripeCyclePx,
+            intArrayOf(
+                Color.parseColor("#E6141008"),
+                Color.parseColor("#E6141008"),
+                Color.parseColor("#F0FFB800"),
+                Color.parseColor("#F0FFE066"),
+                Color.parseColor("#E6141008")
+            ),
+            floatArrayOf(0f, 0.36f, 0.42f, 0.78f, 0.84f),
+            Shader.TileMode.REPEAT
+        )
+        private val matrix = Matrix()
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            shader = this@TigerStripeSparkleSpan.stripeShader
+        }
+        private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#66000000")
+        }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1.6f * density).coerceAtLeast(2.2f)
+        }
+        private val sparklePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#FFFDF0")
+        }
+        private val rect = RectF()
+        private val starPath = Path()
+
+        override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+            val prevBold = paint.isFakeBoldText
+            paint.isFakeBoldText = true
+            val w = (paint.measureText(text, start, end) + padHPx * 2f).toInt()
+            paint.isFakeBoldText = prevBold
+            return w
+        }
+
+        override fun draw(
+            canvas: Canvas, text: CharSequence, start: Int, end: Int,
+            x: Float, top: Int, y: Int, bottom: Int, paint: Paint
+        ) {
+            val phase = animationPhase
+            val prevColor = paint.color
+            val prevBold = paint.isFakeBoldText
+            val prevShader = paint.shader
+
+            paint.isFakeBoldText = true
+            val textWidth = paint.measureText(text, start, end)
+            val fm = paint.fontMetrics
+            val rectTop = y + fm.ascent - 2.5f * density
+            val rectBottom = y + fm.descent + 2.5f * density
+            val pillWidth = textWidth + padHPx * 2f
+            rect.set(x, rectTop, x + pillWidth, rectBottom)
+
+            // Scrolling tiger stripe backdrop
+            matrix.setTranslate(phase * stripeCyclePx * 2f, 0f)
+            stripeShader.setLocalMatrix(matrix)
+            canvas.drawRoundRect(rect, cornerPx, cornerPx, bgPaint)
+            // Dark center scrim so white-gold text remains crisp & readable
+            canvas.drawRoundRect(rect, cornerPx, cornerPx, scrimPaint)
+
+            // Flashing red-gold border
+            val shimmer = (0.5f + 0.5f * sin(phase * 6.0 * PI).toFloat())
+            borderPaint.color = if (shimmer > 0.65f) Color.parseColor("#FFFFF0A0") else Color.parseColor("#FFFFB800")
+            canvas.drawRoundRect(rect, cornerPx, cornerPx, borderPaint)
+
+            // Crisp white-gold text with dark outline glow
+            paint.shader = null
+            paint.color = Color.parseColor("#FFFFFF")
+            paint.setShadowLayer((5f * density).coerceAtMost(14f), 0f, 0f, Color.argb(245, 0, 0, 0))
+            canvas.drawText(text, start, end, x + padHPx, y.toFloat(), paint)
+
+            // Twinkling corner stars
+            val s1 = (0.4f + 0.6f * ((sin(phase * 6.0 * PI) + 1.0) * 0.5).toFloat())
+            val s2 = (0.4f + 0.6f * ((cos(phase * 6.0 * PI) + 1.0) * 0.5).toFloat())
+            drawStar(canvas, rect.left + 3f * density, rect.top + 3f * density, 4.4f * density * s1, (255 * s1).toInt())
+            drawStar(canvas, rect.right - 3f * density, rect.bottom - 3f * density, 4.0f * density * s2, (255 * s2).toInt())
+
+            paint.shader = prevShader
+            paint.color = prevColor
+            paint.isFakeBoldText = prevBold
+            paint.clearShadowLayer()
+        }
+
+        private fun drawStar(canvas: Canvas, cx: Float, cy: Float, r: Float, alpha: Int) {
+            if (r <= 0.5f) return
+            val inner = r * 0.28f
+            starPath.reset()
+            starPath.moveTo(cx, cy - r)
+            starPath.lineTo(cx + inner, cy - inner)
+            starPath.lineTo(cx + r, cy)
+            starPath.lineTo(cx + inner, cy + inner)
+            starPath.lineTo(cx, cy + r)
+            starPath.lineTo(cx - inner, cy + inner)
+            starPath.lineTo(cx - r, cy)
+            starPath.lineTo(cx - inner, cy - inner)
+            starPath.close()
+            sparklePaint.alpha = alpha.coerceIn(50, 255)
+            canvas.drawPath(starPath, sparklePaint)
+        }
+    }
+
+    /**
+     * Interactive Pachinko PUSH seal banner concealing a climax/sensual paragraph until tapped or pushed.
+     */
+    private class PachinkoSealPushSpan(private val density: Float) : ReplacementSpan() {
+        private val padHPx = 12f * density
+        private val padVPx = 6f * density
+        private val cornerPx = 10f * density
+        private val cyclePx = (220f * density).coerceAtLeast(240f)
+        private val bgShader = LinearGradient(
+            0f, 0f, cyclePx, 0f,
+            intArrayOf(
+                Color.parseColor("#E62A081E"),
+                Color.parseColor("#E65C1030"),
+                Color.parseColor("#E68A4B00"),
+                Color.parseColor("#E63B0A4A"),
+                Color.parseColor("#E62A081E")
+            ),
+            null,
+            Shader.TileMode.REPEAT
+        )
+        private val borderShader = LinearGradient(
+            0f, 0f, cyclePx, 0f,
+            intArrayOf(
+                Color.parseColor("#FF2A6D"),
+                Color.parseColor("#FFD700"),
+                Color.parseColor("#00E5FF"),
+                Color.parseColor("#D500F9"),
+                Color.parseColor("#FF2A6D")
+            ),
+            null,
+            Shader.TileMode.REPEAT
+        )
+        private val matrix = Matrix()
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            shader = this@PachinkoSealPushSpan.bgShader
+        }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (2.2f * density).coerceAtLeast(3f)
+            shader = this@PachinkoSealPushSpan.borderShader
+        }
+        private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(90, 255, 250, 200)
+        }
+        private val rect = RectF()
+
+        override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+            val prevBold = paint.isFakeBoldText
+            paint.isFakeBoldText = true
+            val w = (paint.measureText(text, start, end) + padHPx * 2f).toInt()
+            if (fm != null) {
+                val extra = padVPx.toInt()
+                fm.ascent -= extra
+                fm.top -= extra
+                fm.descent += extra
+                fm.bottom += extra
+            }
+            paint.isFakeBoldText = prevBold
+            return w
+        }
+
+        override fun draw(
+            canvas: Canvas, text: CharSequence, start: Int, end: Int,
+            x: Float, top: Int, y: Int, bottom: Int, paint: Paint
+        ) {
+            val phase = animationPhase
+            val prevColor = paint.color
+            val prevBold = paint.isFakeBoldText
+            val prevShader = paint.shader
+
+            paint.isFakeBoldText = true
+            val textWidth = paint.measureText(text, start, end)
+            val fm = paint.fontMetrics
+            val pulse = 0.85f + 0.15f * sin(phase * 6.0 * PI).toFloat()
+            val rectTop = y + fm.ascent - padVPx * 0.7f
+            val rectBottom = y + fm.descent + padVPx * 0.7f
+            val pillW = textWidth + padHPx * 2f
+            rect.set(x, rectTop, x + pillW, rectBottom)
+
+            matrix.setTranslate(phase * cyclePx, 0f)
+            bgShader.setLocalMatrix(matrix)
+            borderShader.setLocalMatrix(matrix)
+
+            canvas.drawRoundRect(rect, cornerPx, cornerPx, bgPaint)
+
+            // Sweeping light sheen
+            val save = canvas.save()
+            canvas.clipRect(rect)
+            val sweepX = x - pillW * 0.3f + ((phase * 2.2f) % 1.6f) * pillW
+            canvas.drawRect(sweepX, rectTop, sweepX + 24f * density, rectBottom, sheenPaint)
+            canvas.restoreToCount(save)
+
+            borderPaint.strokeWidth = (2.0f + 1.1f * pulse) * density
+            canvas.drawRoundRect(rect, cornerPx, cornerPx, borderPaint)
+
+            paint.shader = null
+            paint.color = Color.parseColor("#FFF8C4")
+            paint.setShadowLayer((7f * density * pulse).coerceAtMost(18f), 0f, 0f, Color.argb(235, 255, 200, 0))
+            canvas.drawText(text, start, end, x + padHPx, y.toFloat(), paint)
+
+            paint.shader = prevShader
+            paint.color = prevColor
+            paint.isFakeBoldText = prevBold
+            paint.clearShadowLayer()
         }
     }
 }

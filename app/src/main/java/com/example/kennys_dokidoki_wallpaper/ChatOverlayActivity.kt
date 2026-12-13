@@ -142,7 +142,8 @@ class ChatAdapter(
     private val onEditUser: (ChatNode) -> Unit,
     private val onNavigateBranch: (ChatNode, Int) -> Unit,
     private val onSelectSuggestion: (String) -> Unit,
-    private val onRetrySuggestions: (ChatNode) -> Unit
+    private val onRetrySuggestions: (ChatNode) -> Unit,
+    private val onRevealSeal: (String) -> Unit = {}
 ) : RecyclerView.Adapter<ChatAdapter.ViewHolder>() {
 
     /** 再生成を押されてから結果が返るまでのノードID。この間はローディング表示にする。 */
@@ -204,6 +205,34 @@ class ChatAdapter(
         }
     }
 
+    private var pachinkoPendingStartMs: Long = 0L
+
+    private fun formatPachinkoReserveOrb(rawStatus: String): CharSequence {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (pachinkoPendingStartMs == 0L || (now - pachinkoPendingStartMs) > 120_000L) {
+            pachinkoPendingStartMs = now
+        }
+        val elapsedSec = ((now - pachinkoPendingStartMs) / 1000L).toInt()
+        val (orb, label, colorHex) = when {
+            elapsedSec >= 20 -> Triple("🌈", "虹保留!! 超激アツ確定!!", "#FFE600")
+            elapsedSec >= 13 -> Triple("🟡", "金保留!! 激アツ!!", "#FFD700")
+            elapsedSec >= 8 -> Triple("🔴", "赤保留!! 熱いぞ!!", "#FF3B6B")
+            elapsedSec >= 4 -> Triple("🟢", "緑保留! チャンス", "#00E676")
+            elapsedSec >= 2 -> Triple("🔵", "青保留… 反応あり", "#40C4FF")
+            else -> Triple("⚪", "保留変化待ち…", "#E0E0E8")
+        }
+        val ssb = SpannableStringBuilder("$orb $label\n$rawStatus")
+        val firstLineEnd = ssb.indexOf("\n").coerceAtLeast(0)
+        ssb.setSpan(ForegroundColorSpan(Color.parseColor(colorHex)), 0, firstLineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        ssb.setSpan(StyleSpan(Typeface.BOLD), 0, firstLineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        ssb.setSpan(RelativeSizeSpan(1.08f), 0, firstLineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return ssb
+    }
+
+    fun resetPachinkoPendingTimer() {
+        pachinkoPendingStartMs = 0L
+    }
+
     private fun applyRichAiText(textView: TextView, displayText: String, modelFooter: String?, node: ChatNode? = null) {
         val density = textView.context.resources.displayMetrics.density
         val isStatus = displayText.startsWith("推論中") ||
@@ -211,7 +240,15 @@ class ChatAdapter(
             ChatPendingBubble.isPending(displayText) ||
             displayText.startsWith("🧠") ||
             displayText.startsWith("📥")
+        if (isStatus && textStylePreset == ChatRichTextFormatter.Preset.PACHINKO_FEVER) {
+            textView.movementMethod = null
+            textView.setShadowLayer(4f, 0f, 0f, Color.argb(200, 255, 190, 0))
+            val orbText = formatPachinkoReserveOrb(displayText)
+            textView.text = orbText
+            return
+        }
         if (isStatus || textStylePreset == ChatRichTextFormatter.Preset.PLAIN) {
+            textView.movementMethod = null
             textView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
             val clean = if (isStatus) displayText else ChatRichTextFormatter.stripMarkup(displayText)
             val kvFooter = if (!isStatus) formatKvCacheFooter(node) else null
@@ -238,7 +275,20 @@ class ChatAdapter(
             return
         }
         textView.setShadowLayer(3.5f, 0f, 1.2f, Color.argb(175, 0, 0, 0))
-        val formatted = ChatRichTextFormatter.format(displayText, textStylePreset, density, activeUserSpeakerNames())
+        val formatted = ChatRichTextFormatter.format(
+            rawText = displayText,
+            preset = textStylePreset,
+            density = density,
+            userNames = activeUserSpeakerNames(),
+            nodeId = node?.id,
+            onRevealSeal = { revealedId -> onRevealSeal(revealedId) }
+        )
+        if (textStylePreset == ChatRichTextFormatter.Preset.PACHINKO_FEVER) {
+            textView.movementMethod = android.text.method.LinkMovementMethod.getInstance()
+            textView.highlightColor = Color.TRANSPARENT
+        } else {
+            textView.movementMethod = null
+        }
         val kvFooter = formatKvCacheFooter(node)
         if (modelFooter != null || kvFooter != null) {
             val ssb = SpannableStringBuilder(formatted)
@@ -1621,6 +1671,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             },
             onRetrySuggestions = { node ->
                 retrySuggestions(node)
+            },
+            onRevealSeal = { nodeId ->
+                triggerPachinkoSealReveal(nodeId)
             }
         )
         recyclerView.adapter = adapter
@@ -3320,6 +3373,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         fadeLayout.invalidate()
         applyStatusBarVisibility()
         updateRichTextFeverAnimation()
+        updatePachinkoRushBadge()
     }
 
     private var richTextFeverAnimator: android.animation.ValueAnimator? = null
@@ -3358,6 +3412,261 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private fun stopRichTextFeverAnimation() {
         richTextFeverAnimator?.cancel()
         richTextFeverAnimator = null
+    }
+
+    // --- パチンコ激アツ演出エンジン（封印PUSH解放・先バレ・プチュン暗転・画面シェイク・RUSHカウンター） ---
+    private var pachinkoRushCount: Int = 0
+    private var pachinkoBlackoutView: View? = null
+    private var pachinkoCutinBanner: TextView? = null
+    private var pachinkoRushBadge: TextView? = null
+    private var pachinkoNeonFrame: View? = null
+
+    private fun ensurePachinkoOverlays() {
+        val root = findViewById<android.view.ViewGroup>(android.R.id.content) ?: return
+        val density = resources.displayMetrics.density
+        if (pachinkoNeonFrame == null) {
+            pachinkoNeonFrame = View(this).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                isClickable = false
+                isFocusable = false
+                alpha = 0f
+                visibility = View.GONE
+            }
+            root.addView(pachinkoNeonFrame)
+        }
+        if (pachinkoBlackoutView == null) {
+            pachinkoBlackoutView = View(this).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                setBackgroundColor(Color.BLACK)
+                isClickable = false
+                isFocusable = false
+                alpha = 0f
+                visibility = View.GONE
+            }
+            root.addView(pachinkoBlackoutView)
+        }
+        if (pachinkoCutinBanner == null) {
+            pachinkoCutinBanner = TextView(this).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL
+                ).apply {
+                    topMargin = (92f * density).toInt()
+                    marginStart = (18f * density).toInt()
+                    marginEnd = (18f * density).toInt()
+                }
+                gravity = android.view.Gravity.CENTER
+                textSize = 18f
+                setTypeface(null, Typeface.BOLD_ITALIC)
+                setTextColor(Color.parseColor("#FFFDF0"))
+                setShadowLayer(8f * density, 0f, 0f, Color.parseColor("#FFFF1744"))
+                setPadding((14f * density).toInt(), (10f * density).toInt(), (14f * density).toInt(), (10f * density).toInt())
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(
+                        Color.parseColor("#F0FF1744"),
+                        Color.parseColor("#F0FFB800"),
+                        Color.parseColor("#F000D4FF"),
+                        Color.parseColor("#F0D500F9")
+                    )
+                ).apply {
+                    cornerRadius = 14f * density
+                    setStroke((2f * density).toInt(), Color.parseColor("#FFFFF59D"))
+                }
+                isClickable = false
+                isFocusable = false
+                alpha = 0f
+                visibility = View.GONE
+            }
+            root.addView(pachinkoCutinBanner)
+        }
+        if (pachinkoRushBadge == null) {
+            pachinkoRushBadge = TextView(this).apply {
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.TOP or android.view.Gravity.END
+                ).apply {
+                    topMargin = (46f * density).toInt()
+                    marginEnd = (12f * density).toInt()
+                }
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD_ITALIC)
+                setTextColor(Color.parseColor("#FFFDF0"))
+                setPadding((10f * density).toInt(), (5f * density).toInt(), (10f * density).toInt(), (5f * density).toInt())
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(Color.parseColor("#E6FF1744"), Color.parseColor("#E6FFB800"))
+                ).apply {
+                    cornerRadius = 12f * density
+                    setStroke((1.5f * density).toInt(), Color.parseColor("#FFFFF59D"))
+                }
+                isClickable = false
+                isFocusable = false
+                visibility = View.GONE
+            }
+            root.addView(pachinkoRushBadge)
+        }
+    }
+
+    private fun updatePachinkoRushBadge() {
+        val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+        if (!isPachinko || pachinkoRushCount <= 0) {
+            pachinkoRushBadge?.visibility = View.GONE
+            pachinkoNeonFrame?.visibility = View.GONE
+            return
+        }
+        ensurePachinkoOverlays()
+        val density = resources.displayMetrics.density
+        pachinkoRushBadge?.apply {
+            text = when {
+                pachinkoRushCount >= 5 -> "🌈 SUPER FEVER ×${pachinkoRushCount}!!"
+                pachinkoRushCount >= 2 -> "🔥 DOKIDOKI RUSH ×${pachinkoRushCount}!"
+                else -> "⚡ FEVER ×1"
+            }
+            visibility = View.VISIBLE
+            scaleX = 1.28f
+            scaleY = 1.28f
+            animate().scaleX(1f).scaleY(1f).setDuration(240L).start()
+        }
+        if (pachinkoRushCount >= 2) {
+            pachinkoNeonFrame?.apply {
+                background = GradientDrawable().apply {
+                    setColor(Color.TRANSPARENT)
+                    setStroke(
+                        (3.5f * density).toInt(),
+                        if (pachinkoRushCount >= 5) Color.parseColor("#CC00E5FF") else Color.parseColor("#CCFFD700")
+                    )
+                }
+                visibility = View.VISIBLE
+                alpha = 0.72f
+            }
+        }
+    }
+
+    private fun triggerPachinkoHaptics(heavy: Boolean) {
+        try {
+            window?.decorView?.performHapticFeedback(
+                if (heavy) android.view.HapticFeedbackConstants.LONG_PRESS
+                else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) android.view.HapticFeedbackConstants.CONFIRM
+                else android.view.HapticFeedbackConstants.VIRTUAL_KEY,
+                android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+            )
+        } catch (_: Throwable) {}
+        try {
+            val vibrator = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? android.os.VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+            }
+            if (vibrator?.hasVibrator() == true) {
+                val pattern = if (heavy) longArrayOf(0L, 45L, 40L, 95L) else longArrayOf(0L, 28L, 35L, 38L)
+                val amps = if (heavy) intArrayOf(0, 180, 0, 255) else intArrayOf(0, 130, 0, 175)
+                vibrator.vibrate(android.os.VibrationEffect.createWaveform(pattern, amps, -1))
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun shakeChatScreen(intensityDp: Float = 8f) {
+        if (!::recyclerView.isInitialized) return
+        val px = intensityDp * resources.displayMetrics.density
+        android.animation.ObjectAnimator.ofFloat(
+            recyclerView, "translationX",
+            0f, -px, px, -px * 0.65f, px * 0.65f, -px * 0.3f, 0f
+        ).apply {
+            duration = 210L
+            start()
+        }
+    }
+
+    private fun playPachinkoBlackoutAndCutin(bannerText: String, withBlackout: Boolean) {
+        ensurePachinkoOverlays()
+        if (withBlackout) {
+            pachinkoBlackoutView?.apply {
+                animate().cancel()
+                visibility = View.VISIBLE
+                alpha = 0f
+                animate().alpha(0.86f).setDuration(90L).withEndAction {
+                    animate().alpha(0f).setDuration(190L).withEndAction {
+                        visibility = View.GONE
+                    }.start()
+                }.start()
+            }
+        }
+        pachinkoCutinBanner?.apply {
+            animate().cancel()
+            text = bannerText
+            visibility = View.VISIBLE
+            alpha = 0f
+            scaleX = 0.72f
+            scaleY = 0.72f
+            animate()
+                .alpha(1f).scaleX(1.04f).scaleY(1.04f)
+                .setDuration(160L)
+                .withEndAction {
+                    animate()
+                        .scaleX(1f).scaleY(1f)
+                        .setDuration(110L)
+                        .withEndAction {
+                            postDelayed({
+                                animate().alpha(0f).setDuration(260L).withEndAction {
+                                    visibility = View.GONE
+                                }.start()
+                            }, 760L)
+                        }.start()
+                }.start()
+        }
+    }
+
+    /** Called when user taps/clicks a concealed Pachinko PUSH seal inside a chat bubble. */
+    private fun triggerPachinkoSealReveal(nodeId: String) {
+        pachinkoRushCount++
+        triggerPachinkoHaptics(heavy = true)
+        shakeChatScreen(intensityDp = 10f)
+        playPachinkoBlackoutAndCutin("⚡ 封印解放!! FEVER ×${pachinkoRushCount}!! ⚡", withBlackout = true)
+        updatePachinkoRushBadge()
+        val idx = displayMessages.indexOfLast { it.node.id == nodeId }
+        if (idx >= 0 && ::adapter.isInitialized) {
+            adapter.notifyItemChanged(idx)
+        }
+    }
+
+    /** Called once when a brand-new AI reply finishes generating (never during scrolling). */
+    private fun triggerPachinkoOnNewReply(replyText: String) {
+        if (ChatRichTextFormatter.currentPreset(this) != ChatRichTextFormatter.Preset.PACHINKO_FEVER) return
+        val heat = ChatRichTextFormatter.scoreHeatLevel(replyText)
+        if (heat <= 0) {
+            if (pachinkoRushCount > 0) {
+                pachinkoRushCount = 0
+                updatePachinkoRushBadge()
+            }
+            return
+        }
+        pachinkoRushCount++
+        updatePachinkoRushBadge()
+        when (heat) {
+            3 -> {
+                triggerPachinkoHaptics(heavy = true)
+                shakeChatScreen(intensityDp = 9f)
+                playPachinkoBlackoutAndCutin("🌈 超激アツ!! DOKIDOKI RUSH ×${pachinkoRushCount}!! 🌈", withBlackout = true)
+            }
+            2 -> {
+                triggerPachinkoHaptics(heavy = false)
+                shakeChatScreen(intensityDp = 5f)
+                playPachinkoBlackoutAndCutin("🔥 激アツ!! 先バレ発動 ×${pachinkoRushCount}! 🔥", withBlackout = false)
+            }
+            else -> {
+                triggerPachinkoHaptics(heavy = false)
+            }
+        }
     }
 
     override fun onResume() {
@@ -3493,6 +3802,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
 
             if (isComplete) {
+                if (::adapter.isInitialized) adapter.resetPachinkoPendingTimer()
+                if (error == null && text.isNotBlank()) {
+                    triggerPachinkoOnNewReply(text)
+                }
                 updateCounter()
                 val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
                 if (ChatSuggestionUiPolicy.shouldToastFailure(
@@ -4496,8 +4809,21 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 for ((preset, btn) in presetButtons) {
                     val active = preset == selectedPreset
                     val isCasino = preset == ChatRichTextFormatter.Preset.CASINO_FEVER
-                    btn.background = if (isCasino && active) {
-                        GradientDrawable(
+                    val isPachinko = preset == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+                    btn.background = when {
+                        isPachinko && active -> GradientDrawable(
+                            GradientDrawable.Orientation.LEFT_RIGHT,
+                            intArrayOf(
+                                Color.parseColor("#FF1744"),
+                                Color.parseColor("#FFB800"),
+                                Color.parseColor("#00E5FF"),
+                                Color.parseColor("#D500F9")
+                            )
+                        ).apply {
+                            cornerRadius = 10.dp().toFloat()
+                            setStroke((1.5f * resources.displayMetrics.density).toInt(), Color.parseColor("#FFFFF59D"))
+                        }
+                        isCasino && active -> GradientDrawable(
                             GradientDrawable.Orientation.LEFT_RIGHT,
                             intArrayOf(
                                 Color.parseColor("#FF2A6D"),
@@ -4508,11 +4834,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         ).apply {
                             cornerRadius = 10.dp().toFloat()
                         }
-                    } else {
-                        GradientDrawable().apply {
+                        else -> GradientDrawable().apply {
                             cornerRadius = 10.dp().toFloat()
                             setColor(if (active) Color.parseColor("#FA2D48") else Color.parseColor("#2A2A30"))
-                            if (isCasino) {
+                            if (isPachinko) {
+                                setStroke(1.dp(), Color.parseColor("#EEFF3B6B"))
+                            } else if (isCasino) {
                                 setStroke(1.dp(), Color.parseColor("#CCFFD700"))
                             }
                         }
@@ -4520,28 +4847,24 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     btn.setTextColor(
                         when {
                             active -> Color.WHITE
+                            isPachinko -> Color.parseColor("#FFD54F")
                             isCasino -> Color.parseColor("#FFE27A")
                             else -> Color.parseColor("#CAC4D0")
                         }
                     )
-                    btn.setTypeface(null, if (active || isCasino) Typeface.BOLD else Typeface.NORMAL)
+                    btn.setTypeface(null, if (active || isCasino || isPachinko) Typeface.BOLD else Typeface.NORMAL)
                 }
             }
 
             val allPresets = ChatRichTextFormatter.Preset.entries
             allPresets.forEachIndexed { idx, preset ->
-                val isFeaturedRow = idx >= 4
                 val btn = TextView(md3Context).apply {
-                    text = if (preset == ChatRichTextFormatter.Preset.CASINO_FEVER) {
-                        "🎰 カジノ＆虹演出（キラキラ・レインボー発光）"
-                    } else {
-                        preset.label
-                    }
+                    text = preset.label
                     textSize = 12.5f
                     gravity = android.view.Gravity.CENTER
                     setPadding(6.dp(), 9.dp(), 6.dp(), 9.dp())
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (!isFeaturedRow && idx % 2 == 1) marginStart = 8.dp()
+                        if (idx % 2 == 1) marginStart = 8.dp()
                     }
                     setOnClickListener {
                         selectedPreset = preset
@@ -4575,7 +4898,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             rootContainer.addView(swMarkup)
 
             val styleHint = TextView(md3Context).apply {
-                text = "セリフ・地の文・心の声・ハートを自動色分け。🎰カジノ＆虹演出では **強調** や決めゼリフが虹色に発光し、==ハイライト== が金色にキラキラ光ります。"
+                text = "セリフ・地の文・心の声・ハートを自動色分け。⚡パチンコ激アツでは保留変化・虎柄バッジ・震える虹文字に加え、核心や官能的シーンが封印シールで隠されタップでプチュン＆シェイク解放されます。"
                 textSize = 11.5f
                 setTextColor(Color.parseColor("#9E98A6"))
                 setPadding(0, 2.dp(), 0, 6.dp())
