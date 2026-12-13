@@ -50,7 +50,13 @@ internal object PachinkoSGamePolicy {
         val yMissDirective: String = DEFAULT_Y_MISS_DIRECTIVE,
         val yRushDirectiveLv1: String = DEFAULT_Y_RUSH_LV1,
         val yRushDirectiveLv2: String = DEFAULT_Y_RUSH_LV2,
-        val yRushDirectiveLv3: String = DEFAULT_Y_RUSH_LV3
+        val yRushDirectiveLv3: String = DEFAULT_Y_RUSH_LV3,
+        // 選択肢A/B/Cの「ほのめかし（行動宣言）」トグル＆関連ルール（Driveから直接編集可能）
+        val actionTeaserMode: Boolean = false,
+        val actionTeaserSuggestRule: String = DEFAULT_ACTION_TEASER_SUGGEST_RULE,
+        val actionTeaserMissAddon: String = DEFAULT_ACTION_TEASER_MISS_ADDON,
+        val actionTeaserYMissAddon: String = DEFAULT_ACTION_TEASER_Y_MISS_ADDON,
+        val preSadisticNoMazoRule: String = PRE_SADISTIC_HIT_NO_MAZO_RULE
     )
 
     data class State(
@@ -116,6 +122,39 @@ internal object PachinkoSGamePolicy {
 
     // 旧定数名互換
     const val DEFAULT_CHOICE_C_SUGGEST_RULE = DEFAULT_ROULETTE_SUGGEST_RULE
+
+    /**
+     * 「ほのめかし（行動宣言）」トグルON時のサジェスト生成ルール。
+     * ケニーのセリフそのものではなく、これから取ろうとしているアプローチを短く予告する形式にする。
+     */
+    const val DEFAULT_ACTION_TEASER_SUGGEST_RULE =
+        "■【パチンコUI特別ルール：3属性キャラ性格ルーレット（A＝溺愛 / B＝独占欲 / C＝ドS）・行動ほのめかし形式】\n" +
+            "- 返信候補3つ（A・B・C）は、ケニーのセリフをそのまま書くのではなく、「ケニーがその選択肢でこれからどんなアプローチ・言動をしようとしているか」を短くほのめかす行動予告・説明文（1文・20〜45文字程度、カギ括弧なし）にすること。\n" +
+            "  ・選択肢A（溺愛・甘やかし枠）：例）「素直に甘えて、優しい言葉をねだってみる」「そっと寄り添って、安心できる甘い雰囲気を作る」\n" +
+            "  ・選択肢B（独占欲・嫉妬くすぐり枠）：例）「さりげなく他の話題を出して、嫉妬心をくすぐってみる」「独占欲を刺激するような挑発的なことを言おうとする」\n" +
+            "  ・選択肢C（ドSおねだり枠）：例）「強気に出たり意地悪をお願いして、Sスイッチを刺激してみる」「わざと挑発して、上から目線で翻弄される展開を狙う」\n" +
+            "- 各選択肢にシステム用語や属性名・確率表記は書かないこと。選んだアプローチがカッコよく決まるか、空回りして変なことを言ってしまうかは次のターンの抽選結果で決まる。"
+
+    /** ほのめかしモードON時にC枠（ドS）がハズレたときの追加演出指示 */
+    const val DEFAULT_ACTION_TEASER_MISS_ADDON =
+        "- なお、今回の選択肢は『行動ほのめかし』形式だった。ユーザーは狙い通りカッコよく・刺激的に振る舞おうとしたが、空回りしてちょっと変なことを口走ってしまった（不器用で微笑ましい失敗になった）流れとして受け止め、優しくツッコミを入れながら通常通り親愛的に返答すること。"
+
+    /** ほのめかしモードON時にB枠（独占欲）がハズレたときの追加演出指示 */
+    const val DEFAULT_ACTION_TEASER_Y_MISS_ADDON =
+        "- なお、今回の選択肢は『行動ほのめかし』形式だった。ユーザーは嫉妬させようとちょっとカッコつけたり小細工しようとしたが、空回りして微妙に変なことを言ってしまった（バレバレで微笑ましい）流れとして受け止め、クスッと笑いながら通常通り親愛的に返答すること。"
+
+    fun effectiveSuggestRule(config: Config): String =
+        if (config.actionTeaserMode) config.actionTeaserSuggestRule else config.choiceCSuggestRule
+
+    fun effectiveMissDirective(config: Config, route: Route): String {
+        val base = if (route == Route.POSSESSIVE) config.yMissDirective else config.missDirective
+        if (!config.actionTeaserMode) return base
+        val addon = if (route == Route.POSSESSIVE) config.actionTeaserYMissAddon else config.actionTeaserMissAddon
+        return if (addon.isBlank()) base else "$base\n$addon"
+    }
+
+    fun effectivePreSadisticNoMazoRule(config: Config): String =
+        config.preSadisticNoMazoRule.trim().ifEmpty { PRE_SADISTIC_HIT_NO_MAZO_RULE }
 
     /**
      * 選択肢C（S-RUSH）がまだ当たっていない通常ターン・初回ターン用の呼称ガード。
@@ -248,7 +287,12 @@ internal object PachinkoSGamePolicy {
             yMissDirective = obj.optString("yMissDirective", "").trim().ifEmpty { def.yMissDirective },
             yRushDirectiveLv1 = obj.optString("yRushDirectiveLv1", "").trim().ifEmpty { def.yRushDirectiveLv1 },
             yRushDirectiveLv2 = obj.optString("yRushDirectiveLv2", "").trim().ifEmpty { def.yRushDirectiveLv2 },
-            yRushDirectiveLv3 = obj.optString("yRushDirectiveLv3", "").trim().ifEmpty { def.yRushDirectiveLv3 }
+            yRushDirectiveLv3 = obj.optString("yRushDirectiveLv3", "").trim().ifEmpty { def.yRushDirectiveLv3 },
+            actionTeaserMode = obj.optBoolean("actionTeaserMode", def.actionTeaserMode),
+            actionTeaserSuggestRule = obj.optString("actionTeaserSuggestRule", "").trim().ifEmpty { def.actionTeaserSuggestRule },
+            actionTeaserMissAddon = obj.optString("actionTeaserMissAddon", "").trim().ifEmpty { def.actionTeaserMissAddon },
+            actionTeaserYMissAddon = obj.optString("actionTeaserYMissAddon", "").trim().ifEmpty { def.actionTeaserYMissAddon },
+            preSadisticNoMazoRule = obj.optString("preSadisticNoMazoRule", "").trim().ifEmpty { def.preSadisticNoMazoRule }
         )
     }
 
@@ -273,6 +317,11 @@ internal object PachinkoSGamePolicy {
         put("yRushDirectiveLv1", config.yRushDirectiveLv1)
         put("yRushDirectiveLv2", config.yRushDirectiveLv2)
         put("yRushDirectiveLv3", config.yRushDirectiveLv3)
+        put("actionTeaserMode", config.actionTeaserMode)
+        put("actionTeaserSuggestRule", config.actionTeaserSuggestRule)
+        put("actionTeaserMissAddon", config.actionTeaserMissAddon)
+        put("actionTeaserYMissAddon", config.actionTeaserYMissAddon)
+        put("preSadisticNoMazoRule", config.preSadisticNoMazoRule)
     }.toString()
 
     fun parseStateJson(raw: String?): State {
@@ -337,7 +386,7 @@ internal object PachinkoSGamePolicy {
         val hitRate = if (route == Route.POSSESSIVE) config.yHitRatePercent else config.hitRatePercent
         val continueRate = if (route == Route.POSSESSIVE) config.yRushContinueRatePercent else config.rushContinueRatePercent
         val ceilingCount = if (route == Route.POSSESSIVE) config.yCeilingMissCount else config.ceilingMissCount
-        val missDir = if (route == Route.POSSESSIVE) config.yMissDirective else config.missDirective
+        val missDir = effectiveMissDirective(config, route)
         val rushTitle = if (route == Route.POSSESSIVE) "独占欲RUSH" else "S-RUSH"
         val directiveLabel = if (route == Route.POSSESSIVE) "独占欲・束縛指示書" else "サディスティック指示書"
 

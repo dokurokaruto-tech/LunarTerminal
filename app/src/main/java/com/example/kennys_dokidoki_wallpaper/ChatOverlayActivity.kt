@@ -5530,9 +5530,47 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#FFF0FF"))
             isChecked = cfg.enabled
-            setPadding(0, 4.dp(), 0, 10.dp())
+            setPadding(0, 4.dp(), 0, 6.dp())
         }
         container.addView(swEnabled)
+
+        // 選択肢A/B/C「ほのめかし（行動宣言）」切替トグル
+        val swActionTeaser = SwitchCompat(dialogContext).apply {
+            text = "選択肢A/B/Cを『ほのめかし（行動宣言）』形式にする"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFE082"))
+            isChecked = cfg.actionTeaserMode
+            setPadding(0, 2.dp(), 0, 2.dp())
+        }
+        container.addView(swActionTeaser)
+        val teaserHintTv = TextView(dialogContext).apply {
+            text = "OFF＝通常のセリフ形式 ／ ON＝これから取る行動をほのめかす形式（ハズレ時は空回り・変なことを言った演出に）"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#B8AEC4"))
+            setPadding(0, 0, 0, 10.dp())
+        }
+        container.addView(teaserHintTv)
+
+        // Driveから最新パチンコ設定を即取得するボタン
+        val pullDriveBtn = TextView(dialogContext).apply {
+            text = "☁️ Driveから最新パチンコ設定を今すぐ取得"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#80D8FF"))
+            gravity = android.view.Gravity.CENTER
+            setPadding(10.dp(), 8.dp(), 10.dp(), 8.dp())
+            background = GradientDrawable().apply {
+                cornerRadius = 8.dp().toFloat()
+                setColor(Color.parseColor("#1A2636"))
+                setStroke(1.dp(), Color.parseColor("#4FC3F7"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 10.dp() }
+        }
+        container.addView(pullDriveBtn)
 
         fun addNumberField(label: String, initialValue: Int, hintText: String): EditText {
             val row = LinearLayout(dialogContext).apply {
@@ -5628,7 +5666,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         container.addView(syncHintTv)
 
-        com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
             .setTitle("🎰 パチンコ 3属性性格ルーレット設定")
             .setView(scroll)
             .setNeutralButton("初期値に戻す") { _, _ ->
@@ -5667,7 +5705,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     yMissDirective = etYMissDir.text?.toString()?.trim()?.ifEmpty { def.yMissDirective } ?: def.yMissDirective,
                     yRushDirectiveLv1 = etYLv1Dir.text?.toString()?.trim()?.ifEmpty { def.yRushDirectiveLv1 } ?: def.yRushDirectiveLv1,
                     yRushDirectiveLv2 = etYLv2Dir.text?.toString()?.trim()?.ifEmpty { def.yRushDirectiveLv2 } ?: def.yRushDirectiveLv2,
-                    yRushDirectiveLv3 = etYLv3Dir.text?.toString()?.trim()?.ifEmpty { def.yRushDirectiveLv3 } ?: def.yRushDirectiveLv3
+                    yRushDirectiveLv3 = etYLv3Dir.text?.toString()?.trim()?.ifEmpty { def.yRushDirectiveLv3 } ?: def.yRushDirectiveLv3,
+                    actionTeaserMode = swActionTeaser.isChecked,
+                    actionTeaserSuggestRule = cfg.actionTeaserSuggestRule,
+                    actionTeaserMissAddon = cfg.actionTeaserMissAddon,
+                    actionTeaserYMissAddon = cfg.actionTeaserYMissAddon,
+                    preSadisticNoMazoRule = cfg.preSadisticNoMazoRule
                 )
                 PachinkoSGamePolicy.saveConfig(prefs, newConfig)
                 ChatRealtimeCloudSync.schedulePushConfig(
@@ -5680,7 +5723,29 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 onSaved?.invoke()
                 Toast.makeText(this@ChatOverlayActivity, "Sガチャ設定を保存し、Driveへ同期しました", Toast.LENGTH_SHORT).show()
             }
-            .show()
+            .create()
+
+        pullDriveBtn.setOnClickListener {
+            pullDriveBtn.isEnabled = false
+            pullDriveBtn.text = "☁️ Driveから同期中…"
+            coroutineScope.launch {
+                val res = ChatRealtimeCloudSync.syncNow(this@ChatOverlayActivity, force = true)
+                if (res.errorMessage != null) {
+                    pullDriveBtn.isEnabled = true
+                    pullDriveBtn.text = "☁️ Driveから最新パチンコ設定を今すぐ取得"
+                    Toast.makeText(this@ChatOverlayActivity, "Drive取得失敗: ${res.errorMessage}", Toast.LENGTH_SHORT).show()
+                } else {
+                    updatePachinkoRushBadge()
+                    if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+                    onSaved?.invoke()
+                    Toast.makeText(this@ChatOverlayActivity, "Driveから最新設定を取得しました", Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                    showPachinkoSGameSettingsDialog(dialogContext, onSaved)
+                }
+            }
+        }
+
+        dialog.show()
     }
 
     private fun showGestureDebugLogDialog(dialogContext: Context) {
@@ -9627,7 +9692,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
         val sConfig = PachinkoSGamePolicy.loadConfig(prefs)
         val rules = if (isPachinko && sConfig.enabled) {
-            "$baseRules\n\n${sConfig.choiceCSuggestRule}"
+            "$baseRules\n\n${PachinkoSGamePolicy.effectiveSuggestRule(sConfig)}"
         } else {
             baseRules
         }
@@ -9722,7 +9787,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val isPachinkoForSGame = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
         val sGameConfig = PachinkoSGamePolicy.loadConfig(prefs)
         if (isPachinkoForSGame && sGameConfig.enabled && !allowMazoAddress) {
-            systemPrompt += "\n\n" + PachinkoSGamePolicy.PRE_SADISTIC_HIT_NO_MAZO_RULE
+            systemPrompt += "\n\n" + PachinkoSGamePolicy.effectivePreSadisticNoMazoRule(sGameConfig)
         }
 
         val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
@@ -9732,7 +9797,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 prefs.getString("chat_suggest_custom_instructions", "") ?: ""
             )
             if (isPachinkoForSGame && sGameConfig.enabled) {
-                systemPrompt += "\n\n" + sGameConfig.choiceCSuggestRule
+                systemPrompt += "\n\n" + PachinkoSGamePolicy.effectiveSuggestRule(sGameConfig)
             }
         }
 

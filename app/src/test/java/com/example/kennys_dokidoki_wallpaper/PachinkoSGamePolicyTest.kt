@@ -28,7 +28,12 @@ class PachinkoSGamePolicyTest {
             yMissDirective = "custom-y-miss",
             yRushDirectiveLv1 = "custom-y-lv1",
             yRushDirectiveLv2 = "custom-y-lv2",
-            yRushDirectiveLv3 = "custom-y-lv3"
+            yRushDirectiveLv3 = "custom-y-lv3",
+            actionTeaserMode = true,
+            actionTeaserSuggestRule = "custom-teaser-rule",
+            actionTeaserMissAddon = "custom-teaser-miss",
+            actionTeaserYMissAddon = "custom-teaser-y-miss",
+            preSadisticNoMazoRule = "custom-no-mazo"
         )
         val json = PachinkoSGamePolicy.serializeConfigJson(original)
         val restored = PachinkoSGamePolicy.parseConfigJson(json)
@@ -145,5 +150,40 @@ class PachinkoSGamePolicyTest {
     fun preSadisticHitRuleForbidsMazoBeforeChoiceCHit() {
         assertTrue(PachinkoSGamePolicy.PRE_SADISTIC_HIT_NO_MAZO_RULE.contains("マゾ"))
         assertTrue(PachinkoSGamePolicy.DEFAULT_RUSH_LV1.contains("マゾ"))
+    }
+
+    @Test
+    fun actionTeaserToggleSwitchesSuggestAndMissDirectivesNonDestructively() {
+        val base = PachinkoSGamePolicy.Config(
+            choiceCSuggestRule = "spoken-rule",
+            actionTeaserSuggestRule = "teaser-rule",
+            missDirective = "base-miss",
+            actionTeaserMissAddon = "teaser-miss-addon",
+            yMissDirective = "base-y-miss",
+            actionTeaserYMissAddon = "teaser-y-miss-addon",
+            actionTeaserMode = false
+        )
+        assertEquals("spoken-rule", PachinkoSGamePolicy.effectiveSuggestRule(base))
+        assertEquals("base-miss", PachinkoSGamePolicy.effectiveMissDirective(base, PachinkoSGamePolicy.Route.SADISTIC))
+
+        val teaserOn = base.copy(actionTeaserMode = true)
+        assertEquals("teaser-rule", PachinkoSGamePolicy.effectiveSuggestRule(teaserOn))
+        val sMiss = PachinkoSGamePolicy.effectiveMissDirective(teaserOn, PachinkoSGamePolicy.Route.SADISTIC)
+        assertTrue(sMiss.contains("base-miss"))
+        assertTrue(sMiss.contains("teaser-miss-addon"))
+        val yMiss = PachinkoSGamePolicy.effectiveMissDirective(teaserOn, PachinkoSGamePolicy.Route.POSSESSIVE)
+        assertTrue(yMiss.contains("base-y-miss"))
+        assertTrue(yMiss.contains("teaser-y-miss-addon"))
+    }
+
+    @Test
+    fun allPachinkoSettingsKeysAreWatchedByRealtimeCloudSync() {
+        assertTrue(ChatRealtimeCloudSync.isWatchedSettingsKey(PachinkoSGamePolicy.CONFIG_SYNC_KEY))
+        for (key in ChatRichTextFormatter.PACHINKO_SYNC_STRING_KEYS) {
+            assertTrue("String key $key should be watched", ChatRealtimeCloudSync.isWatchedSettingsKey(key))
+        }
+        for (key in ChatRichTextFormatter.PACHINKO_SYNC_BOOLEAN_KEYS) {
+            assertTrue("Boolean key $key should be watched", ChatRealtimeCloudSync.isWatchedSettingsKey(key))
+        }
     }
 }

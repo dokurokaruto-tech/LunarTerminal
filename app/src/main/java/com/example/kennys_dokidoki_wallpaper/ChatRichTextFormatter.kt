@@ -679,8 +679,20 @@ object ChatRichTextFormatter {
         append("・キャラクターの心の声（モノローグ）は独立した行で（...）のように丸括弧で囲むと見やすく演出される。")
     }
 
-    private const val PREF_PACHINKO_CLIMAX_PROMPT_ENABLED = "pachinko_climax_prompt_enabled"
-    private const val PREF_PACHINKO_CLIMAX_PROMPT_TEXT = "pachinko_climax_prompt_text"
+    const val PREF_PACHINKO_CLIMAX_PROMPT_ENABLED = "pachinko_climax_prompt_enabled"
+    const val PREF_PACHINKO_CLIMAX_PROMPT_TEXT = "pachinko_climax_prompt_text"
+
+    /** Drive (chat_config_latest.json) と双方向同期するパチンコ＆テキストスタイル関連のStringキー一覧 */
+    val PACHINKO_SYNC_STRING_KEYS: List<String> = listOf(
+        PREF_PRESET_KEY,
+        PREF_PACHINKO_CLIMAX_PROMPT_TEXT
+    ) + PachinkoColorSlot.entries.map { it.prefKey }
+
+    /** Drive (chat_config_latest.json) と双方向同期するパチンコ＆テキストスタイル関連のBooleanキー一覧 */
+    val PACHINKO_SYNC_BOOLEAN_KEYS: List<String> = listOf(
+        PREF_MARKUP_PROMPT_KEY,
+        PREF_PACHINKO_CLIMAX_PROMPT_ENABLED
+    )
 
     fun isPachinkoClimaxPromptEnabled(context: Context): Boolean {
         return context.getSharedPreferences("settings", Context.MODE_PRIVATE)

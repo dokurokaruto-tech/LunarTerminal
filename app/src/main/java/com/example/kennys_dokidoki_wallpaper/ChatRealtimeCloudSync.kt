@@ -78,11 +78,11 @@ object ChatRealtimeCloudSync {
         "chat_first_user_line_target_lengths",
         ModelFavorites.SYNC_KEY,
         PachinkoSGamePolicy.CONFIG_SYNC_KEY
-    )
+    ) + ChatRichTextFormatter.PACHINKO_SYNC_STRING_KEYS
 
     private val CHAT_SETTINGS_BOOLEAN_KEYS = listOf(
         "chat_suggest_reply"
-    )
+    ) + ChatRichTextFormatter.PACHINKO_SYNC_BOOLEAN_KEYS
 
     private val CHAT_SETTINGS_INT_KEYS = listOf(
         ChatReplyLengthPolicy.PREF_KEY
@@ -1047,6 +1047,7 @@ object ChatRealtimeCloudSync {
                     }
                 }
                 editor.commit()
+                ChatRichTextFormatter.loadPachinkoColors(app)
                 if (chatSettingsObj.has(ModelFavorites.SYNC_KEY)) {
                     ModelFavorites.syncLegacyKeyFromSynced(
                         app.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
