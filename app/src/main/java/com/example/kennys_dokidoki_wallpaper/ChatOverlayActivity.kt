@@ -28,7 +28,9 @@ import android.util.AttributeSet
 import android.util.Log
 import android.view.ContextThemeWrapper
 import android.view.LayoutInflater
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.widget.HorizontalScrollView
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
@@ -148,7 +150,17 @@ class ChatAdapter(
     private var bubbleOpacity: Int = 60
     private var bubbleWidth: Int = 670
     private var textStylePreset: ChatRichTextFormatter.Preset = ChatRichTextFormatter.Preset.NOVEL
+    private var remoteFocusedSuggestionIndex: Int = -1
     private val manualReasoningOverrides = mutableMapOf<String, ChatReasoningPolicy.AccordionState>()
+
+    fun setRemoteFocusedSuggestionIndex(index: Int) {
+        if (this.remoteFocusedSuggestionIndex != index) {
+            this.remoteFocusedSuggestionIndex = index
+            if (messages.isNotEmpty()) {
+                notifyItemChanged(messages.lastIndex)
+            }
+        }
+    }
 
     fun setTextStylePreset(preset: ChatRichTextFormatter.Preset) {
         if (this.textStylePreset != preset) {
@@ -365,6 +377,24 @@ class ChatAdapter(
                 holder.btnSuggestA.setOnClickListener { onSelectSuggestion(node.suggestionA ?: "") }
                 holder.btnSuggestB.setOnClickListener { onSelectSuggestion(node.suggestionB ?: "") }
                 holder.btnSuggestC.setOnClickListener { onSelectSuggestion(node.suggestionC ?: "") }
+                val density = holder.itemView.context.resources.displayMetrics.density
+                val chipPairs = listOf(
+                    holder.btnSuggestA to holder.defaultSuggestBgA,
+                    holder.btnSuggestB to holder.defaultSuggestBgB,
+                    holder.btnSuggestC to holder.defaultSuggestBgC
+                )
+                chipPairs.forEachIndexed { idx, (btn, origBg) ->
+                    val focused = isLastMessage && remoteFocusedSuggestionIndex == idx
+                    if (focused) {
+                        btn.background = GradientDrawable().apply {
+                            cornerRadius = 14f * density
+                            setColor(Color.parseColor("#55FA2D48"))
+                            setStroke((2.5f * density).toInt().coerceAtLeast(3), Color.parseColor("#FA2D48"))
+                        }
+                    } else {
+                        btn.background = origBg
+                    }
+                }
             }
         }
     }
@@ -441,6 +471,9 @@ class ChatAdapter(
         val btnSuggestA: TextView = view.findViewById(R.id.btn_suggest_a)
         val btnSuggestB: TextView = view.findViewById(R.id.btn_suggest_b)
         val btnSuggestC: TextView = view.findViewById(R.id.btn_suggest_c)
+        val defaultSuggestBgA = btnSuggestA.background
+        val defaultSuggestBgB = btnSuggestB.background
+        val defaultSuggestBgC = btnSuggestC.background
         val btnSuggestRetry: TextView = view.findViewById(R.id.btn_suggest_retry)
         var suggestPulse: AnimatorSet? = null
 
@@ -724,6 +757,40 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var lastFadeHandleTapMs: Long = 0L
     private var cloudRefreshAnim: ObjectAnimator? = null
     private var cloudSyncInFlight: Boolean = false
+
+    // Bluetooth リモコン＆ホバー自動スクロール用状態
+    private var remoteHoverScrollDir: Int = 0
+    private var remoteUiHidden: Boolean = false
+    private var remoteFocusedSuggestionIndex: Int = -1
+    private val remoteHoverHandler = Handler(Looper.getMainLooper())
+    private val remoteHoverRunnable = object : Runnable {
+        override fun run() {
+            val dir = remoteHoverScrollDir
+            if (dir == 0 || !ChatRemoteController.isEnabled(this@ChatOverlayActivity)) {
+                return
+            }
+            if (::recyclerView.isInitialized) {
+                val profile = ChatRemoteController.activeProfile(this@ChatOverlayActivity)
+                val stepPx = (profile.hoverSpeedDp * resources.displayMetrics.density).toInt().coerceAtLeast(4)
+                recyclerView.scrollBy(0, dir * stepPx)
+            }
+            remoteHoverHandler.postDelayed(this, 16L)
+        }
+    }
+
+    private fun stopRemoteHoverScroll() {
+        remoteHoverScrollDir = 0
+        remoteHoverHandler.removeCallbacks(remoteHoverRunnable)
+    }
+
+    private fun updateRemoteHoverScroll(dir: Int) {
+        if (remoteHoverScrollDir == dir) return
+        remoteHoverScrollDir = dir
+        remoteHoverHandler.removeCallbacks(remoteHoverRunnable)
+        if (dir != 0) {
+            remoteHoverHandler.post(remoteHoverRunnable)
+        }
+    }
     private var personaPrefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
 
     // 別端末生成のライブ受信（Drive Live Stream Watch）用状態
@@ -3118,11 +3185,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val settingsPrefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         settingsPrefs.edit().putBoolean("is_chat_active", false).apply()
         ChatGenerationManager.unregisterListener(this)
+        stopRemoteHoverScroll()
         stopLiveWatch()
         ChatRealtimeCloudSync.flushPendingPushesAsync(this)
     }
 
     override fun onDestroy() {
+        stopRemoteHoverScroll()
         clearPendingGrowthCompensation()
         cancelFirstLine()
         ChatReplyNotifications.leave(replyNoticeOwner)
@@ -3223,10 +3292,23 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         if (!ChatRealtimeCloudSync.isApplyingRemote && ChatRealtimeCloudSync.isWatchedSettingsKey(key)) {
             ChatRealtimeCloudSync.schedulePushConfig(this)
         }
-        if (key?.startsWith("chat_") == true || key == "openrouter_api_key" || key == "cached_openrouter_models") {
+        if (key == null) return
+        val isVisualKey = key == "chat_wallpaper_opacity" ||
+            key == "chat_bubble_opacity" ||
+            key == "chat_bubble_width" ||
+            key == "chat_input_opacity" ||
+            key == ChatRichTextFormatter.PREF_PRESET_KEY ||
+            key.startsWith("chat_fade_")
+        val isCounterKey = key == "chat_llm_engine" ||
+            key == "chat_cloud_provider" ||
+            key == "chat_openrouter_model" ||
+            key == "openrouter_api_key" ||
+            key == "cached_openrouter_models" ||
+            key.startsWith("openrouter_")
+        if (isVisualKey || isCounterKey) {
             runOnUiThread {
-                applyVisualConfigs()
-                updateCounter()
+                if (isVisualKey) applyVisualConfigs()
+                if (isCounterKey) updateCounter()
             }
         }
     }
@@ -4231,10 +4313,478 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 setPadding(0, 2.dp(), 0, 6.dp())
             }
             rootContainer.addView(styleHint)
+
+            val remoteTitle = TextView(md3Context).apply {
+                text = "Bluetooth リモコン操作"
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#E6E1E5"))
+                setPadding(0, 14.dp(), 0, 6.dp())
+            }
+            rootContainer.addView(remoteTitle)
+
+            val btnRemoteConfig = TextView(md3Context).apply {
+                val enabledLabel = if (ChatRemoteController.isEnabled(this@ChatOverlayActivity)) "ON" else "OFF"
+                val profName = ChatRemoteController.activeProfile(this@ChatOverlayActivity).name
+                text = "リモコン設定を開く（現在: $enabledLabel / $profName）"
+                textSize = 13f
+                gravity = android.view.Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(12.dp(), 11.dp(), 12.dp(), 11.dp())
+                background = GradientDrawable().apply {
+                    cornerRadius = 12.dp().toFloat()
+                    setColor(Color.parseColor("#2A2A34"))
+                    setStroke(1.dp(), Color.parseColor("#55FFFFFF"))
+                }
+                setOnClickListener { showRemoteControllerDialog() }
+            }
+            rootContainer.addView(btnRemoteConfig)
         }
 
         MaterialAlertDialogBuilder(md3Context)
             .setView(dialogView)
+            .setPositiveButton("閉じる", null)
+            .show()
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (ChatRemoteController.isEnabled(this) && !remoteUiHidden) {
+            val profile = ChatRemoteController.activeProfile(this)
+            if (profile.hoverScrollEnabled) {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
+                        val rootH = window.decorView.height.toFloat().coerceAtLeast(1f)
+                        val ratio = ev.rawY / rootH
+                        when {
+                            ratio < 0.20f -> updateRemoteHoverScroll(-1)
+                            ratio > 0.80f -> updateRemoteHoverScroll(1)
+                            else -> updateRemoteHoverScroll(0)
+                        }
+                    }
+                    MotionEvent.ACTION_HOVER_EXIT -> stopRemoteHoverScroll()
+                }
+            } else {
+                stopRemoteHoverScroll()
+            }
+        } else {
+            stopRemoteHoverScroll()
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (ChatRemoteController.isEnabled(this)) {
+            val profile = ChatRemoteController.activeProfile(this)
+            val action = profile.actionForKeyCode(event.keyCode)
+            if (action != null) {
+                val typingInInput = currentFocus is EditText &&
+                    event.keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
+                    event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN &&
+                    !KeyEvent.isGamepadButton(event.keyCode) &&
+                    !(event.keyCode in setOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_MEDIA_STOP, KeyEvent.KEYCODE_HEADSETHOOK))
+                if (!typingInInput) {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        val allowRepeat = action == ChatRemoteController.Action.SCROLL_UP ||
+                            action == ChatRemoteController.Action.SCROLL_DOWN
+                        if (event.repeatCount == 0 || allowRepeat) {
+                            executeRemoteAction(action, profile)
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun executeRemoteAction(
+        action: ChatRemoteController.Action,
+        profile: ChatRemoteController.Profile
+    ) {
+        when (action) {
+            ChatRemoteController.Action.SCROLL_UP -> {
+                if (::recyclerView.isInitialized) {
+                    val delta = (recyclerView.height * (profile.scrollStepPercent / 100f)).toInt().coerceAtLeast(120)
+                    recyclerView.smoothScrollBy(0, -delta)
+                }
+            }
+            ChatRemoteController.Action.SCROLL_DOWN -> {
+                if (::recyclerView.isInitialized) {
+                    val delta = (recyclerView.height * (profile.scrollStepPercent / 100f)).toInt().coerceAtLeast(120)
+                    recyclerView.smoothScrollBy(0, delta)
+                }
+            }
+            ChatRemoteController.Action.SUGGEST_NEXT -> {
+                val lastAi = displayMessages.lastOrNull { !it.node.isUser }?.node
+                val available = buildList {
+                    if (!lastAi?.suggestionA.isNullOrBlank()) add(0)
+                    if (!lastAi?.suggestionB.isNullOrBlank()) add(1)
+                    if (!lastAi?.suggestionC.isNullOrBlank()) add(2)
+                }
+                if (available.isNotEmpty()) {
+                    val curPos = available.indexOf(remoteFocusedSuggestionIndex)
+                    val nextIdx = available[(curPos + 1) % available.size]
+                    remoteFocusedSuggestionIndex = nextIdx
+                    if (::adapter.isInitialized) {
+                        adapter.setRemoteFocusedSuggestionIndex(nextIdx)
+                    }
+                    scrollChatToBottom(force = true)
+                }
+            }
+            ChatRemoteController.Action.SUGGEST_CONFIRM -> {
+                if (displayMessages.none { it.node.isUser }) {
+                    generateFirstLine(chatInput.text?.toString().orEmpty())
+                    return
+                }
+                val lastAi = displayMessages.lastOrNull { !it.node.isUser }?.node ?: return
+                val idx = if (remoteFocusedSuggestionIndex in 0..2) remoteFocusedSuggestionIndex else 0
+                val text = when (idx) {
+                    0 -> lastAi.suggestionA
+                    1 -> lastAi.suggestionB
+                    2 -> lastAi.suggestionC
+                    else -> null
+                }?.takeIf { it.isNotBlank() }
+                    ?: lastAi.suggestionA?.takeIf { it.isNotBlank() }
+                    ?: lastAi.suggestionB?.takeIf { it.isNotBlank() }
+                    ?: lastAi.suggestionC?.takeIf { it.isNotBlank() }
+                if (!text.isNullOrBlank()) {
+                    remoteFocusedSuggestionIndex = -1
+                    if (::adapter.isInitialized) adapter.setRemoteFocusedSuggestionIndex(-1)
+                    submitOutgoingUserMessage(text)
+                }
+            }
+            ChatRemoteController.Action.SUGGEST_A -> {
+                val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionA
+                if (!text.isNullOrBlank()) {
+                    remoteFocusedSuggestionIndex = -1
+                    if (::adapter.isInitialized) adapter.setRemoteFocusedSuggestionIndex(-1)
+                    submitOutgoingUserMessage(text)
+                } else if (displayMessages.none { it.node.isUser }) {
+                    generateFirstLine(chatInput.text?.toString().orEmpty())
+                }
+            }
+            ChatRemoteController.Action.SUGGEST_B -> {
+                val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionB
+                if (!text.isNullOrBlank()) {
+                    remoteFocusedSuggestionIndex = -1
+                    if (::adapter.isInitialized) adapter.setRemoteFocusedSuggestionIndex(-1)
+                    submitOutgoingUserMessage(text)
+                }
+            }
+            ChatRemoteController.Action.SUGGEST_C -> {
+                val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionC
+                if (!text.isNullOrBlank()) {
+                    remoteFocusedSuggestionIndex = -1
+                    if (::adapter.isInitialized) adapter.setRemoteFocusedSuggestionIndex(-1)
+                    submitOutgoingUserMessage(text)
+                }
+            }
+            ChatRemoteController.Action.REGENERATE -> {
+                val lastAi = displayMessages.lastOrNull { !it.node.isUser }?.node
+                if (lastAi != null && !ChatGenerationManager.isGenerating) {
+                    regenerateAiResponse(lastAi)
+                }
+            }
+            ChatRemoteController.Action.BRANCH_PREV -> {
+                val lastItem = displayMessages.lastOrNull() ?: return
+                if (lastItem.siblingIndex > 0) {
+                    navigateBranch(lastItem.node, lastItem.siblingIndex - 1)
+                }
+            }
+            ChatRemoteController.Action.BRANCH_NEXT -> {
+                val lastItem = displayMessages.lastOrNull() ?: return
+                if (lastItem.siblingIndex + 1 < lastItem.siblingCount) {
+                    navigateBranch(lastItem.node, lastItem.siblingIndex + 1)
+                }
+            }
+            ChatRemoteController.Action.TOGGLE_UI_HIDE -> {
+                remoteUiHidden = !remoteUiHidden
+                val vis = if (remoteUiHidden) View.INVISIBLE else View.VISIBLE
+                findViewById<View>(R.id.fade_layout)?.visibility = vis
+                findViewById<View>(R.id.bottom_controls_container)?.visibility = vis
+                if (remoteUiHidden) stopRemoteHoverScroll()
+            }
+        }
+    }
+
+    private fun showRemoteControllerDialog() {
+        val rootScroll = ScrollView(md3Context)
+        val container = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(18.dp(), 14.dp(), 18.dp(), 14.dp())
+        }
+        rootScroll.addView(container)
+
+        val swEnabled = SwitchCompat(md3Context).apply {
+            text = "Bluetooth リモコン操作を有効にする"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            isChecked = ChatRemoteController.isEnabled(this@ChatOverlayActivity)
+            setOnCheckedChangeListener { _, checked ->
+                ChatRemoteController.setEnabled(this@ChatOverlayActivity, checked)
+                if (!checked) stopRemoteHoverScroll()
+            }
+        }
+        container.addView(swEnabled)
+
+        val profHeader = TextView(md3Context).apply {
+            text = "コントローラー・プリセット"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E6E1E5"))
+            setPadding(0, 14.dp(), 0, 6.dp())
+        }
+        container.addView(profHeader)
+
+        val chipScroll = HorizontalScrollView(md3Context).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val chipRow = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        chipScroll.addView(chipRow)
+        container.addView(chipScroll)
+
+        val profActionRow = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 8.dp(), 0, 4.dp())
+        }
+        container.addView(profActionRow)
+
+        val swHover = SwitchCompat(md3Context).apply {
+            text = "スティック／マウスホバーで自動スクロール"
+            textSize = 13f
+            setTextColor(Color.parseColor("#E6E1E5"))
+            setPadding(0, 10.dp(), 0, 2.dp())
+        }
+        container.addView(swHover)
+
+        val hoverHint = TextView(md3Context).apply {
+            text = "ボタンを押さずにカーソルを画面の上端／下端へ寄せるだけでスクロールします（中央で停止）"
+            textSize = 11f
+            setTextColor(Color.parseColor("#9E98A6"))
+            setPadding(0, 0, 0, 6.dp())
+        }
+        container.addView(hoverHint)
+
+        val tvSpeed = TextView(md3Context).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#CAC4D0"))
+        }
+        container.addView(tvSpeed)
+
+        val sbSpeed = SeekBar(md3Context).apply { max = 28 }
+        container.addView(sbSpeed)
+
+        val bindHeader = TextView(md3Context).apply {
+            text = "キー割り当て（タップして実機ボタンを学習）"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E6E1E5"))
+            setPadding(0, 14.dp(), 0, 6.dp())
+        }
+        container.addView(bindHeader)
+
+        val bindingListContainer = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        container.addView(bindingListContainer)
+
+        var rebuildUi: (() -> Unit)? = null
+
+        fun showKeyLearnDialog(profile: ChatRemoteController.Profile, action: ChatRemoteController.Action) {
+            val currentLabel = ChatRemoteController.keyCodeLabel(profile.keyCodeFor(action))
+            val msg = TextView(md3Context).apply {
+                text = "「${action.label}」に割り当てたいリモコンのボタンを押してください。\n\n現在の設定: $currentLabel"
+                textSize = 13.5f
+                setTextColor(Color.parseColor("#E6E1E5"))
+                setPadding(20.dp(), 16.dp(), 20.dp(), 10.dp())
+            }
+            val learnDialog = MaterialAlertDialogBuilder(md3Context)
+                .setTitle("ボタンを学習中…")
+                .setView(msg)
+                .setNeutralButton("割り当て解除") { _, _ ->
+                    ChatRemoteController.setBinding(this, profile.id, action, null)
+                    rebuildUi?.invoke()
+                }
+                .setNegativeButton("キャンセル", null)
+                .create()
+            learnDialog.setOnKeyListener { _, keyCode, keyEvent ->
+                if (keyEvent.action == KeyEvent.ACTION_DOWN && keyCode != KeyEvent.KEYCODE_UNKNOWN) {
+                    ChatRemoteController.setBinding(this, profile.id, action, keyCode)
+                    Toast.makeText(
+                        this,
+                        "「${action.label}」に ${ChatRemoteController.keyCodeLabel(keyCode)} を登録しました。",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    learnDialog.dismiss()
+                    rebuildUi?.invoke()
+                    true
+                } else {
+                    true
+                }
+            }
+            learnDialog.show()
+        }
+
+        fun makeMiniButton(label: String, onClick: () -> Unit): TextView = TextView(md3Context).apply {
+            text = label
+            textSize = 12f
+            setTextColor(Color.parseColor("#E6E1E5"))
+            setPadding(12.dp(), 7.dp(), 12.dp(), 7.dp())
+            background = GradientDrawable().apply {
+                cornerRadius = 8.dp().toFloat()
+                setColor(Color.parseColor("#2A2A32"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = 8.dp() }
+            setOnClickListener { onClick() }
+        }
+
+        rebuildUi = {
+            val profiles = ChatRemoteController.loadProfiles(this)
+            val active = ChatRemoteController.activeProfile(this)
+
+            chipRow.removeAllViews()
+            for (p in profiles) {
+                val selected = p.id == active.id
+                val chip = TextView(md3Context).apply {
+                    text = p.name
+                    textSize = 12.5f
+                    setTextColor(if (selected) Color.WHITE else Color.parseColor("#CAC4D0"))
+                    setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                    setPadding(12.dp(), 8.dp(), 12.dp(), 8.dp())
+                    background = GradientDrawable().apply {
+                        cornerRadius = 16.dp().toFloat()
+                        setColor(if (selected) Color.parseColor("#FA2D48") else Color.parseColor("#2A2A32"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = 8.dp() }
+                    setOnClickListener {
+                        ChatRemoteController.setActiveProfile(this@ChatOverlayActivity, p.id)
+                        rebuildUi?.invoke()
+                    }
+                }
+                chipRow.addView(chip)
+            }
+
+            profActionRow.removeAllViews()
+            profActionRow.addView(makeMiniButton("＋ プリセット追加") {
+                val input = EditText(md3Context).apply {
+                    hint = "例: 8BitDo Micro / Joy-Con"
+                    setTextColor(Color.WHITE)
+                    setHintTextColor(Color.parseColor("#888896"))
+                }
+                MaterialAlertDialogBuilder(md3Context)
+                    .setTitle("新しいコントローラーを追加")
+                    .setView(input)
+                    .setPositiveButton("追加") { _, _ ->
+                        ChatRemoteController.addProfile(this, input.text.toString())
+                        rebuildUi?.invoke()
+                    }
+                    .setNegativeButton("キャンセル", null)
+                    .show()
+            })
+            profActionRow.addView(makeMiniButton("名前変更") {
+                val input = EditText(md3Context).apply {
+                    setText(active.name)
+                    setTextColor(Color.WHITE)
+                }
+                MaterialAlertDialogBuilder(md3Context)
+                    .setTitle("プリセット名を変更")
+                    .setView(input)
+                    .setPositiveButton("保存") { _, _ ->
+                        val newName = input.text.toString().trim()
+                        if (newName.isNotEmpty()) {
+                            ChatRemoteController.updateProfile(this, active.copy(name = newName))
+                            rebuildUi?.invoke()
+                        }
+                    }
+                    .setNegativeButton("キャンセル", null)
+                    .show()
+            })
+            if (profiles.size > 1) {
+                profActionRow.addView(makeMiniButton("削除") {
+                    ChatRemoteController.deleteProfile(this, active.id)
+                    rebuildUi?.invoke()
+                })
+            }
+
+            swHover.setOnCheckedChangeListener(null)
+            swHover.isChecked = active.hoverScrollEnabled
+            swHover.setOnCheckedChangeListener { _, checked ->
+                val cur = ChatRemoteController.activeProfile(this)
+                ChatRemoteController.updateProfile(this, cur.copy(hoverScrollEnabled = checked))
+                if (!checked) stopRemoteHoverScroll()
+            }
+
+            sbSpeed.setOnSeekBarChangeListener(null)
+            sbSpeed.progress = (active.hoverSpeedDp - 4).coerceIn(0, 28)
+            tvSpeed.text = "ホバースクロール速度: ${active.hoverSpeedDp}"
+            sbSpeed.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    val speed = p + 4
+                    tvSpeed.text = "ホバースクロール速度: $speed"
+                    if (fromUser) {
+                        val cur = ChatRemoteController.activeProfile(this@ChatOverlayActivity)
+                        ChatRemoteController.updateProfile(this@ChatOverlayActivity, cur.copy(hoverSpeedDp = speed))
+                    }
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+
+            bindingListContainer.removeAllViews()
+            for (action in ChatRemoteController.Action.entries) {
+                val row = LinearLayout(md3Context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(10.dp(), 10.dp(), 10.dp(), 10.dp())
+                    background = GradientDrawable().apply {
+                        cornerRadius = 10.dp().toFloat()
+                        setColor(Color.parseColor("#1E1E26"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = 6.dp() }
+                    setOnClickListener { showKeyLearnDialog(active, action) }
+                }
+                val labelView = TextView(md3Context).apply {
+                    text = action.label
+                    textSize = 13f
+                    setTextColor(Color.parseColor("#E6E1E5"))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val keyCode = active.keyCodeFor(action)
+                val keyBadge = TextView(md3Context).apply {
+                    text = ChatRemoteController.keyCodeLabel(keyCode)
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(if (keyCode != null) Color.WHITE else Color.parseColor("#888896"))
+                    setPadding(10.dp(), 5.dp(), 10.dp(), 5.dp())
+                    background = GradientDrawable().apply {
+                        cornerRadius = 8.dp().toFloat()
+                        setColor(if (keyCode != null) Color.parseColor("#44FA2D48") else Color.parseColor("#2A2A32"))
+                    }
+                }
+                row.addView(labelView)
+                row.addView(keyBadge)
+                bindingListContainer.addView(row)
+            }
+        }
+
+        rebuildUi.invoke()
+
+        MaterialAlertDialogBuilder(md3Context)
+            .setTitle("Bluetooth リモコン設定")
+            .setView(rootScroll)
             .setPositiveButton("閉じる", null)
             .show()
     }
