@@ -147,7 +147,64 @@ class ChatAdapter(
 
     private var bubbleOpacity: Int = 60
     private var bubbleWidth: Int = 670
+    private var textStylePreset: ChatRichTextFormatter.Preset = ChatRichTextFormatter.Preset.NOVEL
     private val manualReasoningOverrides = mutableMapOf<String, ChatReasoningPolicy.AccordionState>()
+
+    fun setTextStylePreset(preset: ChatRichTextFormatter.Preset) {
+        if (this.textStylePreset != preset) {
+            this.textStylePreset = preset
+            notifyDataSetChanged()
+        }
+    }
+
+    private fun activeUserSpeakerNames(): List<String> {
+        val names = mutableListOf("ケニー")
+        val activeName = UserPersonaManager.activePersona?.name?.trim().orEmpty()
+        if (activeName.isNotEmpty()) {
+            names.add(activeName)
+            val base = activeName.split(" ", "　", "（", "(").firstOrNull()?.trim().orEmpty()
+            if (base.isNotEmpty() && base !in names) names.add(base)
+        }
+        return names
+    }
+
+    private fun applyRichAiText(textView: TextView, displayText: String, modelFooter: String?) {
+        val density = textView.context.resources.displayMetrics.density
+        val isStatus = displayText.startsWith("推論中") ||
+            displayText.startsWith("思考中") ||
+            ChatPendingBubble.isPending(displayText) ||
+            displayText.startsWith("🧠") ||
+            displayText.startsWith("📥")
+        if (isStatus || textStylePreset == ChatRichTextFormatter.Preset.PLAIN) {
+            textView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            val clean = if (isStatus) displayText else ChatRichTextFormatter.stripMarkup(displayText)
+            if (modelFooter != null && !isStatus) {
+                val ssb = SpannableStringBuilder(clean)
+                ssb.append("\n\n")
+                val start = ssb.length
+                ssb.append("via $modelFooter")
+                ssb.setSpan(ForegroundColorSpan(Color.GRAY), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.setSpan(RelativeSizeSpan(0.7f), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                textView.text = ssb
+            } else {
+                textView.text = clean
+            }
+            return
+        }
+        textView.setShadowLayer(3.5f, 0f, 1.2f, Color.argb(175, 0, 0, 0))
+        val formatted = ChatRichTextFormatter.format(displayText, textStylePreset, density, activeUserSpeakerNames())
+        if (modelFooter != null) {
+            val ssb = SpannableStringBuilder(formatted)
+            ssb.append("\n\n")
+            val start = ssb.length
+            ssb.append("via $modelFooter")
+            ssb.setSpan(ForegroundColorSpan(Color.GRAY), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ssb.setSpan(RelativeSizeSpan(0.7f), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            textView.text = ssb
+        } else {
+            textView.text = formatted
+        }
+    }
 
     init {
         setHasStableIds(true)
@@ -228,7 +285,7 @@ class ChatAdapter(
             holder.textAi.visibility = View.GONE
         } else {
             holder.textAi.visibility = View.VISIBLE
-            holder.textAi.text = visible
+            applyRichAiText(holder.textAi, visible, null)
         }
         val streaming = (ChatGenerationManager.isGenerating && ChatGenerationManager.activeAiNodeId == node.id) ||
             node.text.startsWith("思考中") ||
@@ -528,18 +585,7 @@ class ChatAdapter(
                 holder.textAi.visibility = View.GONE
             } else {
                 holder.textAi.visibility = View.VISIBLE
-                // モデル名がある場合は小さく表示するわよ！
-                if (node.modelName != null && !displayText.startsWith("推論中") && !ChatPendingBubble.isPending(displayText) && !displayText.startsWith("🧠 推論中") && !displayText.startsWith("📥 モデルをロード")) {
-                    val ssb = SpannableStringBuilder(displayText)
-                    ssb.append("\n\n")
-                    val start = ssb.length
-                    ssb.append("via ${node.modelName}")
-                    ssb.setSpan(ForegroundColorSpan(Color.GRAY), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    ssb.setSpan(RelativeSizeSpan(0.7f), start, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    holder.textAi.text = ssb
-                } else {
-                    holder.textAi.text = displayText
-                }
+                applyRichAiText(holder.textAi, displayText, node.modelName)
             }
             holder.bubbleAi.background.alpha = alpha
             
@@ -553,7 +599,7 @@ class ChatAdapter(
             }
 
             holder.btnAiRegen.setOnClickListener { onRegenerate(node) }
-            holder.btnAiCopy.setOnClickListener { copyToClipboard(holder.itemView.context, displayText) }
+            holder.btnAiCopy.setOnClickListener { copyToClipboard(holder.itemView.context, ChatRichTextFormatter.stripMarkup(displayText)) }
             
             if ((ChatGenerationManager.isGenerating && ChatGenerationManager.activeAiNodeId == node.id) ||
                 node.text.startsWith("思考中") ||
@@ -2936,6 +2982,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         
         val userNode = chatTree.nodes[parentId] ?: return
         var systemPrompt = ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)) + "\n" + getUserPersonaPrompt() + getActiveImageTagsPrompt() + getMemoriesPrompt()
+        if (ChatRichTextFormatter.isMarkupPromptEnabled(this)) {
+            systemPrompt += ChatRichTextFormatter.markupPromptInstruction()
+        }
         val sessionId = currentChatId ?: ""
         
         ChatGenerationManager.startGeneration(this, engine, sessionId, systemPrompt, chatTree, userNode, newAiNode, currentImageEntry?.uri?.toString())
@@ -2982,6 +3031,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         adapter.setBubbleOpacity(bubbleOpacity)
         val bubbleWidth = prefs.getInt("chat_bubble_width", 670)
         adapter.setBubbleWidth(bubbleWidth)
+        adapter.setTextStylePreset(ChatRichTextFormatter.currentPreset(this))
         val inputOpacity = prefs.getInt("chat_input_opacity", 100)
         findViewById<View>(R.id.input_container).alpha = inputOpacity / 100f
 
@@ -4081,6 +4131,92 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         layoutFade.addView(handleHint)
 
+        // テキスト表現・色分けプリセット設定
+        (layoutFade.parent as? LinearLayout)?.let { rootContainer ->
+            val styleTitle = TextView(md3Context).apply {
+                text = "テキスト表現・色分け"
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#E6E1E5"))
+                setPadding(0, 18.dp(), 0, 8.dp())
+            }
+            rootContainer.addView(styleTitle)
+
+            val presetRow1 = LinearLayout(md3Context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val presetRow2 = LinearLayout(md3Context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = 8.dp() }
+            }
+
+            var selectedPreset = ChatRichTextFormatter.currentPreset(this)
+            val presetButtons = mutableListOf<Pair<ChatRichTextFormatter.Preset, TextView>>()
+
+            fun refreshPresetButtons() {
+                for ((preset, btn) in presetButtons) {
+                    val active = preset == selectedPreset
+                    btn.background = GradientDrawable().apply {
+                        cornerRadius = 10.dp().toFloat()
+                        setColor(if (active) Color.parseColor("#FA2D48") else Color.parseColor("#2A2A30"))
+                    }
+                    btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#CAC4D0"))
+                    btn.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+                }
+            }
+
+            val allPresets = ChatRichTextFormatter.Preset.entries
+            allPresets.forEachIndexed { idx, preset ->
+                val btn = TextView(md3Context).apply {
+                    text = preset.label
+                    textSize = 12.5f
+                    gravity = android.view.Gravity.CENTER
+                    setPadding(6.dp(), 9.dp(), 6.dp(), 9.dp())
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx % 2 == 1) marginStart = 8.dp()
+                    }
+                    setOnClickListener {
+                        selectedPreset = preset
+                        prefs.edit().putString(ChatRichTextFormatter.PREF_PRESET_KEY, preset.code).apply()
+                        refreshPresetButtons()
+                        applyVisualConfigs()
+                    }
+                }
+                presetButtons.add(preset to btn)
+                if (idx < 2) presetRow1.addView(btn) else presetRow2.addView(btn)
+            }
+            refreshPresetButtons()
+            rootContainer.addView(presetRow1)
+            rootContainer.addView(presetRow2)
+
+            val swMarkup = SwitchCompat(md3Context).apply {
+                text = "AIに強調・囁きタグを使わせる"
+                textSize = 13f
+                setTextColor(Color.parseColor("#E6E1E5"))
+                isChecked = prefs.getBoolean(ChatRichTextFormatter.PREF_MARKUP_PROMPT_KEY, true)
+                setPadding(0, 12.dp(), 0, 4.dp())
+                setOnCheckedChangeListener { _, checked ->
+                    prefs.edit().putBoolean(ChatRichTextFormatter.PREF_MARKUP_PROMPT_KEY, checked).apply()
+                }
+            }
+            rootContainer.addView(swMarkup)
+
+            val styleHint = TextView(md3Context).apply {
+                text = "セリフ・地の文・心の声・ハートを自動色分け。ONにするとAIが **強調** / ~囁き~ / ==ハイライト== も使って演出します。"
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#9E98A6"))
+                setPadding(0, 2.dp(), 0, 6.dp())
+            }
+            rootContainer.addView(styleHint)
+        }
+
         MaterialAlertDialogBuilder(md3Context)
             .setView(dialogView)
             .setPositiveButton("閉じる", null)
@@ -4428,6 +4564,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val engine = prefs.getString("chat_llm_engine", "CLOUD") ?: "CLOUD"
 
         var systemPrompt = ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)) + "\n" + getUserPersonaPrompt() + getActiveImageTagsPrompt() + getMemoriesPrompt()
+        if (ChatRichTextFormatter.isMarkupPromptEnabled(this)) {
+            systemPrompt += ChatRichTextFormatter.markupPromptInstruction()
+        }
 
         val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
         if (isSuggestEnabled) {
