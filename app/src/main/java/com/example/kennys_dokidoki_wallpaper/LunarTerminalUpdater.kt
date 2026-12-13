@@ -117,6 +117,7 @@ internal object LunarTerminalUpdater {
 
     private const val PREFS_NAME = "lunar_terminal_updater_prefs"
     private const val KEY_GAS_TRIGGER_URL = "gas_sync_trigger_url"
+    private const val KEY_GAS_PROXY_CONFIRMED_URL = "gas_status_proxy_confirmed_url"
     private const val KEY_CACHED_RELEASE_ETAG = "cached_release_etag"
     private const val KEY_CACHED_RELEASE_JSON = "cached_release_json"
     private const val KEY_CACHED_RUNS_ETAG = "cached_runs_etag"
@@ -133,7 +134,7 @@ internal object LunarTerminalUpdater {
 
     @Volatile private var cachedAppContext: Context? = null
     @Volatile private var cacheLoadedFromPrefs: Boolean = false
-    @Volatile private var gasSupportsStatusProxy: Boolean? = null
+    @Volatile private var gasSupportsStatusProxy: Boolean = false
     @Volatile private var cachedReleaseEtag: String? = null
     @Volatile private var cachedReleaseInfo: LunarReleaseInfo? = null
     @Volatile private var cachedRunsEtag: String? = null
@@ -227,12 +228,27 @@ internal object LunarTerminalUpdater {
 
     fun saveGasTriggerUrl(context: Context, url: String) {
         cachedAppContext = context.applicationContext
-        gasSupportsStatusProxy = null
+        gasSupportsStatusProxy = false
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_GAS_TRIGGER_URL, url.trim())
+            .remove(KEY_GAS_PROXY_CONFIRMED_URL)
             .apply()
+    }
+
+    private fun persistGasProxySupport(url: String, supported: Boolean) {
+        gasSupportsStatusProxy = supported
+        val ctx = cachedAppContext ?: return
+        runCatching {
+            val editor = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            if (supported && url.isNotBlank()) {
+                editor.putString(KEY_GAS_PROXY_CONFIRMED_URL, url.trim())
+            } else {
+                editor.remove(KEY_GAS_PROXY_CONFIRMED_URL)
+            }
+            editor.apply()
+        }
     }
 
     private fun ensureCacheLoaded(context: Context) {
@@ -241,6 +257,9 @@ internal object LunarTerminalUpdater {
         synchronized(this) {
             if (cacheLoadedFromPrefs) return
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val savedGasUrl = prefs.getString(KEY_GAS_TRIGGER_URL, "").orEmpty().trim()
+            val confirmedProxyUrl = prefs.getString(KEY_GAS_PROXY_CONFIRMED_URL, "").orEmpty().trim()
+            gasSupportsStatusProxy = savedGasUrl.isNotBlank() && savedGasUrl == confirmedProxyUrl
             cachedReleaseEtag = prefs.getString(KEY_CACHED_RELEASE_ETAG, null)?.takeIf { it.isNotBlank() }
             cachedRunsEtag = prefs.getString(KEY_CACHED_RUNS_ETAG, null)?.takeIf { it.isNotBlank() }
             prefs.getString(KEY_CACHED_RELEASE_JSON, null)?.takeIf { it.isNotBlank() }?.let { raw ->
@@ -608,7 +627,7 @@ internal object LunarTerminalUpdater {
         includeErrorLog: Boolean = false
     ): GasStatusSnapshot? = withContext(Dispatchers.IO) {
         val clean = rawUrl.trim()
-        if (clean.isEmpty() || gasSupportsStatusProxy == false) {
+        if (clean.isEmpty() || !gasSupportsStatusProxy) {
             return@withContext null
         }
         val params = buildList {
@@ -627,11 +646,11 @@ internal object LunarTerminalUpdater {
                 val body = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                 val parsed = JSONObject(body)
                 if (!parsed.optString("kind", "").equals("status", ignoreCase = true)) {
-                    // 未更新の旧GASスクリプトだった場合、このセッション中はプロキシ呼び出しを無効化
-                    gasSupportsStatusProxy = false
+                    // 未更新の旧GASスクリプトだった場合、プロキシ呼び出しを永続的に無効化
+                    persistGasProxySupport(clean, false)
                     return@runCatching null
                 }
-                gasSupportsStatusProxy = true
+                persistGasProxySupport(clean, true)
                 if (!parsed.optBoolean("ok", false)) return@runCatching null
                 val snapshot = parseGasStatusSnapshot(parsed) ?: return@runCatching null
                 snapshot.latestRun?.let { persistRunsCache(null, it) }
@@ -840,7 +859,7 @@ internal object LunarTerminalUpdater {
                     val count = parsed.optJSONArray("changedFiles")?.length() ?: 0
                     val supportsProxy = parsed.optBoolean("supportsStatusProxy", false)
                     if (ok) {
-                        gasSupportsStatusProxy = supportsProxy
+                        persistGasProxySupport(clean, supportsProxy)
                     }
                     val snapshot = parsed.optJSONObject("statusSnapshot")
                         ?.takeIf { it.optBoolean("ok", false) }
@@ -855,6 +874,7 @@ internal object LunarTerminalUpdater {
                         statusSnapshot = snapshot
                     )
                 } else {
+                    persistGasProxySupport(clean, false)
                     GasBuildTriggerResult(true, "Sent change check request")
                 }
             } finally {
@@ -1046,7 +1066,7 @@ internal object LunarTerminalUpdater {
                 )
             }
 
-            if (initialGasSnapshot == null && savedGasUrl.isNotBlank() && gasSupportsStatusProxy != false) {
+            if (initialGasSnapshot == null && savedGasUrl.isNotBlank() && gasSupportsStatusProxy) {
                 initialGasSnapshot = fetchGasStatusSnapshot(savedGasUrl)
             }
 
@@ -1063,6 +1083,11 @@ internal object LunarTerminalUpdater {
                         val statusEn = if (runInfo.status.equals("queued", ignoreCase = true)) "queued" else "building"
                         updateState {
                             it.copy(
+                                step1Detail = if (includeDriveSync && pushedCount == 0 && it.step1State == StepState.DONE) {
+                                    "Already synced to GitHub (build in progress)"
+                                } else {
+                                    it.step1Detail
+                                },
                                 step2State = StepState.BUILDING,
                                 step2Detail = "Cloud build is currently $statusEn (usually 1–2 min)"
                             )
@@ -1220,7 +1245,7 @@ internal object LunarTerminalUpdater {
                     delay(1000L)
                 }
 
-                val pollGasSnapshot = if (savedGasUrl.isNotBlank() && gasSupportsStatusProxy != false) {
+                val pollGasSnapshot = if (savedGasUrl.isNotBlank() && gasSupportsStatusProxy) {
                     fetchGasStatusSnapshot(savedGasUrl)
                 } else null
 
@@ -1245,7 +1270,7 @@ internal object LunarTerminalUpdater {
                     }
                     val errLog = if (runCheck.conclusion.equals("failure", ignoreCase = true)) {
                         pollGasSnapshot?.buildErrorLog
-                            ?: (if (savedGasUrl.isNotBlank() && gasSupportsStatusProxy != false) {
+                            ?: (if (savedGasUrl.isNotBlank() && gasSupportsStatusProxy) {
                                 fetchGasStatusSnapshot(savedGasUrl, includeErrorLog = true)?.buildErrorLog
                             } else null)
                             ?: fetchLatestBuildErrorLog()
