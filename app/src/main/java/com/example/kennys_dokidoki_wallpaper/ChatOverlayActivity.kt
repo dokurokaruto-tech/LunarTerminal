@@ -841,7 +841,46 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
     }
 
+    private fun isStatusBarHidden(): Boolean =
+        getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .getBoolean("chat_hide_status_bar", true)
+
+    private fun applyStatusBarVisibility() {
+        val hide = isStatusBarHidden()
+        val win = window ?: return
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            val lp = win.attributes
+            lp.layoutInDisplayCutoutMode = if (hide) {
+                android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            } else {
+                android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+            }
+            win.attributes = lp
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            win.insetsController?.let { ctrl ->
+                if (hide) {
+                    ctrl.systemBarsBehavior =
+                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    ctrl.hide(android.view.WindowInsets.Type.statusBars())
+                } else {
+                    ctrl.show(android.view.WindowInsets.Type.statusBars())
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val flags = win.decorView.systemUiVisibility
+            @Suppress("DEPRECATION")
+            win.decorView.systemUiVisibility = if (hide) {
+                flags or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            } else {
+                flags and View.SYSTEM_UI_FLAG_FULLSCREEN.inv() and View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY.inv()
+            }
+        }
+    }
+
     private fun getTopStatusInsetPx(): Float {
+        if (isStatusBarHidden()) return 0f
         val insets = window?.decorView?.rootWindowInsets
         val top = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             insets?.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars())?.top ?: 0
@@ -894,6 +933,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyStatusBarVisibility()
         updateRemotePointerCapture(hasFocus)
     }
 
@@ -3278,6 +3318,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         recyclerView.clipToPadding = false
         fadeLayout.invalidate()
+        applyStatusBarVisibility()
         updateRichTextFeverAnimation()
     }
 
@@ -3342,6 +3383,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
         }
         ChatGenerationManager.registerListener(this)
+        applyStatusBarVisibility()
         updateRichTextFeverAnimation()
         triggerCloudSync(force = false, showFeedback = false)
     }
@@ -3477,6 +3519,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             key == "chat_bubble_opacity" ||
             key == "chat_bubble_width" ||
             key == "chat_input_opacity" ||
+            key == "chat_hide_status_bar" ||
             key == ChatRichTextFormatter.PREF_PRESET_KEY ||
             key.startsWith("chat_fade_")
         val isCounterKey = key == "chat_llm_engine" ||
@@ -4539,6 +4582,38 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
             rootContainer.addView(styleHint)
 
+            val statusDivider = View(md3Context).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 1.dp()
+                ).apply {
+                    topMargin = 10.dp()
+                    bottomMargin = 10.dp()
+                }
+                setBackgroundColor(Color.parseColor("#33FFFFFF"))
+            }
+            rootContainer.addView(statusDivider)
+
+            val swHideStatusBar = SwitchCompat(md3Context).apply {
+                text = "通知バーを隠す（全画面・上端スクロール対応）"
+                textSize = 13f
+                setTextColor(Color.parseColor("#E6E1E5"))
+                isChecked = prefs.getBoolean("chat_hide_status_bar", true)
+                setPadding(0, 4.dp(), 0, 4.dp())
+                setOnCheckedChangeListener { _, checked ->
+                    prefs.edit().putBoolean("chat_hide_status_bar", checked).apply()
+                    applyStatusBarVisibility()
+                }
+            }
+            rootContainer.addView(swHideStatusBar)
+
+            val statusHint = TextView(md3Context).apply {
+                text = "ONにすると画面最上部までチャットが広がり、コントローラー上端でもスティックを離した瞬間にピタッと止まります（通知は上からスワイプで一時表示）。"
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#9E98A6"))
+                setPadding(0, 2.dp(), 0, 6.dp())
+            }
+            rootContainer.addView(statusHint)
+
             val remoteTitle = TextView(md3Context).apply {
                 text = "Bluetooth リモコン操作"
                 textSize = 14f
@@ -4666,13 +4741,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                             }
                         }
                         MotionEvent.ACTION_HOVER_EXIT -> {
-                            // カーソルが上端の通知バー領域へ突き抜けた直後は、下へ戻すまで上スクロールを継続する
-                            val topExitZone = getTopStatusInsetPx() + 72f * resources.displayMetrics.density
-                            if (!remoteLastHoverY.isNaN() && remoteLastHoverY <= topExitZone && remoteLastHoverDy <= 0f) {
-                                remoteTopExitAutoScrollUntilMs = System.currentTimeMillis() + 5000L
-                                updateRemoteHoverScroll(-1)
-                            } else {
+                            // 通知バー非表示時は上端でもアプリ内に留まるため、離した瞬間に即停止
+                            if (isStatusBarHidden()) {
                                 stopRemoteHoverScroll()
+                            } else {
+                                // 通知バー表示時のみ、上端突き抜け直後の継続スクロールフォールバックを使用
+                                val topExitZone = getTopStatusInsetPx() + 72f * resources.displayMetrics.density
+                                if (!remoteLastHoverY.isNaN() && remoteLastHoverY <= topExitZone && remoteLastHoverDy <= 0f) {
+                                    remoteTopExitAutoScrollUntilMs = System.currentTimeMillis() + 5000L
+                                    updateRemoteHoverScroll(-1)
+                                } else {
+                                    stopRemoteHoverScroll()
+                                }
                             }
                         }
                     }
