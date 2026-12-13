@@ -22,6 +22,9 @@ import kotlinx.coroutines.launch
  */
 internal object ChatSuggestionRetry {
     private const val HTTP_OK = 200
+    private const val MAX_RETRY_HISTORY_MESSAGES = 4
+    private const val SUGGEST_RETRY_MAX_TOKENS = 256
+    private const val DEFAULT_HELPER_MAX_TOKENS = 512
     private const val RETRY_INSTRUCTION =
         "上の会話の流れを踏まえ、直前のアシスタント発言に対するユーザーの返信候補だけを出力してください。" +
             "本文や前置きは一切書かず、<<<SUGGESTIONS>>> ブロックのみを出力すること。"
@@ -35,8 +38,9 @@ internal object ChatSuggestionRetry {
     ): String? = generateRaw(
         context = context,
         systemPrompt = systemPrompt + "\n\n" + rules,
-        history = history,
-        request = RETRY_INSTRUCTION
+        history = history.takeLast(MAX_RETRY_HISTORY_MESSAGES),
+        request = RETRY_INSTRUCTION,
+        maxTokens = SUGGEST_RETRY_MAX_TOKENS
     )
 
     /** Runs a one-off text request through the currently selected cloud or local engine. */
@@ -44,7 +48,8 @@ internal object ChatSuggestionRetry {
         context: Context,
         systemPrompt: String,
         history: List<ChatNode>,
-        request: String
+        request: String,
+        maxTokens: Int = DEFAULT_HELPER_MAX_TOKENS
     ): String? {
         val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
         val engine = prefs.getString("chat_llm_engine", "CLOUD") ?: "CLOUD"
@@ -53,7 +58,7 @@ internal object ChatSuggestionRetry {
             if (engine == "LOCAL") {
                 local(prefs, systemPrompt, messages)
             } else {
-                cloud(context, systemPrompt, messages)
+                cloud(context, systemPrompt, messages, maxTokens)
             }
         }.getOrNull()
     }
@@ -66,7 +71,7 @@ internal object ChatSuggestionRetry {
         return parsed.takeIf { it.hasSuggestions }
     }
 
-    private suspend fun cloud(context: Context, system: String, messages: List<ChatNode>): String? =
+    private suspend fun cloud(context: Context, system: String, messages: List<ChatNode>, maxTokens: Int): String? =
         withContext(Dispatchers.IO) {
             val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
             val provider = prefs.getString("chat_cloud_provider", "GROK") ?: "GROK"
@@ -96,6 +101,7 @@ internal object ChatSuggestionRetry {
                     }
                 })
                 if (provider == "OPENROUTER") {
+                    put("max_tokens", maxTokens)
                     OpenRouterRouting.apply(prefs, model, this)
                     ChatReasoningPolicy.applyOpenRouter(
                         prefs,

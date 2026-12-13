@@ -53,7 +53,7 @@ class ChatReasoningPolicyTest {
         val supportedEnabled = JSONObject()
         ChatReasoningPolicy.applyOpenRouter(prefs, "model/reasoner", supportedEnabled)
         val reasoningOn = supportedEnabled.getJSONObject("reasoning")
-        assertTrue(reasoningOn.getBoolean("enabled"))
+        assertEquals(ChatReasoningPolicy.Effort.DEFAULT.apiValue, reasoningOn.getString("effort"))
         assertFalse(reasoningOn.getBoolean("exclude"))
 
         val helperEnabled = JSONObject()
@@ -64,7 +64,7 @@ class ChatReasoningPolicyTest {
             ChatReasoningPolicy.RequestPurpose.BACKGROUND_HELPER
         )
         val helperReasoning = helperEnabled.getJSONObject("reasoning")
-        assertTrue(helperReasoning.getBoolean("enabled"))
+        assertFalse(helperReasoning.getBoolean("enabled"))
         assertTrue(helperReasoning.getBoolean("exclude"))
 
         ChatReasoningPolicy.toggle(prefs)

@@ -42,6 +42,13 @@ internal object ChatReplyLengthPolicy {
         return (normalized / 500).coerceIn(1, 10)
     }
 
+    /** 目標文字数に応じた安全な max_tokens 上限を返す（OFF時は 16384）。 */
+    fun maxTokensFor(targetChars: Int): Int {
+        val normalized = normalize(targetChars)
+        if (normalized <= 0) return OPENROUTER_MAX_TOKENS
+        return ((normalized * 2.5).toInt() + 1024).coerceIn(2048, OPENROUTER_MAX_TOKENS)
+    }
+
     fun summary(prefs: SharedPreferences): String = summaryFor(fromPrefs(prefs))
 
     fun summaryFor(chars: Int): String {

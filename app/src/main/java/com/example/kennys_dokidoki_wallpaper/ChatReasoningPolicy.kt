@@ -259,13 +259,13 @@ internal object ChatReasoningPolicy {
         if (!supportsOpenRouter(modelId, cached)) {
             return
         }
-        val enabled = Mode.fromPrefs(prefs) == Mode.ENABLED
-        val exclude = !enabled || purpose == RequestPurpose.BACKGROUND_HELPER
+        // 補助リクエスト（サジェスト再生成・最初のセリフ生成など）は思考トークンの裏課金を防ぐため必ず無効化する。
+        val enabled = Mode.fromPrefs(prefs) == Mode.ENABLED && purpose != RequestPurpose.BACKGROUND_HELPER
         val reasoningObj = if (enabled) {
             val effort = Effort.fromPrefs(prefs)
             JSONObject()
                 .put("effort", effort.apiValue)
-                .put("exclude", exclude)
+                .put("exclude", false)
         } else {
             JSONObject()
                 .put("enabled", false)

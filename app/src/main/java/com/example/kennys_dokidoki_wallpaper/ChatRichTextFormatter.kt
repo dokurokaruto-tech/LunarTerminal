@@ -117,6 +117,28 @@ object ChatRichTextFormatter {
 
     const val PREF_PRESET_KEY = "chat_text_style_preset"
     const val PREF_MARKUP_PROMPT_KEY = "chat_rich_markup_prompt_enabled"
+    const val PREF_LIGHTWEIGHT_RENDER_KEY = "chat_lightweight_render_mode"
+
+    /** タブレット・廉価端末向けの軽量描画モード（広域ぼかし・パーティクル・高頻度再描画をカット） */
+    @Volatile
+    var lightweightMode: Boolean = false
+
+    fun loadLightweightMode(context: Context): Boolean {
+        val enabled = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .getBoolean(PREF_LIGHTWEIGHT_RENDER_KEY, false)
+        lightweightMode = enabled
+        return enabled
+    }
+
+    fun isLightweightMode(context: Context): Boolean = loadLightweightMode(context)
+
+    fun setLightweightMode(context: Context, enabled: Boolean) {
+        lightweightMode = enabled
+        context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_LIGHTWEIGHT_RENDER_KEY, enabled)
+            .apply()
+    }
 
     /** Shared 0f..1f animation phase updated by ChatOverlayActivity when an animated preset is active. */
     @Volatile
@@ -1305,8 +1327,8 @@ object ChatRichTextFormatter {
             isStrongPunchline -> {
                 out.setSpan(StyleSpan(Typeface.BOLD), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 out.setSpan(RelativeSizeSpan(palette.charDialogueScale + 0.08f), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                if (preset == Preset.PACHINKO_FEVER && (end - start) <= 20) {
-                    out.setSpan(PachinkoRainbowShakeSpan(density), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (preset == Preset.PACHINKO_FEVER && !lightweightMode && (end - start) <= 20) {
+                    applyPerCharRainbowShake(out, start, end, density)
                 } else if (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) {
                     out.setSpan(RainbowNeonSpan(density, withUnderline = (preset == Preset.PACHINKO_FEVER)), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
@@ -1458,8 +1480,8 @@ object ChatRichTextFormatter {
                 TokenKind.EMPHASIS -> {
                     if (isPachinko) {
                         if (isSlotRainbowInternal(PachinkoColorSlot.EMPHASIS)) {
-                            if ((e - s) <= 20) {
-                                out.setSpan(PachinkoRainbowShakeSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            if (!lightweightMode && (e - s) <= 20) {
+                                applyPerCharRainbowShake(out, s, e, density)
                             } else {
                                 out.setSpan(RainbowNeonSpan(density, withUnderline = true), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                             }
@@ -1493,9 +1515,9 @@ object ChatRichTextFormatter {
                     }
                 }
                 TokenKind.MARKER -> {
-                    if (isPachinko && (e - s) <= 18) {
+                    if (!lightweightMode && isPachinko && (e - s) <= 5) {
                         out.setSpan(TigerStripeSparkleSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    } else if (isCasino && (e - s) <= 18) {
+                    } else if (!lightweightMode && isCasino && (e - s) <= 5) {
                         out.setSpan(CasinoGoldSparkleSpan(density), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     } else if (isCasino || isPachinko) {
                         out.setSpan(BackgroundColorSpan(Color.parseColor("#40FFD700")), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1561,7 +1583,7 @@ object ChatRichTextFormatter {
             tp.shader = null
             tp.color = textColor
             if (glowRadius > 0f && glowColor != Color.TRANSPARENT) {
-                tp.setShadowLayer(glowRadius, 0f, 0f, glowColor)
+                if (!lightweightMode) tp.setShadowLayer(glowRadius, 0f, 0f, glowColor) else tp.clearShadowLayer()
             }
         }
     }
@@ -1691,7 +1713,7 @@ object ChatRichTextFormatter {
             hsv[0] = (phase * 360f) % 360f
             val glowColor = Color.HSVToColor(235, hsv)
             val pulse = 0.85f + 0.25f * sin(phase * 2.0 * PI).toFloat()
-            tp.setShadowLayer((10f * density * pulse).coerceAtMost(24f), 0f, 0f, glowColor)
+            if (!lightweightMode) tp.setShadowLayer((10f * density * pulse).coerceAtMost(24f), 0f, 0f, glowColor) else tp.clearShadowLayer()
             if (withUnderline) {
                 tp.isUnderlineText = true
             }
@@ -1723,7 +1745,7 @@ object ChatRichTextFormatter {
             shader.setLocalMatrix(matrix)
             tp.shader = shader
             val glowAlpha = (165 + 75 * sin(phase * 4.0 * PI)).toInt().coerceIn(110, 245)
-            tp.setShadowLayer((7f * density).coerceAtMost(18f), 0f, 0f, Color.argb(glowAlpha, 255, 215, 0))
+            if (!lightweightMode) tp.setShadowLayer((7f * density).coerceAtMost(18f), 0f, 0f, Color.argb(glowAlpha, 255, 215, 0)) else tp.clearShadowLayer()
         }
     }
 
@@ -1848,7 +1870,7 @@ object ChatRichTextFormatter {
             val b = (133 + (75 * pulse).toInt()).coerceIn(130, 225)
             tp.color = Color.rgb(255, g, b)
             val radius = ((5.5f + 6.5f * pulse) * density).coerceAtMost(22f)
-            tp.setShadowLayer(radius, 0f, 0f, Color.argb(235, 255, 42, 133))
+            if (!lightweightMode) tp.setShadowLayer(radius, 0f, 0f, Color.argb(235, 255, 42, 133)) else tp.clearShadowLayer()
         }
     }
 
@@ -1918,7 +1940,31 @@ object ChatRichTextFormatter {
     /**
      * Pachinko fever rainbow text with subtle live wave/tremble vibration for short emphasis spans.
      */
-    private class PachinkoRainbowShakeSpan(private val density: Float) : ReplacementSpan() {
+    /**
+     * 1文字ずつ PachinkoRainbowShakeSpan を付与することで、行末での自然な折り返し改行を維持しながら
+     * 滑らかな波打ち虹シェイク演出を実現する（ReplacementSpanの1行はみ出し防止）。
+     */
+    private fun applyPerCharRainbowShake(out: SpannableStringBuilder, start: Int, end: Int, density: Float) {
+        var idx = start
+        var charIndex = 0
+        while (idx < end) {
+            val step = Character.charCount(Character.codePointAt(out, idx)).coerceAtLeast(1)
+            val next = (idx + step).coerceAtMost(end)
+            out.setSpan(
+                PachinkoRainbowShakeSpan(density, charIndex),
+                idx,
+                next,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            idx = next
+            charIndex++
+        }
+    }
+
+    private class PachinkoRainbowShakeSpan(
+        private val density: Float,
+        private val charPhaseIndex: Int = 0
+    ) : ReplacementSpan() {
         private val cycleWidthPx = (150f * density).coerceAtLeast(160f)
         private val shader = LinearGradient(
             0f, 0f, cycleWidthPx, 0f,
@@ -2372,24 +2418,12 @@ object ChatRichTextFormatter {
         private val density: Float,
         private val hitCount: Int = 0
     ) : CharacterStyle(), UpdateAppearance {
-        private val blurRadius = when (hitCount) {
-            0 -> (6.8f * density).coerceAtLeast(8.5f)
-            1 -> (4.9f * density).coerceAtLeast(6.0f)
-            else -> (3.1f * density).coerceAtLeast(3.8f)
-        }
-        private val blurFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
-        private val textAlpha = when (hitCount) {
-            0 -> 112
-            1 -> 148
-            else -> 186
-        }
-
+        // CPU負荷の高いBlurMaskFilterを廃止し、封印中は完全透明（ネタバレ防止＆超軽量）にする
         override fun updateDrawState(tp: TextPaint) {
             tp.shader = null
-            tp.maskFilter = blurFilter
-            tp.color = Color.argb(textAlpha, 255, 255, 255)
-            val glowColor = Color.argb(if (hitCount >= 2) 235 else 215, 255, 255, 255)
-            tp.setShadowLayer((11f * density).coerceAtMost(24f), 0f, 0f, glowColor)
+            tp.maskFilter = null
+            tp.clearShadowLayer()
+            tp.color = Color.TRANSPARENT
         }
     }
 
@@ -2730,7 +2764,7 @@ object ChatRichTextFormatter {
             hsv[0] = ((1f - phase) * 360f) % 360f
             val glowColor = Color.HSVToColor(245, hsv)
             val pulse = 0.85f + 0.30f * sin(phase * 6.0 * PI).toFloat()
-            tp.setShadowLayer((13f * density * pulse).coerceAtMost(25f), 0f, 0f, glowColor)
+            if (!lightweightMode) tp.setShadowLayer((13f * density * pulse).coerceAtMost(25f), 0f, 0f, glowColor) else tp.clearShadowLayer()
         }
     }
 
@@ -2747,7 +2781,7 @@ object ChatRichTextFormatter {
             tp.shader = null
             tp.color = textColor
             val pulse = 0.85f + 0.30f * sin(phase * 6.0 * PI).toFloat()
-            tp.setShadowLayer((13f * density * pulse).coerceAtMost(25f), 0f, 0f, textColor)
+            if (!lightweightMode) tp.setShadowLayer((13f * density * pulse).coerceAtMost(25f), 0f, 0f, textColor) else tp.clearShadowLayer()
         }
     }
 

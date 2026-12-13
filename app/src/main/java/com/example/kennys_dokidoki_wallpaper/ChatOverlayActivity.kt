@@ -105,6 +105,9 @@ class FadingLayout @JvmOverloads constructor(
     private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
     }
+    private var cachedFadeGradient: LinearGradient? = null
+    private var cachedFadeStart: Float = Float.NaN
+    private var cachedFadeHeight: Float = Float.NaN
 
     // フェード領域の上からでも全画面でスムーズにチャットをスクロールできるよう、
     // タッチイベントの遮断は行わず子ビュー（RecyclerView）へそのまま渡す。
@@ -114,19 +117,42 @@ class FadingLayout @JvmOverloads constructor(
             super.dispatchDraw(canvas)
             return
         }
-        val saveLayer = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
-        super.dispatchDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
 
-        val gradient = LinearGradient(
-            0f, fadeStart,
-            0f, fadeStart + fadeHeight,
-            intArrayOf(0x00000000, 0xFF000000.toInt()),
-            null,
-            Shader.TileMode.CLAMP
-        )
-        maskPaint.shader = gradient
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), maskPaint)
-        canvas.restoreToCount(saveLayer)
+        val bandTop = fadeStart.coerceIn(0f, h)
+        val bandBottom = (fadeStart + fadeHeight).coerceIn(bandTop, h)
+
+        // 1. フェード帯より下のメイン領域は saveLayer なしで直接描画（GPU負荷を大幅削減）
+        if (bandBottom < h) {
+            val mainSave = canvas.save()
+            canvas.clipRect(0f, bandBottom, w, h)
+            super.dispatchDraw(canvas)
+            canvas.restoreToCount(mainSave)
+        }
+
+        // 2. 薄いフェード帯（bandTop..bandBottom）だけ最小サイズの saveLayer でマスク合成
+        if (bandBottom > bandTop) {
+            if (cachedFadeGradient == null || cachedFadeStart != fadeStart || cachedFadeHeight != fadeHeight) {
+                cachedFadeStart = fadeStart
+                cachedFadeHeight = fadeHeight
+                cachedFadeGradient = LinearGradient(
+                    0f, fadeStart,
+                    0f, fadeStart + fadeHeight,
+                    intArrayOf(0x00000000, 0xFF000000.toInt()),
+                    null,
+                    Shader.TileMode.CLAMP
+                )
+                maskPaint.shader = cachedFadeGradient
+            }
+            val bandSave = canvas.saveLayer(0f, bandTop, w, bandBottom, null)
+            canvas.clipRect(0f, bandTop, w, bandBottom)
+            super.dispatchDraw(canvas)
+            canvas.drawRect(0f, bandTop, w, bandBottom, maskPaint)
+            canvas.restoreToCount(bandSave)
+        }
+        // bandTop より上は完全透明なので描画自体をスキップ
     }
 }
 
@@ -189,6 +215,14 @@ class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.
         bgPaint.alpha = backdropAlpha.coerceIn(25, 245)
         canvas.drawRoundRect(rect, cornerPx, cornerPx, bgPaint)
 
+        // 軽量描画モード時はボケ玉パーティクルと回転SweepGradientを省略し、静的ゴールド枠のみで描画
+        if (ChatRichTextFormatter.lightweightMode) {
+            borderPaint.shader = null
+            borderPaint.color = Color.parseColor("#CCFFD700")
+            canvas.drawRoundRect(rect, cornerPx, cornerPx, borderPaint)
+            return
+        }
+
         // 2. Ultra-subtle floating bokeh particles behind the text (clipped inside bubble)
         val phase = ChatRichTextFormatter.animationPhase
         val save = canvas.save()
@@ -220,8 +254,8 @@ class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.
                 ),
                 null
             )
-            borderPaint.shader = sweepShader
         }
+        borderPaint.shader = sweepShader
         sweepMatrix.setRotate(phase * 360f, rect.centerX(), rect.centerY())
         sweepShader?.setLocalMatrix(sweepMatrix)
         canvas.drawRoundRect(rect, cornerPx, cornerPx, borderPaint)
@@ -261,6 +295,7 @@ private class Pachinko3DKakuteiBannerView(context: Context) : View(context) {
     )
     private val sparks = ArrayList<Spark>(28)
 
+    private val reusablePath = android.graphics.Path()
     private val rayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val sparkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -329,19 +364,18 @@ private class Pachinko3DKakuteiBannerView(context: Context) : View(context) {
         if (alphaInt <= 0 || radius <= 1f) return
         sparkPaint.shader = null
         sparkPaint.color = Color.argb(alphaInt, 255, 255, 255)
-        // 4-point diamond star flare
-        val path = android.graphics.Path().apply {
-            moveTo(cx, cy - radius)
-            lineTo(cx + radius * 0.22f, cy - radius * 0.22f)
-            lineTo(cx + radius, cy)
-            lineTo(cx + radius * 0.22f, cy + radius * 0.22f)
-            lineTo(cx, cy + radius)
-            lineTo(cx - radius * 0.22f, cy + radius * 0.22f)
-            lineTo(cx - radius, cy)
-            lineTo(cx - radius * 0.22f, cy - radius * 0.22f)
-            close()
-        }
-        canvas.drawPath(path, sparkPaint)
+        // 4-point diamond star flare (reuse path to avoid per-frame GC)
+        reusablePath.reset()
+        reusablePath.moveTo(cx, cy - radius)
+        reusablePath.lineTo(cx + radius * 0.22f, cy - radius * 0.22f)
+        reusablePath.lineTo(cx + radius, cy)
+        reusablePath.lineTo(cx + radius * 0.22f, cy + radius * 0.22f)
+        reusablePath.lineTo(cx, cy + radius)
+        reusablePath.lineTo(cx - radius * 0.22f, cy + radius * 0.22f)
+        reusablePath.lineTo(cx - radius, cy)
+        reusablePath.lineTo(cx - radius * 0.22f, cy - radius * 0.22f)
+        reusablePath.close()
+        canvas.drawPath(reusablePath, sparkPaint)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -368,8 +402,10 @@ private class Pachinko3DKakuteiBannerView(context: Context) : View(context) {
             canvas.drawRect(0f, 0f, w, h, flashPaint)
         }
 
+        val lightMode = ChatRichTextFormatter.lightweightMode
+
         // 2. High-energy Pachinko radial speed-lines (magenta / cyan / crimson / gold / white)
-        val rayCount = 24
+        val rayCount = if (lightMode) 12 else 24
         val maxR = kotlin.math.hypot(w.toDouble(), h.toDouble()).toFloat() * 0.72f
         val rayColors = intArrayOf(
             Color.parseColor("#FF00AA"),
@@ -409,14 +445,13 @@ private class Pachinko3DKakuteiBannerView(context: Context) : View(context) {
             sparkPaint.shader = null
             sparkPaint.color = Color.argb(sAlpha, Color.red(sp.color), Color.green(sp.color), Color.blue(sp.color))
             val r = sp.size * (1f - p * 0.35f)
-            val dpPath = android.graphics.Path().apply {
-                moveTo(sx, sy - r)
-                lineTo(sx + r * 0.55f, sy)
-                lineTo(sx, sy + r)
-                lineTo(sx - r * 0.55f, sy)
-                close()
-            }
-            canvas.drawPath(dpPath, sparkPaint)
+            reusablePath.reset()
+            reusablePath.moveTo(sx, sy - r)
+            reusablePath.lineTo(sx + r * 0.55f, sy)
+            reusablePath.lineTo(sx, sy + r)
+            reusablePath.lineTo(sx - r * 0.55f, sy)
+            reusablePath.close()
+            canvas.drawPath(reusablePath, sparkPaint)
         }
 
         // 4. 3D Perspective Camera Transform (slam in from Z-depth with dynamic tilt)
@@ -460,7 +495,8 @@ private class Pachinko3DKakuteiBannerView(context: Context) : View(context) {
         subPaint.style = Paint.Style.FILL_AND_STROKE
         subPaint.strokeWidth = 6f * density
         subPaint.color = Color.argb(alpha255, 24, 6, 48)
-        for (d in 5 downTo 1) {
+        val topDepth = if (lightMode) 2 else 5
+        for (d in topDepth downTo 1) {
             canvas.drawText(topLabel, cx + d * 1.1f * density, topY + d * 1.3f * density, subPaint)
         }
         // Silver-white outline
@@ -494,8 +530,9 @@ private class Pachinko3DKakuteiBannerView(context: Context) : View(context) {
         textPaint.style = Paint.Style.FILL_AND_STROKE
         textPaint.strokeJoin = Paint.Join.ROUND
         textPaint.strokeWidth = 10f * density
-        for (layer in 11 downTo 1) {
-            val t = layer / 11f
+        val mainDepth = if (lightMode) 4 else 11
+        for (layer in mainDepth downTo 1) {
+            val t = layer / mainDepth.toFloat()
             val rCol = (60 + (1f - t) * 150).toInt().coerceIn(0, 255)
             val gCol = (12 + (1f - t) * 55).toInt().coerceIn(0, 255)
             val bCol = (35 + t * 40).toInt().coerceIn(0, 255)
@@ -1306,7 +1343,11 @@ class ChatAdapter(
             displayText.startsWith("📥")
         if (isStatus && textStylePreset == ChatRichTextFormatter.Preset.PACHINKO_FEVER) {
             textView.movementMethod = null
-            textView.setShadowLayer(4f, 0f, 0f, Color.argb(200, 255, 190, 0))
+            if (ChatRichTextFormatter.lightweightMode) {
+                textView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            } else {
+                textView.setShadowLayer(4f, 0f, 0f, Color.argb(200, 255, 190, 0))
+            }
             val orbText = formatPachinkoReserveOrb(displayText)
             textView.text = orbText
             return
@@ -1338,7 +1379,11 @@ class ChatAdapter(
             }
             return
         }
-        textView.setShadowLayer(3.5f, 0f, 1.2f, Color.argb(175, 0, 0, 0))
+        if (ChatRichTextFormatter.lightweightMode) {
+            textView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+        } else {
+            textView.setShadowLayer(3.5f, 0f, 1.2f, Color.argb(175, 0, 0, 0))
+        }
         val formatted = ChatRichTextFormatter.format(
             rawText = displayText,
             preset = textStylePreset,
@@ -2227,6 +2272,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private lateinit var recyclerView: RecyclerView
     private val chatStick = ChatStickToBottom()
     private var userScrollingChat = false
+    private var isChatScrolling = false
+    private var lastChatScrollUptimeMs: Long = 0L
+    private var lastSweetSpotCheckMs: Long = 0L
     private var bottomScrollSeq = 0
     private var viewportRestoreSeq = 0
     private var pendingGrowthCompensationView: View? = null
@@ -3152,22 +3200,28 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
                 when (newState) {
                     RecyclerView.SCROLL_STATE_DRAGGING -> {
+                        isChatScrolling = true
+                        lastChatScrollUptimeMs = android.os.SystemClock.uptimeMillis()
                         userScrollingChat = true
                         viewportRestoreSeq++
                         cancelPendingBottomScroll()
                         chatStick.onUserMoved(chatDistanceFromBottomPx(), allowRejoin = false)
                     }
                     RecyclerView.SCROLL_STATE_SETTLING -> {
+                        isChatScrolling = true
+                        lastChatScrollUptimeMs = android.os.SystemClock.uptimeMillis()
                         if (userScrollingChat) {
                             chatStick.onUserMoved(chatDistanceFromBottomPx(), allowRejoin = false)
                         }
                     }
                     RecyclerView.SCROLL_STATE_IDLE -> {
+                        isChatScrolling = false
                         if (userScrollingChat) {
                             chatStick.onUserMoved(chatDistanceFromBottomPx(), allowRejoin = true)
                         }
                         userScrollingChat = false
                         saveChatViewport()
+                        checkPachinkoSweetSpotArming()
                         if (ChatGenerationManager.isGenerating &&
                             ::adapter.isInitialized &&
                             displayMessages.isNotEmpty()
@@ -3196,13 +3250,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
 
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                if (dx != 0 || dy != 0) {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    lastChatScrollUptimeMs = now
+                    if (now - lastSweetSpotCheckMs >= 90L) {
+                        lastSweetSpotCheckMs = now
+                        checkPachinkoSweetSpotArming()
+                    }
+                }
                 if (!userScrollingChat && rv.scrollState != RecyclerView.SCROLL_STATE_DRAGGING) return
                 if (dy < 0) {
                     cancelPendingBottomScroll()
                 }
                 chatStick.onUserMoved(chatDistanceFromBottomPx(), allowRejoin = false)
-                checkPachinkoSweetSpotArming()
-                recyclerView.post { checkPachinkoSweetSpotArming() }
             }
         })
 
@@ -5227,6 +5287,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     private fun applyVisualConfigs() {
         ChatRichTextFormatter.loadPachinkoColors(this)
+        ChatRichTextFormatter.loadLightweightMode(this)
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         applyChatBackgroundDim()
         if (!::adapter.isInitialized) return
@@ -5272,6 +5333,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     private fun updateRichTextFeverAnimation() {
         val shouldRun = replyChatResumed &&
+            !ChatRichTextFormatter.lightweightMode &&
             ChatRichTextFormatter.needsAnimation(ChatRichTextFormatter.currentPreset(this))
         if (!shouldRun) {
             stopRichTextFeverAnimation()
@@ -5285,8 +5347,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             repeatMode = android.animation.ValueAnimator.RESTART
             interpolator = android.view.animation.LinearInterpolator()
             addUpdateListener { anim ->
+                if (ChatRichTextFormatter.lightweightMode) return@addUpdateListener
                 val now = android.os.SystemClock.uptimeMillis()
-                if (now - lastFeverInvalidateMs < 33L) return@addUpdateListener
+                // スクロール中・直後は全吹き出し再描画を一時停止してスクロールFPSを最優先する
+                if (isChatScrolling || now - lastChatScrollUptimeMs < 140L) return@addUpdateListener
+                if (now - lastFeverInvalidateMs < 45L) return@addUpdateListener
                 lastFeverInvalidateMs = now
                 ChatRichTextFormatter.animationPhase = anim.animatedValue as Float
                 if (::recyclerView.isInitialized) {
@@ -6976,6 +7041,30 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             rootContainer.addView(swMarkup)
+
+            val swLightweight = SwitchCompat(md3Context).apply {
+                text = "⚡ 軽量描画モード（タブレット・動作改善向け）"
+                textSize = 13f
+                setTextColor(Color.parseColor("#E6E1E5"))
+                isChecked = ChatRichTextFormatter.loadLightweightMode(this@ChatOverlayActivity)
+                setPadding(0, 6.dp(), 0, 4.dp())
+                setOnCheckedChangeListener { _, checked ->
+                    ChatRichTextFormatter.setLightweightMode(this@ChatOverlayActivity, checked)
+                    applyVisualConfigs()
+                    if (::adapter.isInitialized) {
+                        adapter.notifyDataSetChanged()
+                    }
+                }
+            }
+            rootContainer.addView(swLightweight)
+
+            val lightweightHint = TextView(md3Context).apply {
+                text = "虹色アニメ・文字発光シャドウ・背景パーティクル等を軽量化し、廉価タブレットでも滑らかにスクロールできるようにします。"
+                textSize = 11f
+                setTextColor(Color.parseColor("#9E98A6"))
+                setPadding(0, 0, 0, 6.dp())
+            }
+            rootContainer.addView(lightweightHint)
 
             val styleHint = TextView(md3Context).apply {
                 text = "セリフ・地の文・心の声・ハートを自動色分け。⚡パチンコ激アツでは保留変化・虎柄バッジ・震える虹文字に加え、核心や官能的シーンが封印シールで隠されタップでプチュン＆シェイク解放されます。"
@@ -8984,19 +9073,36 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         val engine = prefs.getString("chat_llm_engine", "CLOUD") ?: "CLOUD"
 
-        var systemPrompt = ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)) + "\n" + getUserPersonaPrompt() + getActiveImageTagsPrompt() + getMemoriesPrompt()
+        // KVキャッシュ効率を最大化するため、全セッション共通の固定指示を先頭に置き、
+        // 画像固有のタグ・詳細など変化しやすい要素を末尾へ並べる。
+        val promptBuilder = StringBuilder()
+        promptBuilder.append(ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)))
         if (ChatRichTextFormatter.isMarkupPromptEnabled(this)) {
-            systemPrompt += ChatRichTextFormatter.markupPromptInstruction()
+            promptBuilder.append(ChatRichTextFormatter.markupPromptInstruction())
         }
-        systemPrompt += ChatRichTextFormatter.pachinkoClimaxPromptInstruction(this)
+        promptBuilder.append(ChatRichTextFormatter.pachinkoClimaxPromptInstruction(this))
 
         val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
         if (isSuggestEnabled) {
-            systemPrompt += "\n\n" + ChatInstructionPolicy.generationSuggestRules(
-                prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
-                prefs.getString("chat_suggest_custom_instructions", "") ?: ""
+            promptBuilder.append("\n\n")
+            promptBuilder.append(
+                ChatInstructionPolicy.generationSuggestRules(
+                    prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
+                    prefs.getString("chat_suggest_custom_instructions", "") ?: ""
+                )
             )
         }
+
+        val replyLengthDirective = ChatReplyLengthPolicy.buildDirective(ChatReplyLengthPolicy.fromPrefs(prefs))
+        if (replyLengthDirective.isNotEmpty()) {
+            promptBuilder.append("\n\n").append(replyLengthDirective)
+        }
+
+        promptBuilder.append("\n")
+        promptBuilder.append(getUserPersonaPrompt())
+        promptBuilder.append(getMemoriesPrompt())
+        promptBuilder.append(getActiveImageTagsPrompt())
+        val systemPrompt = promptBuilder.toString()
 
         val sessionId = currentChatId ?: ""
         ChatGenerationManager.startGeneration(this, engine, sessionId, systemPrompt, chatTree, userNode, aiNode, currentImageEntry?.uri?.toString())
@@ -9552,20 +9658,34 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private fun getActiveImageTagsPrompt(): String {
         val entry = currentImageEntry ?: return ""
         val tags = entry.tags
-        
+
         val builder = StringBuilder()
-        
+
+        // 同一キャラの別画像でもKVキャッシュを共有できるよう、キャラタグを先頭に固定ソートし、
+        // 画像固有の個別詳細設定は末尾に配置する。
+        if (tags.isNotEmpty()) {
+            val effectiveTags = TagManager.getEffectiveTags(tags).sortedWith(
+                compareBy<String>(
+                    { tag ->
+                        val cat = TagManager.categories.firstOrNull { it.tags.contains(tag) }
+                        when {
+                            cat?.name == "キャラクター" || cat?.parentCategoryName == "キャラクター" -> 0
+                            cat?.name == "場所" || cat?.name == "ストーリー" -> 1
+                            else -> 2
+                        }
+                    },
+                    { it }
+                )
+            )
+            builder.append("\n【現在の画像属性（タグ）】:\n")
+            effectiveTags.forEach { builder.append("- $it: ${activePromptFor(it)}\n") }
+        }
+
         val cleanDesc = TavernCardParser.cleanDescriptionText(entry.description)
         if (cleanDesc.isNotBlank()) {
             builder.append("\n【現在の画像の個別詳細設定】:\n$cleanDesc\n")
         }
 
-        if (tags.isNotEmpty()) {
-            val effectiveTags = TagManager.getEffectiveTags(tags)
-            builder.append("\n【現在の画像属性（タグ）】:\n")
-            effectiveTags.forEach { builder.append("- $it: ${activePromptFor(it)}\n") }
-        }
-        
         return builder.toString()
     }
 

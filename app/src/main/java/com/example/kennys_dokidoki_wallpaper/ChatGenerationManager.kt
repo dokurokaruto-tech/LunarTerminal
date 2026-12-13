@@ -526,27 +526,15 @@ object ChatGenerationManager {
             LlmForegroundService.updateNotification(context, "$modelName で返信を生成中... 🧠✨")
 
             val history = getRecentHistory(chatTree, aiNode.parentId)
-            val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
             val targetReplyChars = ChatReplyLengthPolicy.fromPrefs(prefs)
-            
+
+            // KVキャッシュのプレフィックス一致を保つため、履歴メッセージは毎ターン書き換えない。
+            // サジェスト指示・返信ボリューム指示は systemPrompt 側に固定配置する。
             val jsonArray = JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", systemPrompt))
             }
-            for (i in history.indices) {
-                val msg = history[i]
-                val isLatestUser = i == history.lastIndex && msg.isUser
-                val baseUserText = if (isLatestUser) {
-                    ChatReplyLengthPolicy.applyToUserText(msg.text, targetReplyChars)
-                } else {
-                    msg.text
-                }
-                val contentText = ChatInstructionPolicy.applySuggestToUserText(
-                    baseUserText,
-                    isSuggestEnabled && isLatestUser,
-                    prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
-                    prefs.getString("chat_suggest_custom_instructions", "") ?: ""
-                )
-                jsonArray.put(JSONObject().put("role", if (msg.isUser) "user" else "assistant").put("content", contentText))
+            for (msg in history) {
+                jsonArray.put(JSONObject().put("role", if (msg.isUser) "user" else "assistant").put("content", msg.text))
             }
 
             val requestBody = JSONObject().apply {
@@ -554,9 +542,10 @@ object ChatGenerationManager {
                 put("model", modelName)
                 put("stream", true)
                 if (provider == "OPENROUTER") {
-                    put("max_tokens", ChatReplyLengthPolicy.OPENROUTER_MAX_TOKENS)
+                    put("max_tokens", ChatReplyLengthPolicy.maxTokensFor(targetReplyChars))
                     if (sessionId.isNotBlank()) {
                         put("session_id", sessionId)
+                        put("user", sessionId)
                     }
                     put("cache_control", JSONObject().put("type", "ephemeral"))
                     OpenRouterRouting.apply(prefs, modelName, this)
