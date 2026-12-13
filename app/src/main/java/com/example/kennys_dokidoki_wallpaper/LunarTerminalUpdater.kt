@@ -72,10 +72,18 @@ internal data class LunarReleaseInfo(
     val remoteBuildCode: Long?
 )
 
+internal data class GasStatusSnapshot(
+    val latestRun: CloudBuildRunInfo?,
+    val latestRelease: LunarReleaseInfo?,
+    val buildErrorLog: String? = null
+)
+
 internal data class GasBuildTriggerResult(
     val ok: Boolean,
     val message: String,
-    val changedCount: Int = 0
+    val changedCount: Int = 0,
+    val supportsStatusProxy: Boolean = false,
+    val statusSnapshot: GasStatusSnapshot? = null
 )
 
 internal data class CloudBuildRunInfo(
@@ -84,7 +92,11 @@ internal data class CloudBuildRunInfo(
     val htmlUrl: String
 ) {
     val isActive: Boolean
-        get() = status.equals("in_progress", ignoreCase = true) || status.equals("queued", ignoreCase = true)
+        get() = status.equals("in_progress", ignoreCase = true) ||
+            status.equals("queued", ignoreCase = true) ||
+            status.equals("waiting", ignoreCase = true) ||
+            status.equals("pending", ignoreCase = true) ||
+            status.equals("requested", ignoreCase = true)
 }
 
 /**
@@ -105,14 +117,23 @@ internal object LunarTerminalUpdater {
 
     private const val PREFS_NAME = "lunar_terminal_updater_prefs"
     private const val KEY_GAS_TRIGGER_URL = "gas_sync_trigger_url"
+    private const val KEY_CACHED_RELEASE_ETAG = "cached_release_etag"
+    private const val KEY_CACHED_RELEASE_JSON = "cached_release_json"
+    private const val KEY_CACHED_RUNS_ETAG = "cached_runs_etag"
+    private const val KEY_CACHED_RUNS_JSON = "cached_runs_json"
     private const val APK_CACHE_DIR = "apk_updates"
 
     private const val NOTIF_CHANNEL_ID = "lunar_terminal_updates"
     private const val NOTIF_ID_READY = 9041
 
+    private const val POLL_INITIAL_WARMUP_MS = 90_000L
+    private const val POLL_INITIAL_INTERVAL_MS = 40_000L
     private const val POLL_INTERVAL_MS = 25_000L
     private const val RELEASES_LATEST_WEB_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
 
+    @Volatile private var cachedAppContext: Context? = null
+    @Volatile private var cacheLoadedFromPrefs: Boolean = false
+    @Volatile private var gasSupportsStatusProxy: Boolean? = null
     @Volatile private var cachedReleaseEtag: String? = null
     @Volatile private var cachedReleaseInfo: LunarReleaseInfo? = null
     @Volatile private var cachedRunsEtag: String? = null
@@ -205,11 +226,133 @@ internal object LunarTerminalUpdater {
     }
 
     fun saveGasTriggerUrl(context: Context, url: String) {
+        cachedAppContext = context.applicationContext
+        gasSupportsStatusProxy = null
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_GAS_TRIGGER_URL, url.trim())
             .apply()
+    }
+
+    private fun ensureCacheLoaded(context: Context) {
+        cachedAppContext = context.applicationContext
+        if (cacheLoadedFromPrefs) return
+        synchronized(this) {
+            if (cacheLoadedFromPrefs) return
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            cachedReleaseEtag = prefs.getString(KEY_CACHED_RELEASE_ETAG, null)?.takeIf { it.isNotBlank() }
+            cachedRunsEtag = prefs.getString(KEY_CACHED_RUNS_ETAG, null)?.takeIf { it.isNotBlank() }
+            prefs.getString(KEY_CACHED_RELEASE_JSON, null)?.takeIf { it.isNotBlank() }?.let { raw ->
+                runCatching { parseReleaseInfoFromCacheJson(JSONObject(raw)) }.getOrNull()?.let {
+                    cachedReleaseInfo = it
+                }
+            }
+            prefs.getString(KEY_CACHED_RUNS_JSON, null)?.takeIf { it.isNotBlank() }?.let { raw ->
+                runCatching { parseBuildRunFromCacheJson(JSONObject(raw)) }.getOrNull()?.let {
+                    cachedRunsInfo = it
+                }
+            }
+            cacheLoadedFromPrefs = true
+        }
+    }
+
+    private fun persistReleaseCache(etag: String?, info: LunarReleaseInfo?) {
+        if (!etag.isNullOrBlank()) {
+            cachedReleaseEtag = etag
+        }
+        if (info != null) {
+            cachedReleaseInfo = info
+        }
+        val ctx = cachedAppContext ?: return
+        runCatching {
+            val editor = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            if (!etag.isNullOrBlank()) {
+                editor.putString(KEY_CACHED_RELEASE_ETAG, etag)
+            }
+            if (info != null) {
+                val obj = JSONObject().apply {
+                    put("tagName", info.tagName)
+                    put("title", info.title)
+                    put("releaseNotes", info.releaseNotes)
+                    put("publishedAt", info.publishedAt)
+                    put("releasePageUrl", info.releasePageUrl)
+                    put("apkName", info.apkName ?: "")
+                    put("apkDownloadUrl", info.apkDownloadUrl ?: "")
+                    put("apkSizeBytes", info.apkSizeBytes)
+                }
+                editor.putString(KEY_CACHED_RELEASE_JSON, obj.toString())
+            }
+            editor.apply()
+        }
+    }
+
+    private fun persistRunsCache(etag: String?, info: CloudBuildRunInfo?) {
+        if (!etag.isNullOrBlank()) {
+            cachedRunsEtag = etag
+        }
+        if (info != null) {
+            cachedRunsInfo = info
+        }
+        val ctx = cachedAppContext ?: return
+        runCatching {
+            val editor = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            if (!etag.isNullOrBlank()) {
+                editor.putString(KEY_CACHED_RUNS_ETAG, etag)
+            }
+            if (info != null) {
+                val obj = JSONObject().apply {
+                    put("status", info.status)
+                    put("conclusion", info.conclusion)
+                    put("htmlUrl", info.htmlUrl)
+                }
+                editor.putString(KEY_CACHED_RUNS_JSON, obj.toString())
+            }
+            editor.apply()
+        }
+    }
+
+    private fun JSONObject.optNonNullString(key: String, fallback: String = ""): String {
+        if (isNull(key)) return fallback
+        return optString(key, fallback)
+    }
+
+    private fun parseReleaseInfoFromCacheJson(obj: JSONObject): LunarReleaseInfo? {
+        val tagName = obj.optNonNullString("tagName").trim()
+        if (tagName.isEmpty()) return null
+        val apkName = obj.optNonNullString("apkName").trim().takeIf { it.isNotEmpty() }
+        val apkDownloadUrl = obj.optNonNullString("apkDownloadUrl").trim().takeIf { it.isNotEmpty() }
+        return LunarReleaseInfo(
+            tagName = tagName,
+            title = obj.optNonNullString("title").trim().ifEmpty { tagName },
+            releaseNotes = obj.optNonNullString("releaseNotes").trim(),
+            publishedAt = obj.optNonNullString("publishedAt").trim(),
+            releasePageUrl = obj.optNonNullString("releasePageUrl", RELEASES_WEB_URL).trim().ifEmpty { RELEASES_WEB_URL },
+            apkName = apkName,
+            apkDownloadUrl = apkDownloadUrl,
+            apkSizeBytes = obj.optLong("apkSizeBytes", 0L),
+            remoteBuildCode = parseBuildCode(tagName, apkName)
+        )
+    }
+
+    private fun parseBuildRunFromCacheJson(obj: JSONObject): CloudBuildRunInfo? {
+        val status = obj.optNonNullString("status").trim()
+        val conclusion = obj.optNonNullString("conclusion").trim()
+        if (status.isEmpty() && conclusion.isEmpty()) return null
+        return CloudBuildRunInfo(
+            status = status,
+            conclusion = conclusion,
+            htmlUrl = obj.optNonNullString("htmlUrl", ACTIONS_WEB_URL).trim().ifEmpty { ACTIONS_WEB_URL }
+        )
+    }
+
+    private fun appendQueryParams(rawUrl: String, params: List<Pair<String, String>>): String {
+        var out = rawUrl.trim()
+        for ((k, v) in params) {
+            if (out.contains("$k=", ignoreCase = true)) continue
+            out += if (out.contains("?")) "&$k=$v" else "?$k=$v"
+        }
+        return out
     }
 
     internal fun parseBuildCode(tagName: String?, apkName: String?): Long? {
@@ -236,7 +379,7 @@ internal object LunarTerminalUpdater {
                 conn.disconnect()
                 cachedReleaseInfo?.let { return@runCatching it }
             }
-            if (code == 403) {
+            if (code == 403 || code == 429) {
                 conn.disconnect()
                 // GitHub API の未認証レート制限(60回/時)に当たった場合は通常Webリダイレクトで取得
                 return@runCatching fetchLatestReleaseViaWebRedirect()
@@ -282,10 +425,7 @@ internal object LunarTerminalUpdater {
                 apkSizeBytes = apkSize,
                 remoteBuildCode = parseBuildCode(tagName, apkName)
             )
-            if (!newEtag.isNullOrBlank()) {
-                cachedReleaseEtag = newEtag
-            }
-            cachedReleaseInfo = info
+            persistReleaseCache(newEtag, info)
             info
         }
     }
@@ -319,7 +459,7 @@ internal object LunarTerminalUpdater {
             apkSizeBytes = 0L,
             remoteBuildCode = buildCode
         )
-        cachedReleaseInfo = info
+        persistReleaseCache(null, info)
         return info
     }
 
@@ -335,11 +475,26 @@ internal object LunarTerminalUpdater {
                 conn.disconnect()
                 return@runCatching cachedRunsInfo
             }
+            if (code == 403 || code == 429) {
+                conn.disconnect()
+                // GitHub API の未認証レート制限(60回/時)に当たった場合は Actions Web ページから取得
+                val fallback = fetchLatestCloudBuildRunViaWebHtml()
+                if (fallback != null) {
+                    persistRunsCache(null, fallback)
+                    return@runCatching fallback
+                }
+                throw IllegalStateException("GitHub API rate-limited and HTML fallback unavailable (HTTP $code)")
+            }
             val newEtag = conn.getHeaderField("ETag")
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             conn.disconnect()
             if (code !in 200..299) {
+                val fallback = runCatching { fetchLatestCloudBuildRunViaWebHtml() }.getOrNull()
+                if (fallback != null) {
+                    persistRunsCache(null, fallback)
+                    return@runCatching fallback
+                }
                 throw IllegalStateException("Failed to fetch build status (HTTP $code)")
             }
             val runs = JSONObject(body).optJSONArray("workflow_runs")
@@ -353,12 +508,139 @@ internal object LunarTerminalUpdater {
                     htmlUrl = latest.optString("html_url", ACTIONS_WEB_URL).ifBlank { ACTIONS_WEB_URL }
                 )
             }
-            if (!newEtag.isNullOrBlank()) {
-                cachedRunsEtag = newEtag
-            }
-            cachedRunsInfo = info
+            persistRunsCache(newEtag, info)
             info
         }
+    }
+
+    private fun fetchLatestCloudBuildRunViaWebHtml(): CloudBuildRunInfo? {
+        val conn = openHttp(
+            ACTIONS_WEB_URL,
+            acceptHeader = "text/html,application/xhtml+xml",
+            readTimeoutMs = 20_000
+        )
+        return try {
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val html = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            parseLatestCloudBuildRunFromActionsHtml(html)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    internal fun parseLatestCloudBuildRunFromActionsHtml(html: String): CloudBuildRunInfo? {
+        if (html.isBlank()) return null
+
+        fun normalizeRunStatus(raw: String): String {
+            val clean = raw.trim().removePrefix("WORKFLOW_RUN_STATUS_").lowercase(Locale.US)
+            return if (clean == "null" || clean == "none") "" else clean
+        }
+
+        fun normalizeRunConclusion(raw: String): String {
+            val clean = raw.trim().removePrefix("WORKFLOW_RUN_CONCLUSION_").lowercase(Locale.US)
+            return if (clean == "null" || clean == "none") "" else clean
+        }
+
+        // 1. GitHub Actions SSR ページ内の react-app.embeddedData JSON から最新ワークフロー実行を取得
+        val scriptRegex = Regex(
+            """<script[^>]*data-target="react-app\.embeddedData"[^>]*>(.*?)</script>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        for (match in scriptRegex.findAll(html)) {
+            val jsonStr = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (!jsonStr.contains("workflowRuns")) continue
+            val parsed = runCatching { JSONObject(jsonStr) }.getOrNull() ?: continue
+            val runs = parsed.optJSONObject("payload")
+                ?.optJSONObject("allWorkflowRunsRoute")
+                ?.optJSONArray("workflowRuns")
+                ?: continue
+            if (runs.length() == 0) continue
+            val top = runs.optJSONObject(0) ?: continue
+            val stateObj = top.optJSONObject("state")
+            val status = normalizeRunStatus(stateObj?.optString("status", "").orEmpty())
+            val conclusion = normalizeRunConclusion(stateObj?.optString("conclusion", "").orEmpty())
+            val runUrl = top.optString("runUrl", ACTIONS_WEB_URL).trim().ifEmpty { ACTIONS_WEB_URL }
+            if (status.isNotEmpty() || conclusion.isNotEmpty()) {
+                return CloudBuildRunInfo(
+                    status = status,
+                    conclusion = conclusion,
+                    htmlUrl = runUrl
+                )
+            }
+        }
+
+        // 2. フォールバック正規表現（マークアップ構造が変わった場合の保険）
+        val statusMatch = Regex("\"status\"\\s*:\\s*\"WORKFLOW_RUN_STATUS_([A-Z_]+)\"").find(html)
+        val conclusionMatch = Regex("\"conclusion\"\\s*:\\s*\"WORKFLOW_RUN_CONCLUSION_([A-Z_]+)\"").find(html)
+        val urlMatch = Regex("\"runUrl\"\\s*:\\s*\"(https://github\\.com/[^\"]+/actions/runs/\\d+)\"").find(html)
+        if (statusMatch != null) {
+            val status = normalizeRunStatus(statusMatch.groupValues[1])
+            val conclusion = normalizeRunConclusion(conclusionMatch?.groupValues?.getOrNull(1).orEmpty())
+            val runUrl = urlMatch?.groupValues?.getOrNull(1)?.ifBlank { ACTIONS_WEB_URL } ?: ACTIONS_WEB_URL
+            return CloudBuildRunInfo(
+                status = status,
+                conclusion = conclusion,
+                htmlUrl = runUrl
+            )
+        }
+        return null
+    }
+
+    private fun parseGasStatusSnapshot(obj: JSONObject): GasStatusSnapshot? {
+        val runObj = obj.optJSONObject("latestRun")
+        val latestRun = runObj?.let { parseBuildRunFromCacheJson(it) }
+        val relObj = obj.optJSONObject("latestRelease")
+        val latestRelease = relObj?.let { parseReleaseInfoFromCacheJson(it) }
+        val errLog = obj.optNonNullString("buildErrorLog").trim().takeIf { it.isNotEmpty() }
+        if (latestRun == null && latestRelease == null && errLog == null) {
+            return null
+        }
+        return GasStatusSnapshot(
+            latestRun = latestRun,
+            latestRelease = latestRelease,
+            buildErrorLog = errLog
+        )
+    }
+
+    suspend fun fetchGasStatusSnapshot(
+        rawUrl: String,
+        includeErrorLog: Boolean = false
+    ): GasStatusSnapshot? = withContext(Dispatchers.IO) {
+        val clean = rawUrl.trim()
+        if (clean.isEmpty() || gasSupportsStatusProxy == false) {
+            return@withContext null
+        }
+        val params = buildList {
+            add("action" to "status")
+            add("format" to "json")
+            if (includeErrorLog) {
+                add("includeErrorLog" to "1")
+            }
+        }
+        val targetUrl = appendQueryParams(clean, params)
+        runCatching {
+            val conn = openHttpFollowingRedirects(targetUrl, acceptHeader = "application/json", readTimeoutMs = 30_000)
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) return@runCatching null
+                val body = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val parsed = JSONObject(body)
+                if (!parsed.optString("kind", "").equals("status", ignoreCase = true)) {
+                    // 未更新の旧GASスクリプトだった場合、このセッション中はプロキシ呼び出しを無効化
+                    gasSupportsStatusProxy = false
+                    return@runCatching null
+                }
+                gasSupportsStatusProxy = true
+                if (!parsed.optBoolean("ok", false)) return@runCatching null
+                val snapshot = parseGasStatusSnapshot(parsed) ?: return@runCatching null
+                snapshot.latestRun?.let { persistRunsCache(null, it) }
+                snapshot.latestRelease?.let { persistReleaseCache(null, it) }
+                snapshot
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
     }
 
     suspend fun fetchLatestBuildErrorLog(): String? = withContext(Dispatchers.IO) {
@@ -536,11 +818,10 @@ internal object LunarTerminalUpdater {
         if (clean.isEmpty()) {
             return@withContext GasBuildTriggerResult(false, "Cloud Sync URL is not configured")
         }
-        val targetUrl = when {
-            clean.contains("format=json", ignoreCase = true) -> clean
-            clean.contains("?") -> "$clean&format=json"
-            else -> "$clean?format=json"
-        }
+        val targetUrl = appendQueryParams(
+            clean,
+            listOf("format" to "json", "includeStatus" to "1")
+        )
         runCatching {
             val conn = openHttpFollowingRedirects(targetUrl, acceptHeader = "application/json", readTimeoutMs = 90_000)
             try {
@@ -557,7 +838,22 @@ internal object LunarTerminalUpdater {
                         parsed.optString("error", "Completed")
                     }
                     val count = parsed.optJSONArray("changedFiles")?.length() ?: 0
-                    GasBuildTriggerResult(ok = ok, message = msg, changedCount = count)
+                    val supportsProxy = parsed.optBoolean("supportsStatusProxy", false)
+                    if (ok) {
+                        gasSupportsStatusProxy = supportsProxy
+                    }
+                    val snapshot = parsed.optJSONObject("statusSnapshot")
+                        ?.takeIf { it.optBoolean("ok", false) }
+                        ?.let { parseGasStatusSnapshot(it) }
+                    snapshot?.latestRun?.let { persistRunsCache(null, it) }
+                    snapshot?.latestRelease?.let { persistReleaseCache(null, it) }
+                    GasBuildTriggerResult(
+                        ok = ok,
+                        message = msg,
+                        changedCount = count,
+                        supportsStatusProxy = supportsProxy,
+                        statusSnapshot = snapshot
+                    )
                 } else {
                     GasBuildTriggerResult(true, "Sent change check request")
                 }
@@ -644,8 +940,10 @@ internal object LunarTerminalUpdater {
      * ダイアログを閉じてもホーム画面へ戻っても継続し、新しいAPKができたら通知する。
      */
     private fun startUnifiedCheckInBackground(appContext: Context, includeDriveSync: Boolean) {
+        ensureCacheLoaded(appContext)
         backgroundJob?.cancel()
         val (_, localCode) = getCurrentVersionInfo(appContext)
+        val savedGasUrl = getSavedGasTriggerUrl(appContext)
 
         backgroundJob = updaterScope.launch {
             updateState {
@@ -661,10 +959,11 @@ internal object LunarTerminalUpdater {
             }
 
             var pushedCount = 0
+            var initialGasSnapshot: GasStatusSnapshot? = null
 
             // --- Step 1: Googleドライブの変更チェック＆送信 ---
             if (includeDriveSync) {
-                val savedUrl = getSavedGasTriggerUrl(appContext)
+                val savedUrl = savedGasUrl
                 if (savedUrl.isBlank()) {
                     updateState {
                         it.copy(
@@ -691,6 +990,9 @@ internal object LunarTerminalUpdater {
                     val gasRes = triggerDriveToGitHubSync(savedUrl)
                     if (gasRes.ok) {
                         pushedCount = gasRes.changedCount
+                        if (pushedCount == 0 && gasRes.statusSnapshot != null) {
+                            initialGasSnapshot = gasRes.statusSnapshot
+                        }
                         val summary = if (pushedCount > 0) {
                             "Pushed $pushedCount changes (auto-build started)"
                         } else {
@@ -744,8 +1046,13 @@ internal object LunarTerminalUpdater {
                 )
             }
 
+            if (initialGasSnapshot == null && savedGasUrl.isNotBlank() && gasSupportsStatusProxy != false) {
+                initialGasSnapshot = fetchGasStatusSnapshot(savedGasUrl)
+            }
+
             var buildActive = false
-            val runRes = fetchLatestCloudBuildRun()
+            val runRes: Result<CloudBuildRunInfo?> = initialGasSnapshot?.latestRun?.let { Result.success(it) }
+                ?: fetchLatestCloudBuildRun()
             runRes.onSuccess { runInfo ->
                 when {
                     runInfo == null -> {
@@ -766,7 +1073,7 @@ internal object LunarTerminalUpdater {
                     }
                     else -> {
                         val errLog = if (runInfo.conclusion.equals("failure", ignoreCase = true)) {
-                            fetchLatestBuildErrorLog()
+                            initialGasSnapshot?.buildErrorLog ?: fetchLatestBuildErrorLog()
                         } else null
                         updateState {
                             it.copy(
@@ -793,7 +1100,8 @@ internal object LunarTerminalUpdater {
                 )
             }
 
-            val relRes = fetchLatestRelease()
+            val relRes: Result<LunarReleaseInfo> = initialGasSnapshot?.latestRelease?.let { Result.success(it) }
+                ?: fetchLatestRelease()
             val initialRel = relRes.getOrNull()
             if (initialRel == null) {
                 val errMsg = relRes.exceptionOrNull()?.message ?: "Network error"
@@ -888,8 +1196,14 @@ internal object LunarTerminalUpdater {
             }
 
             while (System.currentTimeMillis() < deadlineMs) {
-                // 1秒ごとに残り時間をなめらかに更新しつつ、15秒ごとにAPIへ問い合わせ
-                val stepDeadline = (System.currentTimeMillis() + POLL_INTERVAL_MS).coerceAtMost(deadlineMs)
+                // ビルド序盤(最初の90秒)は40秒おき、以降は25秒おきに問い合わせてAPI消費を抑制
+                val elapsedMs = System.currentTimeMillis() - pollStartedMs
+                val nextIntervalMs = if (elapsedMs < POLL_INITIAL_WARMUP_MS) {
+                    POLL_INITIAL_INTERVAL_MS
+                } else {
+                    POLL_INTERVAL_MS
+                }
+                val stepDeadline = (System.currentTimeMillis() + nextIntervalMs).coerceAtMost(deadlineMs)
                 while (System.currentTimeMillis() < stepDeadline) {
                     val remSec = ((deadlineMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
                     val elapsedRatio = ((System.currentTimeMillis() - pollStartedMs).toFloat() / MAX_POLL_DURATION_MS.toFloat())
@@ -906,7 +1220,11 @@ internal object LunarTerminalUpdater {
                     delay(1000L)
                 }
 
-                val latestRel = fetchLatestRelease().getOrNull()
+                val pollGasSnapshot = if (savedGasUrl.isNotBlank() && gasSupportsStatusProxy != false) {
+                    fetchGasStatusSnapshot(savedGasUrl)
+                } else null
+
+                val latestRel = pollGasSnapshot?.latestRelease ?: fetchLatestRelease().getOrNull()
                 if (latestRel != null && isRemoteNewer(localCode, latestRel.remoteBuildCode)) {
                     applyReadyReleaseState(latestRel)
                     postUpdateNotification(
@@ -917,16 +1235,20 @@ internal object LunarTerminalUpdater {
                     return@launch
                 }
 
-                val runCheck = fetchLatestCloudBuildRun().getOrNull()
+                val runCheck = pollGasSnapshot?.latestRun ?: fetchLatestCloudBuildRun().getOrNull()
                 if (runCheck != null && !runCheck.isActive &&
                     (runCheck.conclusion.equals("failure", ignoreCase = true) ||
                         runCheck.conclusion.equals("cancelled", ignoreCase = true))
                 ) {
-                    if (runCheck.conclusion.equals("failure", ignoreCase = true)) {
+                    if (runCheck.conclusion.equals("failure", ignoreCase = true) && pollGasSnapshot?.buildErrorLog.isNullOrBlank()) {
                         delay(3_000L)
                     }
                     val errLog = if (runCheck.conclusion.equals("failure", ignoreCase = true)) {
-                        fetchLatestBuildErrorLog()
+                        pollGasSnapshot?.buildErrorLog
+                            ?: (if (savedGasUrl.isNotBlank() && gasSupportsStatusProxy != false) {
+                                fetchGasStatusSnapshot(savedGasUrl, includeErrorLog = true)?.buildErrorLog
+                            } else null)
+                            ?: fetchLatestBuildErrorLog()
                     } else null
                     updateState {
                         it.copy(

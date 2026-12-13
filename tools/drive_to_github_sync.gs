@@ -1,5 +1,5 @@
 /**
- * Google Drive (LunarTerminal) -> GitHub 自動プッシュ用 Google Apps Script（超高速検索版）
+ * Google Drive (LunarTerminal) -> GitHub 自動プッシュ & ステータス取得プロキシ用 Google Apps Script（超高速検索版）
  *
  * 【仕組み】
  * - フォルダ全件走査をやめ、DriveApp.searchFiles(modifiedDate > ...) の1回検索で
@@ -8,6 +8,8 @@
  *   本当に変わったファイルだけを GitHub Git Data API で「1つのコミット」にまとめて push します。
  * - push された瞬間に GitHub Actions (.github/workflows/build-apk.yml) が自動起動し、
  *   最新 APK が GitHub Releases に公開されます。
+ * - アプリから ?action=status&format=json で呼ぶと、GAS 内の GITHUB_TOKEN（認証済み 5,000回/時）を使って
+ *   最新ビルド状況 (actions/runs) と最新リリース (releases/latest) をまとめて返します。
  *
  * 【スクリプト プロパティ】
  *   1. GITHUB_TOKEN         : GitHub の Fine-grained Personal Access Token
@@ -73,7 +75,15 @@ function syncLast7DaysToGitHub() {
 }
 
 /**
- * スマホのブラウザ・LunarTerminalアプリから 1 タップで同期を実行する Web アプリ用エンドポイント
+ * スマホのブラウザ・LunarTerminalアプリから 1 タップで同期 / ビルド状況取得を実行する Web アプリ用エンドポイント
+ *
+ * クエリパラメータ:
+ *   - key=<TRIGGER_SECRET>   : 認証キー（設定時）
+ *   - action=status          : Drive同期を行わず、認証済みGitHub APIで最新ビルド＆リリース状況をJSON返却
+ *   - includeErrorLog=1      : action=status 時に build-error-latest のエラーログも取得
+ *   - includeStatus=1        : 通常同期で差分0件のとき、そのまま最新ビルド＆リリース状況も同梱して返却
+ *   - full=1                 : 直近7日分を対象にスキャン
+ *   - format=json            : JSON形式で返却
  */
 function doGet(e) {
   const props = PropertiesService.getScriptProperties();
@@ -86,8 +96,26 @@ function doGet(e) {
       .setMimeType(ContentService.MimeType.JSON);
   }
 
+  const action = (e && e.parameter && e.parameter.action)
+    ? String(e.parameter.action).trim().toLowerCase()
+    : "sync";
+
+  if (action === "status") {
+    const includeErrorLog = !!(e && e.parameter && e.parameter.includeErrorLog === "1");
+    const statusResult = fetchGitHubBuildStatus_(props, includeErrorLog);
+    return ContentService
+      .createTextOutput(JSON.stringify(statusResult, null, 2))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+
   const deep = !!(e && e.parameter && e.parameter.full === "1");
   const result = runSyncInternal_(deep);
+  result.supportsStatusProxy = true;
+
+  const includeStatus = !!(e && e.parameter && e.parameter.includeStatus === "1");
+  if (includeStatus && result.ok && (!result.changedFiles || result.changedFiles.length === 0)) {
+    result.statusSnapshot = fetchGitHubBuildStatus_(props, false);
+  }
 
   if (e && e.parameter && e.parameter.format === "json") {
     return ContentService
@@ -124,6 +152,110 @@ function doGet(e) {
     "</div></body></html>";
 
   return HtmlService.createHtmlOutput(html).setTitle("Drive → GitHub Sync");
+}
+
+/**
+ * 認証済み GITHUB_TOKEN（5,000回/時）を使って最新ビルド状況と最新リリースを取得する。
+ * アプリ側の未認証 GitHub API レート制限（60回/時）を回避するためのプロキシ。
+ */
+function fetchGitHubBuildStatus_(props, includeErrorLog) {
+  const token = (props.getProperty("GITHUB_TOKEN") || "").trim();
+  const owner = (props.getProperty("GITHUB_OWNER") || "dokurokaruto-tech").trim();
+  const repo = (props.getProperty("GITHUB_REPO") || "LunarTerminal").trim();
+  const actionsWebUrl = "https://github.com/" + owner + "/" + repo + "/actions";
+  const releasesWebUrl = "https://github.com/" + owner + "/" + repo + "/releases";
+
+  if (!token) {
+    return {
+      ok: false,
+      kind: "status",
+      error: "GITHUB_TOKEN is not configured in Script Properties"
+    };
+  }
+
+  let latestRun = null;
+  let runsError = null;
+  const runsRes = ghRequestOptional_(token, "GET", "/repos/" + owner + "/" + repo + "/actions/runs?per_page=1");
+  if (runsRes.ok && runsRes.data) {
+    const runs = runsRes.data.workflow_runs;
+    if (runs && runs.length > 0) {
+      const top = runs[0];
+      latestRun = {
+        status: String(top.status || ""),
+        conclusion: String(top.conclusion || ""),
+        htmlUrl: String(top.html_url || actionsWebUrl)
+      };
+    }
+  } else {
+    runsError = runsRes.error || ("HTTP " + runsRes.code);
+  }
+
+  let latestRelease = null;
+  let releaseError = null;
+  const relRes = ghRequestOptional_(token, "GET", "/repos/" + owner + "/" + repo + "/releases/latest");
+  if (relRes.ok && relRes.data) {
+    const obj = relRes.data;
+    const tagName = String(obj.tag_name || "").trim();
+    const title = String(obj.name || "").trim() || tagName;
+    const releaseNotes = String(obj.body || "").trim();
+    const publishedAt = String(obj.published_at || "").trim();
+    const releasePageUrl = String(obj.html_url || releasesWebUrl).trim() || releasesWebUrl;
+
+    let apkName = null;
+    let apkDownloadUrl = null;
+    let apkSizeBytes = 0;
+    const assets = obj.assets;
+    if (assets && assets.length) {
+      for (let i = 0; i < assets.length; i++) {
+        const asset = assets[i];
+        if (!asset || !asset.name) continue;
+        const name = String(asset.name);
+        if (name.toLowerCase().endsWith(".apk")) {
+          apkName = name;
+          apkDownloadUrl = asset.browser_download_url ? String(asset.browser_download_url) : null;
+          apkSizeBytes = Number(asset.size || 0);
+          break;
+        }
+      }
+    }
+
+    latestRelease = {
+      tagName: tagName,
+      title: title,
+      releaseNotes: releaseNotes,
+      publishedAt: publishedAt,
+      releasePageUrl: releasePageUrl,
+      apkName: apkName,
+      apkDownloadUrl: apkDownloadUrl,
+      apkSizeBytes: apkSizeBytes
+    };
+  } else {
+    releaseError = relRes.error || ("HTTP " + relRes.code);
+  }
+
+  let buildErrorLog = null;
+  const shouldFetchErrorLog = includeErrorLog || (latestRun && latestRun.conclusion.toLowerCase() === "failure");
+  if (shouldFetchErrorLog) {
+    const errRes = ghRequestOptional_(token, "GET", "/repos/" + owner + "/" + repo + "/releases/tags/build-error-latest");
+    if (errRes.ok && errRes.data && errRes.data.body) {
+      const trimmed = String(errRes.data.body).trim();
+      if (trimmed) {
+        buildErrorLog = trimmed;
+      }
+    }
+  }
+
+  return {
+    ok: !!(latestRun || latestRelease),
+    kind: "status",
+    supportsStatusProxy: true,
+    fetchedAt: new Date().toISOString(),
+    latestRun: latestRun,
+    latestRelease: latestRelease,
+    buildErrorLog: buildErrorLog,
+    runsError: runsError,
+    releaseError: releaseError
+  };
 }
 
 function runSyncInternal_(lookback7Days) {
@@ -391,29 +523,41 @@ function computeGitBlobSha1_(fileBytes) {
   }).join("");
 }
 
-function ghRequest_(token, method, apiPath, payload) {
-  const url = "https://api.github.com" + apiPath;
-  const options = {
-    method: method,
-    muteHttpExceptions: true,
-    headers: {
-      "Authorization": "Bearer " + token,
-      "Accept": "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "LunarTerminal-Drive-GitHub-Sync-GAS"
+function ghRequestOptional_(token, method, apiPath, payload) {
+  try {
+    const url = "https://api.github.com" + apiPath;
+    const options = {
+      method: method,
+      muteHttpExceptions: true,
+      headers: {
+        "Authorization": "Bearer " + token,
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "LunarTerminal-Drive-GitHub-Sync-GAS"
+      }
+    };
+    if (payload !== undefined) {
+      options.contentType = "application/json";
+      options.payload = JSON.stringify(payload);
     }
-  };
-  if (payload !== undefined) {
-    options.contentType = "application/json";
-    options.payload = JSON.stringify(payload);
+    const res = UrlFetchApp.fetch(url, options);
+    const code = res.getResponseCode();
+    const body = res.getContentText();
+    if (code < 200 || code >= 300) {
+      return { ok: false, code: code, data: null, error: body.slice(0, 300) };
+    }
+    return { ok: true, code: code, data: body ? JSON.parse(body) : {}, error: null };
+  } catch (err) {
+    return { ok: false, code: 0, data: null, error: err && err.message ? err.message : String(err) };
   }
-  const res = UrlFetchApp.fetch(url, options);
-  const code = res.getResponseCode();
-  const body = res.getContentText();
-  if (code < 200 || code >= 300) {
-    throw new Error("GitHub API " + method + " " + apiPath + " failed (" + code + "): " + body.slice(0, 300));
+}
+
+function ghRequest_(token, method, apiPath, payload) {
+  const res = ghRequestOptional_(token, method, apiPath, payload);
+  if (!res.ok) {
+    throw new Error("GitHub API " + method + " " + apiPath + " failed (" + res.code + "): " + (res.error || ""));
   }
-  return body ? JSON.parse(body) : {};
+  return res.data || {};
 }
 
 function escapeHtml_(s) {
