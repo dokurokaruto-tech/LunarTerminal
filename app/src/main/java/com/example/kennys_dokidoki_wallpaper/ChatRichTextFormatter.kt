@@ -128,16 +128,16 @@ object ChatRichTextFormatter {
                     0 -> {
                         val tag = "🔴 $prefix・チャンス "
                         ssb.append(tag).append(body)
-                        ssb.setSpan(GlowTextSpan(Color.parseColor("#FF5C8A"), Color.parseColor("#EEFF1744"), 8f), 0, tag.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(GlowTextSpan(Color.parseColor("#FFFF00"), Color.parseColor("#FFFF0000"), 10f), 0, tag.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                         ssb.setSpan(StyleSpan(Typeface.BOLD), 0, tag.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        ssb.setSpan(ForegroundColorSpan(Color.parseColor("#FFF5F7")), tag.length, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(ForegroundColorSpan(Color.parseColor("#FFFFFF")), tag.length, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                         ssb.setSpan(StyleSpan(Typeface.BOLD), tag.length, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                     1 -> {
                         val tag = "⚡ $prefix・激アツ "
                         ssb.append(tag).append(" ").append(body)
                         ssb.setSpan(TigerStripeSparkleSpan(density), 0, tag.length - 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        ssb.setSpan(ForegroundColorSpan(Color.parseColor("#FFFBE6")), tag.length + 1, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        ssb.setSpan(ForegroundColorSpan(Color.parseColor("#FFFF00")), tag.length + 1, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                         ssb.setSpan(StyleSpan(Typeface.BOLD), tag.length + 1, ssb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                     else -> {
@@ -291,25 +291,25 @@ object ChatRichTextFormatter {
         )
         Preset.PACHINKO_FEVER -> Palette(
             charDialogueColor = Color.parseColor("#FFFFFF"),
-            charDialogueScale = 1.09f,
-            quoteAccentColor = Color.parseColor("#FFD700"),
-            userDialogueColor = Color.parseColor("#7BF2FF"),
-            userBadgeBg = Color.parseColor("#5500D4FF"),
-            userBadgeText = Color.parseColor("#E8FCFF"),
-            narrationColor = Color.parseColor("#D0C8DE"),
-            thoughtColor = Color.parseColor("#FFB8F5"),
-            thoughtBarColor = Color.parseColor("#FFD700"),
-            emphasisColor = Color.parseColor("#FFD700"),
-            emphasisGlowColor = Color.parseColor("#FFFF1744"),
-            emphasisGlowRadius = 14f,
-            emphasisScale = 1.30f,
-            whisperColor = Color.parseColor("#FFB8E0"),
-            whisperScale = 0.88f,
-            heartColor = Color.parseColor("#FF1770"),
-            heartGlowColor = Color.parseColor("#FFFF1770"),
-            heartScale = 1.26f,
-            markerBgColor = Color.parseColor("#80FFD700"),
-            markerTextColor = Color.parseColor("#FFFDE7")
+            charDialogueScale = 1.10f,
+            quoteAccentColor = Color.parseColor("#FFFF00"),
+            userDialogueColor = Color.parseColor("#00FFFF"),
+            userBadgeBg = Color.parseColor("#CC0066FF"),
+            userBadgeText = Color.parseColor("#FFFFFF"),
+            narrationColor = Color.parseColor("#FFF04D"),
+            thoughtColor = Color.parseColor("#FF00E6"),
+            thoughtBarColor = Color.parseColor("#FF0000"),
+            emphasisColor = Color.parseColor("#FFFF00"),
+            emphasisGlowColor = Color.parseColor("#FFFF0000"),
+            emphasisGlowRadius = 16f,
+            emphasisScale = 1.32f,
+            whisperColor = Color.parseColor("#00FF66"),
+            whisperScale = 0.90f,
+            heartColor = Color.parseColor("#FF0033"),
+            heartGlowColor = Color.parseColor("#FFFF0044"),
+            heartScale = 1.28f,
+            markerBgColor = Color.parseColor("#CCFF0000"),
+            markerTextColor = Color.parseColor("#FFFF00")
         )
     }
 
@@ -481,9 +481,10 @@ object ChatRichTextFormatter {
             if (kind == LineKind.THOUGHT && lineEnd > lineStart) {
                 val barSpan: LeadingMarginSpan = if (preset == Preset.CASINO_FEVER || preset == Preset.PACHINKO_FEVER) {
                     CasinoThoughtBarSpan(
-                        barWidthPx = (3.5f * density).coerceAtLeast(4f),
-                        gapPx = (9f * density).toInt(),
-                        density = density
+                        barWidthPx = ((if (preset == Preset.PACHINKO_FEVER) 5.0f else 3.5f) * density).coerceAtLeast(4f),
+                        gapPx = (10f * density).toInt(),
+                        density = density,
+                        vividPrimary = (preset == Preset.PACHINKO_FEVER)
                     )
                 } else {
                     ThoughtBarSpan(
@@ -655,9 +656,18 @@ object ChatRichTextFormatter {
                 applyBaseDialogueStyle(out, lineStart, lineEnd, isUser = true, preset = preset, palette = palette, density = density)
             }
             LineKind.THOUGHT -> {
-                out.setSpan(ForegroundColorSpan(palette.thoughtColor), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                out.setSpan(StyleSpan(Typeface.ITALIC), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                out.setSpan(RelativeSizeSpan(0.95f), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (preset == Preset.PACHINKO_FEVER) {
+                    out.setSpan(
+                        GlowTextSpan(palette.thoughtColor, Color.parseColor("#FFFF0055"), (10f * density).coerceAtMost(20f)),
+                        lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    out.setSpan(StyleSpan(Typeface.BOLD_ITALIC), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    out.setSpan(RelativeSizeSpan(0.98f), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else {
+                    out.setSpan(ForegroundColorSpan(palette.thoughtColor), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    out.setSpan(StyleSpan(Typeface.ITALIC), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    out.setSpan(RelativeSizeSpan(0.95f), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
             }
             LineKind.NARRATION -> {
                 out.setSpan(ForegroundColorSpan(palette.narrationColor), lineStart, lineEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1247,18 +1257,30 @@ object ChatRichTextFormatter {
     private class CasinoThoughtBarSpan(
         private val barWidthPx: Float,
         private val gapPx: Int,
-        density: Float
+        density: Float,
+        vividPrimary: Boolean = false
     ) : LeadingMarginSpan {
         private val cycleHeightPx = (120f * density).coerceAtLeast(130f)
         private val shader = LinearGradient(
             0f, 0f, 0f, cycleHeightPx,
-            intArrayOf(
-                Color.parseColor("#FFD700"),
-                Color.parseColor("#FF2A85"),
-                Color.parseColor("#00E5FF"),
-                Color.parseColor("#B84DFF"),
-                Color.parseColor("#FFD700")
-            ),
+            if (vividPrimary) {
+                intArrayOf(
+                    Color.parseColor("#FF0000"),
+                    Color.parseColor("#FFFF00"),
+                    Color.parseColor("#00FF00"),
+                    Color.parseColor("#00FFFF"),
+                    Color.parseColor("#FF00FF"),
+                    Color.parseColor("#FF0000")
+                )
+            } else {
+                intArrayOf(
+                    Color.parseColor("#FFD700"),
+                    Color.parseColor("#FF2A85"),
+                    Color.parseColor("#00E5FF"),
+                    Color.parseColor("#B84DFF"),
+                    Color.parseColor("#FFD700")
+                )
+            },
             null,
             Shader.TileMode.REPEAT
         )
@@ -1571,25 +1593,26 @@ object ChatRichTextFormatter {
             0f, 0f, cyclePx, 0f,
             when (hitCount) {
                 0 -> intArrayOf(
-                    Color.parseColor("#E6220B2E"),
-                    Color.parseColor("#E64A1238"),
-                    Color.parseColor("#E67A4508"),
-                    Color.parseColor("#E6320B48"),
-                    Color.parseColor("#E6220B2E")
+                    Color.parseColor("#F0B80000"),
+                    Color.parseColor("#F0FF0066"),
+                    Color.parseColor("#F0FFAA00"),
+                    Color.parseColor("#F0CC00FF"),
+                    Color.parseColor("#F0B80000")
                 )
                 1 -> intArrayOf(
-                    Color.parseColor("#EE4C1028"),
-                    Color.parseColor("#EE8A2E08"),
-                    Color.parseColor("#EEB85C00"),
-                    Color.parseColor("#EE6B103A"),
-                    Color.parseColor("#EE4C1028")
+                    Color.parseColor("#F5FF0000"),
+                    Color.parseColor("#F5FF8800"),
+                    Color.parseColor("#F5FFFF00"),
+                    Color.parseColor("#F5FF00CC"),
+                    Color.parseColor("#F5FF0000")
                 )
                 else -> intArrayOf(
-                    Color.parseColor("#F58A0024"),
-                    Color.parseColor("#F5D84315"),
-                    Color.parseColor("#F5FFB300"),
-                    Color.parseColor("#F5AD1457"),
-                    Color.parseColor("#F58A0024")
+                    Color.parseColor("#FFFF0000"),
+                    Color.parseColor("#FFFFFF00"),
+                    Color.parseColor("#FF00FF00"),
+                    Color.parseColor("#FF00FFFF"),
+                    Color.parseColor("#FFFF00FF"),
+                    Color.parseColor("#FFFF0000")
                 )
             },
             null,
@@ -1599,22 +1622,23 @@ object ChatRichTextFormatter {
             0f, 0f, cyclePx, 0f,
             when (hitCount) {
                 0 -> intArrayOf(
-                    Color.parseColor("#B3E5FC"),
-                    Color.parseColor("#FFD700"),
-                    Color.parseColor("#E040FB"),
-                    Color.parseColor("#B3E5FC")
+                    Color.parseColor("#FFFF00"),
+                    Color.parseColor("#FF0000"),
+                    Color.parseColor("#00FFFF"),
+                    Color.parseColor("#FFFF00")
                 )
                 1 -> intArrayOf(
-                    Color.parseColor("#FFD54F"),
-                    Color.parseColor("#FF5252"),
-                    Color.parseColor("#00E5FF"),
-                    Color.parseColor("#FFD54F")
+                    Color.parseColor("#FFFF00"),
+                    Color.parseColor("#FF0000"),
+                    Color.parseColor("#FF00FF"),
+                    Color.parseColor("#FFFF00")
                 )
                 else -> intArrayOf(
                     Color.parseColor("#FFFFFF"),
-                    Color.parseColor("#FFD700"),
-                    Color.parseColor("#FF1744"),
-                    Color.parseColor("#00E5FF"),
+                    Color.parseColor("#FFFF00"),
+                    Color.parseColor("#FF0000"),
+                    Color.parseColor("#00FF00"),
+                    Color.parseColor("#00FFFF"),
                     Color.parseColor("#FFFFFF")
                 )
             },
@@ -1709,11 +1733,16 @@ object ChatRichTextFormatter {
         }
     }
 
-    /** Draws a sleek translucent plum-glass backing band behind inner-thought paragraphs in PACHINKO_FEVER mode. */
+    /** Draws a vivid neon crimson-magenta backing band behind inner-thought paragraphs in PACHINKO_FEVER mode. */
     private class PachinkoThoughtGlassSpan(private val density: Float) : LineBackgroundSpan {
         private val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.parseColor("#4D18082B")
+            color = Color.parseColor("#8852002E")
+        }
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1.2f * density).coerceAtLeast(1.5f)
+            color = Color.parseColor("#CCFF00CC")
         }
         private val bgRect = RectF()
 
@@ -1731,7 +1760,8 @@ object ChatRichTextFormatter {
             lineNumber: Int
         ) {
             bgRect.set(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
-            canvas.drawRoundRect(bgRect, 4f * density, 4f * density, glassPaint)
+            canvas.drawRoundRect(bgRect, 5f * density, 5f * density, glassPaint)
+            canvas.drawRoundRect(bgRect, 5f * density, 5f * density, rimPaint)
         }
     }
 
@@ -1774,18 +1804,18 @@ object ChatRichTextFormatter {
         private val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = when (hitCount) {
-                0 -> Color.parseColor("#92241338")
-                1 -> Color.parseColor("#882E1842")
-                else -> Color.parseColor("#7D3A1A48")
+                0 -> Color.parseColor("#A64A0028")
+                1 -> Color.parseColor("#A66B0018")
+                else -> Color.parseColor("#A68A2400")
             }
         }
         private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = ((1.2f + hitCount * 0.35f) * density).coerceAtLeast(1.5f)
+            strokeWidth = ((1.8f + hitCount * 0.45f) * density).coerceAtLeast(2.2f)
             color = when (hitCount) {
-                0 -> Color.parseColor("#99E4D5FF")
-                1 -> Color.parseColor("#BBE8F5FF")
-                else -> Color.parseColor("#E6FFE082")
+                0 -> Color.parseColor("#FFFF00CC")
+                1 -> Color.parseColor("#FFFF3300")
+                else -> Color.parseColor("#FFFFFF00")
             }
         }
         private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

@@ -143,11 +143,11 @@ class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.
     private val cornerPx = 16f * density
     private val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
         style = android.graphics.Paint.Style.FILL
-        color = Color.parseColor("#16111F")
+        color = Color.parseColor("#0D0612")
     }
     private val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
         style = android.graphics.Paint.Style.STROKE
-        strokeWidth = (1.8f * density).coerceAtLeast(2.2f)
+        strokeWidth = (2.6f * density).coerceAtLeast(3.2f)
     }
     private val particlePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
         style = android.graphics.Paint.Style.FILL
@@ -170,9 +170,10 @@ class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.
         floatArrayOf(0.55f, 0.10f, 2.5f, 0f)
     )
     private val particleColors = intArrayOf(
-        Color.parseColor("#38FFD700"),
-        Color.parseColor("#36FF4D8D"),
-        Color.parseColor("#3400E5FF")
+        Color.parseColor("#55FF0000"),
+        Color.parseColor("#55FFFF00"),
+        Color.parseColor("#5500FFFF"),
+        Color.parseColor("#55FF00FF")
     )
 
     override fun draw(canvas: android.graphics.Canvas) {
@@ -210,12 +211,12 @@ class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.
                 rect.centerX(),
                 rect.centerY(),
                 intArrayOf(
-                    Color.parseColor("#44FFD700"),
-                    Color.parseColor("#E6FFD700"),
-                    Color.parseColor("#FFFF2A85"),
-                    Color.parseColor("#E600E5FF"),
-                    Color.parseColor("#66B84DFF"),
-                    Color.parseColor("#44FFD700")
+                    Color.parseColor("#FFFF0000"),
+                    Color.parseColor("#FFFFFF00"),
+                    Color.parseColor("#FF00FF00"),
+                    Color.parseColor("#FF00FFFF"),
+                    Color.parseColor("#FFFF00FF"),
+                    Color.parseColor("#FFFF0000")
                 ),
                 null
             )
@@ -928,12 +929,12 @@ class ChatAdapter(
         }
         val elapsedSec = ((now - pachinkoPendingStartMs) / 1000L).toInt()
         val (orb, label, colorHex) = when {
-            elapsedSec >= 20 -> Triple("🌈", "虹保留!! 超激アツ確定!!", "#FFE600")
-            elapsedSec >= 13 -> Triple("🟡", "金保留!! 激アツ!!", "#FFD700")
-            elapsedSec >= 8 -> Triple("🔴", "赤保留!! 熱いぞ!!", "#FF3B6B")
-            elapsedSec >= 4 -> Triple("🟢", "緑保留! チャンス", "#00E676")
-            elapsedSec >= 2 -> Triple("🔵", "青保留… 反応あり", "#40C4FF")
-            else -> Triple("⚪", "保留変化待ち…", "#E0E0E8")
+            elapsedSec >= 20 -> Triple("🌈", "虹保留!! 超激アツ確定!!", "#FF00FF")
+            elapsedSec >= 13 -> Triple("🟡", "金保留!! 激アツ!!", "#FFFF00")
+            elapsedSec >= 8 -> Triple("🔴", "赤保留!! 熱いぞ!!", "#FF0000")
+            elapsedSec >= 4 -> Triple("🟢", "緑保留! チャンス", "#00FF00")
+            elapsedSec >= 2 -> Triple("🔵", "青保留… 反応あり", "#00FFFF")
+            else -> Triple("⚪", "保留変化待ち…", "#FFFFFF")
         }
         val ssb = SpannableStringBuilder("$orb $label\n$rawStatus")
         val firstLineEnd = ssb.indexOf("\n").coerceAtLeast(0)
@@ -1204,37 +1205,38 @@ class ChatAdapter(
                                 GradientDrawable(
                                     GradientDrawable.Orientation.LEFT_RIGHT,
                                     intArrayOf(
-                                        Color.parseColor("#E6FF1744"),
-                                        Color.parseColor("#E6FFB800"),
-                                        Color.parseColor("#E600E5FF"),
-                                        Color.parseColor("#E6D500F9")
+                                        Color.parseColor("#F5FF0000"),
+                                        Color.parseColor("#F5FFFF00"),
+                                        Color.parseColor("#F500FF00"),
+                                        Color.parseColor("#F500FFFF"),
+                                        Color.parseColor("#F5FF00FF")
                                     )
                                 ).apply {
                                     cornerRadius = 14f * density
-                                    setStroke((3f * density).toInt().coerceAtLeast(4), Color.parseColor("#FFFFF59D"))
+                                    setStroke((3.2f * density).toInt().coerceAtLeast(4), Color.parseColor("#FFFFFFFF"))
                                 }
                             } else {
                                 when (idx) {
                                     0 -> GradientDrawable(
                                         GradientDrawable.Orientation.LEFT_RIGHT,
-                                        intArrayOf(Color.parseColor("#E62D0712"), Color.parseColor("#E65C0B22"))
+                                        intArrayOf(Color.parseColor("#EEB00000"), Color.parseColor("#EEFF0022"))
                                     ).apply {
                                         cornerRadius = 14f * density
-                                        setStroke((1.8f * density).toInt().coerceAtLeast(2), Color.parseColor("#FFFF3B6B"))
+                                        setStroke((2.2f * density).toInt().coerceAtLeast(3), Color.parseColor("#FFFFFF00"))
                                     }
                                     1 -> GradientDrawable(
                                         GradientDrawable.Orientation.LEFT_RIGHT,
-                                        intArrayOf(Color.parseColor("#E61E1404"), Color.parseColor("#E64F3600"))
+                                        intArrayOf(Color.parseColor("#EEB85C00"), Color.parseColor("#EEFFAA00"))
                                     ).apply {
                                         cornerRadius = 14f * density
-                                        setStroke((2f * density).toInt().coerceAtLeast(3), Color.parseColor("#FFFFD700"))
+                                        setStroke((2.4f * density).toInt().coerceAtLeast(3), Color.parseColor("#FFFFFF00"))
                                     }
                                     else -> GradientDrawable(
                                         GradientDrawable.Orientation.LEFT_RIGHT,
-                                        intArrayOf(Color.parseColor("#E6230838"), Color.parseColor("#E64E0B5E"))
+                                        intArrayOf(Color.parseColor("#EEB800CC"), Color.parseColor("#EE0088FF"))
                                     ).apply {
                                         cornerRadius = 14f * density
-                                        setStroke((2f * density).toInt().coerceAtLeast(3), Color.parseColor("#FF00E5FF"))
+                                        setStroke((2.4f * density).toInt().coerceAtLeast(3), Color.parseColor("#FF00FFFF"))
                                     }
                                 }
                             }
@@ -4308,14 +4310,15 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 background = GradientDrawable(
                     GradientDrawable.Orientation.LEFT_RIGHT,
                     intArrayOf(
-                        Color.parseColor("#F0FF1744"),
-                        Color.parseColor("#F0FFB800"),
-                        Color.parseColor("#F000D4FF"),
-                        Color.parseColor("#F0D500F9")
+                        Color.parseColor("#F5FF0000"),
+                        Color.parseColor("#F5FFFF00"),
+                        Color.parseColor("#F500FF00"),
+                        Color.parseColor("#F500FFFF"),
+                        Color.parseColor("#F5FF00FF")
                     )
                 ).apply {
                     cornerRadius = 14f * density
-                    setStroke((2f * density).toInt(), Color.parseColor("#FFFFF59D"))
+                    setStroke((2.5f * density).toInt(), Color.parseColor("#FFFFFFFF"))
                 }
                 isClickable = false
                 isFocusable = false
@@ -4340,10 +4343,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 setPadding((10f * density).toInt(), (5f * density).toInt(), (10f * density).toInt(), (5f * density).toInt())
                 background = GradientDrawable(
                     GradientDrawable.Orientation.LEFT_RIGHT,
-                    intArrayOf(Color.parseColor("#E6FF1744"), Color.parseColor("#E6FFB800"))
+                    intArrayOf(Color.parseColor("#F5FF0000"), Color.parseColor("#F5FFAA00"))
                 ).apply {
                     cornerRadius = 12f * density
-                    setStroke((1.5f * density).toInt(), Color.parseColor("#FFFFF59D"))
+                    setStroke((2f * density).toInt(), Color.parseColor("#FFFFFF00"))
                 }
                 isClickable = false
                 isFocusable = false
