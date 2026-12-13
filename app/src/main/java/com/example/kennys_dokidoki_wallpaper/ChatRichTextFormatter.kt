@@ -669,13 +669,17 @@ object ChatRichTextFormatter {
         return prefs.getBoolean(PREF_MARKUP_PROMPT_KEY, true)
     }
 
-    fun markupPromptInstruction(): String = buildString {
+    fun markupPromptInstruction(allowSeal: Boolean = true): String = buildString {
         append("\n\n【テキスト演出マークアップ（自然な範囲で使用可）】\n")
         append("・全てのセリフ（「...」や『...』）の直前には、キャラクターでもユーザー（ケニー）でも必ず話者名を明記すること（例：タマモクロス「…」、ケニー「…」）。名前を省略して「…」だけにしないこと。\n")
         append("・感情が強くこもった決めゼリフやドキッとする強調部分は **テキスト** で囲むと光って大きく表示される。\n")
         append("・耳元の囁きや小さな吐息・小声は ~テキスト~ で囲むと小さく斜体で表示される。\n")
         append("・特に視線を惹きつけたい艶めかしい単語は ==単語== で囲むとハイライト表示される。\n")
-        append("・物語の核心や特に官能的なクライマックスの1段落だけ ||テキスト|| で囲むと、封印シールで焦らした後にタップで激アツ解放演出が発動する（1返信につき最大1箇所まで）。\n")
+        if (allowSeal) {
+            append("・物語の核心や特に官能的なクライマックスの1段落だけ ||テキスト|| で囲むと、封印シールで焦らした後にタップで激アツ解放演出が発動する（1返信につき最大1箇所まで）。\n")
+        } else {
+            append("・このターンでは封印シール（||...||）は絶対に使わないこと（通常テキストのみで描写する）。\n")
+        }
         append("・キャラクターの心の声（モノローグ）は独立した行で（...）のように丸括弧で囲むと見やすく演出される。")
     }
 
@@ -742,7 +746,8 @@ object ChatRichTextFormatter {
      * パチンコ激アツプリセット選択中かつ専用プロンプトONのときだけシステムプロンプトへ自動注入する指示文。
      * 他プリセット選択時は空文字を返すためペルソナ本体に影響しない。
      */
-    fun pachinkoClimaxPromptInstruction(context: Context): String {
+    fun pachinkoClimaxPromptInstruction(context: Context, allowSeal: Boolean = true): String {
+        if (!allowSeal) return ""
         if (currentPreset(context) != Preset.PACHINKO_FEVER) return ""
         if (!isPachinkoClimaxPromptEnabled(context)) return ""
         val body = getPachinkoClimaxPromptText(context).trim()
