@@ -121,4 +121,23 @@ class PachinkoSGamePolicyTest {
     fun configSyncKeyIsWatchedByRealtimeCloudSync() {
         assertTrue(ChatRealtimeCloudSync.isWatchedSettingsKey(PachinkoSGamePolicy.CONFIG_SYNC_KEY))
     }
+
+    @Test
+    fun missBoostAddsTwentyPercentPerMissAndResetsOnHit() {
+        val cfg = PachinkoSGamePolicy.Config(
+            hitRatePercent = 35,
+            missBoostPercent = 20,
+            ceilingMissCount = 5,
+            superHitRatePercent = 0
+        )
+        // 1回目: 35% -> roll=50 でハズレ、次回の期待度は 55% へ上昇
+        val (s1, r1) = PachinkoSGamePolicy.evaluateRoll(cfg, PachinkoSGamePolicy.State(), rollPercent = 50, superRollPercent = 99)
+        assertFalse(r1.isHit)
+        assertEquals(55, PachinkoSGamePolicy.effectiveHitRatePercent(cfg, s1, PachinkoSGamePolicy.Route.SADISTIC))
+
+        // 2回目: 55% -> 同じ roll=50 でも大当たり、当たり後は35%にリセット
+        val (s2, r2) = PachinkoSGamePolicy.evaluateRoll(cfg, s1, rollPercent = 50, superRollPercent = 99)
+        assertTrue(r2.isHit)
+        assertEquals(35, PachinkoSGamePolicy.effectiveHitRatePercent(cfg, s2, PachinkoSGamePolicy.Route.SADISTIC))
+    }
 }

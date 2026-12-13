@@ -30,6 +30,7 @@ internal object PachinkoSGamePolicy {
         val ceilingMissCount: Int = 5,
         val rushDurationTurns: Int = 3,
         val superHitRatePercent: Int = 20,
+        val missBoostPercent: Int = 20,
         // B枠（独占欲・Y-RUSH）
         val yHitRatePercent: Int = 40,
         val yRushContinueRatePercent: Int = 65,
@@ -188,6 +189,7 @@ internal object PachinkoSGamePolicy {
             ceilingMissCount = obj.optInt("ceilingMissCount", def.ceilingMissCount).coerceIn(0, 99),
             rushDurationTurns = obj.optInt("rushDurationTurns", def.rushDurationTurns).coerceIn(1, 20),
             superHitRatePercent = obj.optInt("superHitRatePercent", def.superHitRatePercent).coerceIn(0, 100),
+            missBoostPercent = obj.optInt("missBoostPercent", def.missBoostPercent).coerceIn(0, 100),
             yHitRatePercent = obj.optInt("yHitRatePercent", def.yHitRatePercent).coerceIn(1, 100),
             yRushContinueRatePercent = obj.optInt("yRushContinueRatePercent", def.yRushContinueRatePercent).coerceIn(1, 100),
             yCeilingMissCount = obj.optInt("yCeilingMissCount", def.yCeilingMissCount).coerceIn(0, 99),
@@ -211,6 +213,7 @@ internal object PachinkoSGamePolicy {
         put("ceilingMissCount", config.ceilingMissCount)
         put("rushDurationTurns", config.rushDurationTurns)
         put("superHitRatePercent", config.superHitRatePercent)
+        put("missBoostPercent", config.missBoostPercent)
         put("yHitRatePercent", config.yHitRatePercent)
         put("yRushContinueRatePercent", config.yRushContinueRatePercent)
         put("yCeilingMissCount", config.yCeilingMissCount)
@@ -341,6 +344,8 @@ internal object PachinkoSGamePolicy {
                     totalSpins = state.totalSpins + 1
                 )
                 val ceilHint = ceilingHintText(ceilingCount, nextMiss)
+                val nextEffRate = effectiveHitRatePercent(config, nextState, route)
+                val boostHint = if (config.missBoostPercent > 0) "｜次回${nextEffRate}%" else ""
                 nextState to RollResult(
                     route = route,
                     outcome = Outcome.RUSH_ENDED,
@@ -352,7 +357,7 @@ internal object PachinkoSGamePolicy {
                     ceilingMissCount = ceilingCount,
                     rarityLabel = "R",
                     headline = "✧ $rushTitle 終了 → 通常モードへ ✧",
-                    subline = "いつもの親愛指示書に戻ります$ceilHint",
+                    subline = "通常モード復帰$boostHint$ceilHint",
                     flavorLine = if (route == Route.POSSESSIVE) {
                         "「ふぅ…独占タイムはおしまい。またBでヤキモチをくすぐってみてね」"
                     } else {
@@ -366,7 +371,8 @@ internal object PachinkoSGamePolicy {
         // 通常時（または別属性RUSHからの切り替え挑戦）
         val currentMiss = state.missStreakFor(route)
         val isCeiling = ceilingCount > 0 && currentMiss >= ceilingCount - 1
-        val hit = isCeiling || roll < hitRate
+        val effectiveHitRate = effectiveHitRatePercent(config, state, route)
+        val hit = isCeiling || roll < effectiveHitRate
 
         return if (hit) {
             val isSuper = !isCeiling && superRoll < config.superHitRatePercent
@@ -415,6 +421,8 @@ internal object PachinkoSGamePolicy {
                 totalSpins = state.totalSpins + 1
             )
             val ceilHint = ceilingHintText(ceilingCount, nextMiss)
+            val nextEffRate = effectiveHitRatePercent(config, nextState, route)
+            val boostHint = if (config.missBoostPercent > 0) "｜次回${nextEffRate}% (+${config.missBoostPercent}%UP)" else ""
             val slotLabel = if (route == Route.POSSESSIVE) "B" else "C"
             val switchLabel = if (route == Route.POSSESSIVE) "独占欲スイッチ" else "Sスイッチ"
             nextState to RollResult(
@@ -428,8 +436,12 @@ internal object PachinkoSGamePolicy {
                 ceilingMissCount = ceilingCount,
                 rarityLabel = "R",
                 headline = "✧ 通常継続（親愛モード）✧",
-                subline = "いつもの指示書で続行$ceilHint",
-                flavorLine = "「今回は不発！ 次の$slotLabel でまた$switchLabel を狙おう」",
+                subline = "通常続行$boostHint$ceilHint",
+                flavorLine = if (config.missBoostPercent > 0) {
+                    "「不発！ でも次の$slotLabel は当選率${nextEffRate}%にUPしてるよ！」"
+                } else {
+                    "「今回は不発！ 次の$slotLabel でまた$switchLabel を狙おう」"
+                },
                 directiveForThisTurn = missDir
             )
         }
@@ -501,6 +513,13 @@ internal object PachinkoSGamePolicy {
         }
     }
 
+    /** ハズレ回数に応じた次回当選確率（基本確率 + 連続ハズレ回数 × missBoostPercent、最大100%） */
+    fun effectiveHitRatePercent(config: Config, state: State, route: Route): Int {
+        val base = if (route == Route.POSSESSIVE) config.yHitRatePercent else config.hitRatePercent
+        val misses = state.missStreakFor(route)
+        return (base + misses * config.missBoostPercent).coerceIn(1, 100)
+    }
+
     /** サジェストBボタン（独占欲枠）の先頭に付けるバッジ文言 */
     fun choiceBBadgePrefix(prefs: SharedPreferences): String {
         val config = loadConfig(prefs)
@@ -510,10 +529,13 @@ internal object PachinkoSGamePolicy {
             "🔥 独占欲RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.yRushContinueRatePercent}%）\n"
         } else {
             val rem = state.remainingToCeiling(config.yCeilingMissCount, Route.POSSESSIVE)
+            val eff = effectiveHitRatePercent(config, state, Route.POSSESSIVE)
+            val upTag = if (state.yMissStreak > 0 && config.missBoostPercent > 0) " UP!" else ""
             when {
                 rem == 1 -> "⚡ 天井確定!! 独占欲CHANCE（100%大当たり）\n"
-                rem > 1 -> "🔥 独占欲CHANCE（${config.yHitRatePercent}%・天井まであと${rem}回）\n"
-                else -> "🔥 独占欲CHANCE（${config.yHitRatePercent}%）\n"
+                eff >= 100 -> "⚡ 超確定!! 独占欲CHANCE（100%大当たり）\n"
+                rem > 1 -> "🔥 独占欲CHANCE（${eff}%${upTag}・天井まであと${rem}回）\n"
+                else -> "🔥 独占欲CHANCE（${eff}%${upTag}）\n"
             }
         }
     }
@@ -527,10 +549,13 @@ internal object PachinkoSGamePolicy {
             "👑 S-RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.rushContinueRatePercent}%）\n"
         } else {
             val rem = state.remainingToCeiling(config.ceilingMissCount, Route.SADISTIC)
+            val eff = effectiveHitRatePercent(config, state, Route.SADISTIC)
+            val upTag = if (state.missStreak > 0 && config.missBoostPercent > 0) " UP!" else ""
             when {
                 rem == 1 -> "⚡ 天井確定!! S-CHANCE（100%大当たり）\n"
-                rem > 1 -> "🎰 S-CHANCE（${config.hitRatePercent}%・天井まであと${rem}回）\n"
-                else -> "🎰 S-CHANCE（${config.hitRatePercent}%）\n"
+                eff >= 100 -> "⚡ 超確定!! S-CHANCE（100%大当たり）\n"
+                rem > 1 -> "🎰 S-CHANCE（${eff}%${upTag}・天井まであと${rem}回）\n"
+                else -> "🎰 S-CHANCE（${eff}%${upTag}）\n"
             }
         }
     }

@@ -5469,6 +5469,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val etYHitRate = addNumberField("🔥 B枠(独占欲) 大当たり確率 (% / 1〜100)", cfg.yHitRatePercent, "40")
         val etYContinueRate = addNumberField("🔥 B枠(独占欲) RUSH継続＆昇格率 (%)", cfg.yRushContinueRatePercent, "65")
         val etYCeiling = addNumberField("🔥 B枠(独占欲) 天井回数 (0=なし)", cfg.yCeilingMissCount, "5")
+        val etMissBoost = addNumberField("★ 共通：ハズレ毎の期待度UP (+% / 0〜100)", cfg.missBoostPercent, "20")
         val etSuperRate = addNumberField("★ 共通：初当たりSSR直行率 (% / 0〜100)", cfg.superHitRatePercent, "20")
         val etDuration = addNumberField("★ 共通：RUSH継続ターン数 (1〜20)", cfg.rushDurationTurns, "3")
 
@@ -5542,6 +5543,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     enabled = swEnabled.isChecked,
                     hitRatePercent = (etHitRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.hitRatePercent).coerceIn(1, 100),
                     superHitRatePercent = (etSuperRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.superHitRatePercent).coerceIn(0, 100),
+                    missBoostPercent = (etMissBoost.text?.toString()?.trim()?.toIntOrNull() ?: cfg.missBoostPercent).coerceIn(0, 100),
                     rushContinueRatePercent = (etContinueRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.rushContinueRatePercent).coerceIn(1, 100),
                     ceilingMissCount = (etCeiling.text?.toString()?.trim()?.toIntOrNull() ?: cfg.ceilingMissCount).coerceIn(0, 99),
                     rushDurationTurns = (etDuration.text?.toString()?.trim()?.toIntOrNull() ?: cfg.rushDurationTurns).coerceIn(1, 20),
