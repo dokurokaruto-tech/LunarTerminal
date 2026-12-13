@@ -684,6 +684,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private lateinit var btnGenerateFirstUserLine: ImageButton
     private lateinit var btnOptions: ImageButton
     private var btnCloudRefresh: ImageButton? = null
+    private var fadeHandleContainer: FrameLayout? = null
+    private var fadeHandlePill: View? = null
+    private var fadeGuideLine: View? = null
+    private var fadeValueBadge: TextView? = null
+    private var lastFadeHandleTapMs: Long = 0L
     private var cloudRefreshAnim: ObjectAnimator? = null
     private var cloudSyncInFlight: Boolean = false
     private var personaPrefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
@@ -1414,6 +1419,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         val btnClose = findViewById<ImageButton>(R.id.btn_close_chat)
         setupCloudRefreshButton(btnClose)
+        setupFadeStartDragHandle()
         btnOptions = findViewById(R.id.btn_options)
         findViewById<ImageButton>(R.id.btn_chat_set_images)?.setOnClickListener {
             showChatSetImagePicker()
@@ -2999,18 +3005,20 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         
         fadeLayout.fadeEnabled = fadeEnabled
         if (fadeEnabled) {
-            val fStart = prefs.getInt("chat_fade_start", 300)
+            val fStart = resolveEffectiveFadeStartDp(prefs)
             fadeLayout.fadeStart = fStart.toFloat() * density
             val fHeightProgress = prefs.getInt("chat_fade_height_progress", 40)
             val totalFadeHeight = (fHeightProgress + 10).toFloat() * density
             fadeLayout.fadeHeight = totalFadeHeight
-            
+
             val extraMargin = (32 * density).toInt()
             val totalPaddingTop = (fadeLayout.fadeStart + totalFadeHeight).toInt() + extraMargin
-            
+
             recyclerView.setPadding(0, totalPaddingTop, 0, (16 * density).toInt())
+            updateFadeHandleVisuals(true, fadeLayout.fadeStart, prefs)
         } else {
             recyclerView.setPadding(0, (64 * density).toInt(), 0, (16 * density).toInt())
+            updateFadeHandleVisuals(false, 0f, prefs)
         }
         recyclerView.clipToPadding = false
         fadeLayout.invalidate()
@@ -3368,6 +3376,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             
+            applyVisualConfigs()
             updateIntegrityWarnings()
             scheduleTagVariantPicker()
         }
@@ -3945,9 +3954,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         swFade.isChecked = fEnabled
         layoutFade.visibility = if (fEnabled) View.VISIBLE else View.GONE
 
-        val fStart = prefs.getInt("chat_fade_start", 300)
+        val hasPerImageFade = currentFadeImageKey()?.let { getSavedFadeStartForImage(prefs, it) != null } == true
+        val fStart = resolveEffectiveFadeStartDp(prefs)
+        if (sbFadeStart.max < fStart) sbFadeStart.max = fStart
         sbFadeStart.progress = fStart
-        tvFadeStart.text = "${fStart}px"
+        tvFadeStart.text = if (hasPerImageFade) "${fStart}dp (個別)" else "${fStart}dp"
 
         val fHeightProgress = prefs.getInt("chat_fade_height_progress", 40)
         sbFadeHeight.max = 90
@@ -3996,9 +4007,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
 
         sbFadeStart.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(s: SeekBar?, p: Int, b: Boolean) {
-                tvFadeStart.text = "${p}px"
-                prefs.edit().putInt("chat_fade_start", p).apply()
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val hasImg = currentFadeImageKey() != null
+                tvFadeStart.text = if (hasImg) "${p}dp (個別)" else "${p}dp"
+                saveFadeStartForCurrentImage(prefs, p)
             }
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) {}
@@ -4013,6 +4026,73 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) {}
         })
+
+        // スライドバーの配置位置（左端・中央・右端）をこの端末ごとに設定
+        val handlePosTitle = TextView(md3Context).apply {
+            text = "フェード調整バーの位置"
+            textSize = 13f
+            setTextColor(Color.parseColor("#E6E1E5"))
+            setPadding(0, 14.dp(), 0, 6.dp())
+        }
+        layoutFade.addView(handlePosTitle)
+
+        val handlePosRow = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val posOptions = listOf(
+            "left" to "左端",
+            "center" to "中央",
+            "right" to "右端"
+        )
+        var selectedPos = prefs.getString("chat_fade_handle_position", "center") ?: "center"
+        val posButtons = mutableListOf<Pair<String, TextView>>()
+
+        fun refreshPosButtonStyles() {
+            for ((code, btn) in posButtons) {
+                val active = code == selectedPos
+                btn.background = GradientDrawable().apply {
+                    cornerRadius = 10.dp().toFloat()
+                    setColor(if (active) Color.parseColor("#FA2D48") else Color.parseColor("#2A2A30"))
+                }
+                btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#CAC4D0"))
+                btn.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+            }
+        }
+
+        for ((idx, pair) in posOptions.withIndex()) {
+            val (code, label) = pair
+            val btn = TextView(md3Context).apply {
+                text = label
+                textSize = 13f
+                gravity = android.view.Gravity.CENTER
+                setPadding(0, 9.dp(), 0, 9.dp())
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) marginStart = 8.dp()
+                }
+                setOnClickListener {
+                    selectedPos = code
+                    prefs.edit().putString("chat_fade_handle_position", code).apply()
+                    refreshPosButtonStyles()
+                    applyVisualConfigs()
+                }
+            }
+            posButtons.add(code to btn)
+            handlePosRow.addView(btn)
+        }
+        refreshPosButtonStyles()
+        layoutFade.addView(handlePosRow)
+
+        val handleHint = TextView(md3Context).apply {
+            text = "チャット画面の細いバーを上下にドラッグしてイラストごとに保存できます（ダブルタップで初期値に戻す）"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#9E98A6"))
+            setPadding(0, 6.dp(), 0, 4.dp())
+        }
+        layoutFade.addView(handleHint)
 
         MaterialAlertDialogBuilder(md3Context)
             .setView(dialogView)
@@ -5693,6 +5773,264 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
 
     // -------------------------------------------------------------------------
+    // トップフェード開始位置の直接スライド調整バー＆端末ローカル・イラスト別保存
+    // -------------------------------------------------------------------------
+
+    private fun currentFadeImageKey(): String? {
+        val entry = currentImageEntry ?: return null
+        val uriStr = entry.uri.toString()
+        return GeneratedImageIdentity.canonicalKey(uriStr).takeIf { it.isNotBlank() }
+            ?: ChatRealtimeCloudSync.canonicalImageFileName(uriStr).takeIf { it.isNotBlank() }
+            ?: uriStr.takeIf { it.isNotBlank() }
+    }
+
+    private fun getSavedFadeStartForImage(prefs: SharedPreferences, imageKey: String): Int? {
+        val raw = prefs.getString("chat_fade_start_by_image", null) ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            if (obj.has(imageKey) && !obj.isNull(imageKey)) obj.optInt(imageKey, -1).takeIf { it >= 0 } else null
+        }.getOrNull()
+    }
+
+    private fun resolveEffectiveFadeStartDp(prefs: SharedPreferences): Int {
+        val key = currentFadeImageKey()
+        if (key != null) {
+            getSavedFadeStartForImage(prefs, key)?.let { return it }
+        }
+        return prefs.getInt("chat_fade_start", 300)
+    }
+
+    private fun saveFadeStartForCurrentImage(prefs: SharedPreferences, dpValue: Int) {
+        val clamped = dpValue.coerceIn(0, 900)
+        val key = currentFadeImageKey()
+        if (key == null) {
+            prefs.edit().putInt("chat_fade_start", clamped).apply()
+            return
+        }
+        val obj = runCatching {
+            val raw = prefs.getString("chat_fade_start_by_image", null)
+            if (!raw.isNullOrBlank()) JSONObject(raw) else JSONObject()
+        }.getOrDefault(JSONObject())
+        obj.put(key, clamped)
+        prefs.edit().putString("chat_fade_start_by_image", obj.toString()).apply()
+    }
+
+    private fun clearFadeStartForCurrentImage(prefs: SharedPreferences): Boolean {
+        val key = currentFadeImageKey() ?: return false
+        val raw = prefs.getString("chat_fade_start_by_image", null) ?: return false
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return false
+        if (!obj.has(key)) return false
+        obj.remove(key)
+        prefs.edit().putString("chat_fade_start_by_image", obj.toString()).apply()
+        return true
+    }
+
+    private fun setupFadeStartDragHandle() {
+        val root = findViewById<ConstraintLayout>(R.id.root_layout) ?: return
+        val fadeLayout = findViewById<FadingLayout>(R.id.fade_layout) ?: return
+
+        // ドラッグ中だけ表示する極細の水平ガイドライン
+        val guideLine = View(this).apply {
+            id = View.generateViewId()
+            setBackgroundColor(Color.parseColor("#66FFFFFF"))
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+        }
+        root.addView(
+            guideLine,
+            ConstraintLayout.LayoutParams(
+                ConstraintLayout.LayoutParams.MATCH_PARENT,
+                (1.5f * resources.displayMetrics.density).toInt().coerceAtLeast(1)
+            ).apply {
+                topToTop = R.id.fade_layout
+                startToStart = R.id.fade_layout
+                endToEnd = R.id.fade_layout
+            }
+        )
+        fadeGuideLine = guideLine
+
+        // ドラッグ中だけ表示する数値チップ
+        val badge = TextView(this).apply {
+            id = View.generateViewId()
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setPadding(10.dp(), 4.dp(), 10.dp(), 4.dp())
+            background = GradientDrawable().apply {
+                cornerRadius = 12.dp().toFloat()
+                setColor(Color.parseColor("#CC1C1C1E"))
+                setStroke(1.dp(), Color.parseColor("#44FFFFFF"))
+            }
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+        }
+        root.addView(
+            badge,
+            ConstraintLayout.LayoutParams(
+                ConstraintLayout.LayoutParams.WRAP_CONTENT,
+                ConstraintLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topToTop = R.id.fade_layout
+                startToStart = R.id.fade_layout
+                endToEnd = R.id.fade_layout
+            }
+        )
+        fadeValueBadge = badge
+
+        // 存在感の薄い極細ピルバー（当たり判定は広めの 72dp x 36dp）
+        val pill = View(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = 999f
+                setColor(Color.WHITE)
+                setStroke(1, Color.parseColor("#38000000"))
+            }
+            alpha = 0.28f
+        }
+        val handleContainer = FrameLayout(this).apply {
+            id = View.generateViewId()
+            contentDescription = "トップフェード開始位置の調整バー"
+            visibility = View.GONE
+            addView(
+                pill,
+                FrameLayout.LayoutParams(44.dp(), 4.dp(), android.view.Gravity.CENTER)
+            )
+        }
+        root.addView(
+            handleContainer,
+            ConstraintLayout.LayoutParams(72.dp(), 36.dp()).apply {
+                topToTop = R.id.fade_layout
+                startToStart = R.id.fade_layout
+                endToEnd = R.id.fade_layout
+            }
+        )
+        fadeHandlePill = pill
+        fadeHandleContainer = handleContainer
+
+        var downRawY = 0f
+        var startFadePx = 0f
+        var dragging = false
+        var lastDraggedDp = 300
+        val touchSlopPx = 4.dp().toFloat()
+        val handleHalfHeight = 18.dp().toFloat()
+
+        handleContainer.setOnTouchListener { v, event ->
+            val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+            if (!prefs.getBoolean("chat_fade_enabled", false)) return@setOnTouchListener false
+            val density = resources.displayMetrics.density
+            val rv = findViewById<RecyclerView>(R.id.chat_recycler_view)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawY = event.rawY
+                    startFadePx = fadeLayout.fadeStart
+                    lastDraggedDp = Math.round(startFadePx / density)
+                    dragging = false
+                    pill.animate().alpha(0.65f).setDuration(100L).start()
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = event.rawY - downRawY
+                    if (!dragging && kotlin.math.abs(dy) >= touchSlopPx) {
+                        dragging = true
+                        v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        pill.animate().alpha(0.92f).scaleY(1.3f).setDuration(100L).start()
+                        guideLine.visibility = View.VISIBLE
+                        guideLine.alpha = 1f
+                        badge.visibility = View.VISIBLE
+                        badge.alpha = 1f
+                    }
+                    if (dragging) {
+                        val maxPx = (fadeLayout.height - fadeLayout.fadeHeight - 100.dp())
+                            .coerceAtLeast(80.dp().toFloat())
+                        val newFadePx = (startFadePx + dy).coerceIn(0f, maxPx)
+                        val newDp = Math.round(newFadePx / density)
+                        lastDraggedDp = newDp
+
+                        fadeLayout.fadeStart = newFadePx
+                        val extraMargin = (32 * density).toInt()
+                        val totalPaddingTop = (newFadePx + fadeLayout.fadeHeight).toInt() + extraMargin
+                        rv.setPadding(0, totalPaddingTop, 0, (16 * density).toInt())
+                        fadeLayout.invalidate()
+
+                        handleContainer.translationY = (newFadePx - handleHalfHeight).coerceAtLeast(0f)
+                        guideLine.translationY = newFadePx
+                        badge.text = if (currentFadeImageKey() != null) "${newDp} dp (この画像)" else "${newDp} dp"
+                        badge.translationY = (newFadePx - 34.dp()).coerceAtLeast(8.dp().toFloat())
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    pill.animate().alpha(0.28f).scaleY(1.0f).setDuration(160L).start()
+                    guideLine.visibility = View.GONE
+                    badge.visibility = View.GONE
+                    if (dragging) {
+                        saveFadeStartForCurrentImage(prefs, lastDraggedDp)
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastFadeHandleTapMs in 1L..320L) {
+                            lastFadeHandleTapMs = 0L
+                            if (clearFadeStartForCurrentImage(prefs)) {
+                                v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                applyVisualConfigs()
+                                Toast.makeText(
+                                    this,
+                                    "このイラストのフェード開始位置を初期値に戻しました",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        } else {
+                            lastFadeHandleTapMs = now
+                        }
+                    }
+                    dragging = false
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun updateFadeHandleVisuals(fadeEnabled: Boolean, fadeStartPx: Float, prefs: SharedPreferences) {
+        val handle = fadeHandleContainer ?: return
+        if (!fadeEnabled) {
+            handle.visibility = View.GONE
+            fadeGuideLine?.visibility = View.GONE
+            fadeValueBadge?.visibility = View.GONE
+            return
+        }
+        handle.visibility = View.VISIBLE
+        val pos = prefs.getString("chat_fade_handle_position", "center") ?: "center"
+        val lp = handle.layoutParams as? ConstraintLayout.LayoutParams
+        if (lp != null) {
+            when (pos) {
+                "left" -> {
+                    lp.startToStart = R.id.fade_layout
+                    lp.endToEnd = ConstraintLayout.LayoutParams.UNSET
+                    lp.marginStart = 8.dp()
+                    lp.marginEnd = 0
+                }
+                "right" -> {
+                    lp.startToStart = ConstraintLayout.LayoutParams.UNSET
+                    lp.endToEnd = R.id.fade_layout
+                    lp.marginStart = 0
+                    lp.marginEnd = 8.dp()
+                }
+                else -> {
+                    lp.startToStart = R.id.fade_layout
+                    lp.endToEnd = R.id.fade_layout
+                    lp.marginStart = 0
+                    lp.marginEnd = 0
+                }
+            }
+            handle.layoutParams = lp
+        }
+        val handleHalfHeight = 18.dp().toFloat()
+        handle.translationY = (fadeStartPx - handleHalfHeight).coerceAtLeast(0f)
+    }
+
+    // -------------------------------------------------------------------------
     // リアルタイムクラウド同期・更新ボタン・別端末ライブ受信
     // -------------------------------------------------------------------------
 
@@ -5772,8 +6110,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 return@launch
             }
 
-            if (result.anyUpdated) {
-                applyCloudSyncUpdatesToUi(result)
+            if (result.anyUpdated || force) {
+                applyCloudSyncUpdatesToUi(result, forceRefreshCurrentSession = force)
             }
 
             // 別端末が同じイラスト/セッションで生成中ならライブ受信モードへ自動接続
@@ -5808,21 +6146,48 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
     }
 
-    private fun applyCloudSyncUpdatesToUi(result: ChatRealtimeCloudSync.SyncPullResult) {
-        if (result.sessionsUpdated) {
-            // 画像紐付けが別端末で新規作成されていた場合にも対応する
+    private fun applyCloudSyncUpdatesToUi(
+        result: ChatRealtimeCloudSync.SyncPullResult,
+        forceRefreshCurrentSession: Boolean = false
+    ) {
+        if ((result.sessionsUpdated || forceRefreshCurrentSession) && !ChatGenerationManager.isGenerating) {
+            // 画像紐付けが別端末で新規作成・変更されていた場合も canonicalKey を含めて即座に解決する
             val entry = currentImageEntry
+            val previousChatId = currentChatId
             if (entry != null) {
-                val remoteLinked = ChatSessionManager.getLinkedChatId(this, entry.uri.toString())
+                val entryUri = entry.uri.toString()
+                val remoteLinked = ChatSessionManager.getLinkedChatId(this, GeneratedImageIdentity.canonicalKey(entryUri))
+                    ?: ChatSessionManager.getLinkedChatId(this, entryUri)
+                    ?: entry.linkedChatId
                 if (!remoteLinked.isNullOrBlank() && remoteLinked != currentChatId) {
                     entry.linkedChatId = remoteLinked
                     currentChatId = remoteLinked
                 }
             }
             val chatId = currentChatId
-            if (!chatId.isNullOrBlank() && !ChatGenerationManager.isGenerating) {
-                chatTree = ChatSessionManager.loadSessionData(this, chatId)
-                buildDisplayList(preserveViewport = true)
+            if (!chatId.isNullOrBlank()) {
+                val chatIdChanged = chatId != previousChatId
+                val prevNodeCount = chatTree.nodes.size
+                val loadedTree = ChatSessionManager.loadSessionData(this, chatId)
+                val treeChanged = chatIdChanged ||
+                    result.sessionsUpdated ||
+                    loadedTree.nodes.size != prevNodeCount ||
+                    loadedTree.currentNodeId != chatTree.currentNodeId
+                if (treeChanged) {
+                    if (chatIdChanged) {
+                        cancelFirstLine()
+                    }
+                    chatTree = loadedTree
+                    buildDisplayList(preserveViewport = !chatIdChanged && prevNodeCount > 0)
+                    if ((chatIdChanged || prevNodeCount == 0) && ::recyclerView.isInitialized && displayMessages.isNotEmpty()) {
+                        recyclerView.post {
+                            if (!isFinishing && !isDestroyed && displayMessages.isNotEmpty()) {
+                                recyclerView.scrollToPosition(displayMessages.size - 1)
+                            }
+                        }
+                    }
+                    updateIntegrityWarnings()
+                }
             }
         }
         if (result.configUpdated) {
