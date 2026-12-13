@@ -465,9 +465,9 @@ class ChatAdapter(
                 val density = holder.itemView.context.resources.displayMetrics.density
                 val isCasinoStyle = textStylePreset == ChatRichTextFormatter.Preset.CASINO_FEVER
                 val isPachinkoStyle = textStylePreset == ChatRichTextFormatter.Preset.PACHINKO_FEVER
-                holder.btnSuggestA.text = node.suggestionA?.let { ChatRichTextFormatter.formatSuggestionText("A", it, 0, textStylePreset, density) }.orEmpty()
-                holder.btnSuggestB.text = node.suggestionB?.let { ChatRichTextFormatter.formatSuggestionText("B", it, 1, textStylePreset, density) }.orEmpty()
-                holder.btnSuggestC.text = node.suggestionC?.let { ChatRichTextFormatter.formatSuggestionText("C", it, 2, textStylePreset, density) }.orEmpty()
+                holder.btnSuggestA.text = node.suggestionA?.let { ChatRichTextFormatter.formatSuggestionText("A", it, 0, textStylePreset, density) } ?: ""
+                holder.btnSuggestB.text = node.suggestionB?.let { ChatRichTextFormatter.formatSuggestionText("B", it, 1, textStylePreset, density) } ?: ""
+                holder.btnSuggestC.text = node.suggestionC?.let { ChatRichTextFormatter.formatSuggestionText("C", it, 2, textStylePreset, density) } ?: ""
                 holder.btnSuggestA.visibility = if (node.suggestionA.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestB.visibility = if (node.suggestionB.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestC.visibility = if (node.suggestionC.isNullOrBlank()) View.GONE else View.VISIBLE

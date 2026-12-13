@@ -1114,15 +1114,25 @@ internal object LunarTerminalUpdater {
             }
 
             // --- Step 3: 最新リリース確認 ---
-            updateState {
-                it.copy(
-                    heroTitle = "Checking Latest Version",
-                    heroSubtitle = "Checking if an installable update is available.",
-                    progress = 85,
-                    progressLabel = "Step 3 / 3  •  Checking latest release…",
-                    step3State = StepState.RUNNING,
-                    step3Detail = "Checking published releases…"
-                )
+            val hasPendingNewerBuild = buildActive || pushedCount > 0
+            if (!hasPendingNewerBuild) {
+                updateState {
+                    it.copy(
+                        heroTitle = "Checking Latest Version",
+                        heroSubtitle = "Checking if an installable update is available.",
+                        progress = 85,
+                        progressLabel = "Step 3 / 3  •  Checking latest release…",
+                        step3State = StepState.RUNNING,
+                        step3Detail = "Checking published releases…"
+                    )
+                }
+            } else {
+                updateState {
+                    it.copy(
+                        step3State = StepState.WAITING,
+                        step3Detail = "Waiting for Step 2 build to finish"
+                    )
+                }
             }
 
             val relRes: Result<LunarReleaseInfo> = initialGasSnapshot?.latestRelease?.let { Result.success(it) }
@@ -1148,7 +1158,7 @@ internal object LunarTerminalUpdater {
             }
 
             val alreadyNewer = isRemoteNewer(localCode, initialRel.remoteBuildCode)
-            if (alreadyNewer) {
+            if (alreadyNewer && !hasPendingNewerBuild) {
                 applyReadyReleaseState(initialRel)
                 if (includeDriveSync) {
                     postUpdateNotification(
@@ -1160,8 +1170,8 @@ internal object LunarTerminalUpdater {
                 return@launch
             }
 
-            // ビルド実行中 or いま変更をプッシュした場合は、時間制限付きでバックグラウンド自動監視へ
-            val shouldAutoPoll = includeDriveSync && (buildActive || pushedCount > 0)
+            // ビルド実行中 or いま変更をプッシュした場合は、すでに旧ビルドが公開済みでも新しいビルドの完成を自動監視する
+            val shouldAutoPoll = includeDriveSync && hasPendingNewerBuild
             if (!shouldAutoPoll) {
                 if (buildActive) {
                     updateState {
@@ -1171,12 +1181,22 @@ internal object LunarTerminalUpdater {
                             latestRelease = initialRel,
                             progress = 72,
                             heroTitle = "Building New Version",
-                            heroSubtitle = "Tap \"Wait in Background\" to monitor until ready and notify you.",
+                            heroSubtitle = if (alreadyNewer) {
+                                "A newer build is running (current published: ${initialRel.title}). Tap \"Wait in Background\" to monitor."
+                            } else {
+                                "Tap \"Wait in Background\" to monitor until ready and notify you."
+                            },
                             progressLabel = "Cloud build running…",
                             primaryLabel = "Wait in Background",
                             primaryAccent = true,
-                            step3State = StepState.DONE,
-                            step3Detail = "Latest published release: ${initialRel.title}"
+                            step2State = StepState.BUILDING,
+                            step2Detail = "Cloud build is currently running",
+                            step3State = StepState.WAITING,
+                            step3Detail = if (alreadyNewer) {
+                                "Waiting for newer build (published: ${initialRel.title})"
+                            } else {
+                                "Waiting for Step 2 build to finish"
+                            }
                         )
                     }
                 } else {
@@ -1199,7 +1219,11 @@ internal object LunarTerminalUpdater {
                 return@launch
             }
 
-            // --- 自動ポーリング（最大6分間・15秒おきに新しいAPKの完成を確認） ---
+            // --- 自動ポーリング（最大6分間・新しいAPKの完成を確認） ---
+            // すでに端末より新しい公開版(例:111)が存在している状態からさらに新ビルド(例:114)が走った場合は、
+            // 公開済みの111ではなく、111よりさらに新しいビルドの完成を待つ
+            val pollBaselineBuildCode = maxOf(localCode, initialRel.remoteBuildCode ?: localCode)
+            val pollBaselineTag = initialRel.tagName
             val pollStartedMs = System.currentTimeMillis()
             val deadlineMs = pollStartedMs + MAX_POLL_DURATION_MS
             updateState {
@@ -1208,15 +1232,23 @@ internal object LunarTerminalUpdater {
                     polling = true,
                     latestRelease = initialRel,
                     progress = 72,
-                    heroTitle = "Building New Version",
-                    heroSubtitle = "You can leave this screen. You will be notified once the build is ready.",
+                    heroTitle = if (alreadyNewer) "Building Newer Version" else "Building New Version",
+                    heroSubtitle = if (alreadyNewer) {
+                        "A newer build is running in the cloud (current: ${initialRel.title}). You will be notified once ready."
+                    } else {
+                        "You can leave this screen. You will be notified once the build is ready."
+                    },
                     progressLabel = "Monitoring in background… (6:00 left)",
                     primaryLabel = "Check Now",
                     primaryAccent = true,
                     step2State = StepState.BUILDING,
                     step2Detail = "Building in the cloud… waiting automatically",
-                    step3State = StepState.RUNNING,
-                    step3Detail = "Waiting for new APK release…"
+                    step3State = StepState.WAITING,
+                    step3Detail = if (alreadyNewer) {
+                        "Waiting for newer APK (current: ${initialRel.title})"
+                    } else {
+                        "Waiting for Step 2 build to finish"
+                    }
                 )
             }
 
@@ -1250,7 +1282,11 @@ internal object LunarTerminalUpdater {
                 } else null
 
                 val latestRel = pollGasSnapshot?.latestRelease ?: fetchLatestRelease().getOrNull()
-                if (latestRel != null && isRemoteNewer(localCode, latestRel.remoteBuildCode)) {
+                val foundNewerThanBaseline = latestRel != null && (
+                    isRemoteNewer(pollBaselineBuildCode, latestRel.remoteBuildCode) ||
+                        (latestRel.remoteBuildCode == null && latestRel.tagName.isNotBlank() && latestRel.tagName != pollBaselineTag)
+                    )
+                if (foundNewerThanBaseline && latestRel != null) {
                     applyReadyReleaseState(latestRel)
                     postUpdateNotification(
                         appContext,
