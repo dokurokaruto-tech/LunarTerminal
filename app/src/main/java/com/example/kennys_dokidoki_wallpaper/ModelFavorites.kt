@@ -12,7 +12,8 @@ internal data class FavoriteModelEntry(
     val modelId: String,
     val providerTag: String? = null,
     val providerName: String? = null,
-    val memo: String? = null
+    val memo: String? = null,
+    val extraFields: Map<String, Any?> = emptyMap()
 ) {
     val normalizedModelId: String get() = modelId.trim()
     val normalizedTag: String? get() = providerTag?.trim()?.takeIf { it.isNotEmpty() }
@@ -39,6 +40,7 @@ internal data class FavoriteModelEntry(
 internal object ModelFavorites {
     private const val LEGACY_KEY = "openrouter_favorite_models"
     const val SYNC_KEY = "openrouter_favorite_entries_v2"
+    private val KNOWN_ENTRY_KEYS = setOf("modelId", "providerTag", "providerName", "memo")
 
     fun loadEntries(prefs: SharedPreferences): List<FavoriteModelEntry> {
         if (prefs.contains(SYNC_KEY)) {
@@ -157,7 +159,23 @@ internal object ModelFavorites {
                     else elem.optString("providerName", "").trim().takeIf { it.isNotEmpty() }
                     val memo = if (elem.isNull("memo")) null
                     else elem.optString("memo", "").trim().takeIf { it.isNotEmpty() }
-                    out.add(FavoriteModelEntry(modelId = modelId, providerTag = tag, providerName = name, memo = memo))
+                    val extras = LinkedHashMap<String, Any?>()
+                    val iter = elem.keys()
+                    while (iter.hasNext()) {
+                        val k = iter.next()
+                        if (k !in KNOWN_ENTRY_KEYS) {
+                            extras[k] = elem.opt(k)
+                        }
+                    }
+                    out.add(
+                        FavoriteModelEntry(
+                            modelId = modelId,
+                            providerTag = tag,
+                            providerName = name,
+                            memo = memo,
+                            extraFields = extras
+                        )
+                    )
                 }
                 is String -> {
                     val modelId = elem.trim()
@@ -189,6 +207,11 @@ internal object ModelFavorites {
                     if (entry.normalizedMemo != null) {
                         put("memo", entry.normalizedMemo)
                     }
+                    for ((k, v) in entry.extraFields) {
+                        if (k !in KNOWN_ENTRY_KEYS && v != null) {
+                            put(k, v)
+                        }
+                    }
                 }
             )
         }
@@ -205,7 +228,8 @@ internal object ModelFavorites {
                 modelId = id,
                 providerTag = entry.normalizedTag,
                 providerName = entry.normalizedProviderName,
-                memo = entry.normalizedMemo
+                memo = entry.normalizedMemo,
+                extraFields = entry.extraFields
             )
             if (seen.add(normalized.key)) {
                 result.add(normalized)

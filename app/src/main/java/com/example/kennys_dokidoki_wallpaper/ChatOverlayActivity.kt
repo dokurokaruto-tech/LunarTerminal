@@ -2460,12 +2460,16 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 return true
             }
         }
-        // 下部入力バー全体（送信・マイク・入力枠の行）も保護
+        // 下部入力枠（ピル本体）の矩形のみ保護し、それより下の画面下端までの領域はタップで砕く判定を有効にする
         if (::chatInput.isInitialized) {
             val inputParent = chatInput.parent as? View
-            if (inputParent != null && inputParent.visibility == View.VISIBLE && inputParent.height > 0) {
+            if (inputParent != null && inputParent.visibility == View.VISIBLE && inputParent.width > 0 && inputParent.height > 0) {
                 inputParent.getLocationOnScreen(loc)
-                if (rawY >= loc[1]) return true
+                val left = (loc[0] + inputParent.paddingLeft).toFloat()
+                val right = (loc[0] + inputParent.width - inputParent.paddingRight).toFloat()
+                val top = (loc[1] + inputParent.paddingTop).toFloat()
+                val bottom = (loc[1] + inputParent.height - inputParent.paddingBottom).toFloat()
+                if (rawX in left..right && rawY in top..bottom) return true
             }
         }
         return false
@@ -3904,12 +3908,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         dialog.setOnDismissListener { providerPicker?.dismiss() }
 
         var filter = ModelListFilter.ALL
-        var favoriteEntries = ModelFavorites.loadEntries(prefs)
+        var favorites = ModelFavorites.load(prefs)
         var isLoading = false
 
         // 未選択なら既定モデルが実質の選択中。表示名はキャッシュ済み一覧から解決する
         val currentModelId = currentModel ?: DEFAULT_OPENROUTER_MODEL
-        val currentProviderTag = OpenRouterRouting.selected(prefs, currentModelId)
 
         fun syncReasoningRow() {
             layoutReasoning.visibility = View.VISIBLE
@@ -3946,52 +3949,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
 
         fun updateCurrentBar() {
-            val baseName = openRouterModels
+            tvCurrentModel.text = openRouterModels
                 .firstOrNull { it.id == currentModelId }?.name ?: currentModelId
-            tvCurrentModel.text = if (!currentProviderTag.isNullOrBlank()) {
-                "$baseName  ·  $currentProviderTag"
-            } else {
-                baseName
-            }
             syncReasoningRow()
-        }
-
-        fun applySelection(modelId: String, displayName: String, providerTag: String?, providerName: String?) {
-            OpenRouterRouting.save(prefs, modelId, providerTag)
-            updateCounter()
-            val resolvedProvider = providerName?.takeIf { it.isNotBlank() }
-                ?: providerTag?.takeIf { it.isNotBlank() }
-                ?: getString(R.string.or_provider_auto_short)
-            Toast.makeText(
-                this, getString(R.string.or_provider_selected, displayName, resolvedProvider),
-                Toast.LENGTH_SHORT
-            ).show()
-            dialog.dismiss()
-            if (findViewById<View>(R.id.extra_menu_scroll).visibility == View.VISIBLE) {
-                toggleExtraMenu()
-            }
-        }
-
-        var renderRef: (() -> Unit)? = null
-
-        fun openProviderPickerFor(item: ModelMd3Item) {
-            if (providerPicker?.isShowing == true) {
-                return
-            }
-            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
-                .hideSoftInputFromWindow(search.windowToken, 0)
-            providerPicker = OpenRouterProviderPicker.show(
-                this,
-                coroutineScope,
-                item,
-                onReasoningChanged = { syncReasoningRow() },
-                onFavoritesChanged = {
-                    favoriteEntries = ModelFavorites.loadEntries(prefs)
-                    renderRef?.invoke()
-                }
-            ) { endpoint ->
-                applySelection(item.id, item.name, endpoint?.tag, endpoint?.name)
-            }
         }
 
         fun render() {
@@ -4000,123 +3960,73 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             if (isLoading) {
                 rv.visibility = View.GONE
                 empty.visibility = View.GONE
+                return
+            }
+            val query = search.text.toString()
+            val filtered = openRouterModels.filter {
+                val passFilter = when (filter) {
+                    ModelListFilter.ALL -> true
+                    ModelListFilter.FREE -> it.isFree
+                    ModelListFilter.FAVORITE -> it.id in favorites
+                }
+                passFilter && ModelSearch.matches(it.name, it.id, query)
+            }
+            val sorted = if (openRouterSortByDate) {
+                filtered.sortedByDescending { it.created }
             } else {
-                val query = search.text.toString()
-                if (filter == ModelListFilter.FAVORITE) {
-                    val modelMap = openRouterModels.associateBy { it.id }
-                    val favItems = favoriteEntries.mapNotNull { entry ->
-                        val info = modelMap[entry.normalizedModelId]
-                        val displayName = info?.name ?: entry.normalizedModelId
-                        val providerLabel = entry.normalizedProviderName ?: entry.normalizedTag ?: "自動"
-                        val searchableName = listOfNotNull(displayName, providerLabel, entry.normalizedMemo).joinToString(" ")
-                        val searchableId = listOfNotNull(entry.normalizedModelId, entry.normalizedTag).joinToString(" ")
-                        if (!ModelSearch.matches(searchableName, searchableId, query)) {
-                            null
-                        } else {
-                            ModelMd3Item(
-                                id = entry.normalizedModelId,
-                                name = displayName,
-                                contextLength = info?.contextLength ?: 0,
-                                isFree = info?.isFree ?: false,
-                                pricePerMillion = info?.pricePerMillion ?: 0.0,
-                                outputPricePerMillion = info?.outputPricePerMillion ?: 0.0,
-                                reasoningCapability = info?.reasoningCapability
-                                    ?: ChatReasoningPolicy.Capability.UNSUPPORTED,
-                                providerTag = entry.normalizedTag,
-                                providerName = entry.normalizedProviderName,
-                                memo = entry.normalizedMemo,
-                                isFavoriteEntry = true
-                            )
-                        }
-                    }
-                    count.text = getString(R.string.model_result_count, favItems.size)
-                    empty.setText(R.string.model_search_empty)
-                    if (favItems.isEmpty()) {
-                        rv.visibility = View.GONE
-                        empty.visibility = View.VISIBLE
-                    } else {
-                        empty.visibility = View.GONE
-                        rv.visibility = View.VISIBLE
-                        val adapter = ModelMd3Adapter(
-                            items = favItems,
-                            selectedId = currentModel,
-                            selectedProviderTag = currentProviderTag,
-                            onToggleFavorite = { item ->
-                                favoriteEntries = ModelFavorites.toggleEntry(
-                                    prefs, item.id, item.providerTag, item.providerName
-                                )
-                                render()
-                            },
-                            onLongClick = { item ->
-                                openProviderPickerFor(item)
-                            },
-                            onSelect = { item ->
-                                applySelection(item.id, item.name, item.providerTag, item.providerName)
-                            }
-                        )
-                        adapter.favorites = ModelFavorites.favoriteKeys(favoriteEntries)
-                        rv.adapter = adapter
-                    }
-                } else {
-                    val favModelIds = ModelFavorites.favoriteModelIds(favoriteEntries)
-                    val filtered = openRouterModels.filter {
-                        val passFilter = when (filter) {
-                            ModelListFilter.ALL -> true
-                            ModelListFilter.FREE -> it.isFree
-                            ModelListFilter.FAVORITE -> it.id in favModelIds
-                        }
-                        passFilter && ModelSearch.matches(it.name, it.id, query)
-                    }
-                    val sorted = if (openRouterSortByDate) {
-                        filtered.sortedByDescending { it.created }
-                    } else {
-                        filtered.sortedBy { it.name.lowercase() }
-                    }
-                    count.text = getString(R.string.model_result_count, filtered.size)
-                    empty.setText(
-                        if (openRouterModels.isEmpty()) R.string.model_load_empty else R.string.model_search_empty
+                filtered.sortedBy { it.name.lowercase() }
+            }
+            count.text = getString(R.string.model_result_count, filtered.size)
+            empty.setText(
+                if (openRouterModels.isEmpty()) R.string.model_load_empty else R.string.model_search_empty
+            )
+            if (sorted.isEmpty()) {
+                rv.visibility = View.GONE
+                empty.visibility = View.VISIBLE
+            } else {
+                empty.visibility = View.GONE
+                rv.visibility = View.VISIBLE
+                val items = sorted.map {
+                    ModelMd3Item(
+                        it.id, it.name, it.contextLength, it.isFree,
+                        it.pricePerMillion, it.outputPricePerMillion,
+                        it.reasoningCapability
                     )
-                    if (sorted.isEmpty()) {
-                        rv.visibility = View.GONE
-                        empty.visibility = View.VISIBLE
-                    } else {
-                        empty.visibility = View.GONE
-                        rv.visibility = View.VISIBLE
-                        val items = sorted.map {
-                            ModelMd3Item(
-                                it.id, it.name, it.contextLength, it.isFree,
-                                it.pricePerMillion, it.outputPricePerMillion,
-                                it.reasoningCapability
-                            )
+                }
+                rv.adapter = ModelMd3Adapter(
+                    items, currentModel,
+                    onToggleFavorite = { item ->
+                        // 星だけ押した場合はリストを作り直さず差し替える（スクロール位置維持）
+                        favorites = ModelFavorites.toggle(prefs, item.id)
+                        (rv.adapter as? ModelMd3Adapter)?.updateFavorites(favorites)
+                    }
+                ) onSelect@ { item ->
+                    if (providerPicker?.isShowing == true) {
+                        return@onSelect
+                    }
+                    (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                        .hideSoftInputFromWindow(search.windowToken, 0)
+                    providerPicker = OpenRouterProviderPicker.show(
+                        this,
+                        coroutineScope,
+                        item,
+                        onReasoningChanged = { syncReasoningRow() }
+                    ) { endpoint ->
+                        OpenRouterRouting.save(prefs, item.id, endpoint?.tag)
+                        updateCounter()
+                        val providerName = endpoint?.name ?: getString(R.string.or_provider_auto_short)
+                        Toast.makeText(
+                            this, getString(R.string.or_provider_selected, item.name, providerName),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        dialog.dismiss()
+                        if (findViewById<View>(R.id.extra_menu_scroll).visibility == View.VISIBLE) {
+                            toggleExtraMenu()
                         }
-                        val adapter = ModelMd3Adapter(
-                            items = items,
-                            selectedId = currentModel,
-                            onToggleFavorite = { item ->
-                                // 星だけ押した場合はリストを作り直さず差し替える（スクロール位置維持）
-                                val currentFavIds = ModelFavorites.favoriteModelIds(favoriteEntries)
-                                favoriteEntries = if (item.id in currentFavIds) {
-                                    ModelFavorites.removeAllForModel(prefs, item.id)
-                                } else {
-                                    val pinnedTag = OpenRouterRouting.selected(prefs, item.id)
-                                    ModelFavorites.toggleEntry(prefs, item.id, pinnedTag, null)
-                                }
-                                (rv.adapter as? ModelMd3Adapter)?.updateFavorites(
-                                    ModelFavorites.favoriteModelIds(favoriteEntries)
-                                )
-                            },
-                            onSelect = { item ->
-                                openProviderPickerFor(item)
-                            }
-                        )
-                        adapter.favorites = favModelIds
-                        rv.adapter = adapter
                     }
                 }
             }
         }
-
-        renderRef = { render() }
 
         fun setLoading(loading: Boolean) {
             isLoading = loading
@@ -4155,18 +4065,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         fun doRefresh() {
             setLoading(true)
-            coroutineScope.launch {
-                val res = runCatching { ChatRealtimeCloudSync.syncNow(this@ChatOverlayActivity, force = true) }.getOrNull()
-                if (dialog.isShowing && res?.configUpdated == true) {
-                    favoriteEntries = ModelFavorites.loadEntries(prefs)
-                    if (!isLoading) {
-                        render()
-                    }
-                }
-            }
             fetchOpenRouterModels { success ->
                 if (!dialog.isShowing) return@fetchOpenRouterModels
-                favoriteEntries = ModelFavorites.loadEntries(prefs)
                 setLoading(false)
                 if (!success && openRouterModels.isEmpty()) {
                     Toast.makeText(this, "モデルリストの取得に失敗しました。", Toast.LENGTH_SHORT).show()
@@ -9177,36 +9077,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         val engine = prefs.getString("chat_llm_engine", "CLOUD") ?: "CLOUD"
 
-        // KVキャッシュ効率を最大化するため、全セッション共通の固定指示を先頭に置き、
-        // 画像固有のタグ・詳細など変化しやすい要素を末尾へ並べる。
-        val promptBuilder = StringBuilder()
-        promptBuilder.append(ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)))
+        var systemPrompt = ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)) + "\n" + getUserPersonaPrompt() + getActiveImageTagsPrompt() + getMemoriesPrompt()
         if (ChatRichTextFormatter.isMarkupPromptEnabled(this)) {
-            promptBuilder.append(ChatRichTextFormatter.markupPromptInstruction())
+            systemPrompt += ChatRichTextFormatter.markupPromptInstruction()
         }
-        promptBuilder.append(ChatRichTextFormatter.pachinkoClimaxPromptInstruction(this))
+        systemPrompt += ChatRichTextFormatter.pachinkoClimaxPromptInstruction(this)
 
         val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
         if (isSuggestEnabled) {
-            promptBuilder.append("\n\n")
-            promptBuilder.append(
-                ChatInstructionPolicy.generationSuggestRules(
-                    prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
-                    prefs.getString("chat_suggest_custom_instructions", "") ?: ""
-                )
+            systemPrompt += "\n\n" + ChatInstructionPolicy.generationSuggestRules(
+                prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
+                prefs.getString("chat_suggest_custom_instructions", "") ?: ""
             )
         }
-
-        val replyLengthDirective = ChatReplyLengthPolicy.buildDirective(ChatReplyLengthPolicy.fromPrefs(prefs))
-        if (replyLengthDirective.isNotEmpty()) {
-            promptBuilder.append("\n\n").append(replyLengthDirective)
-        }
-
-        promptBuilder.append("\n")
-        promptBuilder.append(getUserPersonaPrompt())
-        promptBuilder.append(getMemoriesPrompt())
-        promptBuilder.append(getActiveImageTagsPrompt())
-        val systemPrompt = promptBuilder.toString()
 
         val sessionId = currentChatId ?: ""
         ChatGenerationManager.startGeneration(this, engine, sessionId, systemPrompt, chatTree, userNode, aiNode, currentImageEntry?.uri?.toString())
@@ -9762,34 +9645,20 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private fun getActiveImageTagsPrompt(): String {
         val entry = currentImageEntry ?: return ""
         val tags = entry.tags
-
+        
         val builder = StringBuilder()
-
-        // 同一キャラの別画像でもKVキャッシュを共有できるよう、キャラタグを先頭に固定ソートし、
-        // 画像固有の個別詳細設定は末尾に配置する。
-        if (tags.isNotEmpty()) {
-            val effectiveTags = TagManager.getEffectiveTags(tags).sortedWith(
-                compareBy<String>(
-                    { tag ->
-                        val cat = TagManager.categories.firstOrNull { it.tags.contains(tag) }
-                        when {
-                            cat?.name == "キャラクター" || cat?.parentCategoryName == "キャラクター" -> 0
-                            cat?.name == "場所" || cat?.name == "ストーリー" -> 1
-                            else -> 2
-                        }
-                    },
-                    { it }
-                )
-            )
-            builder.append("\n【現在の画像属性（タグ）】:\n")
-            effectiveTags.forEach { builder.append("- $it: ${activePromptFor(it)}\n") }
-        }
-
+        
         val cleanDesc = TavernCardParser.cleanDescriptionText(entry.description)
         if (cleanDesc.isNotBlank()) {
             builder.append("\n【現在の画像の個別詳細設定】:\n$cleanDesc\n")
         }
 
+        if (tags.isNotEmpty()) {
+            val effectiveTags = TagManager.getEffectiveTags(tags)
+            builder.append("\n【現在の画像属性（タグ）】:\n")
+            effectiveTags.forEach { builder.append("- $it: ${activePromptFor(it)}\n") }
+        }
+        
         return builder.toString()
     }
 

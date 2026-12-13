@@ -44,7 +44,9 @@ object ChatRealtimeCloudSync {
 
     private const val KEY_DIRTY_SESSIONS = "dirty_chat_sessions"
     private const val KEY_DIRTY_CONFIG = "dirty_chat_config"
+    private const val KEY_DIRTY_CONFIG_KEYS = "dirty_chat_config_keys"
     private const val KEY_DIRTY_TAGS = "dirty_tags"
+    private const val DIRTY_KEY_ALL = "*"
 
     private const val FILE_CHAT_SESSIONS = "chat_sessions_latest.json"
     private const val FILE_CHAT_CONFIG = "chat_config_latest.json"
@@ -166,7 +168,7 @@ object ChatRealtimeCloudSync {
             if (globalSettingsObserverInstalled) return
             val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
                 if (!isApplyingRemote && isWatchedSettingsKey(key)) {
-                    schedulePushConfig(app)
+                    schedulePushConfig(app, changedKey = key)
                 }
             }
             globalSettingsListener = listener
@@ -187,9 +189,10 @@ object ChatRealtimeCloudSync {
         scheduleDebouncedPush(app, immediate)
     }
 
-    fun schedulePushConfig(context: Context, immediate: Boolean = false) {
+    fun schedulePushConfig(context: Context, immediate: Boolean = false, changedKey: String? = null) {
         if (isApplyingRemote) return
         val app = context.applicationContext
+        recordDirtyConfigKey(app, changedKey ?: DIRTY_KEY_ALL)
         markDirtyFlag(app, KEY_DIRTY_CONFIG, true)
         scheduleDebouncedPush(app, immediate)
     }
@@ -587,7 +590,32 @@ object ChatRealtimeCloudSync {
         }
 
         if (dirtyConfig) {
-            val configBytes = exportChatConfigJson(app).toByteArray(Charsets.UTF_8)
+            // 安全ガード: クラウド側に自分の最終同期より新しい設定（または未知キー）があれば、
+            // Push 前にダウンロードして変更キーだけを非破壊マージする
+            val localKnownMod = prefs.getLong(KEY_MOD_CONFIG, 0L)
+            val dirtyKeys = loadDirtyConfigKeys(app)
+            val remoteMeta = runCatching {
+                GoogleDriveClient.listFolderFileMetaDirect(accessToken, chatFolderId)
+                    .filter { it.name.equals(FILE_CHAT_CONFIG, ignoreCase = true) }
+                    .maxByOrNull { it.modifiedTimeMs }
+            }.getOrNull()
+            val remoteText = if (remoteMeta != null && (localKnownMod <= 0L || remoteMeta.modifiedTimeMs > localKnownMod + 2_000L)) {
+                runCatching {
+                    GoogleDriveClient.downloadFileTextDirect(accessToken, remoteMeta.id)
+                }.getOrNull()
+            } else {
+                null
+            }
+            val localJson = exportChatConfigJson(app)
+            val finalJson = if (!remoteText.isNullOrBlank()) {
+                val merged = mergeChatConfigJson(localJson, remoteText, dirtyKeys)
+                // マージ結果（リモート側の他キー更新）をローカルにも反映しておく
+                applyChatConfigJson(app, merged)
+                merged
+            } else {
+                localJson
+            }
+            val configBytes = finalJson.toByteArray(Charsets.UTF_8)
             TerminalBridgeEngine.uploadOrOverwrite(
                 accessToken = accessToken,
                 folderId = chatFolderId,
@@ -598,6 +626,7 @@ object ChatRealtimeCloudSync {
             val modMs = fetchFileModTimeMs(accessToken, chatFolderId, FILE_CHAT_CONFIG)
             prefs.edit()
                 .putBoolean(KEY_DIRTY_CONFIG, false)
+                .remove(KEY_DIRTY_CONFIG_KEYS)
                 .putLong(KEY_MOD_CONFIG, modMs)
                 .apply()
             pushed++
@@ -1275,6 +1304,90 @@ object ChatRealtimeCloudSync {
     // -------------------------------------------------------------------------
     // Small Helpers
     // -------------------------------------------------------------------------
+
+    private fun recordDirtyConfigKey(app: Context, key: String) {
+        val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val next = prefs.getStringSet(KEY_DIRTY_CONFIG_KEYS, emptySet()).orEmpty().toMutableSet()
+        next.add(key)
+        prefs.edit().putStringSet(KEY_DIRTY_CONFIG_KEYS, next).apply()
+    }
+
+    private fun loadDirtyConfigKeys(app: Context): Set<String> {
+        val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getStringSet(KEY_DIRTY_CONFIG_KEYS, emptySet()).orEmpty().toSet()
+    }
+
+    /**
+     * ローカル設定JSONとクラウド側の新しい設定JSONをキー単位で非破壊マージする。
+     * - dirtyKeys に個別キーが入っている場合は、その変更キーだけをローカル値で上書きし、
+     *   触っていないキー（別端末の編集）や旧バージョンが知らない未知キーはクラウド側の値を保持する。
+     * - dirtyKeys が空または "*" を含む場合は、ローカルにある既知キーを反映しつつ未知のクラウドキーを保持する。
+     */
+    internal fun mergeChatConfigJson(
+        localJson: String,
+        remoteJson: String?,
+        dirtyKeys: Set<String>
+    ): String {
+        if (remoteJson.isNullOrBlank()) return localJson
+        val localObj = runCatching { JSONObject(localJson) }.getOrNull() ?: return remoteJson
+        val remoteObj = runCatching { JSONObject(remoteJson) }.getOrNull() ?: return localJson
+
+        val isWildcard = dirtyKeys.isEmpty() || DIRTY_KEY_ALL in dirtyKeys
+        val merged = JSONObject(remoteObj.toString())
+        merged.put("version", localObj.optInt("version", remoteObj.optInt("version", 1)))
+        merged.put("updatedAtMs", maxOf(localObj.optLong("updatedAtMs", 0L), remoteObj.optLong("updatedAtMs", 0L)))
+        if (localObj.has("deviceId")) {
+            merged.put("deviceId", localObj.optString("deviceId", ""))
+        }
+
+        // 1. user_persona_prefs: ペルソナ系が変更対象（ワイルドカード含む）の場合のみローカルをマージ
+        val localPersona = localObj.optJSONObject("user_persona_prefs")
+        val remotePersona = remoteObj.optJSONObject("user_persona_prefs")
+        val personaDirty = isWildcard || dirtyKeys.any { it in WATCHED_PERSONA_KEYS }
+        if (localPersona != null && personaDirty) {
+            val outPersona = if (remotePersona != null) JSONObject(remotePersona.toString()) else JSONObject()
+            val pk = localPersona.keys()
+            while (pk.hasNext()) {
+                val k = pk.next()
+                if (isWildcard || k in dirtyKeys) {
+                    outPersona.put(k, localPersona.get(k))
+                }
+            }
+            merged.put("user_persona_prefs", outPersona)
+        }
+
+        // 2. chat_settings: 未知キーを保持しつつ、変更されたキーだけをローカル値で更新
+        val localSettings = localObj.optJSONObject("chat_settings")
+        val remoteSettings = remoteObj.optJSONObject("chat_settings")
+        if (localSettings != null) {
+            val outSettings = if (remoteSettings != null) JSONObject(remoteSettings.toString()) else JSONObject()
+            val sk = localSettings.keys()
+            while (sk.hasNext()) {
+                val k = sk.next()
+                if (isWildcard || k in dirtyKeys) {
+                    outSettings.put(k, localSettings.get(k))
+                }
+            }
+            merged.put("chat_settings", outSettings)
+        }
+
+        // 3. set_current_images: 変更されたアルバムのみローカル値で更新
+        val localImages = localObj.optJSONObject("set_current_images")
+        val remoteImages = remoteObj.optJSONObject("set_current_images")
+        if (localImages != null) {
+            val outImages = if (remoteImages != null) JSONObject(remoteImages.toString()) else JSONObject()
+            val ik = localImages.keys()
+            while (ik.hasNext()) {
+                val setName = ik.next()
+                if (isWildcard || "$ALBUM_INDEX_PREFIX$setName" in dirtyKeys) {
+                    outImages.put(setName, localImages.get(setName))
+                }
+            }
+            merged.put("set_current_images", outImages)
+        }
+
+        return merged.toString()
+    }
 
     private fun markDirtyFlag(app: Context, key: String, dirty: Boolean) {
         app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

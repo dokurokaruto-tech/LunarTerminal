@@ -48,4 +48,15 @@ class ModelFavoritesTest {
     fun syncKeyIsWatchedByRealtimeCloudSync() {
         assertTrue(ChatRealtimeCloudSync.isWatchedSettingsKey(ModelFavorites.SYNC_KEY))
     }
+
+    @Test
+    fun parseAndSerializePreservesUnknownFutureFields() {
+        val raw = """[{"modelId":"deepseek/deepseek-v4-flash","providerTag":"baidu/fp8","providerName":"Baidu","memo":"安い","futureBadge":"eco","priority":1}]"""
+        val parsed = ModelFavorites.parseJson(raw)
+        assertEquals(1, parsed.size)
+        val reserialized = ModelFavorites.serializeJson(parsed)
+        val reparsed = ModelFavorites.parseJson(reserialized)
+        assertEquals("eco", reparsed[0].extraFields["futureBadge"])
+        assertEquals(1, reparsed[0].extraFields["priority"])
+    }
 }

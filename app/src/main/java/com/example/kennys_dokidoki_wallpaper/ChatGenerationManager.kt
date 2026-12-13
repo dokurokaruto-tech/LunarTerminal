@@ -528,13 +528,20 @@ object ChatGenerationManager {
             val history = getRecentHistory(chatTree, aiNode.parentId)
             val targetReplyChars = ChatReplyLengthPolicy.fromPrefs(prefs)
 
-            // KVキャッシュのプレフィックス一致を保つため、履歴メッセージは毎ターン書き換えない。
-            // サジェスト指示・返信ボリューム指示は systemPrompt 側に固定配置する。
+            // systemPrompt の KVキャッシュを保ちつつ、文字数・パート分割指示は直近バイアスが効く
+            // 最新ユーザー発言の末尾へ注入する（スライダー変更時も systemPrompt キャッシュを維持できる）。
             val jsonArray = JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", systemPrompt))
             }
-            for (msg in history) {
-                jsonArray.put(JSONObject().put("role", if (msg.isUser) "user" else "assistant").put("content", msg.text))
+            for (i in history.indices) {
+                val msg = history[i]
+                val isLatestUser = i == history.lastIndex && msg.isUser
+                val contentText = if (isLatestUser) {
+                    ChatReplyLengthPolicy.applyToUserText(msg.text, targetReplyChars)
+                } else {
+                    msg.text
+                }
+                jsonArray.put(JSONObject().put("role", if (msg.isUser) "user" else "assistant").put("content", contentText))
             }
 
             val requestBody = JSONObject().apply {
