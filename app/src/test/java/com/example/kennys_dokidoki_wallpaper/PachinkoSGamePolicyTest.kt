@@ -261,4 +261,19 @@ class PachinkoSGamePolicyTest {
         assertTrue(lv2.contains("途中終了禁止"))
         assertFalse(lv3.contains("途中終了禁止"))
     }
+
+    @Test
+    fun urRollMarksClimaxCompleteWithoutImmediatelyEnteringPillowTalk() {
+        val cfg = PachinkoSGamePolicy.Config(enabled = true)
+        val lv2State = PachinkoSGamePolicy.State(
+            rushRemainingTurns = 2,
+            rushLevel = 2,
+            activeRushRoute = PachinkoSGamePolicy.Route.SADISTIC
+        )
+        val (s3, _) = PachinkoSGamePolicy.evaluateRoll(cfg, lv2State, rollPercent = 0, superRollPercent = 50)
+        assertTrue(s3.hasCompletedLv3Climax)
+        assertFalse(s3.hasEnteredPillowTalk)
+        val entered = s3.copy(hasEnteredPillowTalk = true)
+        assertEquals(entered, PachinkoSGamePolicy.parseStateJson(PachinkoSGamePolicy.serializeStateJson(entered)))
+    }
 }

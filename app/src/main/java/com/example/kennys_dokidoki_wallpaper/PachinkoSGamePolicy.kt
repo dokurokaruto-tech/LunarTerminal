@@ -86,6 +86,7 @@ internal object PachinkoSGamePolicy {
         val totalSpins: Int = 0,
         val totalHits: Int = 0,
         val hasCompletedLv3Climax: Boolean = false,
+        val hasEnteredPillowTalk: Boolean = false,
         val activePresetId: String = "",
         val bCooldownTurns: Int = 0,
         val cCooldownTurns: Int = 0
@@ -498,6 +499,7 @@ internal object PachinkoSGamePolicy {
             totalSpins = obj.optInt("totalSpins", 0).coerceAtLeast(0),
             totalHits = obj.optInt("totalHits", 0).coerceAtLeast(0),
             hasCompletedLv3Climax = obj.optBoolean("hasCompletedLv3Climax", false),
+            hasEnteredPillowTalk = obj.optBoolean("hasEnteredPillowTalk", false),
             activePresetId = obj.optString("activePresetId", "").trim(),
             bCooldownTurns = obj.optInt("bCooldownTurns", 0).coerceAtLeast(0),
             cCooldownTurns = obj.optInt("cCooldownTurns", 0).coerceAtLeast(0)
@@ -513,6 +515,7 @@ internal object PachinkoSGamePolicy {
         put("totalSpins", state.totalSpins)
         put("totalHits", state.totalHits)
         put("hasCompletedLv3Climax", state.hasCompletedLv3Climax)
+        put("hasEnteredPillowTalk", state.hasEnteredPillowTalk)
         put("activePresetId", state.activePresetId)
         put("bCooldownTurns", state.bCooldownTurns)
         put("cCooldownTurns", state.cCooldownTurns)
@@ -900,13 +903,25 @@ internal object PachinkoSGamePolicy {
         }
     }
 
+    /** 選択肢Cから実際にピロートークを送信したタイミングで呼ぶ */
+    fun markPillowTalkEntered(prefs: SharedPreferences, scopeKey: String? = null) {
+        val state = loadState(prefs, scopeKey)
+        if (!state.hasEnteredPillowTalk) {
+            saveState(prefs, state.copy(hasEnteredPillowTalk = true), scopeKey)
+        }
+    }
+
     /** 画面上部のパチンコRUSHバッジ向けステータス文字列 */
     fun rushBadgeText(prefs: SharedPreferences, scopeKey: String? = null): String? {
         val config = loadConfig(prefs)
         if (!config.enabled) return null
         val state = loadState(prefs, scopeKey)
         if (!state.isInRush) {
-            return if (state.hasCompletedLv3Climax) "🌙 ピロートーク中（Lv.3完走済）" else null
+            return when {
+                state.hasEnteredPillowTalk -> "🌙 ピロートーク中"
+                state.hasCompletedLv3Climax -> "👑 UR クライマックス！（次から🌙ピロートーク）"
+                else -> null
+            }
         }
         return when (state.activeRushRoute) {
             Route.POSSESSIVE -> when (state.rushLevel) {

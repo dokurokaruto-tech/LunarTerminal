@@ -9787,6 +9787,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             val state = PachinkoSGamePolicy.loadState(prefs, scopeKey)
             if (state.hasCompletedLv3Climax) {
                 // Lv.3クライマックス完結済みのセッションでは抽選を行わず、ピロートーク（振り返り）として直接送信（特別演出として封印シール適用）
+                PachinkoSGamePolicy.markPillowTalkEntered(prefs, scopeKey)
                 updatePachinkoRushBadge()
                 submitOutgoingUserMessage(
                     text,
