@@ -5026,6 +5026,24 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             systemPrompt += ChatRichTextFormatter.markupPromptInstruction(allowSeal = allowSealRegen)
         }
         systemPrompt += ChatRichTextFormatter.pachinkoClimaxPromptInstruction(this, allowSeal = allowSealRegen)
+
+        val sStateRegenForPrompt = PachinkoSGamePolicy.loadState(prefs, currentPachinkoScopeKey())
+        val allowMazoRegen = sStateRegenForPrompt.isInRouteRush(PachinkoSGamePolicy.Route.SADISTIC)
+        if (isPachinkoRegen && sConfigRegen.enabled && !allowMazoRegen && !sStateRegenForPrompt.hasCompletedLv3Climax) {
+            systemPrompt += "\n\n" + PachinkoSGamePolicy.effectivePreSadisticNoMazoRule(sConfigRegen)
+        }
+
+        val isSuggestEnabledRegen = prefs.getBoolean("chat_suggest_reply", true)
+        if (isSuggestEnabledRegen) {
+            systemPrompt += "\n\n" + ChatInstructionPolicy.generationSuggestRules(
+                prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
+                prefs.getString("chat_suggest_custom_instructions", "") ?: ""
+            )
+            if (isPachinkoRegen && sConfigRegen.enabled) {
+                systemPrompt += "\n\n" + PachinkoSGamePolicy.effectiveSuggestRule(sConfigRegen, sStateRegenForPrompt)
+            }
+        }
+
         val sessionId = currentChatId ?: ""
         
         ChatGenerationManager.startGeneration(this, engine, sessionId, systemPrompt, chatTree, userNode, newAiNode, currentImageEntry?.uri?.toString())

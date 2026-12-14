@@ -89,7 +89,7 @@ object ChatInstructionPolicy {
      * systemPrompt の KV キャッシュを保ちつつ、直近バイアスでサジェスト抜けを防ぐ。
      */
     const val CLOUD_RECENT_SUGGEST_REMINDER =
-        "■ 返信末尾フォーマット（必須）：返信本文の最後に必ず <<<SUGGESTIONS>>> 〜 <<</SUGGESTIONS>>> で A: / B: / C: の3つの返信候補を出力して終了すること。"
+        "■ 返信末尾フォーマット（必須）：返信本文の最後に必ず <<<SUGGESTIONS>>> 〜 <<</SUGGESTIONS>>> で、ユーザー（ケニー）視点・ユーザー自身の口調による A: / B: / C: の3つの返信候補を出力して終了すること（キャラクター視点・キャラの一人称・丸括弧の心の声は絶対に書かないこと）。"
 
     fun isUneditedStoredSuggest(stored: String?): Boolean {
         val edited = stored?.trim().orEmpty()
