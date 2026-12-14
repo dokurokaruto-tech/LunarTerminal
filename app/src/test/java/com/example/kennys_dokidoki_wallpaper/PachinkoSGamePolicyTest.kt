@@ -276,4 +276,29 @@ class PachinkoSGamePolicyTest {
         val entered = s3.copy(hasEnteredPillowTalk = true)
         assertEquals(entered, PachinkoSGamePolicy.parseStateJson(PachinkoSGamePolicy.serializeStateJson(entered)))
     }
+
+    @Test
+    fun srLastsTwoTurnsAfterHitAndSsrLastsThreeTurnsAfterHitForBothRoutes() {
+        val cfg = PachinkoSGamePolicy.Config(
+            enabled = true,
+            rushDurationTurns = 3,
+            rushDurationTurnsLv2 = 4,
+            superHitRatePercent = 0
+        )
+        for (route in listOf(PachinkoSGamePolicy.Route.SADISTIC, PachinkoSGamePolicy.Route.POSSESSIVE)) {
+            val (srState, srRes) = PachinkoSGamePolicy.evaluateRoll(
+                cfg, PachinkoSGamePolicy.State(), rollPercent = 0, superRollPercent = 99, route = route
+            )
+            assertEquals(1, srRes.newLevel)
+            assertEquals(2, srState.rushRemainingTurns)
+            assertEquals(3, srRes.remainingTurns)
+
+            val (ssrState, ssrRes) = PachinkoSGamePolicy.evaluateRoll(
+                cfg, srState, rollPercent = 0, superRollPercent = 99, route = route
+            )
+            assertEquals(2, ssrRes.newLevel)
+            assertEquals(3, ssrState.rushRemainingTurns)
+            assertEquals(4, ssrRes.remainingTurns)
+        }
+    }
 }

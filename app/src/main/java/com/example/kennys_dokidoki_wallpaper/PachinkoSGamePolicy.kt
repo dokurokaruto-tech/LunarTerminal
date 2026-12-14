@@ -42,6 +42,7 @@ internal object PachinkoSGamePolicy {
         val rushContinueRatePercent: Int = 65,
         val ceilingMissCount: Int = 5,
         val rushDurationTurns: Int = 3,
+        val rushDurationTurnsLv2: Int = 4,
         val superHitRatePercent: Int = 20,
         val missBoostPercent: Int = 20,
         // B枠（独占欲・Y-RUSH）
@@ -415,6 +416,7 @@ internal object PachinkoSGamePolicy {
             rushContinueRatePercent = obj.optInt("rushContinueRatePercent", def.rushContinueRatePercent).coerceIn(1, 100),
             ceilingMissCount = obj.optInt("ceilingMissCount", def.ceilingMissCount).coerceIn(0, 99),
             rushDurationTurns = obj.optInt("rushDurationTurns", def.rushDurationTurns).coerceIn(1, 20),
+            rushDurationTurnsLv2 = obj.optInt("rushDurationTurnsLv2", def.rushDurationTurnsLv2).coerceIn(1, 20),
             superHitRatePercent = obj.optInt("superHitRatePercent", def.superHitRatePercent).coerceIn(0, 100),
             missBoostPercent = obj.optInt("missBoostPercent", def.missBoostPercent).coerceIn(0, 100),
             yHitRatePercent = obj.optInt("yHitRatePercent", def.yHitRatePercent).coerceIn(1, 100),
@@ -448,6 +450,7 @@ internal object PachinkoSGamePolicy {
         put("rushContinueRatePercent", config.rushContinueRatePercent)
         put("ceilingMissCount", config.ceilingMissCount)
         put("rushDurationTurns", config.rushDurationTurns)
+        put("rushDurationTurnsLv2", config.rushDurationTurnsLv2)
         put("superHitRatePercent", config.superHitRatePercent)
         put("missBoostPercent", config.missBoostPercent)
         put("yHitRatePercent", config.yHitRatePercent)
@@ -521,6 +524,12 @@ internal object PachinkoSGamePolicy {
         put("cCooldownTurns", state.cCooldownTurns)
     }.toString()
 
+    /** レベル別のRUSH総ターン数（Lv.1=SRはデフォルト3ターン＝当選後2ターン継続、Lv.2=SSR以上はデフォルト4ターン＝当選後3ターン継続） */
+    fun durationTurnsForLevel(config: Config, level: Int): Int = when {
+        level >= 2 -> config.rushDurationTurnsLv2.coerceAtLeast(1)
+        else -> config.rushDurationTurns.coerceAtLeast(1)
+    }
+
     fun directiveForLevel(
         config: Config,
         level: Int,
@@ -591,7 +600,8 @@ internal object PachinkoSGamePolicy {
                 val presetId = chosenPreset?.id ?: ""
                 val presetTag = chosenPreset?.let { "【${it.name}】" } ?: ""
                 val completesSadisticArc = (route == Route.SADISTIC && nextLevel >= 3)
-                val remainingAfterThis = if (completesSadisticArc) 0 else (config.rushDurationTurns - 1).coerceAtLeast(0)
+                val totalTurns = durationTurnsForLevel(config, nextLevel)
+                val remainingAfterThis = if (completesSadisticArc) 0 else (totalTurns - 1).coerceAtLeast(0)
                 val nextState = state.withRouteMiss(route, 0).copy(
                     rushRemainingTurns = remainingAfterThis,
                     rushLevel = if (completesSadisticArc) 0 else nextLevel,
@@ -612,7 +622,7 @@ internal object PachinkoSGamePolicy {
                 val subline = if (completesSadisticArc) {
                     "$directiveLabel$presetTag Lv.3 採用｜このターンで完結 → 次からピロートークへ"
                 } else {
-                    "$directiveLabel$presetTag Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
+                    "$directiveLabel$presetTag Lv.$nextLevel 採用｜当選後${remainingAfterThis}ターン継続（全${totalTurns}ターン）"
                 }
                 val flavor = flavorForHit(route, nextLevel, isContinue = true)
                 nextState to RollResult(
@@ -621,7 +631,7 @@ internal object PachinkoSGamePolicy {
                     isHit = true,
                     isCeiling = false,
                     newLevel = nextLevel,
-                    remainingTurns = if (completesSadisticArc) 1 else config.rushDurationTurns,
+                    remainingTurns = if (completesSadisticArc) 1 else totalTurns,
                     missStreak = 0,
                     ceilingMissCount = ceilingCount,
                     rarityLabel = rarity,
@@ -679,7 +689,8 @@ internal object PachinkoSGamePolicy {
             val chosenPreset = resolvePresetForHit(config, state, route, presetRollIndex)
             val presetId = chosenPreset?.id ?: ""
             val presetTag = chosenPreset?.let { "【${it.name}】" } ?: ""
-            val remainingAfterThis = (config.rushDurationTurns - 1).coerceAtLeast(0)
+            val totalTurns = durationTurnsForLevel(config, nextLevel)
+            val remainingAfterThis = (totalTurns - 1).coerceAtLeast(0)
             val nextState = state.withRouteMiss(route, 0).copy(
                 rushRemainingTurns = remainingAfterThis,
                 rushLevel = nextLevel,
@@ -701,7 +712,7 @@ internal object PachinkoSGamePolicy {
                 Outcome.HIT_SUPER -> "★ 超激アツ!! $rarity $rushTitle$presetTag Lv.$nextLevel 突入!! ★"
                 else -> "★ 大当たり!! $rarity $rushTitle$presetTag Lv.1 突入!! ★"
             }
-            val subline = "$directiveLabel$presetTag Lv.$nextLevel 採用｜全${config.rushDurationTurns}ターン"
+            val subline = "$directiveLabel$presetTag Lv.$nextLevel 採用｜当選後${remainingAfterThis}ターン継続（全${totalTurns}ターン）"
             val flavor = flavorForHit(route, nextLevel, isContinue = false)
             nextState to RollResult(
                 route = route,
@@ -709,7 +720,7 @@ internal object PachinkoSGamePolicy {
                 isHit = true,
                 isCeiling = isCeiling,
                 newLevel = nextLevel,
-                remainingTurns = config.rushDurationTurns,
+                remainingTurns = totalTurns,
                 missStreak = 0,
                 ceilingMissCount = ceilingCount,
                 rarityLabel = rarity,
