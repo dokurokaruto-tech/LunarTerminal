@@ -550,7 +550,15 @@ internal object PachinkoSGamePolicy {
             }
         }
         val rushName = if (route == Route.POSSESSIVE) "独占欲RUSH" else "S-RUSH"
-        return "$base\n（現在の状態: $rushName Lv.$clamped / このターン後に残り${remainingAfterThisTurn.coerceAtLeast(0)}ターン）"
+        val antiEndingRule = if (clamped < 3) {
+            "\n■【物語の継続ルール（厳守・途中終了禁止）】\n" +
+                "- 現在は $rushName Lv.$clamped の途中であり、この後にさらなる本番（次のレベル）が控えている。\n" +
+                "- キャラが満足して勝手にその場を切り上げる・「帰る」「車を出して」「もう眠い」「今日はおしまい」「お開きにしよう」など、立ち去ったり物語・プレイを完結させる描写は絶対に書かないこと。\n" +
+                "- 返信の末尾は必ずその場に留まったまま、余韻や次の展開への期待・焦らし（「まだ終わらないよ」「次はもっとすごいことしてあげる」等の引き）を残して終えること。"
+        } else {
+            ""
+        }
+        return "$base$antiEndingRule\n（現在の状態: $rushName Lv.$clamped / このターン後に残り${remainingAfterThisTurn.coerceAtLeast(0)}ターン）"
     }
 
     /** 既存テスト互換のオーバーロード（デフォルトは選択肢C＝SADISTIC） */

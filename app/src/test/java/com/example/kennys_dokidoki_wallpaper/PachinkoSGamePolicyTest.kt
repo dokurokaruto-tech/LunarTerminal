@@ -250,4 +250,15 @@ class PachinkoSGamePolicyTest {
         val (endedOff, _) = PachinkoSGamePolicy.evaluateRoll(cfgOff, hitState, rollPercent = 99, superRollPercent = 99)
         assertEquals(0, endedOff.cCooldownTurns)
     }
+
+    @Test
+    fun midRushDirectivesForbidPrematureEndingWhileLv3AllowsClimaxConclusion() {
+        val cfg = PachinkoSGamePolicy.Config(enabled = true)
+        val lv1 = PachinkoSGamePolicy.directiveForLevel(cfg, level = 1, remainingAfterThisTurn = 2)
+        val lv2 = PachinkoSGamePolicy.directiveForLevel(cfg, level = 2, remainingAfterThisTurn = 2)
+        val lv3 = PachinkoSGamePolicy.directiveForLevel(cfg, level = 3, remainingAfterThisTurn = 0)
+        assertTrue(lv1.contains("途中終了禁止"))
+        assertTrue(lv2.contains("途中終了禁止"))
+        assertFalse(lv3.contains("途中終了禁止"))
+    }
 }
