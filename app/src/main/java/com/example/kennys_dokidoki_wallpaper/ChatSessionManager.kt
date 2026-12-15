@@ -27,7 +27,9 @@ data class ChatNode(
     var completionTokens: Int? = null,
     var usageCostUsd: Double? = null,
     var cacheProvider: String? = null,
-    var allowPachinkoSeal: Boolean? = null
+    var allowPachinkoSeal: Boolean? = null,
+    var completedAtMs: Long? = null,
+    var elapsedSincePrevTurnSec: Int? = null
 ) {
     internal var reasoningPhase: ChatReasoningPolicy.Phase = ChatReasoningPolicy.Phase.NONE
 }
@@ -262,6 +264,8 @@ object ChatSessionManager {
             node.usageCostUsd?.let { nObj.put("usageCostUsd", it) }
             node.cacheProvider?.let { nObj.put("cacheProvider", it) }
             node.allowPachinkoSeal?.let { nObj.put("allowPachinkoSeal", it) }
+            node.completedAtMs?.let { nObj.put("completedAtMs", it) }
+            node.elapsedSincePrevTurnSec?.let { nObj.put("elapsedSincePrevTurnSec", it) }
             val childrenArray = JSONArray()
             node.childrenIds.forEach { childrenArray.put(it) }
             nObj.put("childrenIds", childrenArray)
@@ -312,7 +316,9 @@ object ChatSessionManager {
                         completionTokens = if (nObj.isNull("completionTokens")) null else nObj.optInt("completionTokens", -1).takeIf { it >= 0 },
                         usageCostUsd = if (nObj.isNull("usageCostUsd")) null else nObj.optDouble("usageCostUsd", Double.NaN).takeIf { !it.isNaN() },
                         cacheProvider = if (nObj.isNull("cacheProvider")) null else nObj.optString("cacheProvider", null)?.takeIf { it.isNotBlank() },
-                        allowPachinkoSeal = if (nObj.has("allowPachinkoSeal") && !nObj.isNull("allowPachinkoSeal")) nObj.optBoolean("allowPachinkoSeal") else null
+                        allowPachinkoSeal = if (nObj.has("allowPachinkoSeal") && !nObj.isNull("allowPachinkoSeal")) nObj.optBoolean("allowPachinkoSeal") else null,
+                        completedAtMs = if (nObj.isNull("completedAtMs")) null else nObj.optLong("completedAtMs", 0L).takeIf { it > 0L },
+                        elapsedSincePrevTurnSec = if (nObj.isNull("elapsedSincePrevTurnSec")) null else nObj.optInt("elapsedSincePrevTurnSec", -1).takeIf { it >= 0 }
                     ).apply {
                         reasoningPhase = if (reasoningText != null) {
                             ChatReasoningPolicy.Phase.FINISHED

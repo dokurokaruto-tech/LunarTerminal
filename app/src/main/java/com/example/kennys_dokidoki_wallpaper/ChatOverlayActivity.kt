@@ -1309,17 +1309,41 @@ class ChatAdapter(
         val cached = (node.cachedTokens ?: 0).coerceIn(0, prompt)
         val written = node.cacheWriteTokens ?: 0
         val hitPct = ((cached * 100.0) / prompt).toInt().coerceIn(0, 100)
+        val elapsedPart = node.elapsedSincePrevTurnSec?.let { sec ->
+            " · ⏱+${ChatKvCacheMonitor.formatCompactElapsed(sec)}"
+        }.orEmpty()
+        var cumPrompt = 0L
+        var cumCached = 0L
+        var cumTurns = 0
+        for (item in messages) {
+            val n = item.node
+            if (!n.isUser) {
+                val p = n.promptTokens ?: 0
+                if (p > 0) {
+                    cumPrompt += p.toLong()
+                    cumCached += (n.cachedTokens ?: 0).coerceIn(0, p).toLong()
+                    cumTurns++
+                }
+            }
+            if (n.id == node.id) break
+        }
+        val cumPart = if (cumTurns >= 2 && cumPrompt > 0L) {
+            val cumPct = ((cumCached * 100.0) / cumPrompt).toInt().coerceIn(0, 100)
+            " · 累計${cumPct}%"
+        } else {
+            ""
+        }
         val costPart = node.usageCostUsd?.let { c ->
             if (c > 0.0) String.format(java.util.Locale.US, " · \$%.5f", c) else ""
         }.orEmpty()
         val provPart = node.cacheProvider?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
         return when {
             cached > 0 ->
-                "⚡ KV ${hitPct}% (${cached}/${prompt} tok${if (written > 0) " · 書込${written}" else ""}$costPart$provPart)" to Color.parseColor("#7CE8B8")
+                "⚡ KV ${hitPct}% (${cached}/${prompt} tok${if (written > 0) " · 書込${written}" else ""}$elapsedPart$cumPart$costPart$provPart)" to Color.parseColor("#7CE8B8")
             written > 0 ->
-                "📝 KV書込 ${written}/${prompt} tok$costPart$provPart" to Color.parseColor("#FFD27F")
+                "📝 KV書込 ${written}/${prompt} tok$elapsedPart$cumPart$costPart$provPart" to Color.parseColor("#FFD27F")
             else ->
-                "KV 0% (${prompt} tok$costPart$provPart)" to Color.parseColor("#9A9AA8")
+                "KV 0% (${prompt} tok$elapsedPart$cumPart$costPart$provPart)" to Color.parseColor("#9A9AA8")
         }
     }
 
@@ -2123,6 +2147,16 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var variantPickerShownForImage: String? = null
 
     private lateinit var tvOpenRouterCounter: TextView
+    private var kvFreshnessContainer: LinearLayout? = null
+    private var kvFreshnessLabel: TextView? = null
+    private var kvFreshnessProgressFill: View? = null
+    private val kvFreshnessHandler = Handler(Looper.getMainLooper())
+    private val kvFreshnessTicker = object : Runnable {
+        override fun run() {
+            updateKvFreshnessBar()
+            kvFreshnessHandler.postDelayed(this, 1000L)
+        }
+    }
     private var openRouterBalanceLabel: OpenRouterBalanceLabel? = null
 
     /** 残数表記の左に出す「現在のモデル」ボタン。タップでモデル選択を開く */
@@ -3363,6 +3397,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         btnGenerateFirstUserLine = findViewById(R.id.btn_generate_first_user_line)
         btnGenerateFirstUserLine.setOnClickListener { confirmFirstLine() }
         tvOpenRouterCounter = findViewById(R.id.tv_openrouter_counter)
+        setupKvFreshnessBar()
         updateFirstLineButton()
         openRouterBalanceLabel = OpenRouterBalanceLabel(tvOpenRouterCounter, this) {
             val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -5124,6 +5159,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             if (state != null) lm?.onRestoreInstanceState(state)
         }
         updateFirstLineButton()
+        updateKvFreshnessBar()
     }
 
     private fun addNodeToTree(newNode: ChatNode) {
@@ -6959,6 +6995,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         applyStatusBarVisibility()
         updateRichTextFeverAnimation()
+        startKvFreshnessTicker()
         if (::adapter.isInitialized &&
             ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
         ) {
@@ -6986,6 +7023,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         ChatGenerationManager.unregisterListener(this)
         stopRemoteHoverScroll()
         stopRichTextFeverAnimation()
+        stopKvFreshnessTicker()
         cancelActiveVoiceSession()
         stopLiveWatch()
         ChatRealtimeCloudSync.flushPendingPushesAsync(this)
@@ -7001,6 +7039,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     override fun onDestroy() {
         stopRemoteHoverScroll()
         stopRichTextFeverAnimation()
+        stopKvFreshnessTicker()
         cancelActiveVoiceSession()
         clearPendingGrowthCompensation()
         cancelFirstLine()
@@ -9656,6 +9695,198 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         } else {
             chatInput.background = defaultChatInputBg
         }
+    }
+
+    private fun setupKvFreshnessBar() {
+        if (kvFreshnessContainer != null) return
+        val inputContainer = findViewById<View>(R.id.input_container) ?: return
+        val targetParent = (inputContainer.parent as? LinearLayout)?.takeIf { it.orientation == LinearLayout.VERTICAL }
+            ?: (tvOpenRouterCounter.parent as? LinearLayout)?.takeIf { it.orientation == LinearLayout.VERTICAL }
+            ?: return
+        val insertIndex = targetParent.indexOfChild(inputContainer).let { idx ->
+            if (idx >= 0) idx else targetParent.indexOfChild(tvOpenRouterCounter).coerceAtLeast(0)
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(10.dp(), 4.dp(), 10.dp(), 4.dp())
+            background = GradientDrawable().apply {
+                cornerRadius = 10.dp().toFloat()
+                setColor(Color.parseColor("#B8141222"))
+                setStroke(1.dp(), Color.parseColor("#44FFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(8.dp(), 2.dp(), 8.dp(), 3.dp())
+            }
+            setOnClickListener { showKvCacheDetailDialog() }
+        }
+
+        val label = TextView(this).apply {
+            textSize = 10.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E6F4EA"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+
+        val track = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                4.dp()
+            ).apply {
+                topMargin = 3.dp()
+            }
+            background = GradientDrawable().apply {
+                cornerRadius = 2.dp().toFloat()
+                setColor(Color.parseColor("#33FFFFFF"))
+            }
+        }
+
+        val fill = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            background = GradientDrawable().apply {
+                cornerRadius = 2.dp().toFloat()
+                setColor(Color.parseColor("#4ADE80"))
+            }
+        }
+        track.addView(fill)
+        container.addView(label)
+        container.addView(track)
+
+        targetParent.addView(container, insertIndex)
+        kvFreshnessContainer = container
+        kvFreshnessLabel = label
+        kvFreshnessProgressFill = fill
+        updateKvFreshnessBar()
+    }
+
+    private fun startKvFreshnessTicker() {
+        kvFreshnessHandler.removeCallbacks(kvFreshnessTicker)
+        updateKvFreshnessBar()
+        kvFreshnessHandler.postDelayed(kvFreshnessTicker, 1000L)
+    }
+
+    private fun stopKvFreshnessTicker() {
+        kvFreshnessHandler.removeCallbacks(kvFreshnessTicker)
+    }
+
+    private fun updateKvFreshnessBar() {
+        val container = kvFreshnessContainer ?: return
+        val label = kvFreshnessLabel ?: return
+        val fill = kvFreshnessProgressFill ?: return
+
+        val nodes = displayMessages.map { it.node }
+        val summary = ChatKvCacheMonitor.computeSessionSummary(nodes)
+        val lastAi = summary.lastAiNode
+        if (lastAi == null || (summary.turnCount == 0 && lastAi.completedAtMs == null)) {
+            container.visibility = View.GONE
+            return
+        }
+        container.visibility = View.VISIBLE
+
+        val provKey = ChatKvCacheMonitor.normalizeProviderKey(lastAi.cacheProvider, lastAi.modelName)
+        val (ttlSec, isLearned) = ChatKvCacheMonitor.effectiveTtlSec(this, provKey)
+        val ttlTag = if (isLearned) "実測目安" else "目安"
+        val cumPart = if (summary.turnCount > 0) " · 累計${summary.cumulativeHitPct}%" else ""
+
+        val completedMs = lastAi.completedAtMs
+        if (completedMs == null) {
+            // 過去バージョンで保存されたタイムスタンプ未記録ノードは累積率のみ表示
+            label.text = "⚡ KV統計（$provKey$cumPart · ${summary.turnCount}ターン · タップで詳細）"
+            label.setTextColor(Color.parseColor("#B8E6D0"))
+            val bg = fill.background as? GradientDrawable
+            bg?.setColor(Color.parseColor("#7CE8B8"))
+            fill.scaleX = (summary.cumulativeHitPct / 100f).coerceIn(0.05f, 1f)
+            fill.pivotX = 0f
+            return
+        }
+
+        val elapsedSec = ((System.currentTimeMillis() - completedMs) / 1000L).toInt().coerceAtLeast(0)
+        val freshness = ChatKvCacheMonitor.computeFreshness(elapsedSec, ttlSec)
+        val elapsedStr = ChatKvCacheMonitor.formatMmSs(freshness.elapsedSec)
+        val ttlStr = ChatKvCacheMonitor.formatMmSs(freshness.ttlSec)
+        val remStr = ChatKvCacheMonitor.formatMmSs(freshness.remainingSec)
+
+        label.text = if (freshness.isExpired) {
+            "${freshness.emoji} ${freshness.stageLabel}（経過$elapsedStr / ${ttlTag}$ttlStr · $provKey$cumPart）"
+        } else {
+            "${freshness.emoji} ${freshness.stageLabel} 残$remStr（経過$elapsedStr / ${ttlTag}$ttlStr · $provKey$cumPart）"
+        }
+        label.setTextColor(freshness.colorInt)
+        (fill.background as? GradientDrawable)?.setColor(freshness.colorInt)
+        fill.pivotX = 0f
+        fill.scaleX = if (freshness.isExpired) 1f else freshness.remainingFraction.coerceIn(0.02f, 1f)
+    }
+
+    private fun showKvCacheDetailDialog() {
+        val nodes = displayMessages.map { it.node }
+        val summary = ChatKvCacheMonitor.computeSessionSummary(nodes)
+        val lastAi = summary.lastAiNode
+        val provKey = ChatKvCacheMonitor.normalizeProviderKey(lastAi?.cacheProvider, lastAi?.modelName)
+        val obs = ChatKvCacheMonitor.getObservation(this, provKey)
+        val (ttlSec, isLearned) = ChatKvCacheMonitor.effectiveTtlSec(this, provKey)
+        val customTtl = ChatKvCacheMonitor.getCustomTtlSec(this)
+
+        val sb = StringBuilder()
+        sb.append("■ このセッションのKV累積統計\n")
+        sb.append("・累計KVヒット率：${summary.cumulativeHitPct}%（${summary.totalCachedTokens} / ${summary.totalPromptTokens} tok・${summary.turnCount}ターン）\n")
+        if (summary.totalCostUsd > 0.0) {
+            sb.append(String.format(java.util.Locale.US, "・合計コスト：\$%.5f\n", summary.totalCostUsd))
+        }
+        sb.append("\n■ プロバイダ実測TTL（$provKey）\n")
+        val modeDesc = when {
+            customTtl != null -> "手動設定（${ChatKvCacheMonitor.formatMmSs(customTtl)}）"
+            isLearned -> "実測から自動推定（${ChatKvCacheMonitor.formatMmSs(ttlSec)}）"
+            else -> "標準目安（${ChatKvCacheMonitor.formatMmSs(ttlSec)}）"
+        }
+        sb.append("・現在の目安寿命：$modeDesc\n")
+        sb.append("・最長ヒット観測：${obs.maxHitSec?.let { ChatKvCacheMonitor.formatMmSs(it) + "（${obs.hitSamples}回）" } ?: "データ収集中"}\n")
+        sb.append("・最短切れ観測：${obs.minDropSec?.let { ChatKvCacheMonitor.formatMmSs(it) + "（${obs.dropSamples}回）" } ?: "データ収集中"}\n")
+
+        val aiTurns = nodes.filter { !it.isUser && (it.promptTokens ?: 0) > 0 }
+        if (aiTurns.isNotEmpty()) {
+            sb.append("\n■ ターン別「経過時間 → KVヒット率」\n")
+            aiTurns.takeLast(8).forEachIndexed { idx, n ->
+                val p = n.promptTokens ?: 0
+                val c = (n.cachedTokens ?: 0).coerceIn(0, p)
+                val pct = if (p > 0) ((c * 100.0) / p).toInt() else 0
+                val el = n.elapsedSincePrevTurnSec?.let { "⏱+${ChatKvCacheMonitor.formatCompactElapsed(it)}" } ?: "初回"
+                val prov = n.cacheProvider?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                val turnNum = aiTurns.size - aiTurns.takeLast(8).size + idx + 1
+                sb.append("・T$turnNum: $el → ${pct}% (${c}/${p})$prov\n")
+            }
+        }
+
+        val dialogContext = ContextThemeWrapper(this, com.google.android.material.R.style.Theme_Material3_Dark_NoActionBar)
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+            .setTitle("⚡ KVキャッシュ鮮度・TTLモニター")
+            .setMessage(sb.toString().trim())
+            .setPositiveButton("閉じる", null)
+            .setNeutralButton("目安TTLを変更") { _, _ ->
+                val labels = arrayOf(
+                    "自動（実測学習 / 標準5分）",
+                    "3分（180秒・短めプロバイダ向け）",
+                    "5分（300秒・標準）",
+                    "10分（600秒・長め）"
+                )
+                val values = arrayOf<Int?>(null, 180, 300, 600)
+                com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+                    .setTitle("KVキャッシュ目安寿命（TTL）")
+                    .setItems(labels) { _, which ->
+                        ChatKvCacheMonitor.setCustomTtlSec(this, values[which])
+                        updateKvFreshnessBar()
+                        Toast.makeText(this, "KV目安TTLを「${labels[which]}」に設定しました", Toast.LENGTH_SHORT).show()
+                    }
+                    .show()
+            }
+            .show()
     }
 
     private fun setupVoiceMicButton() {

@@ -813,6 +813,13 @@ object ChatGenerationManager {
                     } else {
                         null
                     }
+                    val completedNowMs = System.currentTimeMillis()
+                    val prevAiNode = userNode.parentId?.let { chatTree.nodes[it] }?.takeIf { !it.isUser }
+                    val elapsedSec = prevAiNode?.completedAtMs?.let { prevMs ->
+                        ((completedNowMs - prevMs) / 1000L).toInt().coerceAtLeast(0)
+                    }
+                    aiNode.completedAtMs = completedNowMs
+                    aiNode.elapsedSincePrevTurnSec = elapsedSec
                     if (usagePromptTokens != null) {
                         aiNode.promptTokens = usagePromptTokens
                         aiNode.cachedTokens = usageCachedTokens ?: 0
@@ -820,6 +827,15 @@ object ChatGenerationManager {
                         aiNode.completionTokens = usageCompletionTokens
                         aiNode.usageCostUsd = usageCostUsd
                         aiNode.cacheProvider = usageProvider
+                        ChatKvCacheMonitor.recordTurnObservation(
+                            context = context,
+                            provider = usageProvider,
+                            modelName = modelName,
+                            elapsedSec = elapsedSec,
+                            promptTokens = usagePromptTokens,
+                            cachedTokens = usageCachedTokens ?: 0,
+                            sameModelAsPrev = (prevAiNode?.modelName == modelName)
+                        )
                     }
                     Triple(finalExtracted, finalDuration, true)
                 }
