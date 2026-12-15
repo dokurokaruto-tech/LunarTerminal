@@ -221,7 +221,7 @@ class GenerationService:
                     continue
                 date_str = date_dir.name
                 for json_file in date_dir.iterdir():
-                    if not json_file.is_file() or json_file.suffix.lower() != ".json":
+                    if not json_file.is_file() or json_file.suffix.lower() != ".json" or json_file.name == "_index.json":
                         continue
                     image_name = json_file.name[:-5]
                     try:
@@ -284,6 +284,7 @@ class GenerationService:
             meta_dir = meta_root / date
             metadata = meta_dir / f"{name}.json"
             metadata.unlink(missing_ok=True)
+            self._remove_from_date_metadata_index(meta_dir, name)
             if meta_dir.is_dir() and not any(meta_dir.iterdir()):
                 meta_dir.rmdir()
         folder = self.config.output_dir / date
@@ -904,7 +905,52 @@ class GenerationService:
             "random_categories": random_categories if isinstance(random_categories, list) else [],
         }
         serialized = json.dumps(metadata, ensure_ascii=False, indent=2)
+        index_entry = {
+            "tags": metadata["tags"],
+            "card_states": metadata["card_states"],
+            "parameters": metadata["parameters"],
+            "random_picked_ids": metadata["random_picked_ids"],
+            "random_categories": metadata["random_categories"],
+        }
         for meta_root in self._metadata_roots():
             metadata_dir = meta_root / date
             metadata_dir.mkdir(parents=True, exist_ok=True)
             (metadata_dir / f"{name}.json").write_text(serialized, encoding="utf-8")
+            self._upsert_date_metadata_index(metadata_dir, name, index_entry)
+
+    @staticmethod
+    def _upsert_date_metadata_index(meta_dir: Path, image_name: str, entry: dict[str, Any]) -> None:
+        index_path = meta_dir / "_index.json"
+        data: dict[str, Any] = {}
+        if index_path.is_file():
+            try:
+                loaded = json.loads(index_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data[image_name] = entry
+        tmp_path = meta_dir / "_index.json.tmp"
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        tmp_path.replace(index_path)
+
+    @staticmethod
+    def _remove_from_date_metadata_index(meta_dir: Path, image_name: str) -> None:
+        index_path = meta_dir / "_index.json"
+        if not index_path.is_file():
+            return
+        try:
+            loaded = json.loads(index_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                return
+        except Exception:
+            return
+        if image_name not in loaded:
+            return
+        loaded.pop(image_name, None)
+        if not loaded:
+            index_path.unlink(missing_ok=True)
+            return
+        tmp_path = meta_dir / "_index.json.tmp"
+        tmp_path.write_text(json.dumps(loaded, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        tmp_path.replace(index_path)
