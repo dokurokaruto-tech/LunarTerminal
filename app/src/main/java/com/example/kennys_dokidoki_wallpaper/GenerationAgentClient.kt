@@ -126,7 +126,7 @@ object GenerationAgentClient {
     private const val COLAB_NOTEBOOK_URL_KEY = "colab_notebook_url"
     const val DEFAULT_COLAB_NOTEBOOK_URL = "https://colab.research.google.com/drive/1S8ASAYfANVdaIibvQQctXaXsjV12vP2D"
     private const val PC_OUTPUT_DIR_KEY = "pc_generation_output_dir"
-    const val DEFAULT_PC_OUTPUT_DIR = """D:\Drive\AI Generated Images"""
+    const val DEFAULT_PC_OUTPUT_DIR = """D:\Google Drive\AI Generated Images"""
     private const val TAG = "GenerationAgent"
 
     private fun settings(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -411,18 +411,13 @@ object GenerationAgentClient {
         parseJob(context, requestJson(context, "/api/v1/jobs/$jobId"))
     }
 
-    suspend fun fetchFolders(context: Context): List<AgentGeneratedFolder> = withContext(Dispatchers.IO) {
-        val array = requestJson(context, "/api/v1/library/dates").optJSONArray("dates") ?: JSONArray()
-        buildList {
-            for (index in 0 until array.length()) {
-                val item = array.getJSONObject(index)
-                val thumbnail = item.optString("thumbnail_url").takeIf { it.isNotBlank() }
-                add(AgentGeneratedFolder(item.getString("date"), item.optInt("count"), thumbnail?.let { absoluteUrl(context, it) }))
-            }
-        }
-    }
+    suspend fun fetchFolders(context: Context): List<AgentGeneratedFolder> =
+        DriveGeneratedLibraryClient.fetchFolders(context)
 
     suspend fun deleteLibraryImage(context: Context, uri: android.net.Uri): Boolean {
+        GeneratedImageIdentity.driveFileId(uri.toString())?.let { fileId ->
+            return DriveGeneratedLibraryClient.deleteImage(context, fileId)
+        }
         val ref = GeneratedImageIdentity.remoteRef(uri.toString()) ?: return false
         return deleteLibraryImage(context, ref.date, ref.name)
     }
@@ -438,11 +433,8 @@ object GenerationAgentClient {
         }
     }
 
-    suspend fun fetchImages(context: Context, date: String): List<AgentGeneratedImage> = withContext(Dispatchers.IO) {
-        val encodedDate = URLEncoder.encode(date, "UTF-8")
-        val array = requestJson(context, "/api/v1/library/images?date=$encodedDate").optJSONArray("images") ?: JSONArray()
-        parseLibraryImages(context, array)
-    }
+    suspend fun fetchImages(context: Context, date: String): List<AgentGeneratedImage> =
+        DriveGeneratedLibraryClient.fetchImages(context, date)
 
     data class ImagePage(val images: List<AgentGeneratedImage>, val nextCursor: String?, val indexing: Boolean)
 
@@ -498,16 +490,8 @@ object GenerationAgentClient {
         PcMetadataResolveResponse(matched = matched, allKnownTags = allTags)
     }
 
-    suspend fun fetchImagePage(context: Context, date: String, cursor: String? = null): ImagePage = withContext(Dispatchers.IO) {
-        val query = "date=${URLEncoder.encode(date, "UTF-8")}&limit=$LIBRARY_PAGE_SIZE" +
-            (cursor?.let { "&cursor=${URLEncoder.encode(it, "UTF-8")}" } ?: "")
-        val response = requestJson(context, "/api/v1/library/page?$query")
-        ImagePage(
-            parseLibraryImages(context, response.optJSONArray("images") ?: JSONArray()),
-            response.optString("next_cursor").takeIf { !response.isNull("next_cursor") && it.isNotBlank() },
-            response.optBoolean("indexing", false)
-        )
-    }
+    suspend fun fetchImagePage(context: Context, date: String, cursor: String? = null): ImagePage =
+        DriveGeneratedLibraryClient.fetchImagePage(context, date, cursor)
 
     private fun parseLibraryImages(context: Context, array: JSONArray): List<AgentGeneratedImage> =
         buildList {

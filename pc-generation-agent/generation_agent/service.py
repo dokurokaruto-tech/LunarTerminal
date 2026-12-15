@@ -7,7 +7,6 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -162,26 +161,6 @@ class GenerationService:
         if raw.startswith(b"RIFF"):
             return raw, "image/webp"
         return None
-
-    def set_output_dir(self, raw_path: str) -> Path:
-        cleaned = str(raw_path or "").strip()
-        if not cleaned:
-            raise ValueError("output_dir is required")
-        candidate = Path(cleaned)
-        new_dir = candidate if candidate.is_absolute() else (self.config.root / candidate).resolve()
-        new_dir.mkdir(parents=True, exist_ok=True)
-        self.config = replace(self.config, output_dir=new_dir)
-        self.library_index.set_root(new_dir)
-        config_path = self.config.root / "config.json"
-        raw_cfg: dict[str, Any] = {}
-        if config_path.exists():
-            try:
-                raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raw_cfg = {}
-        raw_cfg["output_dir"] = str(new_dir)
-        config_path.write_text(json.dumps(raw_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return new_dir
 
     def library_dates(self) -> list[dict[str, Any]]:
         folders: list[dict[str, Any]] = []

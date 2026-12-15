@@ -7,6 +7,7 @@ import java.net.URLDecoder
  */
 object GeneratedImageIdentity {
     private val FILE_PATH = Regex("""/api/v1/files/([^/?#]+)/([^/?#]+)""")
+    private val DRIVE_FILE_PATH = Regex("""https://www\.googleapis\.com/drive/v3/files/([^/?#]+)""")
     private val DATE = Regex("""^\d{4}-\d{2}-\d{2}$""")
 
     data class RemoteRef(val date: String, val name: String)
@@ -27,6 +28,12 @@ object GeneratedImageIdentity {
         val name = decode(match.groupValues[2])
         if (!DATE.matches(date) || name.isBlank()) return null
         return RemoteRef(date, name)
+    }
+
+    fun driveFileId(uriString: String?): String? {
+        if (uriString.isNullOrBlank()) return null
+        val path = stripQueryAndFragment(uriString)
+        return DRIVE_FILE_PATH.find(path)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
     }
 
     fun stripQueryAndFragment(uriString: String): String =

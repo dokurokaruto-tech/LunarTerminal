@@ -162,33 +162,17 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
 
     private fun loadFolders(reportRemoteFailure: Boolean) {
         lifecycleScope.launch {
-            var remoteFailure: AgentConnectionDiagnosis? = null
+            var driveErrorMessage: String? = null
             val items = try {
-                val probe = GenerationAgentClient.probe(this@GeneratedFolderPickerActivity, "閲覧")
-                if (probe.code == AgentConnectionClassifier.OK ||
-                    probe.code == AgentConnectionClassifier.SD_DOWN
-                ) {
-                    try {
-                        val fetched = GenerationAgentClient.fetchFolders(this@GeneratedFolderPickerActivity)
-                        persistRemoteCache(fetched)
-                        combineFolders(
-                            fetched.map { FolderItem(it.date, it.count, it.thumbnailUrl, remoteDate = it.date) },
-                            loadLocalFolders()
-                        )
-                    } catch (error: Exception) {
-                        if (error is CancellationException) throw error
-                        remoteFailure = AgentConnectionLog.last
-                            ?: AgentConnectionClassifier.fromException(error)
-                        loadLocalFolders()
-                    }
-                } else {
-                    remoteFailure = probe
+                val fetched = DriveGeneratedLibraryClient.fetchFolders(this@GeneratedFolderPickerActivity)
+                persistRemoteCache(fetched)
+                combineFolders(
+                    fetched.map { FolderItem(it.date, it.count, it.thumbnailUrl, remoteDate = it.date) },
                     loadLocalFolders()
-                }
+                )
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                remoteFailure = AgentConnectionLog.last
-                    ?: AgentConnectionClassifier.fromException(error)
+                driveErrorMessage = error.message ?: "Google Drive の読み込みに失敗しました"
                 loadLocalFolders()
             }
 
@@ -199,21 +183,21 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
                 recyclerView.adapter = FolderAdapter(items, ::onFolderSelected)
                 if (items.isEmpty()) {
                     emptyState.visibility = View.VISIBLE
-                    emptyMessage.text = if (remoteFailure != null) {
-                        "PCから日付フォルダを取れなかった。\n[${remoteFailure.code}] ${remoteFailure.title}"
+                    emptyMessage.text = if (driveErrorMessage != null) {
+                        "Google Drive から日付フォルダを取得できませんでした。\n$driveErrorMessage"
                     } else {
-                        "まだ画像が生成されていません。\nPC生成エージェントの接続を確認してください。"
+                        "Google Drive（${DriveGeneratedLibraryClient.getDriveFolderName(this@GeneratedFolderPickerActivity)}）に\n日付フォルダがまだありません。"
                     }
                 } else {
                     emptyState.visibility = View.GONE
                 }
             }
-            if (reportRemoteFailure && remoteFailure != null && !isFinishing && !isDestroyed) {
-                AgentConnectionUi.showDiagnosis(
+            if (reportRemoteFailure && driveErrorMessage != null && !isFinishing && !isDestroyed) {
+                Toast.makeText(
                     this@GeneratedFolderPickerActivity,
-                    remoteFailure,
-                    "PCの閲覧一覧を取得できない"
-                )
+                    driveErrorMessage,
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }

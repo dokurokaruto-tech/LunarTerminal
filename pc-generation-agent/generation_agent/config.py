@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_OUTPUT_DIR = r"D:\Drive\AI Generated Images"
+DEFAULT_OUTPUT_DIR = r"D:\Google Drive\AI Generated Images"
 DEFAULT_CHECKPOINT_DIR = (
     r"C:\AI\StabilityMatrix\Data\Packages\stable-diffusion-webui-forge"
     r"\models\Stable-diffusion\sd"

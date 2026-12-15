@@ -34,17 +34,6 @@ class LibraryIndex:
     def _connect(self):
         return sqlite3.connect(self.database, timeout=30)
 
-    def set_root(self, new_root: Path) -> None:
-        with self._lock:
-            if self.root == new_root:
-                return
-            self.root = new_root
-            self._last.clear()
-            self._errors.clear()
-            with self._connect() as db:
-                db.execute("DELETE FROM library_files")
-                db.execute("DELETE FROM library_ready")
-
     def refresh(self, date: str):
         if not _DATE.fullmatch(date):
             raise ValueError("date must use YYYY-MM-DD")

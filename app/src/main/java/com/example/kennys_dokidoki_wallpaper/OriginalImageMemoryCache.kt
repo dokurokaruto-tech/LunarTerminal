@@ -22,10 +22,13 @@ import java.util.LinkedHashMap
 /** 原寸はディスクを正本にする。画面を離れても取得を継続し、RAMだけを解放する。 */
 object OriginalImageMemoryCache {
     private lateinit var disk: OriginalDiskCache
+    private var appContext: Context? = null
     private val transfers = Semaphore(2)
 
     fun initialize(context: Context) {
-        disk = OriginalDiskCache(File(context.applicationContext.cacheDir, "original_images"))
+        val app = context.applicationContext
+        appContext = app
+        disk = OriginalDiskCache(File(app.cacheDir, "original_images"))
     }
 
     fun getFileIfPresent(uri: Uri): File? = disk.existing(uri.toString())
@@ -147,17 +150,31 @@ object OriginalImageMemoryCache {
     }
 
     private suspend fun download(uri: Uri): File = withContext(Dispatchers.IO) {
+        val driveId = GeneratedImageIdentity.driveFileId(uri.toString())
+        if (driveId != null) {
+            val ctx = appContext ?: throw IOException("OriginalImageMemoryCache is not initialized")
+            return@withContext DriveGeneratedLibraryClient.withDriveToken(ctx) { accessToken ->
+                downloadHttp(uri, accessToken)
+            }
+        }
+        downloadHttp(uri, null)
+    }
+
+    private fun downloadHttp(uri: Uri, bearerToken: String?): File {
         val connection = (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10_000
             readTimeout = 120_000
+            if (!bearerToken.isNullOrBlank()) {
+                setRequestProperty("Authorization", "Bearer $bearerToken")
+            }
         }
         try {
             if (connection.responseCode != HttpURLConnection.HTTP_OK) {
                 throw IOException("Original image HTTP ${connection.responseCode}")
             }
             connection.inputStream.use { input ->
-                disk.store(uri.toString(), input, connection.contentLengthLong)
+                return disk.store(uri.toString(), input, connection.contentLengthLong)
             }
         } finally {
             connection.disconnect()

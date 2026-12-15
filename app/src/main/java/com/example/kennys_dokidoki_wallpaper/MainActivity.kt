@@ -3763,7 +3763,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                             showServerUrlDialog()
                         },
                         SettingsRowSpec(
-                            "PC 生成画像の参照フォルダ",
+                            "生成画像の参照フォルダ（Google Drive）",
+                            DriveGeneratedLibraryClient.getDriveFolderName(this)
+                        ) {
+                            showDriveGeneratedFolderDialog()
+                        },
+                        SettingsRowSpec(
+                            "PC 生成画像の保存先フォルダ",
                             GenerationAgentClient.getPcOutputDir(this)
                         ) {
                             showPcOutputDirDialog()
@@ -4393,6 +4399,57 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             .putString("remote_server_url_alts", alt.removeSuffix("/"))
             .putString("generation_agent_api_key", rawKey.trim())
             .apply()
+    }
+
+    private fun showDriveGeneratedFolderDialog() {
+        val currentName = DriveGeneratedLibraryClient.getDriveFolderName(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 16, 48, 0)
+        }
+        val nameInput = EditText(this).apply {
+            setText(currentName)
+            hint = DriveGeneratedLibraryClient.DEFAULT_DRIVE_FOLDER_NAME
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            isSingleLine = true
+        }
+        container.addView(TextView(this).apply {
+            text = "Prompt Builder の閲覧で直接参照する Google Drive フォルダ名"
+            setTextColor(Color.LTGRAY)
+        })
+        container.addView(nameInput)
+        container.addView(TextView(this).apply {
+            text = "デフォルト: ${DriveGeneratedLibraryClient.DEFAULT_DRIVE_FOLDER_NAME}"
+            setTextColor(Color.GRAY)
+            textSize = 12f
+            setPadding(0, 8, 0, 0)
+        })
+        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
+            .setTitle("生成画像の参照フォルダ（Google Drive）")
+            .setView(container)
+            .setPositiveButton("保存") { _, _ ->
+                val target = nameInput.text?.toString().orEmpty().trim()
+                    .ifEmpty { DriveGeneratedLibraryClient.DEFAULT_DRIVE_FOLDER_NAME }
+                DriveGeneratedLibraryClient.setDriveFolderName(this, target)
+                if (::settingsLayout.isInitialized) {
+                    SettingsHubBuilder.refreshRootView(settingsLayout)
+                }
+                Toast.makeText(this, "Google Drive 参照フォルダを『$target』に設定しました。", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("デフォルトに戻す") { _, _ ->
+                DriveGeneratedLibraryClient.setDriveFolderName(this, DriveGeneratedLibraryClient.DEFAULT_DRIVE_FOLDER_NAME)
+                if (::settingsLayout.isInitialized) {
+                    SettingsHubBuilder.refreshRootView(settingsLayout)
+                }
+                Toast.makeText(
+                    this,
+                    "Google Drive 参照フォルダをデフォルト（${DriveGeneratedLibraryClient.DEFAULT_DRIVE_FOLDER_NAME}）に戻しました。",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
     }
 
     private fun showPcOutputDirDialog() {
