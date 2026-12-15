@@ -13236,7 +13236,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     textSize = 13f
                     setTextColor(Color.parseColor("#B8AFC9"))
                     setPadding(dp(8), dp(24), dp(8), dp(24))
-                    gravity = Gravity.CENTER
+                    gravity = android.view.Gravity.CENTER
                 }
                 listContainer.addView(emptyTv)
             } else {
@@ -13261,7 +13261,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     // タイトル行 + ★ + ⋮
                     val topRow = LinearLayout(md3Context).apply {
                         orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
                     }
                     val titleTv = TextView(md3Context).apply {
                         text = entry.title
@@ -13341,7 +13341,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         textSize = 13.5f
                         setTypeface(null, android.graphics.Typeface.BOLD)
                         setTextColor(Color.parseColor("#1A1226"))
-                        gravity = Gravity.CENTER
+                        gravity = android.view.Gravity.CENTER
                         setPadding(dp(12), dp(9), dp(12), dp(9))
                         background = GradientDrawable().apply {
                             setColor(Color.parseColor("#FF80AB"))
@@ -13417,7 +13417,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         ensureReplayControlBar()
         replayControlBar?.visibility = View.VISIBLE
 
-        chatTree = ChatTree()
+        chatTree = ChatTree(mutableMapOf(), null)
         buildDisplayList()
         updateReplayControlBarUi()
 
@@ -13467,7 +13467,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             textSize = 13.5f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(Color.parseColor("#1A1226"))
-            gravity = Gravity.CENTER
+            gravity = android.view.Gravity.CENTER
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(dp(12), dp(9), dp(12), dp(9))
@@ -13490,7 +13490,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         // 下段アクションボタン群（自動 / 速度 / 分岐 / 終了）
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
         }
 
         fun makeActionChip(label: String, bgHex: String, textHex: String, onClick: () -> Unit): TextView {
@@ -13499,7 +13499,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 textSize = 11.5f
                 setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(Color.parseColor(textHex))
-                gravity = Gravity.CENTER
+                gravity = android.view.Gravity.CENTER
                 setPadding(dp(8), dp(6), dp(8), dp(6))
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor(bgHex))
