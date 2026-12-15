@@ -1261,7 +1261,8 @@ class ChatAdapter(
     private val onSelectSuggestionA: ((String) -> Unit)? = null,
     private val onSelectSuggestionB: ((String) -> Unit)? = null,
     private val onSelectSuggestionC: ((String) -> Unit)? = null,
-    private val pachinkoScopeKeyProvider: () -> String? = { null }
+    private val pachinkoScopeKeyProvider: () -> String? = { null },
+    private val isReplayModeProvider: () -> Boolean = { false }
 ) : RecyclerView.Adapter<ChatAdapter.ViewHolder>() {
 
     /** 再生成を押されてから結果が返るまでのノードID。この間はローディング表示にする。 */
@@ -1622,14 +1623,19 @@ class ChatAdapter(
                 startSuggestPulse(holder)
             }
             ChatSuggestionUiPolicy.Phase.FAILED -> {
-                // 返信は終わったのに候補が取れなかった。履歴から作り直すボタンだけ出す
                 stopSuggestPulse(holder)
-                holder.layoutSuggestions.visibility = View.VISIBLE
-                holder.layoutSuggestLoading.visibility = View.GONE
-                holder.layoutSuggestChoices.visibility = View.GONE
-                holder.btnSuggestRetry.visibility = View.VISIBLE
-                holder.btnSuggestRetry.text = ChatSuggestionUiPolicy.RETRY_LABEL
-                holder.btnSuggestRetry.setOnClickListener { onRetrySuggestions(node) }
+                if (isReplayModeProvider()) {
+                    holder.layoutSuggestions.visibility = View.GONE
+                    holder.btnSuggestRetry.visibility = View.GONE
+                } else {
+                    // 返信は終わったのに候補が取れなかった。履歴から作り直すボタンだけ出す
+                    holder.layoutSuggestions.visibility = View.VISIBLE
+                    holder.layoutSuggestLoading.visibility = View.GONE
+                    holder.layoutSuggestChoices.visibility = View.GONE
+                    holder.btnSuggestRetry.visibility = View.VISIBLE
+                    holder.btnSuggestRetry.text = ChatSuggestionUiPolicy.RETRY_LABEL
+                    holder.btnSuggestRetry.setOnClickListener { onRetrySuggestions(node) }
+                }
             }
             ChatSuggestionUiPolicy.Phase.READY -> {
                 stopSuggestPulse(holder)
@@ -2155,7 +2161,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var replayEntry: ChatReplayManager.ReplayEntry? = null
     private var replayTurnIndex: Int = 0
     private var replayAutoPlay: Boolean = false
-    private var replaySpeedMode: Int = 0 // 0=1xリアル, 1=2x高速, 2=即時
+    private var replayCharsPerSec: Int = 70 // 10..500 文字/秒（自由調整）
+    private var replayInstantMode: Boolean = false
+    private var replayAutoDelayMs: Long = 2000L // 500..8000ms
     private var replayNormalTreeSnapshot: ChatTree? = null
     private var replayNormalChatIdSnapshot: String? = null
     private var replayStreamingJob: kotlinx.coroutines.Job? = null
@@ -3312,7 +3320,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             onSelectSuggestionC = { text ->
                 if (isReplayMode) handleReplayChoiceTap(text) else triggerChoiceCPachinkoGachaAndSend(text)
             },
-            pachinkoScopeKeyProvider = { currentPachinkoScopeKey() }
+            pachinkoScopeKeyProvider = { currentPachinkoScopeKey() },
+            isReplayModeProvider = { isReplayMode }
         )
         recyclerView.adapter = adapter
 
@@ -8970,6 +8979,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             ChatRemoteController.Action.SUGGEST_CONFIRM -> {
+                if (isReplayMode) {
+                    setRemoteFocusTarget(-1)
+                    playNextReplayTurn()
+                    return
+                }
                 val typedText = if (::chatInput.isInitialized) chatInput.text?.toString()?.trim().orEmpty() else ""
                 if (remoteFocusedSuggestionIndex == REMOTE_FOCUS_INPUT_BOX && typedText.isNotBlank()) {
                     setRemoteFocusTarget(-1)
@@ -9017,6 +9031,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             ChatRemoteController.Action.SUGGEST_A -> {
+                if (isReplayMode) {
+                    setRemoteFocusTarget(-1)
+                    val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionA
+                    if (!text.isNullOrBlank()) handleReplayChoiceTap(text) else playNextReplayTurn()
+                    return
+                }
                 val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionA
                 if (!text.isNullOrBlank()) {
                     setRemoteFocusTarget(-1)
@@ -9031,6 +9051,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             ChatRemoteController.Action.SUGGEST_B -> {
+                if (isReplayMode) {
+                    setRemoteFocusTarget(-1)
+                    val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionB
+                    if (!text.isNullOrBlank()) handleReplayChoiceTap(text) else playNextReplayTurn()
+                    return
+                }
                 val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionB
                 if (!text.isNullOrBlank()) {
                     setRemoteFocusTarget(-1)
@@ -9043,6 +9069,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             ChatRemoteController.Action.SUGGEST_C -> {
+                if (isReplayMode) {
+                    setRemoteFocusTarget(-1)
+                    val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionC
+                    if (!text.isNullOrBlank()) handleReplayChoiceTap(text) else playNextReplayTurn()
+                    return
+                }
                 val text = displayMessages.lastOrNull { !it.node.isUser }?.node?.suggestionC
                 if (!text.isNullOrBlank()) {
                     setRemoteFocusTarget(-1)
@@ -9055,6 +9087,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             ChatRemoteController.Action.REGENERATE -> {
+                if (isReplayMode) {
+                    Toast.makeText(this, "リプレイ再生中はAPIを使わず記録済みの展開を再生します", Toast.LENGTH_SHORT).show()
+                    return
+                }
                 val lastAi = displayMessages.lastOrNull { !it.node.isUser }?.node
                 if (lastAi != null && !ChatGenerationManager.isGenerating && ::recyclerView.isInitialized) {
                     regenerateResponse(lastAi, recyclerView)
@@ -13401,6 +13437,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             replayNormalTreeSnapshot = chatTree
             replayNormalChatIdSnapshot = currentChatId
         }
+        loadReplaySpeedPrefs()
         isReplayMode = true
         replayEntry = entry
         replayTurnIndex = 0
@@ -13522,9 +13559,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 replayAutoNextRunnable = null
             }
         }
-        val speedBtn = makeActionChip("⚡ 1xリアル", "#2F2842", "#E8E0F0") {
-            replaySpeedMode = (replaySpeedMode + 1) % 3
-            updateReplayControlBarUi()
+        val speedBtn = makeActionChip("⚡ 70字/秒", "#2F2842", "#E8E0F0") {
+            showReplaySpeedDialog()
         }
         val branchBtn = makeActionChip("🌿 分岐", "#253D32", "#A5F3C4") {
             branchFromReplayToLiveChat()
@@ -13554,10 +13590,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         replayStatusTitle?.text = "🎬 REPLAY（API無料） $done / $total ターン  ·  ${entry.title}"
         replayAutoButton?.text = if (replayAutoPlay) "🔁 自動:ON" else "🔁 自動:OFF"
-        replaySpeedButton?.text = when (replaySpeedMode) {
-            1 -> "⚡ 2x高速"
-            2 -> "⚡ 即時"
-            else -> "⚡ 1xリアル"
+        replaySpeedButton?.text = if (replayInstantMode) {
+            "⚡ 即時"
+        } else {
+            "⚡ ${replayCharsPerSec}字/秒"
         }
 
         val nextBtn = replayNextButton ?: return
@@ -13676,22 +13712,29 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         val fullText = turn.aiText
         replayStreamingJob = coroutineScope.launch {
-            if (replaySpeedMode == 2 || fullText.length <= 4) {
+            if (replayInstantMode || fullText.length <= 4) {
                 aiNode.text = fullText
             } else {
-                val stepChars = if (replaySpeedMode == 1) 5 else 2
-                val delayMs = if (replaySpeedMode == 1) 14L else 28L
-                var pos = 0
-                while (pos < fullText.length && isReplayMode) {
-                    if (replayStreamingFinishNow) break
-                    pos = (pos + stepChars).coerceAtMost(fullText.length)
-                    aiNode.text = fullText.substring(0, pos)
-                    val idx = displayMessages.indexOfLast { it.node.id == aiNode.id }
-                    if (idx >= 0) {
-                        applyStreamingItemChange(idx)
-                        followChatIfStuck()
+                var posFloat = 0.0
+                var lastTickMs = android.os.SystemClock.elapsedRealtime()
+                while (posFloat < fullText.length && isReplayMode) {
+                    if (replayStreamingFinishNow || replayInstantMode) break
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    val dtMs = (nowMs - lastTickMs).coerceIn(1L, 500L)
+                    lastTickMs = nowMs
+                    val cps = replayCharsPerSec.coerceIn(10, 500)
+                    posFloat += (dtMs * cps) / 1000.0
+                    val pos = posFloat.toInt().coerceIn(1, fullText.length)
+                    if (aiNode.text.length != pos) {
+                        aiNode.text = fullText.substring(0, pos)
+                        val idx = displayMessages.indexOfLast { it.node.id == aiNode.id }
+                        if (idx >= 0) {
+                            applyStreamingItemChange(idx)
+                            followChatIfStuck()
+                        }
                     }
-                    kotlinx.coroutines.delay(delayMs)
+                    if (pos >= fullText.length) break
+                    kotlinx.coroutines.delay(33L)
                 }
                 aiNode.text = fullText
             }
@@ -13708,7 +13751,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             updateReplayControlBarUi()
 
             if (isReplayMode && replayAutoPlay && replayTurnIndex < entry.turns.size) {
-                scheduleReplayAutoNext(2200L)
+                scheduleReplayAutoNext(replayAutoDelayMs)
             } else if (isReplayMode && replayTurnIndex >= entry.turns.size) {
                 replayAutoPlay = false
                 updateReplayControlBarUi()
@@ -13763,6 +13806,176 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         scrollChatToBottom(force = true)
         updateKvFreshnessBar()
         Toast.makeText(this, "元のチャットに戻りました", Toast.LENGTH_SHORT).show()
+    }
+
+
+    private fun loadReplaySpeedPrefs() {
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        replayCharsPerSec = prefs.getInt("replay_chars_per_sec", 70).coerceIn(10, 500)
+        replayInstantMode = prefs.getBoolean("replay_instant_mode", false)
+        replayAutoDelayMs = prefs.getLong("replay_auto_delay_ms", 2000L).coerceIn(500L, 8000L)
+    }
+
+    private fun saveReplaySpeedPrefs() {
+        getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+            .putInt("replay_chars_per_sec", replayCharsPerSec.coerceIn(10, 500))
+            .putBoolean("replay_instant_mode", replayInstantMode)
+            .putLong("replay_auto_delay_ms", replayAutoDelayMs.coerceIn(500L, 8000L))
+            .apply()
+    }
+
+    private fun showReplaySpeedDialog() {
+        loadReplaySpeedPrefs()
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        val root = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(10))
+        }
+
+        val descTv = TextView(md3Context).apply {
+            text = "1秒あたりに表示する文字数（文字/秒）を自由に調整できます。再生中でもリアルタイムに反映されます。"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#C5BDD6"))
+            setPadding(0, 0, 0, dp(12))
+        }
+        root.addView(descTv)
+
+        // 現在の速度ラベル
+        val speedLabel = TextView(md3Context).apply {
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFD54F"))
+            setPadding(0, 0, 0, dp(6))
+        }
+        root.addView(speedLabel)
+
+        // 表示速度スライダー（10〜500 文字/秒、5文字/秒刻み -> 0..98）
+        val speedSeek = android.widget.SeekBar(md3Context).apply {
+            max = 98
+            progress = ((replayCharsPerSec - 10) / 5).coerceIn(0, 98)
+        }
+        root.addView(speedSeek)
+
+        // 即時表示トグル
+        val instantCheck = android.widget.CheckBox(md3Context).apply {
+            text = "✨ 即時表示（文字送りなしで一気に全文表示）"
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            isChecked = replayInstantMode
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        root.addView(instantCheck)
+
+        // ワンタッププリセット行
+        val presetRow = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+        }
+
+        fun refreshUi() {
+            speedLabel.text = if (replayInstantMode) {
+                "表示速度：✨ 即時表示（待ち時間なし）"
+            } else {
+                "表示速度：⚡ ${replayCharsPerSec} 文字/秒"
+            }
+            speedSeek.isEnabled = !replayInstantMode
+            speedSeek.alpha = if (replayInstantMode) 0.4f else 1f
+            saveReplaySpeedPrefs()
+            updateReplayControlBarUi()
+        }
+
+        val presets = listOf(
+            "🐢 30" to (30 to false),
+            "💬 70" to (70 to false),
+            "⚡ 160" to (160 to false),
+            "🚀 350" to (350 to false),
+            "✨ 即時" to (replayCharsPerSec to true)
+        )
+        for ((label, pair) in presets) {
+            val (cps, instant) = pair
+            val chip = TextView(md3Context).apply {
+                text = label
+                textSize = 11.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(Color.parseColor("#E8E0F0"))
+                gravity = android.view.Gravity.CENTER
+                setPadding(dp(6), dp(7), dp(6), dp(7))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#2F2842"))
+                    cornerRadius = dp(8).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(dp(2), 0, dp(2), 0)
+                }
+                setOnClickListener {
+                    replayInstantMode = instant
+                    if (!instant) {
+                        replayCharsPerSec = cps
+                        speedSeek.progress = ((cps - 10) / 5).coerceIn(0, 98)
+                    }
+                    instantCheck.isChecked = instant
+                    refreshUi()
+                }
+            }
+            presetRow.addView(chip)
+        }
+        root.addView(presetRow)
+
+        // 自動再生のターン間隔スライダー（0.5〜8.0秒、0.5秒刻み -> 0..15）
+        val autoLabel = TextView(md3Context).apply {
+            text = String.format(java.util.Locale.US, "自動再生の待ち時間：%.1f 秒", replayAutoDelayMs / 1000.0)
+            textSize = 13.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#E8E0F0"))
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        root.addView(autoLabel)
+
+        val autoSeek = android.widget.SeekBar(md3Context).apply {
+            max = 15
+            progress = (((replayAutoDelayMs - 500L) / 500L).toInt()).coerceIn(0, 15)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                    replayAutoDelayMs = 500L + progress * 500L
+                    autoLabel.text = String.format(java.util.Locale.US, "自動再生の待ち時間：%.1f 秒", replayAutoDelayMs / 1000.0)
+                    saveReplaySpeedPrefs()
+                }
+                override fun onStartTrackingTouch(seekBar: android.widget.SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: android.widget.SeekBar?) {}
+            })
+        }
+        root.addView(autoSeek)
+
+        speedSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    replayCharsPerSec = 10 + progress * 5
+                    replayInstantMode = false
+                    instantCheck.isChecked = false
+                    refreshUi()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: android.widget.SeekBar?) {}
+        })
+
+        instantCheck.setOnCheckedChangeListener { _, isChecked ->
+            replayInstantMode = isChecked
+            refreshUi()
+        }
+
+        refreshUi()
+
+        MaterialAlertDialogBuilder(md3Context)
+            .setTitle("⚡ リプレイ表示速度のカスタム")
+            .setView(root)
+            .setPositiveButton("閉じる", null)
+            .show()
     }
 
 }
