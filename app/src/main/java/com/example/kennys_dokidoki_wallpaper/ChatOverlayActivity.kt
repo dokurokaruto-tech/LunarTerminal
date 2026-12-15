@@ -3102,7 +3102,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private fun applyStreamingItemChange(index: Int) {
         if (!::adapter.isInitialized) return
 
-        val follow = ChatAutoScrollPolicy.shouldFollowStreamingNewLine(
+        val follow = !isReplayMode && ChatAutoScrollPolicy.shouldFollowStreamingNewLine(
             userInteracting = isUserInteractingWithChat(),
             distanceFromBottomPx = chatDistanceFromBottomPx(),
             followThresholdPx = chatStick.rejoinThresholdPx
@@ -13724,7 +13724,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
             replayTurnIndex = count
             buildDisplayList()
-            scrollChatToBottom(force = true)
+            replayCurrentAnchorNodeId?.let { scrollReplayToNodeTop(it) }
             updateReplayControlBarUi()
         } else {
             buildDisplayList()
@@ -14038,6 +14038,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         )
     }
 
+    /** リプレイ時に指定ノードの先頭（一番上）へスクロール位置を合わせる（末尾へテレポートさせない） */
+    private fun scrollReplayToNodeTop(nodeId: String) {
+        if (!::recyclerView.isInitialized) return
+        val idx = displayMessages.indexOfLast { it.node.id == nodeId }
+        if (idx < 0) return
+        cancelPendingBottomScroll()
+        recyclerView.post {
+            val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return@post
+            val topPad = (12 * resources.displayMetrics.density).toInt()
+            lm.scrollToPositionWithOffset(idx, topPad)
+        }
+    }
+
     private fun playNextReplayTurn() {
         val entry = replayEntry ?: return
         if (replayWaitingLottery) return
@@ -14057,6 +14070,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val turn = replayActiveTurns[replayTurnIndex]
         replayTurnIndex++
 
+        var addedUserNodeId: String? = null
         if (turn.userText.isNotBlank()) {
             val validParentId = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
             val userNode = ChatNode(
@@ -14066,6 +14080,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 parentId = validParentId
             )
             addNodeToTree(userNode)
+            addedUserNodeId = userNode.id
         }
 
         val replayRoll = resolveReplayRollResult(entry, prevTurn, turn)
@@ -14081,8 +14096,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         )
         addNodeToTree(aiNode)
         replayCurrentAnchorNodeId = aiNode.id
-        chatStick.stickForNewContent()
-        scrollChatToBottom(force = true)
+        val turnTopNodeId = addedUserNodeId ?: aiNode.id
+        // 新しいターンの先頭（ユーザー発言またはAI返信の冒頭）から読み始められるように配置する
+        scrollReplayToNodeTop(turnTopNodeId)
 
         fun launchAiStreaming() {
             if (!isReplayMode) return
@@ -14092,8 +14108,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             updateReplayControlBarUi()
 
             val fullText = turn.aiText
+            val startedInstant = replayInstantMode || fullText.length <= 4
             replayStreamingJob = coroutineScope.launch {
-                if (replayInstantMode || fullText.length <= 4) {
+                if (startedInstant) {
                     aiNode.text = fullText
                 } else {
                     var posFloat = 0.0
@@ -14111,7 +14128,6 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                             val idx = displayMessages.indexOfLast { it.node.id == aiNode.id }
                             if (idx >= 0) {
                                 applyStreamingItemChange(idx)
-                                followChatIfStuck()
                             }
                         }
                         if (pos >= fullText.length) break
@@ -14120,12 +14136,20 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     aiNode.text = fullText
                 }
 
-                // 表示完了後にサジェストを復元して次の選択タップを可能にする
+                // 表示完了後にサジェストを復元（画面末尾への強制テレポートは絶対に行わない！）
                 aiNode.suggestionA = turn.suggestionA
                 aiNode.suggestionB = turn.suggestionB
                 aiNode.suggestionC = turn.suggestionC
-                buildDisplayList()
-                scrollChatToBottom(force = true)
+                val aiIdx = displayMessages.indexOfLast { it.node.id == aiNode.id }
+                if (aiIdx >= 0 && ::adapter.isInitialized) {
+                    adapter.notifyItemChanged(aiIdx)
+                } else {
+                    buildDisplayList()
+                }
+                if (startedInstant) {
+                    // 即時表示時はこの会話ターンの一番上から読み始められる位置をキープ
+                    scrollReplayToNodeTop(turnTopNodeId)
+                }
 
                 replayStreamingJob = null
                 replayStreamingFinishNow = false
