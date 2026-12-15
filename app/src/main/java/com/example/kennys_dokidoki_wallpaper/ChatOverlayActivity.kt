@@ -2159,6 +2159,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     // --- 神回リプレイモード状態 ---
     private var isReplayMode: Boolean = false
     private var replayEntry: ChatReplayManager.ReplayEntry? = null
+    private var replayFullTree: ChatTree? = null
+    private var replayActiveTurns: List<ChatReplayManager.ReplayTurn> = emptyList()
+    private var replayCurrentAnchorNodeId: String? = null
     private var replayTurnIndex: Int = 0
     private var replayAutoPlay: Boolean = false
     private var replayCharsPerSec: Int = 70 // 10..500 文字/秒（自由調整）
@@ -4533,6 +4536,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val items = listOf(
             Triple("Storylines", R.drawable.ic_md3_chat, { showSessionSelectionDialog() }),
             Triple("Replay", android.R.drawable.ic_media_play, { showReplayTheaterDialog() }),
+            Triple("Roots", android.R.drawable.ic_menu_share, { showStoryRootTreeDialog() }),
             Triple("User", R.drawable.ic_md3_person, { showPersonaDialog() }),
             Triple("Character", R.drawable.ic_md3_photo_library, { showEditActiveImageSetDialog() }),
             Triple("Model", R.drawable.ic_md3_smart_toy, { showModelMenu() }),
@@ -13132,10 +13136,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     private fun saveCurrentChatAsReplayOneTap(onSaved: (ChatReplayManager.ReplayEntry) -> Unit) {
-        val sourceTree = if (isReplayMode) (replayNormalTreeSnapshot ?: chatTree) else chatTree
-        val nodes = extractActivePathNodes(sourceTree)
-        val entry = ChatReplayManager.buildEntryFromNodes(
-            nodes = nodes,
+        val sourceTree = if (isReplayMode) (replayFullTree ?: replayNormalTreeSnapshot ?: chatTree) else chatTree
+        val entry = ChatReplayManager.buildEntryFromTree(
+            tree = sourceTree,
             characterTag = currentChatDisplayNameForReplay()
         )
         if (entry == null) {
@@ -13156,6 +13159,64 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val root = LinearLayout(md3Context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+
+        // --- 分岐元リプレイがある場合：ワンタップ合流カード ---
+        val activeSessionId = if (isReplayMode) replayNormalChatIdSnapshot else currentChatId
+        val linkedReplayId = ChatReplayManager.getLinkedReplayId(this, activeSessionId)
+        val linkedEntry = linkedReplayId?.let { lid ->
+            ChatReplayManager.loadAll(this).firstOrNull { it.id == lid }
+        }
+        if (linkedEntry != null && !isReplayMode) {
+            val mergeCard = LinearLayout(md3Context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(11), dp(14), dp(11))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#1D332B"))
+                    cornerRadius = dp(14).toFloat()
+                    setStroke(dp(1), Color.parseColor("#69F0AE"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+            }
+            val mergeTitle = TextView(md3Context).apply {
+                text = "🌱 元の神回にこの分岐ルートを合流保存"
+                textSize = 14.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(Color.parseColor("#A5F3C4"))
+            }
+            val mergeSub = TextView(md3Context).apply {
+                text = "「${linkedEntry.title}」の根っこツリーに、いま進めた新しい分岐をそのまま合流します。"
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#D4F5E3"))
+                setPadding(0, dp(3), 0, 0)
+            }
+            mergeCard.addView(mergeTitle)
+            mergeCard.addView(mergeSub)
+            mergeCard.setOnClickListener {
+                val merged = ChatReplayManager.mergeTreeIntoEntry(this, linkedEntry.id, chatTree)
+                if (merged != null) {
+                    dialogRef?.dismiss()
+                    MaterialAlertDialogBuilder(md3Context)
+                        .setTitle("🌱 分岐ルートを合流しました！")
+                        .setMessage("「${merged.title}」に新しい分岐を追加しました（計 ${merged.branchCount} 分岐）。\n根っこマップで確認しますか？")
+                        .setPositiveButton("🌱 根っこマップを見る") { _, _ ->
+                            showStoryRootTreeDialog(
+                                overrideTree = ChatReplayManager.resolveFullTree(merged),
+                                overrideCurrentNodeId = chatTree.currentNodeId,
+                                overrideReplayEntry = merged
+                            )
+                        }
+                        .setNeutralButton("▶ リプレイ再生") { _, _ ->
+                            startReplayMode(merged)
+                        }
+                        .setNegativeButton("閉じる", null)
+                        .show()
+                }
+            }
+            root.addView(mergeCard)
         }
 
         // --- 上部ヒーローカード：ワンタップ神回保存 ---
@@ -13179,7 +13240,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             setTextColor(Color.parseColor("#FFD54F"))
         }
         val saveSub = TextView(md3Context).apply {
-            text = "タイトル入力不要！一時チャットでもそのまま保存でき、演出・ルーレット・封印つきで何度でもAPI無料で再生できます。"
+            text = "タイトル入力不要！分岐した別ルートも丸ごと保存され、演出つき＆API無料で何度でも再生できます。"
             textSize = 12f
             setTextColor(Color.parseColor("#E0D7F5"))
             setPadding(0, dp(4), 0, 0)
@@ -13364,31 +13425,63 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     topRow.addView(moreBtn)
                     card.addView(topRow)
 
+                    val branchTag = if (entry.branchCount > 1) "  ·  🌱 ${entry.branchCount}分岐" else ""
                     val metaTv = TextView(md3Context).apply {
-                        text = "${entry.routeBadge}  ·  全${entry.turns.size}ターン  ·  再生 ${entry.playCount}回"
+                        text = "${entry.routeBadge}  ·  全${entry.turns.size}ターン$branchTag  ·  再生 ${entry.playCount}回"
                         textSize = 12f
                         setTextColor(Color.parseColor("#B8AFC9"))
                         setPadding(0, dp(4), 0, dp(8))
                     }
                     card.addView(metaTv)
 
+                    val actionRow = LinearLayout(md3Context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                    }
                     val playBtn = TextView(md3Context).apply {
-                        text = "▶ 演出つきでリプレイ再生（API無料）"
-                        textSize = 13.5f
+                        text = "▶ 演出つき再生（無料）"
+                        textSize = 13f
                         setTypeface(null, android.graphics.Typeface.BOLD)
                         setTextColor(Color.parseColor("#1A1226"))
                         gravity = android.view.Gravity.CENTER
-                        setPadding(dp(12), dp(9), dp(12), dp(9))
+                        setPadding(dp(10), dp(9), dp(10), dp(9))
                         background = GradientDrawable().apply {
                             setColor(Color.parseColor("#FF80AB"))
                             cornerRadius = dp(10).toFloat()
+                        }
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f).apply {
+                            rightMargin = dp(6)
                         }
                         setOnClickListener {
                             dialogRef?.dismiss()
                             startReplayMode(entry)
                         }
                     }
-                    card.addView(playBtn)
+                    val mapBtn = TextView(md3Context).apply {
+                        text = "🌱 根っこマップ"
+                        textSize = 12.5f
+                        setTypeface(null, android.graphics.Typeface.BOLD)
+                        setTextColor(Color.parseColor("#A5F3C4"))
+                        gravity = android.view.Gravity.CENTER
+                        setPadding(dp(8), dp(9), dp(8), dp(9))
+                        background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#1F382D"))
+                            cornerRadius = dp(10).toFloat()
+                            setStroke(dp(1), Color.parseColor("#69F0AE"))
+                        }
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        setOnClickListener {
+                            dialogRef?.dismiss()
+                            val full = ChatReplayManager.resolveFullTree(entry)
+                            showStoryRootTreeDialog(
+                                overrideTree = full,
+                                overrideCurrentNodeId = full.currentNodeId,
+                                overrideReplayEntry = entry
+                            )
+                        }
+                    }
+                    actionRow.addView(playBtn)
+                    actionRow.addView(mapBtn)
+                    card.addView(actionRow)
                     listContainer.addView(card)
                 }
             }
@@ -13419,6 +13512,129 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         dialogRef?.show()
     }
 
+    /**
+     * 下向き「地面の根っこ」型ストーリーツリーGUIダイアログ。
+     * 通常チャットでもリプレイ中でも開け、任意の会話ノードをタップすると即ジャンプできる。
+     */
+    private fun showStoryRootTreeDialog(
+        overrideTree: ChatTree? = null,
+        overrideCurrentNodeId: String? = null,
+        overrideReplayEntry: ChatReplayManager.ReplayEntry? = null
+    ) {
+        val targetTree = overrideTree ?: if (isReplayMode) (replayFullTree ?: chatTree) else chatTree
+        if (targetTree.nodes.isEmpty()) {
+            Toast.makeText(this, "表示できる会話履歴がまだありません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val activeId = overrideCurrentNodeId ?: if (isReplayMode) replayCurrentAnchorNodeId else targetTree.currentNodeId
+        val targetReplay = overrideReplayEntry ?: if (isReplayMode) replayEntry else null
+
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+        val screenH = resources.displayMetrics.heightPixels
+
+        var dialogRef: AlertDialog? = null
+
+        val root = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+
+        val hintTv = TextView(md3Context).apply {
+            text = "上から下へ伸びる物語の根っこです。ドラッグ＆ピンチで見渡し、会話をタップするとその場面へ飛びます。"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#C5BDD6"))
+            setPadding(dp(4), 0, dp(4), dp(8))
+        }
+        root.addView(hintTv)
+
+        val treeView = StoryRootTreeView(
+            context = md3Context,
+            tree = targetTree,
+            currentNodeId = activeId
+        ) { clickedNodeId, summaryLabel ->
+            dialogRef?.dismiss()
+            if (targetReplay != null) {
+                startReplayMode(targetReplay, jumpToNodeId = clickedNodeId)
+                Toast.makeText(this, "🌱 リプレイを「$summaryLabel」へジャンプしました", Toast.LENGTH_SHORT).show()
+            } else {
+                jumpNormalChatToNode(clickedNodeId, summaryLabel)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (screenH * 0.58f).toInt().coerceAtLeast(dp(340))
+            )
+        }
+
+        // 操作ツールバー（＋ / － / 全体 / 📍イマココ）
+        val toolRow = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        fun makeZoomBtn(label: String, onClick: () -> Unit): TextView = TextView(md3Context).apply {
+            text = label
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#E8E0F0"))
+            gravity = android.view.Gravity.CENTER
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2A243B"))
+                cornerRadius = dp(8).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(3), 0, dp(3), 0)
+            }
+            setOnClickListener { onClick() }
+        }
+        toolRow.addView(makeZoomBtn("＋ 拡大") { treeView.zoomBy(1.25f) })
+        toolRow.addView(makeZoomBtn("－ 縮小") { treeView.zoomBy(0.8f) })
+        toolRow.addView(makeZoomBtn("🔍 全体") { treeView.fitAll() })
+        toolRow.addView(makeZoomBtn("📍 イマココ") { treeView.centerOnCurrentNode() })
+        root.addView(toolRow)
+        root.addView(treeView)
+
+        val branchCount = ChatReplayManager.countLeafBranches(targetTree)
+        val titleText = if (branchCount > 1) {
+            "🌱 物語の根っこマップ（${branchCount}分岐）"
+        } else {
+            "🌱 物語の根っこマップ"
+        }
+
+        dialogRef = MaterialAlertDialogBuilder(md3Context)
+            .setTitle(titleText)
+            .setView(root)
+            .setNegativeButton("閉じる", null)
+            .create()
+        dialogRef?.show()
+    }
+
+    private fun jumpNormalChatToNode(targetNodeId: String, summaryLabel: String) {
+        if (!chatTree.nodes.containsKey(targetNodeId)) return
+        // 祖先チェーンの lastActiveChildId を更新してこの分岐をアクティブにする
+        var cur: String? = targetNodeId
+        val visited = mutableSetOf<String>()
+        while (cur != null && cur !in visited) {
+            visited.add(cur)
+            val node = chatTree.nodes[cur] ?: break
+            val pId = node.parentId
+            if (pId != null) {
+                chatTree.nodes[pId]?.lastActiveChildId = cur
+            }
+            cur = pId
+        }
+        chatTree.currentNodeId = targetNodeId
+        currentChatId?.let { ChatSessionManager.saveSessionData(this, it, chatTree) }
+        buildDisplayList()
+        scrollChatToBottom(force = true)
+        updateKvFreshnessBar()
+        Toast.makeText(this, "🌱 「$summaryLabel」へジャンプしました", Toast.LENGTH_SHORT).show()
+    }
+
     private fun cancelReplayPlaybackJobs() {
         replayStreamingJob?.cancel()
         replayStreamingJob = null
@@ -13427,8 +13643,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         replayStreamingFinishNow = false
     }
 
-    private fun startReplayMode(entry: ChatReplayManager.ReplayEntry) {
-        if (entry.turns.isEmpty()) {
+    private fun startReplayMode(entry: ChatReplayManager.ReplayEntry, jumpToNodeId: String? = null) {
+        val fullTree = ChatReplayManager.resolveFullTree(entry)
+        val (branchTurns, jumpTurnCount) = ChatReplayManager.buildBranchTurnsPassingThrough(fullTree, jumpToNodeId)
+        val effectiveTurns = branchTurns.ifEmpty { entry.turns }
+        if (effectiveTurns.isEmpty()) {
             Toast.makeText(this, "再生できるターンがありません", Toast.LENGTH_SHORT).show()
             return
         }
@@ -13440,12 +13659,17 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         loadReplaySpeedPrefs()
         isReplayMode = true
         replayEntry = entry
+        replayFullTree = fullTree
+        replayActiveTurns = effectiveTurns
         replayTurnIndex = 0
+        replayCurrentAnchorNodeId = null
         replayAutoPlay = false
         pachinkoRushCount = 0
         ChatRichTextFormatter.resetAllSeals()
         pachinkoArmedAnnouncedNodeIds.clear()
-        ChatReplayManager.incrementPlayCount(this, entry.id)
+        if (jumpToNodeId == null) {
+            ChatReplayManager.incrementPlayCount(this, entry.id)
+        }
 
         // 通常入力欄とKVキャッシュバーを隠してリプレイバーを表示
         findViewById<View>(R.id.input_container)?.visibility = View.GONE
@@ -13455,14 +13679,50 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         replayControlBar?.visibility = View.VISIBLE
 
         chatTree = ChatTree(mutableMapOf(), null)
-        buildDisplayList()
-        updateReplayControlBarUi()
 
-        Toast.makeText(this, "🎬 リプレイ開始（API無料）：${entry.title}", Toast.LENGTH_SHORT).show()
-        // 最初のターンがユーザー入力なしの導入なら即再生、そうでなければ最初の選択肢/次へ待機
-        val firstTurn = entry.turns.firstOrNull()
-        if (firstTurn != null && firstTurn.userText.isBlank()) {
-            playNextReplayTurn()
+        if (jumpToNodeId != null && jumpTurnCount > 0) {
+            // 指定ノードまでのターンを即座に復元してその場面へジャンプ
+            val count = jumpTurnCount.coerceAtMost(effectiveTurns.size)
+            for (i in 0 until count) {
+                val t = effectiveTurns[i]
+                if (t.userText.isNotBlank()) {
+                    val uParent = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
+                    val uNode = ChatNode(
+                        id = t.userNodeId ?: java.util.UUID.randomUUID().toString(),
+                        text = t.userText,
+                        isUser = true,
+                        parentId = uParent
+                    )
+                    addNodeToTree(uNode)
+                }
+                val aParent = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
+                val aNode = ChatNode(
+                    id = t.aiNodeId ?: java.util.UUID.randomUUID().toString(),
+                    text = t.aiText,
+                    isUser = false,
+                    parentId = aParent,
+                    modelName = t.modelName ?: "🎬 REPLAY",
+                    suggestionA = t.suggestionA,
+                    suggestionB = t.suggestionB,
+                    suggestionC = t.suggestionC,
+                    allowPachinkoSeal = t.allowPachinkoSeal,
+                    pachinkoRollJson = t.pachinkoRollJson
+                )
+                addNodeToTree(aNode)
+                replayCurrentAnchorNodeId = aNode.id
+            }
+            replayTurnIndex = count
+            buildDisplayList()
+            scrollChatToBottom(force = true)
+            updateReplayControlBarUi()
+        } else {
+            buildDisplayList()
+            updateReplayControlBarUi()
+            Toast.makeText(this, "🎬 リプレイ開始（API無料）：${entry.title}", Toast.LENGTH_SHORT).show()
+            val firstTurn = effectiveTurns.firstOrNull()
+            if (firstTurn != null && firstTurn.userText.isBlank()) {
+                playNextReplayTurn()
+            }
         }
     }
 
@@ -13524,7 +13784,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         bar.addView(nextBtn)
         replayNextButton = nextBtn
 
-        // 下段アクションボタン群（自動 / 速度 / 分岐 / 終了）
+        // 下段アクションボタン群（自動 / 速度 / 根っこ / 分岐 / 終了）
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
@@ -13533,23 +13793,23 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         fun makeActionChip(label: String, bgHex: String, textHex: String, onClick: () -> Unit): TextView {
             return TextView(this).apply {
                 text = label
-                textSize = 11.5f
+                textSize = 11f
                 setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(Color.parseColor(textHex))
                 gravity = android.view.Gravity.CENTER
-                setPadding(dp(8), dp(6), dp(8), dp(6))
+                setPadding(dp(4), dp(6), dp(4), dp(6))
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor(bgHex))
                     cornerRadius = dp(8).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    setMargins(dp(3), 0, dp(3), 0)
+                    setMargins(dp(2), 0, dp(2), 0)
                 }
                 setOnClickListener { onClick() }
             }
         }
 
-        val autoBtn = makeActionChip("🔁 自動:OFF", "#2F2842", "#E8E0F0") {
+        val autoBtn = makeActionChip("🔁 自動", "#2F2842", "#E8E0F0") {
             replayAutoPlay = !replayAutoPlay
             updateReplayControlBarUi()
             if (replayAutoPlay && replayStreamingJob == null) {
@@ -13559,8 +13819,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 replayAutoNextRunnable = null
             }
         }
-        val speedBtn = makeActionChip("⚡ 70字/秒", "#2F2842", "#E8E0F0") {
+        val speedBtn = makeActionChip("⚡ 70字", "#2F2842", "#E8E0F0") {
             showReplaySpeedDialog()
+        }
+        val rootMapBtn = makeActionChip("🌱 根っこ", "#1F382D", "#A5F3C4") {
+            showStoryRootTreeDialog()
         }
         val branchBtn = makeActionChip("🌿 分岐", "#253D32", "#A5F3C4") {
             branchFromReplayToLiveChat()
@@ -13573,6 +13836,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         replaySpeedButton = speedBtn
         btnRow.addView(autoBtn)
         btnRow.addView(speedBtn)
+        btnRow.addView(rootMapBtn)
         btnRow.addView(branchBtn)
         btnRow.addView(exitBtn)
         bar.addView(btnRow)
@@ -13584,16 +13848,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     private fun updateReplayControlBarUi() {
         val entry = replayEntry ?: return
-        val total = entry.turns.size
+        val turns = replayActiveTurns
+        val total = turns.size
         val done = replayTurnIndex.coerceAtMost(total)
         val isStreaming = replayStreamingJob?.isActive == true
+        val branchCount = replayFullTree?.let { ChatReplayManager.countLeafBranches(it) } ?: entry.branchCount
+        val branchSuffix = if (branchCount > 1) " · 🌱${branchCount}分岐" else ""
 
-        replayStatusTitle?.text = "🎬 REPLAY（API無料） $done / $total ターン  ·  ${entry.title}"
-        replayAutoButton?.text = if (replayAutoPlay) "🔁 自動:ON" else "🔁 自動:OFF"
+        replayStatusTitle?.text = "🎬 REPLAY（無料） $done/$total$branchSuffix · ${entry.title}"
+        replayAutoButton?.text = if (replayAutoPlay) "🔁 ON" else "🔁 自動"
         replaySpeedButton?.text = if (replayInstantMode) {
             "⚡ 即時"
         } else {
-            "⚡ ${replayCharsPerSec}字/秒"
+            "⚡ ${replayCharsPerSec}字"
         }
 
         val nextBtn = replayNextButton ?: return
@@ -13605,7 +13872,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 nextBtn.text = "🔄 最初からもう一度リプレイする"
             }
             else -> {
-                val nextPrompt = entry.turns[replayTurnIndex].userText.trim()
+                val nextPrompt = turns[replayTurnIndex].userText.trim()
                 nextBtn.text = if (nextPrompt.isNotEmpty()) {
                     "▶ 次を送信（${replayTurnIndex + 1}/$total）：${nextPrompt.take(28)}${if (nextPrompt.length > 28) "…" else ""}"
                 } else {
@@ -13621,19 +13888,47 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             replayStreamingFinishNow = true
             return
         }
-        if (replayTurnIndex >= entry.turns.size) {
-            Toast.makeText(this, "この神回は最後まで再生済みです！「🔄 最初から」または「🌿 分岐」を選んでね", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val expected = entry.turns[replayTurnIndex].userText.trim()
         val normTap = tappedText.replace(Regex("\\s+"), "")
-        val normExp = expected.replace(Regex("\\s+"), "")
-        if (normExp.isEmpty() || normTap == normExp || normExp.contains(normTap) || normTap.contains(normExp)) {
-            playNextReplayTurn()
+
+        // 1) 現在の分岐の次のターンと一致するか確認
+        if (replayTurnIndex < replayActiveTurns.size) {
+            val expected = replayActiveTurns[replayTurnIndex].userText.trim()
+            val normExp = expected.replace(Regex("\\s+"), "")
+            if (normExp.isEmpty() || normTap == normExp || normExp.contains(normTap) || normTap.contains(normExp)) {
+                playNextReplayTurn()
+                return
+            }
+        }
+
+        // 2) フルツリーの別分岐（子ノード群）に一致する選択肢があれば、自動でその分岐へ切り替えて再生！
+        val fullTree = replayFullTree
+        if (fullTree != null) {
+            val candidateChildren = if (replayCurrentAnchorNodeId != null) {
+                fullTree.nodes[replayCurrentAnchorNodeId]?.childrenIds?.mapNotNull { fullTree.nodes[it] }.orEmpty()
+            } else {
+                fullTree.nodes.values.filter { it.parentId == null || !fullTree.nodes.containsKey(it.parentId) }
+            }
+            val matchedChild = candidateChildren.firstOrNull { ch ->
+                val normChild = ch.text.trim().replace(Regex("\\s+"), "")
+                normChild.isNotEmpty() && (normTap == normChild || normChild.contains(normTap) || normTap.contains(normChild))
+            }
+            if (matchedChild != null) {
+                val (newTurns, _) = ChatReplayManager.buildBranchTurnsPassingThrough(fullTree, matchedChild.id)
+                if (newTurns.isNotEmpty() && replayTurnIndex < newTurns.size) {
+                    replayActiveTurns = newTurns
+                    Toast.makeText(this, "🌱 記録済みの別分岐ルートへ切り替えました！", Toast.LENGTH_SHORT).show()
+                    playNextReplayTurn()
+                    return
+                }
+            }
+        }
+
+        if (replayTurnIndex >= replayActiveTurns.size) {
+            Toast.makeText(this, "このルートは最後まで再生済みです！「🌱 根っこ」で別分岐へ飛ぶか「🌿 分岐」で続きを遊べます", Toast.LENGTH_SHORT).show()
         } else {
             Toast.makeText(
                 this,
-                "この神回では別の選択肢を選んだよ！別ルートへ進むなら下の「🌿 分岐」をタップしてね",
+                "このルートには未記録の選択肢です！新しい分岐を作るなら下の「🌿 分岐」をタップしてね",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -13643,8 +13938,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         replayAutoNextRunnable?.let { kvFreshnessHandler.removeCallbacks(it) }
         val r = Runnable {
             if (isReplayMode && replayAutoPlay && replayStreamingJob == null) {
-                val entry = replayEntry
-                if (entry != null && replayTurnIndex < entry.turns.size) {
+                if (replayTurnIndex < replayActiveTurns.size) {
                     playNextReplayTurn()
                 } else {
                     replayAutoPlay = false
@@ -13665,18 +13959,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         replayAutoNextRunnable?.let { kvFreshnessHandler.removeCallbacks(it) }
         replayAutoNextRunnable = null
 
-        if (replayTurnIndex >= entry.turns.size) {
-            // 最初から再再生
+        if (replayTurnIndex >= replayActiveTurns.size) {
             startReplayMode(entry)
             return
         }
 
-        val turn = entry.turns[replayTurnIndex]
+        val turn = replayActiveTurns[replayTurnIndex]
         replayTurnIndex++
 
         if (turn.userText.isNotBlank()) {
             val validParentId = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
             val userNode = ChatNode(
+                id = turn.userNodeId ?: java.util.UUID.randomUUID().toString(),
                 text = turn.userText,
                 isUser = true,
                 parentId = validParentId
@@ -13696,6 +13990,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         val aiParentId = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
         val aiNode = ChatNode(
+            id = turn.aiNodeId ?: java.util.UUID.randomUUID().toString(),
             text = "",
             isUser = false,
             parentId = aiParentId,
@@ -13704,6 +13999,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             pachinkoRollJson = turn.pachinkoRollJson
         )
         addNodeToTree(aiNode)
+        replayCurrentAnchorNodeId = aiNode.id
         chatStick.stickForNewContent()
         scrollChatToBottom(force = true)
 
@@ -13750,30 +14046,54 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             replayStreamingFinishNow = false
             updateReplayControlBarUi()
 
-            if (isReplayMode && replayAutoPlay && replayTurnIndex < entry.turns.size) {
+            if (isReplayMode && replayAutoPlay && replayTurnIndex < replayActiveTurns.size) {
                 scheduleReplayAutoNext(replayAutoDelayMs)
-            } else if (isReplayMode && replayTurnIndex >= entry.turns.size) {
+            } else if (isReplayMode && replayTurnIndex >= replayActiveTurns.size) {
                 replayAutoPlay = false
                 updateReplayControlBarUi()
-                Toast.makeText(this@ChatOverlayActivity, "✨ 神回リプレイ完了！もう一度楽しむか「🌿 分岐」で続きをAIと遊べます", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@ChatOverlayActivity, "✨ 神回リプレイ完了！「🌱 根っこ」で別ルートへ飛ぶか「🌿 分岐」で続きを遊べます", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
     private fun branchFromReplayToLiveChat() {
         val entry = replayEntry ?: return
-        if (chatTree.nodes.isEmpty()) {
-            Toast.makeText(this, "まだ再生したターンがありません。1ターン以上再生してから分岐してね", Toast.LENGTH_SHORT).show()
-            return
-        }
+        val fullSource = replayFullTree
+        val anchorId = replayCurrentAnchorNodeId
+
         cancelReplayPlaybackJobs()
-        val branchedTree = chatTree
+        // 全分岐ツリーを丸ごと継承して新しい通常セッションを作成（一番最初からの分岐も含めて全て受け継ぐ！）
+        val branchedTree = if (fullSource != null && fullSource.nodes.isNotEmpty()) {
+            val cloned = ChatReplayManager.cloneValidTree(fullSource)
+            if (anchorId != null && cloned.nodes.containsKey(anchorId)) {
+                cloned.currentNodeId = anchorId
+                var cur: String? = anchorId
+                val seen = mutableSetOf<String>()
+                while (cur != null && cur !in seen) {
+                    seen.add(cur)
+                    val pId = cloned.nodes[cur]?.parentId
+                    if (pId != null) cloned.nodes[pId]?.lastActiveChildId = cur
+                    cur = pId
+                }
+            } else {
+                // まだ1ターンも再生していない（物語の最初で分岐）場合は起点から新規分岐できるようにする
+                cloned.currentNodeId = null
+            }
+            cloned
+        } else {
+            chatTree
+        }
+
         val newTitle = "🌿 ${entry.title.take(24)}"
         val newId = ChatSessionManager.createNewSession(this, newTitle)
         ChatSessionManager.saveSessionData(this, newId, branchedTree)
+        ChatReplayManager.linkBranchedSession(this, newId, entry.id)
 
         isReplayMode = false
         replayEntry = null
+        replayFullTree = null
+        replayActiveTurns = emptyList()
+        replayCurrentAnchorNodeId = null
         replayAutoPlay = false
         replayNormalTreeSnapshot = null
         replayNormalChatIdSnapshot = null
@@ -13786,13 +14106,16 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         buildDisplayList()
         scrollChatToBottom(force = true)
         updateKvFreshnessBar()
-        Toast.makeText(this, "🌿 ここからの続きを新しい通常チャットとして開始しました！", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "🌿 全分岐を受け継いで続きを開始しました！後でシアターから元の神回に合流保存できます", Toast.LENGTH_LONG).show()
     }
 
     private fun exitReplayMode() {
         cancelReplayPlaybackJobs()
         isReplayMode = false
         replayEntry = null
+        replayFullTree = null
+        replayActiveTurns = emptyList()
+        replayCurrentAnchorNodeId = null
         replayAutoPlay = false
         replayControlBar?.visibility = View.GONE
         findViewById<View>(R.id.input_container)?.visibility = View.VISIBLE
@@ -13807,7 +14130,6 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         updateKvFreshnessBar()
         Toast.makeText(this, "元のチャットに戻りました", Toast.LENGTH_SHORT).show()
     }
-
 
     private fun loadReplaySpeedPrefs() {
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
