@@ -183,6 +183,7 @@ class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.
     private var sweepShader: android.graphics.SweepGradient? = null
     private var lastW = 0
     private var lastH = 0
+    private var lastPresetSig: String? = null
 
     // Deterministic gentle bokeh/sparkle particle seeds (xRatio, yOffset, radiusDp, color)
     private val particles = arrayOf(
@@ -211,19 +212,26 @@ class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.
         val inset = borderPaint.strokeWidth * 0.6f
         rect.set(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset)
 
+        val activePreset = ChatRichTextFormatter.activeDrivePreset
+        val bubbleSpec = activePreset?.bubble
+
         // 1. Dark glass backdrop respecting user's bubbleOpacity setting
+        bgPaint.color = ChatUiPresetManager.parseColorOrNull(bubbleSpec?.fillColor) ?: Color.parseColor("#0D0612")
         bgPaint.alpha = backdropAlpha.coerceIn(25, 245)
         canvas.drawRoundRect(rect, cornerPx, cornerPx, bgPaint)
 
-        // 軽量描画モード時はボケ玉パーティクルと回転SweepGradientを省略し、静的ゴールド枠のみで描画
+        // 軽量描画モード時はボケ玉パーティクルと回転SweepGradientを省略し、静的枠のみで描画
         if (ChatRichTextFormatter.lightweightMode) {
             borderPaint.shader = null
-            borderPaint.color = Color.parseColor("#CCFFD700")
+            borderPaint.color = ChatUiPresetManager.parseColorOrNull(bubbleSpec?.lightweightBorderColor)
+                ?: Color.parseColor("#CCFFD700")
             canvas.drawRoundRect(rect, cornerPx, cornerPx, borderPaint)
             return
         }
 
         // 2. Ultra-subtle floating bokeh particles behind the text (clipped inside bubble)
+        val customParticles = bubbleSpec?.particleColors?.mapNotNull { ChatUiPresetManager.parseColorOrNull(it) }
+            ?.takeIf { it.isNotEmpty() }?.toIntArray() ?: particleColors
         val phase = ChatRichTextFormatter.animationPhase
         val save = canvas.save()
         canvas.clipRect(rect)
@@ -232,26 +240,31 @@ class PachinkoBubbleNeonDrawable(private val density: Float) : android.graphics.
             val drift = (p[1] - phase * 0.55f + 1f) % 1f
             val py = rect.top + rect.height() * drift
             val r = p[2] * density
-            particlePaint.color = particleColors[p[3].toInt() % particleColors.size]
+            particlePaint.color = customParticles[p[3].toInt() % customParticles.size]
             canvas.drawCircle(px, py, r, particlePaint)
         }
         canvas.restoreToCount(save)
 
-        // 3. Smoothly orbiting rainbow-gold neon border
-        if (sweepShader == null || lastW != w || lastH != h) {
+        // 3. Smoothly orbiting rainbow-gold (or Drive preset) neon border
+        val curSig = activePreset?.cacheSignature
+        if (sweepShader == null || lastW != w || lastH != h || lastPresetSig != curSig) {
             lastW = w
             lastH = h
+            lastPresetSig = curSig
+            val customBorder = bubbleSpec?.borderColors?.mapNotNull { ChatUiPresetManager.parseColorOrNull(it) }
+                ?.takeIf { it.size >= 2 }?.toIntArray()
+            val borderArr = customBorder ?: intArrayOf(
+                Color.parseColor("#FFFF0000"),
+                Color.parseColor("#FFFFFF00"),
+                Color.parseColor("#FF00FF00"),
+                Color.parseColor("#FF00FFFF"),
+                Color.parseColor("#FFFF00FF"),
+                Color.parseColor("#FFFF0000")
+            )
             sweepShader = android.graphics.SweepGradient(
                 rect.centerX(),
                 rect.centerY(),
-                intArrayOf(
-                    Color.parseColor("#FFFF0000"),
-                    Color.parseColor("#FFFFFF00"),
-                    Color.parseColor("#FF00FF00"),
-                    Color.parseColor("#FF00FFFF"),
-                    Color.parseColor("#FFFF00FF"),
-                    Color.parseColor("#FFFF0000")
-                ),
+                borderArr,
                 null
             )
         }
@@ -487,7 +500,7 @@ private class Pachinko3DKakuteiBannerView(context: Context) : View(context) {
         val alpha255 = (overallAlpha * 255f).toInt().coerceIn(0, 255)
 
         // 4a. Top chrome/magenta arc title ("DOKIDOKI CHANCE")
-        val topLabel = "DOKIDOKI CHANCE"
+        val topLabel = ChatRichTextFormatter.activeDrivePreset?.effects?.bannerTopLabel ?: "DOKIDOKI CHANCE"
         subPaint.textSize = (24f * density).coerceAtMost(w * 0.068f)
         val topY = cy - 66f * density
         // Extrusion for top label
@@ -520,7 +533,7 @@ private class Pachinko3DKakuteiBannerView(context: Context) : View(context) {
         canvas.drawText(topLabel, cx, topY, subPaint)
 
         // 4b. MASSIVE 3D Extruded Pachinko Kanji ("激熱突入")
-        val mainKanji = "激熱突入"
+        val mainKanji = ChatRichTextFormatter.activeDrivePreset?.effects?.bannerMainText ?: "激熱突入"
         val kanjiSize = (78f * density).coerceAtMost(w * 0.21f)
         textPaint.textSize = kanjiSize
         val kanjiY = cy + 16f * density
@@ -1318,7 +1331,11 @@ class ChatAdapter(
             pachinkoPendingStartMs = now
         }
         val elapsedSec = ((now - pachinkoPendingStartMs) / 1000L).toInt()
-        val (orb, label, colorHex) = when {
+        val customStages = ChatRichTextFormatter.activeDrivePreset?.effects?.reserveStages.orEmpty()
+        val matchedStage = customStages.firstOrNull { elapsedSec >= it.minSec }
+        val (orb, label, colorHex) = if (matchedStage != null) {
+            Triple(matchedStage.orb, matchedStage.label, matchedStage.colorHex)
+        } else when {
             elapsedSec >= 20 -> Triple("🌈", "虹保留!! 超激アツ確定!!", "#FF00FF")
             elapsedSec >= 13 -> Triple("🟡", "金保留!! 激アツ!!", "#FFFF00")
             elapsedSec >= 8 -> Triple("🔴", "赤保留!! 熱いぞ!!", "#FF0000")
@@ -5880,6 +5897,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     private fun applyVisualConfigs() {
+        ChatRichTextFormatter.loadActiveUiPreset(this)
         ChatRichTextFormatter.loadPachinkoColors(this)
         ChatRichTextFormatter.loadLightweightMode(this)
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -7564,6 +7582,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
 
             var selectedPreset = ChatRichTextFormatter.currentPreset(this)
+            var onDrivePresetListRefresh: (() -> Unit)? = null
             val presetButtons = mutableListOf<Pair<ChatRichTextFormatter.Preset, TextView>>()
 
             val presetRow3 = LinearLayout(md3Context).apply {
@@ -7575,8 +7594,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
 
             fun refreshPresetButtons() {
+                val activeDriveId = ChatUiPresetManager.getActivePresetId(this@ChatOverlayActivity)
                 for ((preset, btn) in presetButtons) {
-                    val active = preset == selectedPreset
+                    val active = activeDriveId.isEmpty() && preset == selectedPreset
                     val isCasino = preset == ChatRichTextFormatter.Preset.CASINO_FEVER
                     val isPachinko = preset == ChatRichTextFormatter.Preset.PACHINKO_FEVER
                     btn.background = when {
@@ -7642,8 +7662,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     }
                     setOnClickListener {
                         selectedPreset = preset
+                        ChatUiPresetManager.selectPreset(this@ChatOverlayActivity, null)
                         prefs.edit().putString(ChatRichTextFormatter.PREF_PRESET_KEY, preset.code).apply()
                         refreshPresetButtons()
+                        onDrivePresetListRefresh?.invoke()
                         applyVisualConfigs()
                     }
                 }
@@ -7689,6 +7711,279 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             rootContainer.addView(presetRow1)
             rootContainer.addView(presetRow2)
             if (presetRow3.childCount > 0) rootContainer.addView(presetRow3)
+
+            // ☁️ Drive同期 UIプリセットの器（APK再インストール不要で何個でも保存・切替可能）
+            val driveUiTitle = TextView(md3Context).apply {
+                text = "☁️ Drive同期 UIプリセット（インストール不要・無制限保存）"
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#80D8FF"))
+                setPadding(0, 16.dp(), 0, 6.dp())
+            }
+            rootContainer.addView(driveUiTitle)
+
+            val driveUiActionRow = LinearLayout(md3Context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = 8.dp() }
+            }
+
+            val drivePresetListContainer = LinearLayout(md3Context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            fun rebuildDrivePresetList() {
+                drivePresetListContainer.removeAllViews()
+                val localList = ChatUiPresetManager.listLocalPresets(this@ChatOverlayActivity, forceReload = true)
+                val activeId = ChatUiPresetManager.getActivePresetId(this@ChatOverlayActivity)
+                if (localList.isEmpty()) {
+                    val emptyView = TextView(md3Context).apply {
+                        text = "保存済みのDrive UIプリセットはまだありません。「Drive一括同期」または「Drive一覧から選択」でダウンロードできます。"
+                        textSize = 11.5f
+                        setTextColor(Color.parseColor("#9E98A6"))
+                        setPadding(8.dp(), 6.dp(), 8.dp(), 6.dp())
+                    }
+                    drivePresetListContainer.addView(emptyView)
+                    return
+                }
+                for (dpPreset in localList) {
+                    val isSelected = dpPreset.id == activeId
+                    val row = LinearLayout(md3Context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        setPadding(10.dp(), 8.dp(), 8.dp(), 8.dp())
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = 6.dp() }
+                        val gradColors = dpPreset.buttonGradientColors
+                            .mapNotNull { ChatUiPresetManager.parseColorOrNull(it) }
+                            .takeIf { it.size >= 2 }
+                            ?.toIntArray()
+                        background = if (isSelected && gradColors != null) {
+                            GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, gradColors).apply {
+                                cornerRadius = 10.dp().toFloat()
+                                setStroke(
+                                    (1.5f * resources.displayMetrics.density).toInt(),
+                                    ChatUiPresetManager.parseColorOrNull(dpPreset.buttonStrokeColor)
+                                        ?: Color.parseColor("#FFFFF59D")
+                                )
+                            }
+                        } else {
+                            GradientDrawable().apply {
+                                cornerRadius = 10.dp().toFloat()
+                                setColor(if (isSelected) Color.parseColor("#FA2D48") else Color.parseColor("#24242D"))
+                                setStroke(
+                                    1.dp(),
+                                    ChatUiPresetManager.parseColorOrNull(dpPreset.buttonStrokeColor)
+                                        ?: Color.parseColor("#6680D8FF")
+                                )
+                            }
+                        }
+                        setOnClickListener {
+                            ChatUiPresetManager.selectPreset(this@ChatOverlayActivity, dpPreset.id)
+                            selectedPreset = ChatRichTextFormatter.currentPreset(this@ChatOverlayActivity)
+                            refreshPresetButtons()
+                            rebuildDrivePresetList()
+                            applyVisualConfigs()
+                            if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+                            Toast.makeText(
+                                this@ChatOverlayActivity,
+                                "UIプリセット適用: ${dpPreset.displayTitle}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+
+                    val textCol = LinearLayout(md3Context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val titleTv = TextView(md3Context).apply {
+                        text = buildString {
+                            if (isSelected) append("✓ ")
+                            append(dpPreset.displayTitle)
+                            append("  v${dpPreset.version}")
+                        }
+                        textSize = 12.5f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(
+                            if (isSelected) Color.WHITE
+                            else ChatUiPresetManager.parseColorOrNull(dpPreset.buttonTextColor)
+                                ?: Color.parseColor("#E6E1E5")
+                        )
+                    }
+                    textCol.addView(titleTv)
+                    if (dpPreset.description.isNotBlank()) {
+                        val descTv = TextView(md3Context).apply {
+                            text = dpPreset.description
+                            textSize = 10.5f
+                            setTextColor(if (isSelected) Color.parseColor("#F5F5F5") else Color.parseColor("#ACA6B5"))
+                            maxLines = 2
+                        }
+                        textCol.addView(descTv)
+                    }
+                    row.addView(textCol)
+
+                    val delBtn = TextView(md3Context).apply {
+                        text = "🗑"
+                        textSize = 14f
+                        gravity = android.view.Gravity.CENTER
+                        setPadding(8.dp(), 6.dp(), 8.dp(), 6.dp())
+                        setOnClickListener {
+                            MaterialAlertDialogBuilder(md3Context)
+                                .setTitle("ローカルから削除")
+                                .setMessage("「${dpPreset.displayTitle}」をこの端末から削除しますか？（Googleドライブ上のファイルは残ります）")
+                                .setPositiveButton("削除") { _, _ ->
+                                    ChatUiPresetManager.deleteLocalPreset(this@ChatOverlayActivity, dpPreset.id)
+                                    selectedPreset = ChatRichTextFormatter.currentPreset(this@ChatOverlayActivity)
+                                    refreshPresetButtons()
+                                    rebuildDrivePresetList()
+                                    applyVisualConfigs()
+                                    if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+                                }
+                                .setNegativeButton("キャンセル", null)
+                                .show()
+                        }
+                    }
+                    row.addView(delBtn)
+                    drivePresetListContainer.addView(row)
+                }
+            }
+
+            val btnSyncAllDriveUi = TextView(md3Context).apply {
+                text = "🔄 Drive一括同期"
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                gravity = android.view.Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setPadding(8.dp(), 9.dp(), 8.dp(), 9.dp())
+                background = GradientDrawable().apply {
+                    cornerRadius = 9.dp().toFloat()
+                    setColor(Color.parseColor("#1D4E89"))
+                    setStroke(1.dp(), Color.parseColor("#80D8FF"))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    text = "同期中..."
+                    isEnabled = false
+                    coroutineScope.launch {
+                        val res = ChatUiPresetManager.syncAllFromDrive(this@ChatOverlayActivity, force = true)
+                        text = "🔄 Drive一括同期"
+                        isEnabled = true
+                        if (res.ok) {
+                            rebuildDrivePresetList()
+                            refreshPresetButtons()
+                            applyVisualConfigs()
+                            if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+                            Toast.makeText(
+                                this@ChatOverlayActivity,
+                                "UIプリセット同期完了（新規${res.downloadedCount} / 更新${res.updatedCount} / 全${res.totalRemote}件）",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                this@ChatOverlayActivity,
+                                "同期エラー: ${res.errorMessage}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            }
+
+            val btnBrowseDriveUi = TextView(md3Context).apply {
+                text = "📥 Drive一覧から選択"
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                gravity = android.view.Gravity.CENTER
+                setTextColor(Color.parseColor("#E6E1E5"))
+                setPadding(8.dp(), 9.dp(), 8.dp(), 9.dp())
+                background = GradientDrawable().apply {
+                    cornerRadius = 9.dp().toFloat()
+                    setColor(Color.parseColor("#2A2A35"))
+                    setStroke(1.dp(), Color.parseColor("#66EA80FC"))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = 8.dp()
+                }
+                setOnClickListener {
+                    text = "取得中..."
+                    isEnabled = false
+                    coroutineScope.launch {
+                        val listRes = ChatUiPresetManager.listRemotePresets(this@ChatOverlayActivity)
+                        text = "📥 Drive一覧から選択"
+                        isEnabled = true
+                        listRes.onFailure { err ->
+                            Toast.makeText(
+                                this@ChatOverlayActivity,
+                                "一覧取得エラー: ${err.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }.onSuccess { entries ->
+                            if (entries.isEmpty()) {
+                                Toast.makeText(
+                                    this@ChatOverlayActivity,
+                                    "Driveの user data/chat/ui_presets/ にプリセットJSONがありません",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                return@onSuccess
+                            }
+                            val labels = entries.map { e ->
+                                val status = when {
+                                    e.hasUpdate -> "【更新あり】"
+                                    e.isDownloaded -> "【保存済】"
+                                    else -> "【未DL】"
+                                }
+                                val title = e.localPreset?.displayTitle ?: e.meta.name.removeSuffix(".json")
+                                "$status $title (${e.meta.name})"
+                            }.toTypedArray()
+                            MaterialAlertDialogBuilder(md3Context)
+                                .setTitle("DriveのUIプリセットを選択してDL")
+                                .setItems(labels) { _, which ->
+                                    val picked = entries[which]
+                                    coroutineScope.launch {
+                                        val dlRes = ChatUiPresetManager.downloadPreset(this@ChatOverlayActivity, picked.meta)
+                                        dlRes.onSuccess { downloaded ->
+                                            ChatUiPresetManager.selectPreset(this@ChatOverlayActivity, downloaded.id)
+                                            selectedPreset = ChatRichTextFormatter.currentPreset(this@ChatOverlayActivity)
+                                            refreshPresetButtons()
+                                            rebuildDrivePresetList()
+                                            applyVisualConfigs()
+                                            if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+                                            Toast.makeText(
+                                                this@ChatOverlayActivity,
+                                                "ダウンロード＆適用完了: ${downloaded.displayTitle}",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                this@ChatOverlayActivity,
+                                                "DL失敗: ${err.message}",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                }
+                                .setNegativeButton("閉じる", null)
+                                .show()
+                        }
+                    }
+                }
+            }
+
+            driveUiActionRow.addView(btnSyncAllDriveUi)
+            driveUiActionRow.addView(btnBrowseDriveUi)
+            rootContainer.addView(driveUiActionRow)
+            onDrivePresetListRefresh = { rebuildDrivePresetList() }
+            rebuildDrivePresetList()
+            rootContainer.addView(drivePresetListContainer)
 
             val swMarkup = SwitchCompat(md3Context).apply {
                 text = "AIに強調・囁きタグを使わせる"
@@ -11646,6 +11941,17 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
             if (result.anyUpdated || force) {
                 applyCloudSyncUpdatesToUi(result, forceRefreshCurrentSession = force)
+            }
+
+            // アクティブなDrive UIプリセットがある（または手動同期）場合、ui_presets/ も軽量同期して即時反映
+            if (force || ChatUiPresetManager.getActivePresetId(this@ChatOverlayActivity).isNotEmpty()) {
+                val uiRes = runCatching {
+                    ChatUiPresetManager.syncAllFromDrive(this@ChatOverlayActivity, force = force)
+                }.getOrNull()
+                if (uiRes != null && (uiRes.downloadedCount > 0 || uiRes.updatedCount > 0)) {
+                    applyVisualConfigs()
+                    if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+                }
             }
 
             // 別端末が同じイラスト/セッションで生成中ならライブ受信モードへ自動接続

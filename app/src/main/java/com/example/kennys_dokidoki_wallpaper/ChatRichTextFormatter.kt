@@ -148,20 +148,34 @@ object ChatRichTextFormatter {
     @Volatile
     var animationPhase: Float = 0f
 
-    /** Tracks tap hit counts (0..3) for Pachinko frosted-glass seals; 3 hits shatters & reveals. */
+    /** Active Drive-synced UI preset loaded by ChatUiPresetManager (null = built-in preset). */
+    @Volatile
+    var activeDrivePreset: ChatUiPresetManager.ChatUiPreset? = null
+
+    fun loadActiveUiPreset(context: Context): ChatUiPresetManager.ChatUiPreset? {
+        val preset = ChatUiPresetManager.getActivePreset(context)
+        activeDrivePreset = preset
+        return preset
+    }
+
+    /** Tracks tap hit counts for Pachinko frosted-glass seals; default 3 hits shatters & reveals. */
     private val sealHitCounts = mutableMapOf<String, Int>()
     const val PACHINKO_SEAL_MAX_HITS = 3
 
+    fun effectiveSealMaxHits(): Int =
+        activeDrivePreset?.effects?.sealMaxHits?.coerceIn(1, 5) ?: PACHINKO_SEAL_MAX_HITS
+
     fun getSealHitCount(nodeId: String?): Int = if (nodeId == null) 0 else (sealHitCounts[nodeId] ?: 0)
 
-    fun isSealRevealed(nodeId: String?): Boolean = getSealHitCount(nodeId) >= PACHINKO_SEAL_MAX_HITS
+    fun isSealRevealed(nodeId: String?): Boolean = getSealHitCount(nodeId) >= effectiveSealMaxHits()
 
     fun markSealRevealed(nodeId: String) {
-        sealHitCounts[nodeId] = PACHINKO_SEAL_MAX_HITS
+        sealHitCounts[nodeId] = effectiveSealMaxHits()
     }
 
     fun registerSealHit(nodeId: String): Int {
-        val next = ((sealHitCounts[nodeId] ?: 0) + 1).coerceAtMost(PACHINKO_SEAL_MAX_HITS)
+        val maxHits = effectiveSealMaxHits()
+        val next = ((sealHitCounts[nodeId] ?: 0) + 1).coerceAtMost(maxHits)
         sealHitCounts[nodeId] = next
         return next
     }
@@ -360,8 +374,10 @@ object ChatRichTextFormatter {
         pachinkoColorsLoaded = true
     }
 
-    private fun isSlotRainbowInternal(slot: PachinkoColorSlot): Boolean =
-        pachinkoRainbowOverrides[slot] ?: slot.defaultRainbow
+    private fun isSlotRainbowInternal(slot: PachinkoColorSlot): Boolean {
+        activeDrivePreset?.colors?.isSlotRainbow(slot)?.let { return it }
+        return pachinkoRainbowOverrides[slot] ?: slot.defaultRainbow
+    }
 
     fun isPachinkoColorRainbow(context: Context, slot: PachinkoColorSlot): Boolean {
         if (!pachinkoColorsLoaded) loadPachinkoColors(context)
@@ -521,7 +537,30 @@ object ChatRichTextFormatter {
         val markerTextColor: Int
     )
 
-    private fun paletteFor(preset: Preset): Palette = when (preset) {
+    private fun paletteFor(preset: Preset): Palette {
+        val base = basePaletteFor(preset)
+        val c = activeDrivePreset?.colors ?: return base
+        val heartCol = c.colorIntForSlot(PachinkoColorSlot.HEART) ?: base.heartColor
+        return base.copy(
+            charDialogueColor = c.colorIntForSlot(PachinkoColorSlot.CHAR_DIALOGUE) ?: base.charDialogueColor,
+            quoteAccentColor = c.colorIntForSlot(PachinkoColorSlot.QUOTE_ACCENT) ?: base.quoteAccentColor,
+            userDialogueColor = c.colorIntForSlot(PachinkoColorSlot.USER_DIALOGUE) ?: base.userDialogueColor,
+            userBadgeBg = ChatUiPresetManager.parseColorOrNull(c.userBadgeBg) ?: base.userBadgeBg,
+            userBadgeText = ChatUiPresetManager.parseColorOrNull(c.userBadgeText) ?: base.userBadgeText,
+            narrationColor = c.colorIntForSlot(PachinkoColorSlot.NARRATION) ?: base.narrationColor,
+            thoughtColor = c.colorIntForSlot(PachinkoColorSlot.THOUGHT) ?: base.thoughtColor,
+            thoughtBarColor = ChatUiPresetManager.parseColorOrNull(c.thoughtBar) ?: base.thoughtBarColor,
+            emphasisColor = c.colorIntForSlot(PachinkoColorSlot.EMPHASIS) ?: base.emphasisColor,
+            emphasisGlowColor = ChatUiPresetManager.parseColorOrNull(c.emphasisGlow) ?: base.emphasisGlowColor,
+            whisperColor = c.colorIntForSlot(PachinkoColorSlot.WHISPER) ?: base.whisperColor,
+            heartColor = heartCol,
+            heartGlowColor = heartCol,
+            markerBgColor = ChatUiPresetManager.parseColorOrNull(c.markerBg) ?: base.markerBgColor,
+            markerTextColor = ChatUiPresetManager.parseColorOrNull(c.markerText) ?: base.markerTextColor
+        )
+    }
+
+    private fun basePaletteFor(preset: Preset): Palette = when (preset) {
         Preset.NOVEL -> Palette(
             charDialogueColor = Color.parseColor("#FFFFFF"),
             charDialogueScale = 1.05f,
@@ -662,6 +701,11 @@ object ChatRichTextFormatter {
     }
 
     fun currentPreset(context: Context): Preset {
+        val drivePreset = ChatUiPresetManager.getActivePreset(context)
+        if (drivePreset != null) {
+            activeDrivePreset = drivePreset
+            return Preset.fromCode(drivePreset.basePresetCode)
+        }
         val code = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
             .getString(PREF_PRESET_KEY, Preset.NOVEL.code)
         return Preset.fromCode(code)
@@ -751,12 +795,20 @@ object ChatRichTextFormatter {
      * 他プリセット選択時は空文字を返すためペルソナ本体に影響しない。
      */
     fun pachinkoClimaxPromptInstruction(context: Context, allowSeal: Boolean = true): String {
-        if (!allowSeal) return ""
-        if (currentPreset(context) != Preset.PACHINKO_FEVER) return ""
-        if (!isPachinkoClimaxPromptEnabled(context)) return ""
-        val body = getPachinkoClimaxPromptText(context).trim()
-        if (body.isEmpty()) return ""
-        return "\n\n【パチンコ激アツ演出・クライマックス構成指示】\n" + body
+        val drivePreset = ChatUiPresetManager.getActivePreset(context)
+        val sb = StringBuilder()
+        val sealAllowedByPreset = drivePreset?.effects?.enableFrostedSeal ?: true
+        if (allowSeal && sealAllowedByPreset && currentPreset(context) == Preset.PACHINKO_FEVER && isPachinkoClimaxPromptEnabled(context)) {
+            val body = getPachinkoClimaxPromptText(context).trim()
+            if (body.isNotEmpty()) {
+                sb.append("\n\n【パチンコ激アツ演出・クライマックス構成指示】\n").append(body)
+            }
+        }
+        val addon = drivePreset?.promptAddon?.trim().orEmpty()
+        if (addon.isNotEmpty()) {
+            sb.append("\n\n【UIプリセット演出指示（").append(drivePreset?.name ?: "Drive").append("）】\n").append(addon)
+        }
+        return sb.toString()
     }
 
     /** Strips lightweight markup symbols so copied plain text stays clean. */

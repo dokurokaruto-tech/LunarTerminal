@@ -77,7 +77,8 @@ object ChatRealtimeCloudSync {
         "chat_suggest_active_profile_id",
         "chat_first_user_line_target_lengths",
         ModelFavorites.SYNC_KEY,
-        PachinkoSGamePolicy.CONFIG_SYNC_KEY
+        PachinkoSGamePolicy.CONFIG_SYNC_KEY,
+        ChatUiPresetManager.PREF_ACTIVE_PRESET_ID
     ) + ChatRichTextFormatter.PACHINKO_SYNC_STRING_KEYS
 
     private val CHAT_SETTINGS_BOOLEAN_KEYS = listOf(
