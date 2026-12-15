@@ -274,337 +274,344 @@
                 android:clipToPadding="false"
                 android:orientation="vertical">
 
-            <com.google.android.material.card.MaterialCardView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:clipChildren="false"
-                android:clipToPadding="false"
-                app:cardCornerRadius="0dp"
-                app:cardElevation="0dp"
-                app:strokeWidth="0dp"
-                app:cardBackgroundColor="#121216">
-
-                <LinearLayout
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/card_builder_header"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:clipChildren="false"
                     android:clipToPadding="false"
-                    android:orientation="vertical">
+                    android:elevation="12dp"
+                    android:translationZ="12dp"
+                    app:cardCornerRadius="0dp"
+                    app:cardElevation="12dp"
+                    app:strokeWidth="0dp"
+                    app:cardBackgroundColor="#121216">
 
                     <LinearLayout
-                        android:id="@+id/ll_builder_top"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:clipChildren="false"
                         android:clipToPadding="false"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical"
-                        android:paddingStart="20dp"
-                        android:paddingEnd="8dp"
-                        android:paddingTop="12dp"
-                        android:paddingBottom="4dp">
+                        android:orientation="vertical">
 
-                        <com.google.android.material.textview.MaterialTextView
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="Prompt Builder"
-                            android:textAppearance="?attr/textAppearanceTitleLarge"
-                            android:textColor="?attr/colorOnSurface"
-                            tools:ignore="HardcodedText" />
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_switch_columns"
-                            style="@style/Widget.Material3.Button.IconButton"
-                            android:layout_width="48dp"
-                            android:layout_height="48dp"
-                            android:contentDescription="列の切り替え"
-                            app:icon="@drawable/ic_md3_grid_view"
-                            app:iconSize="24dp"
-                            app:iconTint="?attr/colorOnSurfaceVariant"
-                            tools:ignore="HardcodedText" />
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_restore_pip"
-                            style="@style/Widget.Material3.Button.IconButton"
-                            android:layout_width="48dp"
-                            android:layout_height="48dp"
-                            android:contentDescription="PiPを再表示"
-                            app:icon="@drawable/ic_md3_restore_pip"
-                            app:iconSize="24dp"
-                            app:iconTint="?attr/colorOnSurfaceVariant"
-                            android:visibility="gone"
-                            tools:ignore="HardcodedText" />
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_view_generated"
-                            style="@style/Widget.Material3.Button.IconButton"
-                            android:layout_width="48dp"
-                            android:layout_height="48dp"
-                            android:contentDescription="閲覧"
-                            app:icon="@drawable/ic_md3_browse_generated"
-                            app:iconSize="24dp"
-                            app:iconTint="?attr/colorOnSurfaceVariant"
-                            tools:ignore="HardcodedText" />
-
-                        <com.example.kennys_dokidoki_wallpaper.GenerationButtonHost
-                            android:id="@+id/generate_button_host"
-                            android:layout_width="wrap_content"
+                        <LinearLayout
+                            android:id="@+id/ll_builder_top"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:clipChildren="false"
-                            android:clipToPadding="false">
+                            android:clipToPadding="false"
+                            android:orientation="horizontal"
+                            android:gravity="center_vertical"
+                            android:paddingStart="20dp"
+                            android:paddingEnd="8dp"
+                            android:paddingTop="12dp"
+                            android:paddingBottom="4dp">
+
+                            <com.google.android.material.textview.MaterialTextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="Prompt Builder"
+                                android:textAppearance="?attr/textAppearanceTitleLarge"
+                                android:textColor="?attr/colorOnSurface"
+                                tools:ignore="HardcodedText" />
 
                             <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btn_generate_concatenated_top"
-                                style="@style/Widget.Material3.Button.Icon"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:layout_gravity="top|start"
-                                android:text="生成"
-                                android:textColor="?attr/colorOnPrimary"
-                                app:icon="@drawable/ic_md3_auto_awesome"
-                                app:iconTint="?attr/colorOnPrimary"
+                                android:id="@+id/btn_switch_columns"
+                                style="@style/Widget.Material3.Button.IconButton"
+                                android:layout_width="48dp"
+                                android:layout_height="48dp"
+                                android:contentDescription="列の切り替え"
+                                app:icon="@drawable/ic_md3_grid_view"
+                                app:iconSize="24dp"
+                                app:iconTint="?attr/colorOnSurfaceVariant"
                                 tools:ignore="HardcodedText" />
-                        </com.example.kennys_dokidoki_wallpaper.GenerationButtonHost>
-                    </LinearLayout>
 
-                    <LinearLayout
-                        android:id="@+id/ll_builder_engine_host"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical" />
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_restore_pip"
+                                style="@style/Widget.Material3.Button.IconButton"
+                                android:layout_width="48dp"
+                                android:layout_height="48dp"
+                                android:contentDescription="PiPを再表示"
+                                app:icon="@drawable/ic_md3_restore_pip"
+                                app:iconSize="24dp"
+                                app:iconTint="?attr/colorOnSurfaceVariant"
+                                android:visibility="gone"
+                                tools:ignore="HardcodedText" />
 
-                    <LinearLayout
-                        android:id="@+id/layout_gen_settings"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical"
-                        android:paddingStart="16dp"
-                        android:paddingEnd="8dp"
-                        android:paddingBottom="8dp">
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_view_generated"
+                                style="@style/Widget.Material3.Button.IconButton"
+                                android:layout_width="48dp"
+                                android:layout_height="48dp"
+                                android:contentDescription="閲覧"
+                                app:icon="@drawable/ic_md3_browse_generated"
+                                app:iconSize="24dp"
+                                app:iconTint="?attr/colorOnSurfaceVariant"
+                                tools:ignore="HardcodedText" />
 
-                        <HorizontalScrollView
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:scrollbars="none">
-
-                            <LinearLayout
+                            <com.example.kennys_dokidoki_wallpaper.GenerationButtonHost
+                                android:id="@+id/generate_button_host"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:orientation="horizontal"
-                                android:gravity="center_vertical">
+                                android:clipChildren="false"
+                                android:clipToPadding="false">
 
                                 <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btn_setting_resolution"
-                                    style="@style/Widget.Material3.Button.OutlinedButton"
+                                    android:id="@+id/btn_generate_concatenated_top"
+                                    style="@style/Widget.Material3.Button.Icon"
                                     android:layout_width="wrap_content"
-                                    android:layout_height="36dp"
-                                    android:minWidth="0dp"
-                                    android:paddingStart="14dp"
-                                    android:paddingEnd="14dp"
-                                    android:text="720 x 1280"
-                                    android:textColor="?attr/colorOnSurface"
-                                    android:textSize="12sp"
-                                    app:cornerRadius="18dp"
-                                    app:strokeColor="?attr/colorOutline"
+                                    android:layout_height="wrap_content"
+                                    android:layout_gravity="top|start"
+                                    android:text="生成"
+                                    android:textColor="?attr/colorOnPrimary"
+                                    app:icon="@drawable/ic_md3_auto_awesome"
+                                    app:iconTint="?attr/colorOnPrimary"
                                     tools:ignore="HardcodedText" />
+                            </com.example.kennys_dokidoki_wallpaper.GenerationButtonHost>
+                        </LinearLayout>
 
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btn_setting_steps"
-                                    style="@style/Widget.Material3.Button.OutlinedButton"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="36dp"
-                                    android:layout_marginStart="6dp"
-                                    android:minWidth="0dp"
-                                    android:paddingStart="14dp"
-                                    android:paddingEnd="14dp"
-                                    android:text="Steps: 20"
-                                    android:textColor="?attr/colorOnSurface"
-                                    android:textSize="12sp"
-                                    app:cornerRadius="18dp"
-                                    app:strokeColor="?attr/colorOutline"
-                                    tools:ignore="HardcodedText" />
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btn_setting_batch"
-                                    style="@style/Widget.Material3.Button.OutlinedButton"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="36dp"
-                                    android:layout_marginStart="6dp"
-                                    android:minWidth="0dp"
-                                    android:paddingStart="14dp"
-                                    android:paddingEnd="14dp"
-                                    android:text="Batch: 1"
-                                    android:textColor="?attr/colorOnSurface"
-                                    android:textSize="12sp"
-                                    app:cornerRadius="18dp"
-                                    app:strokeColor="?attr/colorOutline"
-                                    tools:ignore="HardcodedText" />
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btn_setting_sampler"
-                                    style="@style/Widget.Material3.Button.OutlinedButton"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="36dp"
-                                    android:layout_marginStart="6dp"
-                                    android:minWidth="0dp"
-                                    android:paddingStart="14dp"
-                                    android:paddingEnd="14dp"
-                                    android:text="Euler a"
-                                    android:textColor="?attr/colorOnSurface"
-                                    android:textSize="12sp"
-                                    app:cornerRadius="18dp"
-                                    app:strokeColor="?attr/colorOutline"
-                                    tools:ignore="HardcodedText" />
-                            </LinearLayout>
-                        </HorizontalScrollView>
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_reset_builder"
-                            style="@style/Widget.Material3.Button.IconButton"
-                            android:layout_width="wrap_content"
+                        <LinearLayout
+                            android:id="@+id/ll_builder_engine_host"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            app:icon="@drawable/ic_md3_refresh"
-                            app:iconTint="?attr/colorOnSurfaceVariant" />
+                            android:orientation="horizontal"
+                            android:gravity="center_vertical" />
+
+                        <LinearLayout
+                            android:id="@+id/layout_gen_settings"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal"
+                            android:gravity="center_vertical"
+                            android:paddingStart="16dp"
+                            android:paddingEnd="8dp"
+                            android:paddingBottom="8dp">
+
+                            <HorizontalScrollView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:scrollbars="none">
+
+                                <LinearLayout
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:orientation="horizontal"
+                                    android:gravity="center_vertical">
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btn_setting_resolution"
+                                        style="@style/Widget.Material3.Button.OutlinedButton"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="36dp"
+                                        android:minWidth="0dp"
+                                        android:paddingStart="14dp"
+                                        android:paddingEnd="14dp"
+                                        android:text="720 x 1280"
+                                        android:textColor="?attr/colorOnSurface"
+                                        android:textSize="12sp"
+                                        app:cornerRadius="18dp"
+                                        app:strokeColor="?attr/colorOutline"
+                                        tools:ignore="HardcodedText" />
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btn_setting_steps"
+                                        style="@style/Widget.Material3.Button.OutlinedButton"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="36dp"
+                                        android:layout_marginStart="6dp"
+                                        android:minWidth="0dp"
+                                        android:paddingStart="14dp"
+                                        android:paddingEnd="14dp"
+                                        android:text="Steps: 20"
+                                        android:textColor="?attr/colorOnSurface"
+                                        android:textSize="12sp"
+                                        app:cornerRadius="18dp"
+                                        app:strokeColor="?attr/colorOutline"
+                                        tools:ignore="HardcodedText" />
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btn_setting_batch"
+                                        style="@style/Widget.Material3.Button.OutlinedButton"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="36dp"
+                                        android:layout_marginStart="6dp"
+                                        android:minWidth="0dp"
+                                        android:paddingStart="14dp"
+                                        android:paddingEnd="14dp"
+                                        android:text="Batch: 1"
+                                        android:textColor="?attr/colorOnSurface"
+                                        android:textSize="12sp"
+                                        app:cornerRadius="18dp"
+                                        app:strokeColor="?attr/colorOutline"
+                                        tools:ignore="HardcodedText" />
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btn_setting_sampler"
+                                        style="@style/Widget.Material3.Button.OutlinedButton"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="36dp"
+                                        android:layout_marginStart="6dp"
+                                        android:minWidth="0dp"
+                                        android:paddingStart="14dp"
+                                        android:paddingEnd="14dp"
+                                        android:text="Euler a"
+                                        android:textColor="?attr/colorOnSurface"
+                                        android:textSize="12sp"
+                                        app:cornerRadius="18dp"
+                                        app:strokeColor="?attr/colorOutline"
+                                        tools:ignore="HardcodedText" />
+                                </LinearLayout>
+                            </HorizontalScrollView>
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_reset_builder"
+                                style="@style/Widget.Material3.Button.IconButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                app:icon="@drawable/ic_md3_refresh"
+                                app:iconTint="?attr/colorOnSurfaceVariant" />
+                        </LinearLayout>
                     </LinearLayout>
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
+                </com.google.android.material.card.MaterialCardView>
 
-            <androidx.core.widget.NestedScrollView
-                android:id="@+id/builder_scroll"
-                android:layout_width="match_parent"
-                android:layout_height="0dp"
-                android:layout_weight="1"
-                android:fillViewport="true">
-
-                <androidx.constraintlayout.widget.ConstraintLayout
+                <androidx.core.widget.NestedScrollView
+                    android:id="@+id/builder_scroll"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content">
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:elevation="0dp"
+                    android:translationZ="0dp"
+                    android:fillViewport="true">
 
-                    <LinearLayout
-                        android:id="@+id/ll_models_header"
+                    <androidx.constraintlayout.widget.ConstraintLayout
                         android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical"
-                        android:paddingStart="20dp"
-                        android:paddingEnd="8dp"
-                        android:layout_marginTop="12dp"
-                        app:layout_constraintTop_toTopOf="parent"
-                        app:layout_constraintStart_toStartOf="parent"
-                        app:layout_constraintEnd_toEndOf="parent">
+                        android:layout_height="wrap_content">
+
+                        <LinearLayout
+                            android:id="@+id/ll_models_header"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal"
+                            android:gravity="center_vertical"
+                            android:paddingStart="20dp"
+                            android:paddingEnd="8dp"
+                            android:layout_marginTop="12dp"
+                            app:layout_constraintTop_toTopOf="parent"
+                            app:layout_constraintStart_toStartOf="parent"
+                            app:layout_constraintEnd_toEndOf="parent">
+
+                            <com.google.android.material.textview.MaterialTextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="ベースモデル"
+                                android:textSize="17sp"
+                                android:textStyle="bold"
+                                android:textColor="#FFFFFF" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_refresh_models"
+                                style="@style/Widget.Material3.Button.IconButton"
+                                android:layout_width="40dp"
+                                android:layout_height="40dp"
+                                android:contentDescription="モデル一覧を更新"
+                                app:icon="@drawable/ic_md3_refresh"
+                                app:iconSize="20dp"
+                                app:iconTint="?attr/colorOnSurfaceVariant"
+                                tools:ignore="HardcodedText" />
+                        </LinearLayout>
+
+                        <androidx.recyclerview.widget.RecyclerView
+                            android:id="@+id/recycler_view_models"
+                            android:layout_width="match_parent"
+                            android:layout_height="176dp"
+                            android:clipToPadding="false"
+                            android:padding="8dp"
+                            app:layout_constraintTop_toBottomOf="@id/ll_models_header" />
 
                         <com.google.android.material.textview.MaterialTextView
-                            android:layout_width="0dp"
+                            android:id="@+id/tv_presets_header"
+                            android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="ベースモデル"
+                            android:text="プリセット"
                             android:textSize="17sp"
                             android:textStyle="bold"
-                            android:textColor="#FFFFFF" />
+                            android:textColor="#FFFFFF"
+                            android:paddingStart="20dp"
+                            android:layout_marginTop="12dp"
+                            app:layout_constraintTop_toBottomOf="@id/recycler_view_models"
+                            app:layout_constraintStart_toStartOf="parent" />
+
+                        <androidx.recyclerview.widget.RecyclerView
+                            android:id="@+id/recycler_view_presets"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:clipToPadding="false"
+                            android:padding="8dp"
+                            app:layout_constraintTop_toBottomOf="@id/tv_presets_header" />
 
                         <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_refresh_models"
-                            style="@style/Widget.Material3.Button.IconButton"
-                            android:layout_width="40dp"
-                            android:layout_height="40dp"
-                            android:contentDescription="モデル一覧を更新"
-                            app:icon="@drawable/ic_md3_refresh"
-                            app:iconSize="20dp"
-                            app:iconTint="?attr/colorOnSurfaceVariant"
+                            android:id="@+id/btn_add_preset_inline"
+                            style="@style/Widget.Material3.Button.TextButton.Icon"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:text="分類を追加"
+                            android:textColor="?attr/colorPrimary"
+                            app:icon="@drawable/ic_md3_add"
+                            app:iconTint="?attr/colorPrimary"
+                            app:layout_constraintTop_toBottomOf="@id/recycler_view_presets"
+                            app:layout_constraintStart_toStartOf="parent"
                             tools:ignore="HardcodedText" />
-                    </LinearLayout>
 
-                    <androidx.recyclerview.widget.RecyclerView
-                        android:id="@+id/recycler_view_models"
-                        android:layout_width="match_parent"
-                        android:layout_height="176dp"
-                        android:clipToPadding="false"
-                        android:padding="8dp"
-                        app:layout_constraintTop_toBottomOf="@id/ll_models_header" />
+                        <com.google.android.material.textview.MaterialTextView
+                            android:id="@+id/tv_cards_header"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="プロンプトカード"
+                            android:textSize="17sp"
+                            android:textStyle="bold"
+                            android:textColor="#FFFFFF"
+                            android:paddingStart="20dp"
+                            android:layout_marginTop="12dp"
+                            app:layout_constraintTop_toBottomOf="@id/btn_add_preset_inline"
+                            app:layout_constraintStart_toStartOf="parent" />
 
-                    <com.google.android.material.textview.MaterialTextView
-                        android:id="@+id/tv_presets_header"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="プリセット"
-                        android:textSize="17sp"
-                        android:textStyle="bold"
-                        android:textColor="#FFFFFF"
-                        android:paddingStart="20dp"
-                        android:layout_marginTop="12dp"
-                        app:layout_constraintTop_toBottomOf="@id/recycler_view_models"
-                        app:layout_constraintStart_toStartOf="parent" />
+                        <HorizontalScrollView
+                            android:id="@+id/hsv_builder_category_pills"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:scrollbars="none"
+                            app:layout_constraintTop_toBottomOf="@id/tv_cards_header" />
 
-                    <androidx.recyclerview.widget.RecyclerView
-                        android:id="@+id/recycler_view_presets"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:clipToPadding="false"
-                        android:padding="8dp"
-                        app:layout_constraintTop_toBottomOf="@id/tv_presets_header" />
+                        <androidx.recyclerview.widget.RecyclerView
+                            android:id="@+id/recycler_view_prompt_cards"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:clipToPadding="false"
+                            android:padding="8dp"
+                            android:paddingBottom="170dp"
+                            app:layout_constraintTop_toBottomOf="@id/hsv_builder_category_pills" />
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btn_add_preset_inline"
-                        style="@style/Widget.Material3.Button.TextButton.Icon"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="分類を追加"
-                        android:textColor="?attr/colorPrimary"
-                        app:icon="@drawable/ic_md3_add"
-                        app:iconTint="?attr/colorPrimary"
-                        app:layout_constraintTop_toBottomOf="@id/recycler_view_presets"
-                        app:layout_constraintStart_toStartOf="parent"
-                        tools:ignore="HardcodedText" />
-
-                    <com.google.android.material.textview.MaterialTextView
-                        android:id="@+id/tv_cards_header"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="プロンプトカード"
-                        android:textSize="17sp"
-                        android:textStyle="bold"
-                        android:textColor="#FFFFFF"
-                        android:paddingStart="20dp"
-                        android:layout_marginTop="12dp"
-                        app:layout_constraintTop_toBottomOf="@id/btn_add_preset_inline"
-                        app:layout_constraintStart_toStartOf="parent" />
-
-                    <HorizontalScrollView
-                        android:id="@+id/hsv_builder_category_pills"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:scrollbars="none"
-                        app:layout_constraintTop_toBottomOf="@id/tv_cards_header" />
-
-                    <androidx.recyclerview.widget.RecyclerView
-                        android:id="@+id/recycler_view_prompt_cards"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:clipToPadding="false"
-                        android:padding="8dp"
-                        android:paddingBottom="170dp"
-                        app:layout_constraintTop_toBottomOf="@id/hsv_builder_category_pills" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btn_add_category_inline"
-                        style="@style/Widget.Material3.Button.TextButton.Icon"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="新しいカテゴリーを追加"
-                        android:textColor="?attr/colorPrimary"
-                        app:icon="@drawable/ic_md3_add"
-                        app:iconTint="?attr/colorPrimary"
-                        app:layout_constraintTop_toBottomOf="@id/recycler_view_prompt_cards"
-                        app:layout_constraintStart_toStartOf="parent"
-                        tools:ignore="HardcodedText" />
-                </androidx.constraintlayout.widget.ConstraintLayout>
-            </androidx.core.widget.NestedScrollView>
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btn_add_category_inline"
+                            style="@style/Widget.Material3.Button.TextButton.Icon"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:text="新しいカテゴリーを追加"
+                            android:textColor="?attr/colorPrimary"
+                            app:icon="@drawable/ic_md3_add"
+                            app:iconTint="?attr/colorPrimary"
+                            app:layout_constraintTop_toBottomOf="@id/recycler_view_prompt_cards"
+                            app:layout_constraintStart_toStartOf="parent"
+                            tools:ignore="HardcodedText" />
+                    </androidx.constraintlayout.widget.ConstraintLayout>
+                </androidx.core.widget.NestedScrollView>
             </LinearLayout>
 
             <com.example.kennys_dokidoki_wallpaper.CollapsibleCardStrip

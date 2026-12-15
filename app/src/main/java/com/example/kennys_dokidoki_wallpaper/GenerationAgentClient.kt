@@ -121,39 +121,23 @@ object GenerationAgentClient {
     private const val ACTIVE_JOB_THUMB_TARGETS_KEY = "generation_agent_active_job_thumb_targets"
     private const val LAST_GOOD_URL_KEY = "remote_server_url_last_good"
     private const val ALT_URL_KEY = "remote_server_url_alts"
-    private const val ENGINE_MODE_KEY = "generation_engine_mode"
-    private const val COLAB_URL_KEY = "colab_server_url"
-    private const val COLAB_NOTEBOOK_URL_KEY = "colab_notebook_url"
-    const val DEFAULT_COLAB_NOTEBOOK_URL = "https://colab.research.google.com/drive/1S8ASAYfANVdaIibvQQctXaXsjV12vP2D"
     private const val PC_OUTPUT_DIR_KEY = "pc_generation_output_dir"
     const val DEFAULT_PC_OUTPUT_DIR = """D:\Google Drive\AI Generated Images"""
     private const val TAG = "GenerationAgent"
 
     private fun settings(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
-    fun isColabEngine(context: Context): Boolean =
-        settings(context).getString(ENGINE_MODE_KEY, "pc") == "colab"
-
-    fun setEngineMode(context: Context, useColab: Boolean) {
-        settings(context).edit().putString(ENGINE_MODE_KEY, if (useColab) "colab" else "pc").apply()
-    }
-
-    fun getColabUrl(context: Context): String =
-        normalizeColabBase(settings(context).getString(COLAB_URL_KEY, "") ?: "")
-
-    fun setColabUrl(context: Context, rawUrl: String) {
-        settings(context).edit().putString(COLAB_URL_KEY, normalizeColabBase(rawUrl)).apply()
-    }
-
-    fun getColabNotebookUrl(context: Context): String =
-        settings(context).getString(COLAB_NOTEBOOK_URL_KEY, DEFAULT_COLAB_NOTEBOOK_URL)
-            ?.takeIf { it.isNotBlank() } ?: DEFAULT_COLAB_NOTEBOOK_URL
-
-    fun setColabNotebookUrl(context: Context, rawUrl: String) {
-        val clean = rawUrl.trim()
-        if (clean.isNotBlank()) {
-            settings(context).edit().putString(COLAB_NOTEBOOK_URL_KEY, clean).apply()
-        }
+    /** 過去の Google Colab 連携で保存された設定・認証データを端末から完全削除する */
+    fun clearLegacyColabData(context: Context) {
+        settings(context).edit()
+            .remove("generation_engine_mode")
+            .remove("colab_server_url")
+            .remove("colab_notebook_url")
+            .apply()
+        context.getSharedPreferences("colab_compute_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
     }
 
     fun getPcOutputDir(context: Context): String =
@@ -175,7 +159,6 @@ object GenerationAgentClient {
         rawPath: String = getPcOutputDir(context)
     ): Result<String> = withContext(Dispatchers.IO) {
         val target = rawPath.trim().ifEmpty { DEFAULT_PC_OUTPUT_DIR }
-        if (isColabEngine(context)) return@withContext Result.success(target)
         runCatching {
             val response = requestJson(
                 context,
@@ -193,24 +176,10 @@ object GenerationAgentClient {
         return url
     }
 
-    private fun normalizeColabBase(raw: String): String {
-        var url = raw.trim().removeSuffix("/")
-        if (url.isNotEmpty() && !url.startsWith("http")) url = "https://$url"
-        return url
-    }
-
     private fun primaryUrl(context: Context): String =
-        if (isColabEngine(context)) {
-            getColabUrl(context)
-        } else {
-            normalizeBase(settings(context).getString("remote_server_url", "") ?: "")
-        }
+        normalizeBase(settings(context).getString("remote_server_url", "") ?: "")
 
     fun candidateBases(context: Context): List<String> {
-        if (isColabEngine(context)) {
-            val colab = getColabUrl(context)
-            return if (colab.isNotBlank()) listOf(colab) else emptyList()
-        }
         val prefs = settings(context)
         val ordered = mutableListOf<String>()
         ordered.add(normalizeBase(prefs.getString(LAST_GOOD_URL_KEY, "") ?: ""))
@@ -223,7 +192,7 @@ object GenerationAgentClient {
     }
 
     private fun rememberGoodBase(context: Context, base: String) {
-        if (base.isBlank() || isColabEngine(context)) return
+        if (base.isBlank()) return
         settings(context).edit().putString(LAST_GOOD_URL_KEY, base).apply()
     }
 
@@ -301,7 +270,7 @@ object GenerationAgentClient {
         val bases = candidateBases(context)
         if (bases.isEmpty()) {
             val diagnosis = AgentConnectionClassifier.fromException(
-                IOException(if (isColabEngine(context)) "Google Colab の接続URLが未設定です。Colab接続からURLを貼り付けてください" else "PC生成エージェントのURLが未設定です"),
+                IOException("PC生成エージェントのURLが未設定です"),
                 "(未設定)",
                 "/api/v1/health"
             )
@@ -314,21 +283,19 @@ object GenerationAgentClient {
             try {
                 val json = requestOnce(context, base, "/api/v1/health", "GET", null)
                 rememberGoodBase(context, base)
-                if (!isColabEngine(context)) {
-                    val desiredDir = getPcOutputDir(context)
-                    val currentDir = json.optString("output_dir", "")
-                    if (currentDir.isBlank() || normalizePcPath(currentDir) != normalizePcPath(desiredDir)) {
-                        runCatching {
-                            requestOnce(
-                                context,
-                                base,
-                                "/api/v1/config/output-dir",
-                                "POST",
-                                JSONObject().put("output_dir", desiredDir)
-                            )
-                        }.onFailure { err ->
-                            Log.w(TAG, "Failed to sync PC output_dir to $desiredDir: ${err.message}")
-                        }
+                val desiredDir = getPcOutputDir(context)
+                val currentDir = json.optString("output_dir", "")
+                if (currentDir.isBlank() || normalizePcPath(currentDir) != normalizePcPath(desiredDir)) {
+                    runCatching {
+                        requestOnce(
+                            context,
+                            base,
+                            "/api/v1/config/output-dir",
+                            "POST",
+                            JSONObject().put("output_dir", desiredDir)
+                        )
+                    }.onFailure { err ->
+                        Log.w(TAG, "Failed to sync PC output_dir to $desiredDir: ${err.message}")
                     }
                 }
                 val diagnosis = AgentConnectionClassifier.fromHealth(
@@ -531,7 +498,6 @@ object GenerationAgentClient {
                 )
             }
         }
-
 
     suspend fun cancel(context: Context, jobId: String) {
         withContext(Dispatchers.IO) { requestJson(context, "/api/v1/jobs/$jobId/cancel", "POST", JSONObject()) }
@@ -915,7 +881,7 @@ object GenerationAgentClient {
     ): JSONObject {
         val bases = candidateBases(context)
         if (bases.isEmpty()) {
-            val error = IOException(if (isColabEngine(context)) "Google Colab の接続URLが未設定です。Colab接続からURLを貼り付けてください" else "PC生成エージェントのURLが未設定です")
+            val error = IOException("PC生成エージェントのURLが未設定です")
             if (recordFailure) {
                 AgentConnectionLog.record(
                     context,
