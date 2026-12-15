@@ -40,6 +40,7 @@ internal object LunarCrashReporter {
     private const val PREFS_NAME = "lunar_crash_reporter_prefs"
     private const val KEY_UNREAD = "has_unread_crash"
     private const val KEY_LAST_EXIT_TS = "last_harvested_exit_ts"
+    private const val KEY_LAST_CRASH_TS = "last_uncaught_crash_ts"
     private const val KEY_CRASH_FOLDER_ID = "drive_crash_logs_folder_id"
     private const val KEY_CRASH_FOLDER_ROOT_ID = "drive_crash_logs_root_id"
     private const val CRASH_FILE_NAME = "last_crash_log.txt"
@@ -48,6 +49,7 @@ internal object LunarCrashReporter {
     private const val DRIVE_LATEST_FILE_NAME = "latest_crash.txt"
     private const val MAX_STACK_CHARS = 32_000
     private const val MAX_EXIT_TRACE_BYTES = 64 * 1024
+    private const val CRASH_DEDUP_WINDOW_MS = 15_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val uploadMutex = Mutex()
@@ -117,6 +119,7 @@ internal object LunarCrashReporter {
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_UNREAD, true)
+            .putLong(KEY_LAST_CRASH_TS, nowMs)
             .commit()
     }
 
@@ -134,6 +137,7 @@ internal object LunarCrashReporter {
 
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val lastHarvestedTs = prefs.getLong(KEY_LAST_EXIT_TS, 0L)
+        val lastCrashTs = prefs.getLong(KEY_LAST_CRASH_TS, 0L)
         var maxSeenTs = lastHarvestedTs
         var newestReport: String? = null
 
@@ -163,6 +167,16 @@ internal object LunarCrashReporter {
                 }.orEmpty()
             }.getOrDefault("")
 
+            // Java/Kotlin の未捕捉例外は saveCrash() 側で詳細なスタックトレースを保存済みのため、
+            // トレースを持たない OS 側の REASON_CRASH で上書き・重複生成しない
+            if (info.reason == ApplicationExitInfo.REASON_CRASH &&
+                traceText.isBlank() &&
+                lastCrashTs > 0L &&
+                kotlin.math.abs(info.timestamp - lastCrashTs) <= CRASH_DEDUP_WINDOW_MS
+            ) {
+                continue
+            }
+
             val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(info.timestamp))
             val fileStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(info.timestamp))
             val pssMb = info.pss / 1024L
@@ -181,7 +195,7 @@ internal object LunarCrashReporter {
                     append(traceText.take(MAX_STACK_CHARS))
                 }
             }
-            val fileName = "${reasonName.lowercase(Locale.US)}_${fileStamp}_${sanitizedModel()}.txt"
+            val fileName = "exit_${reasonName.lowercase(Locale.US)}_${fileStamp}_${sanitizedModel()}.txt"
             File(pendingDir(appContext), fileName).writeText(report, Charsets.UTF_8)
             newestReport = report
         }
@@ -315,8 +329,8 @@ internal object LunarCrashReporter {
         markCrashRead(app)
     }
 
-    fun copyCrashForGemini(context: Context): Boolean {
-        val crash = readLastCrash(context) ?: return false
+    fun copyCrashForGemini(context: Context, crashText: String? = null): Boolean {
+        val crash = crashText?.takeIf { it.isNotBlank() } ?: readLastCrash(context) ?: return false
         val promptText = buildString {
             appendLine("LunarTerminal crashed. Please investigate the cause and fix it.")
             appendLine()
@@ -358,7 +372,7 @@ internal object LunarCrashReporter {
                 .setMessage("The crash log has been saved and is being uploaded to the crash_logs folder on Google Drive.")
                 .setView(hScroll)
                 .setPositiveButton("Copy Log") { _, _ ->
-                    copyCrashForGemini(activity)
+                    copyCrashForGemini(activity, crash)
                 }
                 .setNegativeButton("Close", null)
                 .show()

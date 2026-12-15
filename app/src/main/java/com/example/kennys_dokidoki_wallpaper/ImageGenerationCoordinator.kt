@@ -102,7 +102,7 @@ object ImageGenerationCoordinator {
         title: String
     ) {
         withContext(Dispatchers.Main) {
-            if (!activity.isFinishing) {
+            if (!activity.isFinishing && !activity.isDestroyed) {
                 AgentConnectionUi.showDiagnosis(activity, diagnosis, title)
             } else {
                 Toast.makeText(app, diagnosis.displayText(), Toast.LENGTH_LONG).show()

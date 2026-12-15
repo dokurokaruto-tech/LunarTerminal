@@ -20,6 +20,8 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.bumptech.glide.Glide
 import com.google.android.material.appbar.MaterialToolbar
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -100,7 +102,7 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
     private fun observeLiveFolders() {
         lifecycleScope.launch {
             GeneratedLibraryLiveUpdate.snapshot.collect { snapshot ->
-                if (snapshot.folders.isEmpty() || !::recyclerView.isInitialized) return@collect
+                if (isFinishing || isDestroyed || snapshot.folders.isEmpty() || !::recyclerView.isInitialized) return@collect
                 applyRemoteFolders(snapshot.folders)
             }
         }
@@ -174,6 +176,7 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
                             loadLocalFolders()
                         )
                     } catch (error: Exception) {
+                        if (error is CancellationException) throw error
                         remoteFailure = AgentConnectionLog.last
                             ?: AgentConnectionClassifier.fromException(error)
                         loadLocalFolders()
@@ -183,10 +186,13 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
                     loadLocalFolders()
                 }
             } catch (error: Exception) {
+                if (error is CancellationException) throw error
                 remoteFailure = AgentConnectionLog.last
                     ?: AgentConnectionClassifier.fromException(error)
                 loadLocalFolders()
             }
+
+            if (!isActive || isFinishing || isDestroyed) return@launch
 
             val keepCurrent = items.isEmpty() && (recyclerView.adapter?.itemCount ?: 0) > 0
             if (!keepCurrent) {
@@ -202,7 +208,7 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
                     emptyState.visibility = View.GONE
                 }
             }
-            if (reportRemoteFailure && remoteFailure != null) {
+            if (reportRemoteFailure && remoteFailure != null && !isFinishing && !isDestroyed) {
                 AgentConnectionUi.showDiagnosis(
                     this@GeneratedFolderPickerActivity,
                     remoteFailure,
