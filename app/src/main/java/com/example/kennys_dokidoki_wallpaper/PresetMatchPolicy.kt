@@ -23,9 +23,13 @@ object PresetMatchPolicy {
         } else {
             selectionLevels.filterKeys { it in availableCardIds }
         }
-        return presetCards == currentCards &&
-            preset.randomEnabledCategories == randomEnabledCategories &&
-            preset.width == width &&
+        if (presetCards != currentCards || preset.randomEnabledCategories != randomEnabledCategories) {
+            return false
+        }
+        if (!preset.applyGenSettings) {
+            return true
+        }
+        return preset.width == width &&
             preset.height == height &&
             preset.steps == steps &&
             preset.batchCount == batchCount &&

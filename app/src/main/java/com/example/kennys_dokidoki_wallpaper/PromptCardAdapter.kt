@@ -112,7 +112,7 @@ class PromptCardAdapter(
 
                 // このカテゴリー内で現在選択されているカード枚数（0なら非表示）
                 val selectedInCategory = PromptCardManager.promptCards.count {
-                    it.category.trim() == header.title.trim() && PromptCardManager.selectionLevels.containsKey(it.id)
+                    it.category.trim() == header.title.trim() && (PromptCardManager.selectionLevels[it.id] ?: 0) > 0
                 }
                 if (selectedInCategory > 0) {
                     holder.tvSelectionCount.visibility = View.VISIBLE
@@ -311,7 +311,7 @@ class PromptCardAdapter(
             val cat = PromptCardManager.categoryOrder.removeAt(fromIdx)
             PromptCardManager.categoryOrder.add(toIdx, cat)
             buildItems()
-            notifyItemMoved(fromPos, toPos)
+            notifyDataSetChanged()
             return true
         }
         return false
@@ -325,6 +325,15 @@ class PromptCardAdapter(
         for (i in items.indices) {
             val item = items[i]
             if (item is AdapterItem.Card && item.card.id == cardId) return i
+        }
+        return -1
+    }
+
+    fun findPositionOfHeader(category: String): Int {
+        val target = category.trim()
+        for (i in items.indices) {
+            val item = items[i]
+            if (item is AdapterItem.Header && item.title.trim() == target) return i
         }
         return -1
     }

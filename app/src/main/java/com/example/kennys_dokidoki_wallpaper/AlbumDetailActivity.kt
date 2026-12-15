@@ -799,9 +799,11 @@ class AlbumDetailActivity : AppCompatActivity(), SharedPreferences.OnSharedPrefe
     override fun onResume() {
         super.onResume()
         refreshSavedImages()
-        loadImages()
         updateActiveImageHighlight()
-        imageAdapter.notifyDataSetChanged()
+        if (!pagedRemote) {
+            loadImages()
+            imageAdapter.notifyDataSetChanged()
+        }
     }
 
     override fun onBackPressed() {

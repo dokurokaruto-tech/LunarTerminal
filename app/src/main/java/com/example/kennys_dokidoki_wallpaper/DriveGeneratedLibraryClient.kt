@@ -25,29 +25,14 @@ object DriveGeneratedLibraryClient {
     private const val PREF_DRIVE_FOLDER_NAME = "drive_generated_images_folder_name"
     private const val PREF_CACHED_ROOT_NAME = "drive_generated_images_cached_name"
     private const val PREF_CACHED_ROOT_ID = "drive_generated_images_cached_id"
-    private const val METADATA_FOLDER_NAME = ".metadata"
-    private const val METADATA_INDEX_FILE_NAME = "_index.json"
     private val DATE_PATTERN = Regex("""^\d{4}-\d{2}-\d{2}$""")
 
-    internal data class DriveImageMetadata(
-        val tags: List<String> = emptyList(),
-        val cardStates: Map<String, Int> = emptyMap(),
-        val width: Int? = null,
-        val height: Int? = null,
-        val steps: Int? = null,
-        val sampler: String? = null,
-        val prompt: String? = null,
-        val negativePrompt: String? = null,
-        val seed: Long? = null,
-        val randomPickedIds: Set<String> = emptySet(),
-        val randomEnabledCategories: Set<String> = emptySet()
-    )
-
     private val dateFolderIdCache = ConcurrentHashMap<String, String>()
+    private val metadataIndexCache = ConcurrentHashMap<String, Map<String, JSONObject>>()
     @Volatile
-    private var metadataRootFolderIdCache: String? = null
-    private val metadataDateFolderIdCache = ConcurrentHashMap<String, String>()
-    private val dateMetadataCache = ConcurrentHashMap<String, Map<String, DriveImageMetadata>>()
+    private var metadataRootIdCache: String? = null
+    @Volatile
+    private var metadataRootChecked: Boolean = false
 
     private fun settings(context: Context) =
         context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -67,9 +52,9 @@ object DriveGeneratedLibraryClient {
             .remove(GeneratedFolderCachePolicy.KEY)
             .apply()
         dateFolderIdCache.clear()
-        metadataRootFolderIdCache = null
-        metadataDateFolderIdCache.clear()
-        dateMetadataCache.clear()
+        metadataIndexCache.clear()
+        metadataRootIdCache = null
+        metadataRootChecked = false
     }
 
     fun clearCache(context: Context) {
@@ -78,9 +63,9 @@ object DriveGeneratedLibraryClient {
             .remove(PREF_CACHED_ROOT_ID)
             .apply()
         dateFolderIdCache.clear()
-        metadataRootFolderIdCache = null
-        metadataDateFolderIdCache.clear()
-        dateMetadataCache.clear()
+        metadataIndexCache.clear()
+        metadataRootIdCache = null
+        metadataRootChecked = false
     }
 
     suspend fun <T> withDriveToken(context: Context, block: suspend (String) -> T): T {
@@ -130,7 +115,9 @@ object DriveGeneratedLibraryClient {
         withDriveToken(context) { accessToken ->
             val rootId = resolveRootFolderId(context, accessToken)
             val allSubfolders = GoogleDriveClient.listSubfoldersDirect(accessToken, rootId)
-            metadataRootFolderIdCache = allSubfolders.firstOrNull { it.second == METADATA_FOLDER_NAME }?.first
+            metadataRootIdCache = allSubfolders.firstOrNull { it.second == ".metadata" }?.first
+            metadataRootChecked = true
+
             val subfolders = allSubfolders
                 .filter { DATE_PATTERN.matches(it.second) }
                 .sortedByDescending { it.second }
@@ -170,9 +157,11 @@ object DriveGeneratedLibraryClient {
         val count = files.length()
         var thumb: String? = null
         for (i in 0 until count) {
-            val rawThumb = files.optJSONObject(i)?.optString("thumbnailLink", "")?.trim().orEmpty()
+            val obj = files.optJSONObject(i) ?: continue
+            val rawThumb = obj.optString("thumbnailLink", "").trim()
             if (rawThumb.isNotEmpty()) {
-                thumb = normalizeThumbUrl(rawThumb)
+                val fileId = obj.optString("id", "").trim()
+                thumb = normalizeThumbUrl(rawThumb, fileId)
                 break
             }
         }
@@ -188,12 +177,7 @@ object DriveGeneratedLibraryClient {
             val folderId = resolveDateFolderId(context, accessToken, date)
                 ?: return@withDriveToken GenerationAgentClient.ImagePage(emptyList(), null, false)
 
-            val metadataByName = fetchDateMetadataIndex(
-                context = context,
-                accessToken = accessToken,
-                date = date,
-                forceRefresh = cursor.isNullOrBlank()
-            )
+            val metadataIndex = loadMetadataIndex(context, accessToken, date)
 
             val safeFolder = folderId.trim().replace("'", "\\'")
             val q = URLEncoder.encode(
@@ -221,36 +205,165 @@ object DriveGeneratedLibraryClient {
                         val id = obj.optString("id").trim()
                         val name = obj.optString("name").trim()
                         if (id.isEmpty() || name.isEmpty()) continue
-                        val mediaUrl = "https://www.googleapis.com/drive/v3/files/$id?alt=media"
+                        val encodedName = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+                        val mediaUrl = "https://www.googleapis.com/drive/v3/files/$id?alt=media#generated/$date/$encodedName"
                         val rawThumb = obj.optString("thumbnailLink", "").trim()
-                        val thumbUrl = if (rawThumb.isNotEmpty()) normalizeThumbUrl(rawThumb) else mediaUrl
+                        val thumbUrl = if (rawThumb.isNotEmpty()) normalizeThumbUrl(rawThumb, id) else mediaUrl
                         val createdAt = obj.optString("createdTime", "").ifBlank { obj.optString("modifiedTime", "") }
-                        val meta = metadataByName[name] ?: metadataByName[name.lowercase()]
-                        add(
-                            AgentGeneratedImage(
-                                name = name,
-                                url = mediaUrl,
-                                thumbnailUrl = thumbUrl,
-                                createdAt = createdAt,
-                                tags = meta?.tags.orEmpty(),
-                                cardStates = meta?.cardStates.orEmpty(),
-                                width = meta?.width,
-                                height = meta?.height,
-                                steps = meta?.steps,
-                                sampler = meta?.sampler,
-                                prompt = meta?.prompt,
-                                negativePrompt = meta?.negativePrompt,
-                                seed = meta?.seed,
-                                randomPickedIds = meta?.randomPickedIds.orEmpty(),
-                                randomEnabledCategories = meta?.randomEnabledCategories.orEmpty()
-                            )
-                        )
+                        val meta = findMetadataForName(metadataIndex, name)
+                        add(buildAgentImage(name, mediaUrl, thumbUrl, createdAt, meta))
                     }
                 }
             }
             val next = json.optString("nextPageToken", "").ifBlank { null }
             GenerationAgentClient.ImagePage(images = images, nextCursor = next, indexing = false)
         }
+    }
+
+    private fun findMetadataForName(index: Map<String, JSONObject>, name: String): JSONObject? {
+        if (index.isEmpty()) return null
+        for (candidate in GeneratedImageIdentity.equivalentNames(name)) {
+            index[candidate]?.let { return it }
+            index[candidate.lowercase()]?.let { return it }
+        }
+        return null
+    }
+
+    private fun buildAgentImage(
+        name: String,
+        mediaUrl: String,
+        thumbUrl: String,
+        createdAt: String,
+        meta: JSONObject?
+    ): AgentGeneratedImage {
+        if (meta == null) {
+            return AgentGeneratedImage(
+                name = name,
+                url = mediaUrl,
+                thumbnailUrl = thumbUrl,
+                createdAt = createdAt
+            )
+        }
+        val tags = buildList {
+            val arr = meta.optJSONArray("tags")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val t = arr.optString(i).trim()
+                    if (t.isNotEmpty()) add(t)
+                }
+            }
+        }
+        val cardStates = buildMap {
+            val obj = meta.optJSONObject("card_states")
+            if (obj != null) {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optInt(k, 0)
+                    if (k.isNotBlank() && v != 0) put(k, v)
+                }
+            }
+        }
+        val params = meta.optJSONObject("parameters")
+        val randomPicked = buildSet {
+            val arr = meta.optJSONArray("random_picked_ids")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+        }
+        val randomCats = buildSet {
+            val arr = meta.optJSONArray("random_categories")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+        }
+        return AgentGeneratedImage(
+            name = name,
+            url = mediaUrl,
+            thumbnailUrl = thumbUrl,
+            createdAt = createdAt,
+            tags = tags,
+            cardStates = cardStates,
+            width = params?.optInt("width")?.takeIf { it > 0 },
+            height = params?.optInt("height")?.takeIf { it > 0 },
+            steps = params?.optInt("steps")?.takeIf { it > 0 },
+            sampler = params?.optString("sampler_name")?.takeIf { it.isNotBlank() },
+            prompt = params?.optString("prompt")?.takeIf { it.isNotBlank() },
+            negativePrompt = params?.optString("negative_prompt")?.takeIf { it.isNotBlank() },
+            seed = params?.optLong("seed", -1L)?.takeIf { it >= 0L },
+            randomPickedIds = randomPicked,
+            randomEnabledCategories = randomCats
+        )
+    }
+
+    private suspend fun loadMetadataIndex(
+        context: Context,
+        accessToken: String,
+        date: String
+    ): Map<String, JSONObject> {
+        metadataIndexCache[date]?.let { return it }
+        val loaded = runCatching {
+            val metaRootId = resolveMetadataRootId(context, accessToken) ?: return@runCatching emptyMap()
+            val safeMetaRoot = metaRootId.trim().replace("'", "\\'")
+            val safeDate = date.trim().replace("'", "\\'")
+            val folderQuery = URLEncoder.encode(
+                "'$safeMetaRoot' in parents and trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '$safeDate'",
+                "UTF-8"
+            )
+            val folderRes = getDriveJson(
+                accessToken,
+                "https://www.googleapis.com/drive/v3/files?q=$folderQuery&fields=files(id)&pageSize=1"
+            )
+            val dateMetaFolderId = folderRes.optJSONArray("files")
+                ?.optJSONObject(0)?.optString("id")?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: return@runCatching emptyMap()
+
+            val safeDateMeta = dateMetaFolderId.replace("'", "\\'")
+            val indexQuery = URLEncoder.encode(
+                "'$safeDateMeta' in parents and trashed = false and name = '_index.json'",
+                "UTF-8"
+            )
+            val indexRes = getDriveJson(
+                accessToken,
+                "https://www.googleapis.com/drive/v3/files?q=$indexQuery&fields=files(id)&pageSize=1"
+            )
+            val indexFileId = indexRes.optJSONArray("files")
+                ?.optJSONObject(0)?.optString("id")?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: return@runCatching emptyMap()
+
+            val rawJson = getDriveJson(
+                accessToken,
+                "https://www.googleapis.com/drive/v3/files/$indexFileId?alt=media"
+            )
+            val map = HashMap<String, JSONObject>(rawJson.length() * 2)
+            val keys = rawJson.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val entry = rawJson.optJSONObject(key) ?: continue
+                map[key] = entry
+                map[key.lowercase()] = entry
+            }
+            map
+        }.getOrDefault(emptyMap())
+        metadataIndexCache[date] = loaded
+        return loaded
+    }
+
+    private suspend fun resolveMetadataRootId(context: Context, accessToken: String): String? {
+        if (metadataRootChecked) return metadataRootIdCache
+        val rootId = resolveRootFolderId(context, accessToken)
+        val subfolders = GoogleDriveClient.listSubfoldersDirect(accessToken, rootId)
+        metadataRootIdCache = subfolders.firstOrNull { it.second == ".metadata" }?.first
+        metadataRootChecked = true
+        return metadataRootIdCache
     }
 
     suspend fun fetchImages(context: Context, date: String): List<AgentGeneratedImage> = withContext(Dispatchers.IO) {
@@ -287,154 +400,19 @@ object DriveGeneratedLibraryClient {
         subfolders.forEach { (id, name) ->
             if (DATE_PATTERN.matches(name)) {
                 dateFolderIdCache[name] = id
-            } else if (name == METADATA_FOLDER_NAME) {
-                metadataRootFolderIdCache = id
             }
         }
         return dateFolderIdCache[date]
     }
 
-    private suspend fun resolveMetadataDateFolderId(
-        context: Context,
-        accessToken: String,
-        date: String
-    ): String? {
-        metadataDateFolderIdCache[date]?.let { return it }
-        var metaRootId = metadataRootFolderIdCache
-        if (metaRootId.isNullOrBlank()) {
-            val rootId = resolveRootFolderId(context, accessToken)
-            val subfolders = GoogleDriveClient.listSubfoldersDirect(accessToken, rootId)
-            metaRootId = subfolders.firstOrNull { it.second == METADATA_FOLDER_NAME }?.first
-            if (!metaRootId.isNullOrBlank()) {
-                metadataRootFolderIdCache = metaRootId
-            }
-        }
-        val resolvedMetaRoot = metaRootId?.takeIf { it.isNotBlank() } ?: return null
-        val metaDateFolders = GoogleDriveClient.listSubfoldersDirect(accessToken, resolvedMetaRoot)
-        metaDateFolders.forEach { (id, name) ->
-            if (DATE_PATTERN.matches(name)) {
-                metadataDateFolderIdCache[name] = id
-            }
-        }
-        return metadataDateFolderIdCache[date]
-    }
-
-    private suspend fun fetchDateMetadataIndex(
-        context: Context,
-        accessToken: String,
-        date: String,
-        forceRefresh: Boolean
-    ): Map<String, DriveImageMetadata> {
-        if (!forceRefresh) {
-            dateMetadataCache[date]?.let { return it }
-        }
-        return try {
-            val metaDateFolderId = resolveMetadataDateFolderId(context, accessToken, date)
-                ?: return emptyMap()
-            val safeFolder = metaDateFolderId.trim().replace("'", "\\'")
-            val q = URLEncoder.encode(
-                "'$safeFolder' in parents and trashed = false and name = '$METADATA_INDEX_FILE_NAME'",
-                "UTF-8"
-            )
-            val fields = URLEncoder.encode("files(id)", "UTF-8")
-            val listUrl = "https://www.googleapis.com/drive/v3/files?q=$q&fields=$fields&pageSize=1"
-            val listJson = getDriveJson(accessToken, listUrl)
-            val fileId = listJson.optJSONArray("files")
-                ?.optJSONObject(0)
-                ?.optString("id", "")
-                ?.trim()
-                .orEmpty()
-            if (fileId.isEmpty()) {
-                dateMetadataCache[date] = emptyMap()
-                return emptyMap()
-            }
-            val indexUrl = "https://www.googleapis.com/drive/v3/files/$fileId?alt=media"
-            val parsed = parseMetadataIndex(getDriveJson(accessToken, indexUrl))
-            dateMetadataCache[date] = parsed
-            parsed
-        } catch (error: Exception) {
-            if (error is CancellationException) throw error
-            dateMetadataCache[date] ?: emptyMap()
+    private fun normalizeThumbUrl(raw: String, fileId: String = ""): String {
+        val sized = raw.replace(Regex("""=s\d+$"""), "=s480")
+        return if (fileId.isNotBlank() && !sized.contains("#drive-thumb/")) {
+            "$sized#drive-thumb/$fileId"
+        } else {
+            sized
         }
     }
-
-    internal fun parseMetadataIndex(root: JSONObject): Map<String, DriveImageMetadata> {
-        val result = HashMap<String, DriveImageMetadata>()
-        val keys = root.keys()
-        while (keys.hasNext()) {
-            val name = keys.next().trim()
-            if (name.isEmpty()) continue
-            val entry = root.optJSONObject(name) ?: continue
-            val tags = buildList {
-                val arr = entry.optJSONArray("tags")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val tag = arr.optString(i, "").trim()
-                        if (tag.isNotEmpty() && !contains(tag)) add(tag)
-                    }
-                }
-            }
-            val cardStates = buildMap {
-                val obj = entry.optJSONObject("card_states")
-                if (obj != null) {
-                    val cardKeys = obj.keys()
-                    while (cardKeys.hasNext()) {
-                        val cardId = cardKeys.next().trim()
-                        val level = obj.optInt(cardId, 0)
-                        if (cardId.isNotEmpty() && level in 1..3) {
-                            put(cardId, level)
-                        }
-                    }
-                }
-            }
-            val params = entry.optJSONObject("parameters")
-            val width = params?.optInt("width", -1)?.takeIf { it > 0 }
-            val height = params?.optInt("height", -1)?.takeIf { it > 0 }
-            val steps = params?.optInt("steps", -1)?.takeIf { it > 0 }
-            val sampler = params?.optString("sampler_name", "")?.trim()?.ifEmpty { null }
-                ?: params?.optString("sampler", "")?.trim()?.ifEmpty { null }
-            val prompt = params?.optString("prompt", "")?.trim()?.ifEmpty { null }
-            val negativePrompt = params?.optString("negative_prompt", "")?.trim()?.ifEmpty { null }
-            val seed = params?.let { if (it.has("seed") && !it.isNull("seed")) it.optLong("seed", -1L).takeIf { s -> s >= 0L } else null }
-            val randomPickedIds = buildSet {
-                val arr = entry.optJSONArray("random_picked_ids")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val v = arr.optString(i, "").trim()
-                        if (v.isNotEmpty()) add(v)
-                    }
-                }
-            }
-            val randomEnabledCategories = buildSet {
-                val arr = entry.optJSONArray("random_categories")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val v = arr.optString(i, "").trim()
-                        if (v.isNotEmpty()) add(v)
-                    }
-                }
-            }
-            val meta = DriveImageMetadata(
-                tags = tags,
-                cardStates = cardStates,
-                width = width,
-                height = height,
-                steps = steps,
-                sampler = sampler,
-                prompt = prompt,
-                negativePrompt = negativePrompt,
-                seed = seed,
-                randomPickedIds = randomPickedIds,
-                randomEnabledCategories = randomEnabledCategories
-            )
-            result[name] = meta
-            result.putIfAbsent(name.lowercase(), meta)
-        }
-        return result
-    }
-
-    private fun normalizeThumbUrl(raw: String): String =
-        raw.replace(Regex("""=s\d+$"""), "=s480")
 
     private fun getDriveJson(accessToken: String, url: String): JSONObject {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {

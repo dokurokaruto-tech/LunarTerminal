@@ -39,6 +39,16 @@ object PresetManager {
                         randomCats.add(randomCatsArray.getString(j))
                     }
 
+                    val parsedCfg = if (obj.has("cfgScale") && !obj.isNull("cfgScale")) {
+                        BuilderGenSettingPolicy.sanitizeCfgScale(obj.optDouble("cfgScale", BuilderGenSettingPolicy.DEFAULT_CFG_SCALE.toDouble()).toFloat())
+                    } else null
+                    val parsedSeed = if (obj.has("seedLock") && !obj.isNull("seedLock")) {
+                        obj.optLong("seedLock", -1L).takeIf { it >= 0L }
+                    } else null
+                    val parsedBaseNeg = if (obj.has("baseNegativePrompt") && !obj.isNull("baseNegativePrompt")) {
+                        obj.optString("baseNegativePrompt", "")
+                    } else null
+
                     newPresets.add(Preset(
                         id = obj.getString("id"),
                         name = obj.getString("name"),
@@ -50,7 +60,12 @@ object PresetManager {
                         batchCount = obj.getInt("batchCount"),
                         sampler = obj.getString("sampler"),
                         randomEnabledCategories = randomCats,
-                        thumbnailUri = obj.optString("thumbnailUri", "").let { if (it.isNotEmpty()) Uri.parse(it) else null }
+                        thumbnailUri = obj.optString("thumbnailUri", "").let { if (it.isNotEmpty()) Uri.parse(it) else null },
+                        applyGenSettings = obj.optBoolean("applyGenSettings", true),
+                        baseModelName = obj.optString("baseModelName", "").ifBlank { null },
+                        cfgScale = parsedCfg,
+                        seedLock = parsedSeed,
+                        baseNegativePrompt = parsedBaseNeg
                     ))
                 }
             } catch (e: Exception) {
@@ -117,6 +132,13 @@ object PresetManager {
                 preset.randomEnabledCategories.forEach { randomArray.put(it) }
                 put("randomEnabledCategories", randomArray)
                 put("thumbnailUri", preset.thumbnailUri?.toString() ?: "")
+                put("applyGenSettings", preset.applyGenSettings)
+                if (!preset.baseModelName.isNullOrBlank()) {
+                    put("baseModelName", preset.baseModelName)
+                }
+                preset.cfgScale?.let { put("cfgScale", it.toDouble()) }
+                preset.seedLock?.takeIf { it >= 0L }?.let { put("seedLock", it) }
+                preset.baseNegativePrompt?.let { put("baseNegativePrompt", it) }
             }
             array.put(obj)
         }
@@ -195,12 +217,21 @@ object PresetManager {
     }
 
     @Synchronized
+    fun saveCollapsedState(context: Context) {
+        val collapsedArray = JSONArray()
+        collapsedCategories.forEach { collapsedArray.put(it) }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_COLLAPSED_CATEGORIES, collapsedArray.toString())
+            .apply()
+    }
+
+    @Synchronized
     fun toggleCollapsed(context: Context, category: String) {
         if (collapsedCategories.contains(category)) {
             collapsedCategories.remove(category)
         } else {
             collapsedCategories.add(category)
         }
-        savePresets(context)
+        saveCollapsedState(context)
     }
 }

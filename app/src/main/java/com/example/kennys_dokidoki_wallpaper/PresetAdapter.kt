@@ -87,6 +87,7 @@ class PresetAdapter(
             TYPE_HEADER -> {
                 val view = LayoutInflater.from(parent.context).inflate(R.layout.item_prompt_card_header, parent, false)
                 view.findViewById<View>(R.id.btn_category_random).visibility = View.GONE
+                view.findViewById<View>(R.id.btn_category_random_edit)?.visibility = View.GONE
                 view.findViewById<View>(R.id.tv_category_selection_count).visibility = View.GONE
                 HeaderViewHolder(view)
             }
@@ -171,6 +172,13 @@ class PresetAdapter(
         }
     }
 
+    override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
+        if (holder is PresetViewHolder) {
+            Glide.with(holder.ivThumbnail).clear(holder.ivThumbnail)
+        }
+        super.onViewRecycled(holder)
+    }
+
     override fun getItemCount() = items.size
 
     /**
@@ -223,7 +231,7 @@ class PresetAdapter(
             val cat = PresetManager.categoryOrder.removeAt(fromIdx)
             PresetManager.categoryOrder.add(toIdx, cat)
             buildItems()
-            notifyItemMoved(fromPos, toPos)
+            notifyDataSetChanged()
             return true
         }
         return false

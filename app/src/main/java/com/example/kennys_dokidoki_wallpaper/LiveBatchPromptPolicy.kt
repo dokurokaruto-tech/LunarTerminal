@@ -29,7 +29,10 @@ object LiveBatchPromptPolicy {
             snapshot.width.toString(),
             snapshot.height.toString(),
             snapshot.steps.toString(),
-            snapshot.sampler
+            snapshot.sampler,
+            BuilderGenSettingPolicy.formatCfgScale(snapshot.cfgScale),
+            snapshot.seed?.toString() ?: "",
+            snapshot.baseNegativePrompt
         ).joinToString("\n")
     }
 

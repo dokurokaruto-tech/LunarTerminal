@@ -60,7 +60,25 @@ object BuilderGenSettingPolicy {
     const val DEFAULT_BATCH = 1
     const val DEFAULT_SAMPLER = "Euler a"
 
+    const val CFG_SCALE_MIN = 1.0f
+    const val CFG_SCALE_MAX = 20.0f
+    const val DEFAULT_CFG_SCALE = 7.0f
+    const val SEED_MAX = 4_294_967_295L
+
+    const val KEY_CFG_SCALE = "gen_cfg_scale"
+    const val KEY_SEED_LOCK = "gen_seed_lock"
+    const val KEY_BASE_NEGATIVE = "gen_base_negative"
+
+    const val DEFAULT_QUALITY_NEGATIVE =
+        "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, blurry"
+
+    val CFG_PRESETS = listOf(1.5f, 2.0f, 3.5f, 5.0f, 6.0f, 7.0f, 8.5f, 10.0f)
+
     val SIZE_PRESETS = listOf(
+        SizePreset("SDXL 縦", 832, 1216),
+        SizePreset("SDXL 横", 1216, 832),
+        SizePreset("SDXL 1:1", 1024, 1024),
+        SizePreset("SDXL 3:4", 896, 1152),
         SizePreset("9:16", 720, 1280),
         SizePreset("16:9", 1280, 720),
         SizePreset("1:1", 512, 512),
@@ -161,6 +179,38 @@ object BuilderGenSettingPolicy {
         Kind.STEPS -> "Steps: ${settings.steps}"
         Kind.BATCH -> "Batch: ${settings.batch}"
         Kind.SAMPLER -> settings.sampler
+    }
+
+    fun sanitizeCfgScale(raw: Float): Float {
+        if (!raw.isFinite()) return DEFAULT_CFG_SCALE
+        return raw.coerceIn(CFG_SCALE_MIN, CFG_SCALE_MAX)
+    }
+
+    fun formatCfgScale(value: Float): String {
+        val clean = sanitizeCfgScale(value)
+        return if (clean % 1.0f == 0.0f) {
+            clean.toInt().toString()
+        } else {
+            String.format(java.util.Locale.US, "%.1f", clean)
+        }
+    }
+
+    fun parseSeedLock(raw: String?): Long? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val parsed = trimmed.toLongOrNull() ?: return null
+        if (parsed < 0L) return null
+        return parsed.coerceAtMost(SEED_MAX)
+    }
+
+    fun mergeNegativePrompt(baseNegative: String, cardNegative: String): String {
+        val base = baseNegative.trim()
+        val card = cardNegative.trim()
+        return when {
+            base.isEmpty() -> card
+            card.isEmpty() -> base
+            else -> "$base, $card"
+        }
     }
 
     private fun snapSize(raw: Int?, fallback: Int): Int {

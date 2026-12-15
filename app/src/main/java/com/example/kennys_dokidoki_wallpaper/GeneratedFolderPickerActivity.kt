@@ -38,6 +38,7 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
     )
 
     private lateinit var recyclerView: RecyclerView
+    private lateinit var folderAdapter: FolderAdapter
     private lateinit var loadingOverlay: View
     private lateinit var emptyState: View
     private lateinit var emptyMessage: TextView
@@ -63,6 +64,8 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
         emptyState = findViewById(R.id.tv_generated_folders_empty)
         emptyMessage = findViewById(R.id.tv_generated_folders_empty_message)
         recyclerView.layoutManager = GridLayoutManager(this, 2)
+        folderAdapter = FolderAdapter(::onFolderSelected)
+        recyclerView.adapter = folderAdapter
 
         val autoDate = intent.getStringExtra(GenerationPipExpandPolicy.EXTRA_AUTO_OPEN_DATE)
         if (GenerationPipExpandPolicy.shouldAutoOpen(autoDate)) {
@@ -114,14 +117,14 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
             remote.map { FolderItem(it.date, it.count, it.thumbnailUrl, remoteDate = it.date) },
             loadLocalFolders()
         )
-        recyclerView.adapter = FolderAdapter(combined, ::onFolderSelected)
+        folderAdapter.updateFolders(combined)
         emptyState.visibility = if (combined.isEmpty()) View.VISIBLE else View.GONE
     }
 
     private fun showInstantFolders() {
         val items = instantFolderItems()
         if (items.isEmpty()) return
-        recyclerView.adapter = FolderAdapter(items, ::onFolderSelected)
+        folderAdapter.updateFolders(items)
         emptyState.visibility = View.GONE
     }
 
@@ -178,9 +181,9 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
 
             if (!isActive || isFinishing || isDestroyed) return@launch
 
-            val keepCurrent = items.isEmpty() && (recyclerView.adapter?.itemCount ?: 0) > 0
+            val keepCurrent = items.isEmpty() && folderAdapter.itemCount > 0
             if (!keepCurrent) {
-                recyclerView.adapter = FolderAdapter(items, ::onFolderSelected)
+                folderAdapter.updateFolders(items)
                 if (items.isEmpty()) {
                     emptyState.visibility = View.VISIBLE
                     emptyMessage.text = if (driveErrorMessage != null) {
@@ -293,15 +296,58 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
     }
 
     private class FolderAdapter(
-        private val folders: List<FolderItem>,
         private val onClick: (FolderItem) -> Unit
     ) : RecyclerView.Adapter<FolderAdapter.ViewHolder>() {
+        private val folders = mutableListOf<FolderItem>()
+
+        init {
+            setHasStableIds(true)
+        }
+
         class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
             val thumbnail: ImageView = view.findViewById(R.id.iv_folder_thumbnail)
             val name: TextView = view.findViewById(R.id.tv_folder_name)
             val count: TextView = view.findViewById(R.id.tv_image_count)
             val card: View = view.findViewById(R.id.card_folder)
+            var boundThumbKey: String? = null
         }
+
+        private fun stableThumbKey(thumb: Any?): String {
+            val raw = thumb?.toString().orEmpty()
+            if (raw.isEmpty()) return ""
+            return if (ThumbnailLocalCachePolicy.isRemote(raw)) {
+                ThumbnailLocalCachePolicy.sourceKey(raw)
+            } else {
+                raw
+            }
+        }
+
+        private fun sameFolderItem(a: FolderItem, b: FolderItem): Boolean =
+            a.name == b.name &&
+                a.count == b.count &&
+                stableThumbKey(a.thumbnail) == stableThumbKey(b.thumbnail)
+
+        fun updateFolders(newItems: List<FolderItem>) {
+            if (folders.size == newItems.size && folders.indices.all { sameFolderItem(folders[it], newItems[it]) }) {
+                return
+            }
+            if (folders.size == newItems.size && folders.indices.all { folders[it].name == newItems[it].name }) {
+                val changed = mutableListOf<Int>()
+                for (i in newItems.indices) {
+                    if (!sameFolderItem(folders[i], newItems[i])) {
+                        folders[i] = newItems[i]
+                        changed.add(i)
+                    }
+                }
+                changed.forEach { notifyItemChanged(it) }
+                return
+            }
+            folders.clear()
+            folders.addAll(newItems)
+            notifyDataSetChanged()
+        }
+
+        override fun getItemId(position: Int): Long = folders[position].name.hashCode().toLong()
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
             return ViewHolder(
@@ -314,6 +360,7 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
             val folder = folders[position]
             holder.name.text = GeneratedFolderPickerPolicy.formatFolderLabel(folder.name)
             holder.count.text = if (folder.count < 0) { "開いて読み込む" } else { GeneratedFolderPickerPolicy.countLabel(folder.count) }
+            val thumbKey = stableThumbKey(folder.thumbnail)
             if (folder.thumbnail != null) {
                 val context = holder.thumbnail.context
                 val remoteThumb = folder.thumbnail.toString()
@@ -323,16 +370,20 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
                     else -> ThumbnailLocalCache.existingLibrary(context, remoteThumb) ?: remoteThumb
                 }
                 if (remoteThumb != null) ThumbnailLocalCache.ensureLibrary(context, remoteThumb)
-                holder.thumbnail.loadThumb(
-                    model,
-                    ImageMemoryPressurePolicy.GRID_THUMB_WIDTH,
-                    ImageMemoryPressurePolicy.GRID_THUMB_HEIGHT,
-                    ImageStoragePolicy.glideDiskCache(
-                        if (model is Uri) model else Uri.parse(model.toString())
+                if (holder.boundThumbKey != thumbKey || holder.thumbnail.drawable == null) {
+                    holder.boundThumbKey = thumbKey
+                    holder.thumbnail.loadThumb(
+                        model,
+                        ImageMemoryPressurePolicy.GRID_THUMB_WIDTH,
+                        ImageMemoryPressurePolicy.GRID_THUMB_HEIGHT,
+                        ImageStoragePolicy.glideDiskCache(
+                            if (model is Uri) model else Uri.parse(model.toString())
+                        )
                     )
-                )
+                }
                 ImageMemoryGovernor.onGridBind(holder.thumbnail.context)
             } else {
+                holder.boundThumbKey = null
                 Glide.with(holder.thumbnail).clear(holder.thumbnail)
                 holder.thumbnail.setImageResource(R.drawable.ic_md3_gallery)
                 holder.thumbnail.scaleType = ImageView.ScaleType.CENTER_INSIDE
@@ -341,6 +392,7 @@ class GeneratedFolderPickerActivity : AppCompatActivity() {
         }
 
         override fun onViewRecycled(holder: ViewHolder) {
+            holder.boundThumbKey = null
             Glide.with(holder.thumbnail).clear(holder.thumbnail)
             super.onViewRecycled(holder)
         }

@@ -105,6 +105,20 @@ object GeneratedLibraryLiveUpdate {
                 GenerationAgentClient.fetchImagePage(context, date).images
             }
             GeneratedImageDraftStore.seedPage(context, images)
+            val prev = _snapshot.value
+            val sameFolders = prev.folders.size == folders.size &&
+                prev.folders.zip(folders).all { (a, b) ->
+                    a.date == b.date &&
+                        a.count == b.count &&
+                        ThumbnailLocalCachePolicy.sourceKey(a.thumbnailUrl) == ThumbnailLocalCachePolicy.sourceKey(b.thumbnailUrl)
+                }
+            val sameImages = prev.images.size == images.size &&
+                prev.images.zip(images).all { (a, b) ->
+                    GeneratedImageIdentity.canonicalKey(a.url) == GeneratedImageIdentity.canonicalKey(b.url)
+                }
+            if (prev.date == date && sameFolders && sameImages && prev.revision != 0L) {
+                return
+            }
             _snapshot.value = Snapshot(
                 date = date,
                 folders = folders,

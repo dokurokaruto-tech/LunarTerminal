@@ -144,6 +144,8 @@ object LiveBatchCoordinator {
             height = prepared.height.takeIf { it > 0 } ?: 1280,
             steps = prepared.steps.takeIf { it > 0 } ?: 20,
             samplerName = prepared.sampler.ifBlank { "Euler a" },
+            cfgScale = prepared.cfgScale,
+            seed = prepared.seed,
             tags = TagManager.minimizeTags(prepared.tags.toSet()).toList(),
             cardStates = prepared.cardStates,
             randomPickedIds = prepared.randomPickedIds,

@@ -20,6 +20,8 @@ object ThumbnailLocalCachePolicy {
     private val REMOTE_FILE = Regex(
         """/api/v1/(?:files|thumbnail-files|mobile-thumbnails)/([^/?#]+)/([^/?#]+)"""
     )
+    private val DRIVE_THUMB_FRAGMENT = Regex("""#drive-thumb/([^/?#]+)""")
+    private val DRIVE_FILE_PATH = Regex("""/drive/v3/files/([^/?#]+)""")
     private val DATE = Regex("""^\d{4}-\d{2}-\d{2}$""")
     private val MANAGED_NAME = Regex("""^(?:card|preset|lib)_[A-Za-z0-9._-]+_[0-9a-f]+\.jpg$""")
 
@@ -62,8 +64,15 @@ object ThumbnailLocalCachePolicy {
 
     fun sourceKey(uri: String?): String {
         if (uri.isNullOrBlank()) return ""
+        DRIVE_THUMB_FRAGMENT.find(uri)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { id ->
+            return Integer.toUnsignedString("drive:$id".hashCode(), 16)
+        }
+        val stripped = stripQueryAndFragment(uri)
+        DRIVE_FILE_PATH.find(stripped)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { id ->
+            return Integer.toUnsignedString("drive:$id".hashCode(), 16)
+        }
         val ref = remoteRef(uri)
-        val identity = if (ref != null) "${ref.date}/${ref.name}" else stripQueryAndFragment(uri)
+        val identity = if (ref != null) "${ref.date}/${ref.name}" else stripped
         return Integer.toUnsignedString(identity.hashCode(), 16)
     }
 

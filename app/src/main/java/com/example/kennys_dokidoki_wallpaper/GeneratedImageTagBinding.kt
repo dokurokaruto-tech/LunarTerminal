@@ -26,7 +26,10 @@ object GeneratedImageTagBinding {
         val height: Int,
         val steps: Int,
         val sampler: String,
-        val batchCount: Int
+        val batchCount: Int,
+        val cfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
+        val seed: Long? = null,
+        val baseNegativePrompt: String = ""
     )
 
     data class PreparedImage(
@@ -39,7 +42,9 @@ object GeneratedImageTagBinding {
         val width: Int = 0,
         val height: Int = 0,
         val steps: Int = 0,
-        val sampler: String = ""
+        val sampler: String = "",
+        val cfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
+        val seed: Long? = null
     )
 
     fun collect(cardTagSets: Iterable<Iterable<String>>): Set<String> {
@@ -76,7 +81,10 @@ object GeneratedImageTagBinding {
         height: Int,
         steps: Int,
         sampler: String,
-        batchCount: Int
+        batchCount: Int,
+        cfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
+        seed: Long? = null,
+        baseNegativePrompt: String = ""
     ): Snapshot = Snapshot(
         selected = selected.map { freezeCard(it.first) to it.second },
         roster = roster.map(::freezeCard),
@@ -86,7 +94,10 @@ object GeneratedImageTagBinding {
         height = height,
         steps = steps,
         sampler = sampler,
-        batchCount = batchCount
+        batchCount = batchCount,
+        cfgScale = BuilderGenSettingPolicy.sanitizeCfgScale(cfgScale),
+        seed = seed?.takeIf { it >= 0L },
+        baseNegativePrompt = baseNegativePrompt.trim()
     )
 
     fun buildPreparedImages(
@@ -120,11 +131,15 @@ object GeneratedImageTagBinding {
                     else -> card.mainPrompt
                 }
             }.trim()
-            val negative = chosen.map { it.first.negativePrompt }
+            val cardNegative = chosen.map { it.first.negativePrompt }
                 .filter { it.isNotEmpty() }
                 .distinct()
                 .joinToString(", ")
                 .trim()
+            val negative = BuilderGenSettingPolicy.mergeNegativePrompt(
+                snapshot.baseNegativePrompt,
+                cardNegative
+            )
             prepared.add(
                 PreparedImage(
                     prompt = prompt,
@@ -136,7 +151,9 @@ object GeneratedImageTagBinding {
                     width = snapshot.width,
                     height = snapshot.height,
                     steps = snapshot.steps,
-                    sampler = snapshot.sampler
+                    sampler = snapshot.sampler,
+                    cfgScale = snapshot.cfgScale,
+                    seed = snapshot.seed
                 )
             )
         }

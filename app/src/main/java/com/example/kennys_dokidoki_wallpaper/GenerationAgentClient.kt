@@ -713,7 +713,7 @@ object GenerationAgentClient {
                 put("width", request.width)
                 put("height", request.height)
                 put("steps", request.steps)
-                put("cfg_scale", 7)
+                put("cfg_scale", BuilderGenSettingPolicy.sanitizeCfgScale(request.cfgScale).toDouble())
                 put("sampler_name", request.samplerName)
                 put("purpose", request.purpose)
                 targets.getOrNull(index)?.let { target ->

@@ -11,6 +11,7 @@ data class AgentGenerationRequest(
     val height: Int,
     val steps: Int,
     val samplerName: String,
+    val cfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
     val purpose: String = "image",
     val seed: Long? = null,
     val tags: List<String> = emptyList(),

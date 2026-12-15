@@ -55,35 +55,35 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var allImagesAdapter: AllImagesAdapter
     private lateinit var imageSetAdapter: ImageSetAdapter
     private lateinit var tagPromptAdapter: TagPromptAdapter
-    private lateinit var promptCardAdapter: PromptCardAdapter
-    private lateinit var presetAdapter: PresetAdapter
-    private lateinit var baseModelAdapter: BaseModelAdapter
-    private var switchingBaseModel = false
+    internal lateinit var promptCardAdapter: PromptCardAdapter
+    internal lateinit var presetAdapter: PresetAdapter
+    internal lateinit var baseModelAdapter: BaseModelAdapter
+    internal var switchingBaseModel = false
     private lateinit var settingsLayout: LinearLayout
     private lateinit var layoutBuilder: View
-    private lateinit var builderScroll: NestedScrollView
-    private lateinit var promptBuilderAppleUi: PromptBuilderAppleUi
+    internal lateinit var builderScroll: NestedScrollView
+    internal lateinit var promptBuilderAppleUi: PromptBuilderAppleUi
     private lateinit var recyclerViewAllImages: RecyclerView
     private lateinit var recyclerViewSets: RecyclerView
     private lateinit var recyclerViewTagPrompts: RecyclerView
-    private lateinit var recyclerViewPromptCards: RecyclerView
-    private lateinit var recyclerViewPresets: RecyclerView
+    internal lateinit var recyclerViewPromptCards: RecyclerView
+    internal lateinit var recyclerViewPresets: RecyclerView
     private lateinit var fabAdd: FloatingActionButton
     private lateinit var fabAddPromptCategory: FloatingActionButton
     private lateinit var bottomNavVisual: BottomNavigationView
     private var syncingBottomNav = false
-    private lateinit var selectedStripAdapter: SelectedCardStripAdapter
-    private lateinit var selectedStrip: CollapsibleCardStrip
+    internal lateinit var selectedStripAdapter: SelectedCardStripAdapter
+    internal lateinit var selectedStrip: CollapsibleCardStrip
     private var isStripCollapsed = false
-    private lateinit var recyclerSelectedCards: RecyclerView
-    private var lastStripPad = -1
-    private lateinit var btnUndo: View
-    private lateinit var btnRedo: View
-    private lateinit var generationRing: ProgressRingView
-    private lateinit var generationOverallRing: ProgressRingView
+    internal lateinit var recyclerSelectedCards: RecyclerView
+    internal var lastStripPad = -1
+    internal lateinit var btnUndo: View
+    internal lateinit var btnRedo: View
+    internal lateinit var generationRing: ProgressRingView
+    internal lateinit var generationOverallRing: ProgressRingView
 
     // ===== プロンプトビルダーの undo/redo =====
-    private data class BuilderSnapshot(
+    internal data class BuilderSnapshot(
         val selectionLevels: Map<String, Int>,
         val randomEnabledCategories: Set<String>,
         val randomizerIncludedIds: Set<String>,
@@ -91,12 +91,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val genHeight: Int,
         val genSteps: Int,
         val genBatchCount: Int,
-        val genSampler: String
+        val genSampler: String,
+        val genCfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
+        val genSeedLock: Long? = null,
+        val genBaseNegativePrompt: String = ""
     )
-    private val builderHistory = mutableListOf<BuilderSnapshot>()
-    private var builderHistoryCursor = -1
-    private var suspendBuilderHistory = false
-    private var builderSelectionUiRefreshPosted = false
+    internal val builderHistory = mutableListOf<BuilderSnapshot>()
+    internal var builderHistoryCursor = -1
+    internal var suspendBuilderHistory = false
+    internal var builderSelectionUiRefreshPosted = false
 
     private lateinit var selectionActionBar: LinearLayout
     private lateinit var tvSelectionCount: TextView
@@ -119,36 +122,39 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private var cachedVisualScan: VisualDiffScanResult? = null
     private lateinit var btnSortDirection: ImageButton
     private lateinit var tvFilterCount: TextView
-    private lateinit var btnGenerateConcatenatedTop: MaterialButton
+    internal lateinit var btnGenerateConcatenatedTop: MaterialButton
     private lateinit var btnViewGenerated: Button
-    private lateinit var btnRestorePip: Button
-    private lateinit var btnSwitchColumns: Button
+    internal lateinit var btnRestorePip: Button
+    internal lateinit var btnSwitchColumns: Button
     private val pipPresenceListener: (Boolean) -> Unit = {
         runOnUiThread { syncBuilderRestorePipButton() }
     }
 
     // Generation Settings Views
-    private lateinit var tvSettingResolution: TextView
-    private lateinit var tvSettingSteps: TextView
-    private lateinit var tvSettingBatch: TextView
-    private lateinit var tvSettingSampler: TextView
+    internal lateinit var tvSettingResolution: TextView
+    internal lateinit var tvSettingSteps: TextView
+    internal lateinit var tvSettingBatch: TextView
+    internal lateinit var tvSettingSampler: TextView
 
     // Generation Settings Values
-    private var genWidth = 720
-    private var genHeight = 1280
-    private var genSteps = 20
-    private var genBatchCount = 1
-    private var genSampler = "Euler a"
+    internal var genWidth = 720
+    internal var genHeight = 1280
+    internal var genSteps = 20
+    internal var genBatchCount = 1
+    internal var genSampler = "Euler a"
+    internal var genCfgScale = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE
+    internal var genSeedLock: Long? = null
+    internal var genBaseNegativePrompt = ""
 
     // いま出している機能。ボトムメニューの代わりに状態をここで持つ
     private var currentSectionId: Int = R.id.nav_all_images
     private var currentFilterTarget: String? = null
     private var currentFilterHas: Boolean = true
     private var isSortAscending: Boolean = true
-    private var promptCardColumnCount = 2
+    internal var promptCardColumnCount = 2
 
-    private var tempCardThumbnailUri: Uri? = null
-    private var ivDialogThumbnailPreview: ImageView? = null
+    internal var tempCardThumbnailUri: Uri? = null
+    internal var ivDialogThumbnailPreview: ImageView? = null
 
     private lateinit var promptItemTouchHelper: ItemTouchHelper
     private lateinit var presetItemTouchHelper: ItemTouchHelper
@@ -493,7 +499,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
-    private val pickCardThumbnailLauncher = registerForActivityResult(
+    internal val pickCardThumbnailLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
@@ -512,7 +518,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
      * ImageView に設定された tint を解除する（かけたままだと単色化されてしまう）。
      * 画像がないときはギャラリーアイコンを淡色で表示する。
      */
-    private fun loadThumbnailPreview(uri: Uri?) {
+    internal fun loadThumbnailPreview(uri: Uri?) {
         val iv = ivDialogThumbnailPreview ?: return
         if (uri != null) {
             iv.imageTintList = null
@@ -676,11 +682,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         isSortAscending = settingsPrefs.getBoolean("sort_ascending", true)
         promptCardColumnCount = settingsPrefs.getInt("prompt_card_columns", 2)
         
-        genWidth = settingsPrefs.getInt("gen_width", 720)
-        genHeight = settingsPrefs.getInt("gen_height", 1280)
-        genSteps = settingsPrefs.getInt("gen_steps", 20)
-        genBatchCount = settingsPrefs.getInt("gen_batch_count", 1)
-        genSampler = settingsPrefs.getString("gen_sampler", "Euler a") ?: "Euler a"
+        loadBuilderGenSettingsFromPrefs()
         
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
@@ -812,7 +814,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     syncBuilderRestorePipButton()
                 } else {
                     btnGenerateConcatenatedTop.text = "生成"
-                    btnGenerateConcatenatedTop.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#D0BCFF"))
+                    btnGenerateConcatenatedTop.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#FA2D48"))
                     if (::generationRing.isInitialized) {
                         generationRing.visibility = View.GONE
                         generationRing.setProgress(0f)
@@ -884,11 +886,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         }
         val settingsPrefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
-        genWidth = settingsPrefs.getInt("gen_width", 720)
-        genHeight = settingsPrefs.getInt("gen_height", 1280)
-        genSteps = settingsPrefs.getInt("gen_steps", 20)
-        genBatchCount = settingsPrefs.getInt("gen_batch_count", 1)
-        genSampler = settingsPrefs.getString("gen_sampler", "Euler a") ?: "Euler a"
+        loadBuilderGenSettingsFromPrefs()
         updateGenSettingsUI()
         tvThreePowerSummary?.text = ThreeJsPowerStore.buildSummaryText(this)
         applyQuickFilter()
@@ -1577,13 +1575,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             stripHeader = findViewById(R.id.builder_strip_header),
             onRefreshModels = { refreshBaseModels(silent = false) },
             onGenSettingsChanged = {
-                val sp = getSharedPreferences("settings", Context.MODE_PRIVATE)
-                genWidth = sp.getInt("gen_width", BuilderGenSettingPolicy.DEFAULT_WIDTH)
-                genHeight = sp.getInt("gen_height", BuilderGenSettingPolicy.DEFAULT_HEIGHT)
-                genSteps = sp.getInt("gen_steps", BuilderGenSettingPolicy.DEFAULT_STEPS)
-                genBatchCount = sp.getInt("gen_batch_count", BuilderGenSettingPolicy.DEFAULT_BATCH)
-                genSampler = sp.getString("gen_sampler", BuilderGenSettingPolicy.DEFAULT_SAMPLER)
-                    ?: BuilderGenSettingPolicy.DEFAULT_SAMPLER
+                loadBuilderGenSettingsFromPrefs()
                 updateGenSettingsUI()
                 commitBuilderState()
             },
@@ -1661,7 +1653,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 height = genHeight,
                 steps = genSteps,
                 sampler = genSampler,
-                batchCount = genBatchCount
+                batchCount = genBatchCount,
+                cfgScale = genCfgScale,
+                seed = genSeedLock,
+                baseNegativePrompt = genBaseNegativePrompt
             )
             val preparedImages = GeneratedImageTagBinding.buildPreparedImages(
                 startSnapshot,
@@ -1684,6 +1679,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                         height = startSnapshot.height,
                         steps = startSnapshot.steps,
                         samplerName = startSnapshot.sampler,
+                        cfgScale = prepared.cfgScale,
+                        seed = prepared.seed,
                         tags = TagManager.minimizeTags(prepared.tags.toSet()).toList(),
                         cardStates = prepared.cardStates,
                         randomPickedIds = prepared.randomPickedIds,
@@ -1787,21 +1784,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
-    private fun queueBuilderNext() {
-        val snapshot = GeneratedImageTagBinding.snapshotAtStart(
-            selected = promptCardAdapter.getSelectedCardsWithLevels(),
-            roster = PromptCardManager.promptCards.toList(),
-            randomEnabledCategories = PromptCardManager.randomEnabledCategories.toSet(),
-            randomizerIncludedIds = PromptCardManager.randomizerIncludedIds.toSet(),
-            width = genWidth, height = genHeight, steps = genSteps,
-            sampler = genSampler, batchCount = 1
-        )
-        val prepared = GeneratedImageTagBinding.buildPreparedImages(
-            snapshot, chance = { Random.nextInt(100) }, pickIndex = { Random.nextInt(it) }
-        )
-        ImageGenerationCoordinator.start(this, LiveBatchCoordinator.requestsFromPrepared(prepared))
-    }
-
     private fun updateFabVisibility(itemId: Int) {
         fabAdd.visibility = View.GONE
         fabAddPromptCategory.visibility = View.GONE
@@ -1815,793 +1797,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
-    private fun refreshBaseModels(silent: Boolean) {
-        if (!::baseModelAdapter.isInitialized) {
-            return
-        }
-        lifecycleScope.launch {
-            try {
-                BaseModelManager.load(this@MainActivity)
-                baseModelAdapter.submit(BaseModelManager.models, BaseModelManager.activeName)
-            } catch (error: Exception) {
-                if (!silent) {
-                    Toast.makeText(this@MainActivity, "モデル一覧の取得に失敗: ${error.message}", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
-
-    private fun selectBaseModel(name: String) {
-        if (switchingBaseModel || BaseModelManager.activeName == name) {
-            return
-        }
-        switchingBaseModel = true
-        baseModelAdapter.submit(BaseModelManager.models, name)
-        Toast.makeText(this, "ベースモデルを切り替え中...", Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            try {
-                val switched = BaseModelManager.select(this@MainActivity, name)
-                baseModelAdapter.submit(BaseModelManager.models, BaseModelManager.activeName)
-                if (switched != null) {
-                    Toast.makeText(this@MainActivity, "切り替えました: ${BaseModelManager.displayName(switched)}", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this@MainActivity, "切り替えに失敗しました。", Toast.LENGTH_SHORT).show()
-                }
-            } catch (error: Exception) {
-                baseModelAdapter.submit(BaseModelManager.models, BaseModelManager.activeName)
-                Toast.makeText(this@MainActivity, "切り替えに失敗: ${error.message}", Toast.LENGTH_SHORT).show()
-            } finally {
-                switchingBaseModel = false
-            }
-        }
-    }
-
-    private fun showEditPresetDialog(preset: Preset) {
-        val (_, dialogView) = Md3PopupDialog.inflate(this, R.layout.dialog_edit_prompt_card)
-        val etCategory = dialogView.findViewById<AutoCompleteTextView>(R.id.et_card_category)
-        val etLabel = dialogView.findViewById<EditText>(R.id.et_card_label)
-        val etMainPrompt = dialogView.findViewById<EditText>(R.id.et_main_prompt)
-        val etNegativePrompt = dialogView.findViewById<EditText>(R.id.et_negative_prompt)
-        val tvAppliedTags = dialogView.findViewById<TextView>(R.id.tv_applied_tags_display)
-        val btnEditAppliedTags = dialogView.findViewById<Button>(R.id.btn_edit_applied_tags)
-        ivDialogThumbnailPreview = dialogView.findViewById(R.id.iv_card_thumbnail_preview)
-        val btnPickThumbnail = dialogView.findViewById<Button>(R.id.btn_pick_card_thumbnail)
-        val btnGenerateThumbnail = dialogView.findViewById<Button>(R.id.btn_generate_card_thumbnail)
-        val btnAiConvertPrompt = dialogView.findViewById<View>(R.id.btn_ai_convert_prompt_card)
-        val btnDelete = dialogView.findViewById<Button>(R.id.btn_delete_card)
-        val btnCancel = dialogView.findViewById<Button>(R.id.btn_cancel_edit)
-        val btnSave = dialogView.findViewById<Button>(R.id.btn_save_card)
-        val tvTitle = dialogView.findViewById<TextView>(R.id.tv_dialog_title)
-
-        tvTitle.text = "プリセットの編集"
-        etLabel.hint = "プリセット名"
-        bindPresetCategoryPicker(etCategory, preset.category)
-        etLabel.setText(preset.name)
-        
-        // プリセットの場合は個別のプロンプト編集は隠す（カードの組み合わせだからね）
-        etMainPrompt.visibility = View.GONE
-        dialogView.findViewById<View>(R.id.tv_main_prompt_label).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.til_main_prompt).visibility = View.GONE
-        btnAiConvertPrompt.visibility = View.GONE
-        etNegativePrompt.visibility = View.GONE
-        dialogView.findViewById<View>(R.id.tv_negative_prompt_label).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.til_negative_prompt).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.ll_applied_tags_block).visibility = View.GONE
-        tvAppliedTags.visibility = View.GONE
-        btnEditAppliedTags.visibility = View.GONE
-        dialogView.findViewById<View>(R.id.ll_randomizer_block).visibility = View.GONE
-
-        val btnOverwriteSelection = dialogView.findViewById<Button>(R.id.btn_overwrite_preset_selection)
-        btnOverwriteSelection.visibility = View.VISIBLE
-        btnOverwriteSelection.text = PresetSavePolicy.OVERWRITE_BUTTON_LABEL
-
-        tempCardThumbnailUri = preset.thumbnailUri
-        loadThumbnailPreview(preset.thumbnailUri)
-        btnDelete.visibility = View.VISIBLE
-
-        val previewListener = ThumbnailBinder.Listener { target, uri ->
-            if (target.kind == ThumbnailBindPolicy.KIND_PRESET && target.id == preset.id) {
-                tempCardThumbnailUri = uri
-                loadThumbnailPreview(uri)
-            }
-        }
-        ThumbnailBinder.addListener(previewListener)
-
-        btnGenerateThumbnail.setOnClickListener {
-            val request = thumbnailRequestForPreset(preset)
-            if (request == null) {
-                Toast.makeText(this, "カードもランダム対象も無い。", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            ThumbnailGenerationCoordinator.start(
-                this,
-                listOf(ThumbnailBindPolicy.Item(ThumbnailBindPolicy.Target.preset(preset.id), request))
-            )
-        }
-
-        val dialog = Md3PopupDialog.show(this, dialogView)
-        dialog.setOnDismissListener { ThumbnailBinder.removeListener(previewListener) }
-
-        btnPickThumbnail.setOnClickListener {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "image/*"
-            }
-            pickCardThumbnailLauncher.launch(intent)
-        }
-
-        btnOverwriteSelection.setOnClickListener {
-            PresetManager.overwriteSelection(
-                this,
-                preset,
-                PromptCardManager.selectionLevels.toMap(),
-                PromptCardManager.randomEnabledCategories.toSet()
-            )
-            presetAdapter.updateList(PresetManager.presets)
-            refreshPresetMatchHighlight(forceRebind = true)
-            Toast.makeText(
-                this,
-                "いま選んでいるカード ${preset.activePromptStates.size} 枚を反映した。",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-
-        btnDelete.setOnClickListener {
-            AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-                .setTitle("プリセットの削除")
-                .setMessage("プリセット『${preset.name}』を削除しますか？")
-                .setPositiveButton("削除") { _, _ ->
-                    PresetManager.deletePreset(this, preset)
-                    presetAdapter.updateList(PresetManager.presets)
-                    dialog.dismiss()
-                }
-                .setNegativeButton("キャンセル", null).show()
-        }
-
-        btnCancel.setOnClickListener { dialog.dismiss() }
-
-        btnSave.setOnClickListener {
-            val label = etLabel.text.toString().trim()
-            val category = etCategory.text.toString().trim().ifEmpty { "未分類" }
-            if (label.isEmpty()) {
-                Toast.makeText(this, "名称を入力してください。", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            preset.name = label
-            preset.category = category
-            preset.thumbnailUri = ThumbnailBinder.resolveForSave(
-                this,
-                ThumbnailBindPolicy.KIND_PRESET,
-                preset.id,
-                tempCardThumbnailUri
-            )
-            PresetManager.savePresets(this)
-            presetAdapter.updateList(PresetManager.presets)
-            dialog.dismiss()
-        }
-    }
-
-    private fun showEditBaseModelDialog(modelName: String) {
-        val (_, dialogView) = Md3PopupDialog.inflate(this, R.layout.dialog_edit_prompt_card)
-        val etLabel = dialogView.findViewById<EditText>(R.id.et_card_label)
-        val etMainPrompt = dialogView.findViewById<EditText>(R.id.et_main_prompt)
-        val etNegativePrompt = dialogView.findViewById<EditText>(R.id.et_negative_prompt)
-        val tvAppliedTags = dialogView.findViewById<TextView>(R.id.tv_applied_tags_display)
-        val btnEditAppliedTags = dialogView.findViewById<Button>(R.id.btn_edit_applied_tags)
-        ivDialogThumbnailPreview = dialogView.findViewById(R.id.iv_card_thumbnail_preview)
-        val btnPickThumbnail = dialogView.findViewById<Button>(R.id.btn_pick_card_thumbnail)
-        val btnGenerateThumbnail = dialogView.findViewById<Button>(R.id.btn_generate_card_thumbnail)
-        val btnAiConvertPrompt = dialogView.findViewById<View>(R.id.btn_ai_convert_prompt_card)
-        val btnDelete = dialogView.findViewById<Button>(R.id.btn_delete_card)
-        val btnCancel = dialogView.findViewById<Button>(R.id.btn_cancel_edit)
-        val btnSave = dialogView.findViewById<Button>(R.id.btn_save_card)
-        val tvTitle = dialogView.findViewById<TextView>(R.id.tv_dialog_title)
-
-        tvTitle.text = "ベースモデルの編集"
-        etLabel.setText(BaseModelManager.displayName(modelName))
-        etLabel.isEnabled = false
-
-        // A base model only carries a thumbnail; everything else stays hidden.
-        dialogView.findViewById<View>(R.id.til_card_category).visibility = View.GONE
-        etMainPrompt.visibility = View.GONE
-        dialogView.findViewById<View>(R.id.tv_main_prompt_label).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.til_main_prompt).visibility = View.GONE
-        btnAiConvertPrompt.visibility = View.GONE
-        etNegativePrompt.visibility = View.GONE
-        dialogView.findViewById<View>(R.id.tv_negative_prompt_label).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.til_negative_prompt).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.ll_applied_tags_block).visibility = View.GONE
-        tvAppliedTags.visibility = View.GONE
-        btnEditAppliedTags.visibility = View.GONE
-        dialogView.findViewById<View>(R.id.ll_randomizer_block).visibility = View.GONE
-        btnGenerateThumbnail.visibility = View.GONE
-        dialogView.findViewById<Button>(R.id.btn_overwrite_preset_selection).visibility = View.GONE
-
-        tempCardThumbnailUri = BaseModelManager.thumbnailFor(modelName)?.let { Uri.parse(it) }
-        if (tempCardThumbnailUri != null) {
-            loadThumbnailPreview(tempCardThumbnailUri)
-        } else {
-            showBaseModelPcPreview(modelName)
-        }
-
-        val dialog = Md3PopupDialog.show(this, dialogView)
-
-        btnPickThumbnail.setOnClickListener {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "image/*"
-            }
-            pickCardThumbnailLauncher.launch(intent)
-        }
-
-        // No model to delete here; the red button clears back to the PC image.
-        btnDelete.visibility = View.VISIBLE
-        btnDelete.text = "サムネイルをクリア"
-        btnDelete.setOnClickListener {
-            tempCardThumbnailUri = null
-            showBaseModelPcPreview(modelName)
-        }
-
-        btnCancel.setOnClickListener { dialog.dismiss() }
-
-        btnSave.setOnClickListener {
-            BaseModelManager.setThumbnail(this, modelName, tempCardThumbnailUri?.toString())
-            baseModelAdapter.submit(BaseModelManager.models, BaseModelManager.activeName)
-            dialog.dismiss()
-        }
-    }
-
-    private fun showBaseModelPcPreview(modelName: String) {
-        val iv = ivDialogThumbnailPreview ?: return
-        iv.imageTintList = null
-        Glide.with(this)
-            .load(GenerationAgentClient.checkpointPreviewUrl(this, modelName))
-            .error(android.R.drawable.ic_menu_gallery)
-            .centerCrop()
-            .into(iv)
-    }
-
-    private fun scheduleBuilderSelectionUiRefresh() {
-        if (builderSelectionUiRefreshPosted || !::recyclerViewPromptCards.isInitialized) return
-        builderSelectionUiRefreshPosted = true
-        recyclerViewPromptCards.postOnAnimation {
-            builderSelectionUiRefreshPosted = false
-            if (isFinishing || isDestroyed) return@postOnAnimation
-            PromptCardManager.saveInteractiveState(this)
-            promptCardAdapter.notifyHeadersChanged()
-            updateSelectedCardStrip()
-            commitBuilderState()
-        }
-    }
-
-    private fun updateSelectedCardStrip() {
-        if (::promptBuilderAppleUi.isInitialized) promptBuilderAppleUi.refreshState()
-        val selected = promptCardAdapter.getSelectedCardsWithLevels()
-        // カテゴリーの並び順(categoryOrder)に準じてソート。
-        // カテゴリーを移動させたら、その中のカードも一緒に移動する。
-        val catIdx = PromptCardManager.categoryOrder.withIndex().associate { it.value to it.index }
-        val cardIdx = PromptCardManager.promptCards.withIndex().associate { it.value.id to it.index }
-        val sorted = selected.sortedWith(
-            compareBy(
-                { catIdx[it.first.category] ?: Int.MAX_VALUE },
-                { cardIdx[it.first.id] ?: Int.MAX_VALUE }
-            )
-        )
-        selectedStripAdapter.update(sorted)
-        centerSelectedStrip()
-        if (::selectedStrip.isInitialized) selectedStrip.refreshPeek()
-        if (::btnGenerateConcatenatedTop.isInitialized) {
-            val hasSelection = sorted.isNotEmpty() || PromptCardManager.randomEnabledCategories.isNotEmpty()
-            btnGenerateConcatenatedTop.isEnabled = hasSelection
-            btnGenerateConcatenatedTop.alpha = if (hasSelection) 1.0f else 0.5f
-        }
-    }
-
-    /**
-     * 下部の選択中カードストリップを中央寄せする。
-     * カード幅は固定(80dp)で隣接マージン6dp。コンテンツ幅が画面幅未満のときは
-     * 左右に均等なパディングを入れて中央に寄せる。1枚ならど真ん中。
-     * 画面幅を超えるときはパディング0（通常の左詰めスクロール）。
-     */
-    private fun centerSelectedStrip() {
-        val rv = recyclerSelectedCards
-        val viewport = rv.width
-        if (viewport <= 0) return
-        val count = selectedStripAdapter.itemCount
-        val density = resources.displayMetrics.density
-        val contentWidth = (count * 80 + (count - 1).coerceAtLeast(0) * 6) * density
-        val pad = if (count == 0 || contentWidth >= viewport) 0 else ((viewport - contentWidth) / 2).toInt()
-        if (pad != lastStripPad) {
-            lastStripPad = pad
-            rv.setPadding(pad, 0, pad, 0)
-            rv.clipToPadding = false
-        }
-    }
-
-    /**
-     * 選択中カードストリップの長押し：プロンプトビルダー内のそのカードの場所まで
-     * アニメーション付きでスクロールする。カードのカテゴリーが折りたたまれていれば
-     * 先に展開する。
-     */
-    private fun scrollToCardInBuilder(card: PromptCard) {
-        val category = card.category
-        if (PromptCardManager.collapsedCategories.contains(category)) {
-            PromptCardManager.toggleCollapsed(this, category)
-            promptCardAdapter.updateList(PromptCardManager.promptCards)
-        }
-        recyclerViewPromptCards.post { tryScrollToCard(card.id, 0) }
-    }
-
-    private fun tryScrollToCard(cardId: String, attempts: Int) {
-        val rv = recyclerViewPromptCards
-        val pos = promptCardAdapter.findPositionOfCard(cardId)
-        if (pos < 0) return
-        val lm = rv.layoutManager as? LinearLayoutManager ?: return
-        val itemView = lm.findViewByPosition(pos)
-        if (itemView == null) {
-            // カテゴリー展開直後などレイアウト前なら次フレームで再試行（無限ループ防止）
-            if (attempts < 8) rv.post { tryScrollToCard(cardId, attempts + 1) }
-            return
-        }
-        // ストリップのオーバーレイに隠れないよう、ビューポート上から1/4の位置に来るようスクロール
-        val viewport = builderScroll.height
-        val offset = (viewport / 4).coerceAtLeast(0)
-        val target = (rv.top + itemView.top - offset).coerceAtLeast(0)
-        builderScroll.smoothScrollTo(0, target)
-    }
-
-    // ===== プロンプトビルダーの undo/redo 実装 =====
-
-    /** 現在のビルダー状態（選択・ランダム・生成設定）のスナップショットを撮る。 */
-    private fun captureBuilderSnapshot(): BuilderSnapshot = BuilderSnapshot(
-        selectionLevels = PromptCardManager.selectionLevels.toMap(),
-        randomEnabledCategories = PromptCardManager.randomEnabledCategories.toSet(),
-        randomizerIncludedIds = PromptCardManager.randomizerIncludedIds.toSet(),
-        genWidth = genWidth,
-        genHeight = genHeight,
-        genSteps = genSteps,
-        genBatchCount = genBatchCount,
-        genSampler = genSampler
-    )
-
-    /**
-     * 現在の状態を履歴に確定する。各種操作の完了時に呼ぶ。
-     * redo 可能な分は破棄し、上限を超えた古い履歴は切り捨てる。
-     */
-    private fun refreshPresetMatchHighlight(forceRebind: Boolean = false) {
-        if (!::presetAdapter.isInitialized) return
-        val availableCardIds = PromptCardManager.promptCards.mapTo(mutableSetOf()) { it.id }
-        val matchingIds = PresetManager.presets.asSequence()
-            .filter { preset ->
-                PresetMatchPolicy.matches(
-                    preset = preset,
-                    selectionLevels = PromptCardManager.selectionLevels,
-                    randomEnabledCategories = PromptCardManager.randomEnabledCategories,
-                    width = genWidth,
-                    height = genHeight,
-                    steps = genSteps,
-                    batchCount = genBatchCount,
-                    sampler = genSampler,
-                    availableCardIds = availableCardIds
-                )
-            }
-            .map { it.id }
-            .toSet()
-        presetAdapter.updateMatchingPresetIds(matchingIds, forceRebind)
-    }
-
-    private fun commitBuilderState() {
-        if (suspendBuilderHistory) return
-        if (builderHistoryCursor < builderHistory.size - 1) {
-            builderHistory.subList(builderHistoryCursor + 1, builderHistory.size).clear()
-        }
-        builderHistory.add(captureBuilderSnapshot())
-        builderHistoryCursor = builderHistory.size - 1
-        while (builderHistory.size > 100) {
-            builderHistory.removeAt(0)
-            builderHistoryCursor--
-        }
-        updateUndoRedoButtons()
-        refreshPresetMatchHighlight()
-        notifyLiveBatchBuilderChanged()
-    }
-
-    /** スナップショットの状態をビルダーに復元する（履歴への追記はしない）。 */
-    private fun applyBuilderSnapshot(s: BuilderSnapshot) {
-        suspendBuilderHistory = true
-        try {
-            PromptCardManager.selectionLevels.clear()
-            PromptCardManager.selectionLevels.putAll(s.selectionLevels)
-            PromptCardManager.randomEnabledCategories.clear()
-            PromptCardManager.randomEnabledCategories.addAll(s.randomEnabledCategories)
-            PromptCardManager.randomizerIncludedIds.clear()
-            PromptCardManager.randomizerIncludedIds.addAll(s.randomizerIncludedIds)
-            genWidth = s.genWidth
-            genHeight = s.genHeight
-            genSteps = s.genSteps
-            genBatchCount = s.genBatchCount
-            genSampler = s.genSampler
-            PromptCardManager.saveCards(this)
-            saveGenSettings()
-            promptCardAdapter.updateList(PromptCardManager.promptCards)
-            updateSelectedCardStrip()
-        } finally {
-            suspendBuilderHistory = false
-        }
-        updateUndoRedoButtons()
-        refreshPresetMatchHighlight()
-        notifyLiveBatchBuilderChanged()
-    }
-
-    private fun liveBuilderSnapshot(batchCount: Int): GeneratedImageTagBinding.Snapshot {
-        val selected = if (::promptCardAdapter.isInitialized) {
-            promptCardAdapter.getSelectedCardsWithLevels()
-        } else {
-            emptyList()
-        }
-        return GeneratedImageTagBinding.snapshotAtStart(
-            selected = selected,
-            roster = PromptCardManager.promptCards.toList(),
-            randomEnabledCategories = PromptCardManager.randomEnabledCategories.toSet(),
-            randomizerIncludedIds = PromptCardManager.randomizerIncludedIds.toSet(),
-            width = genWidth,
-            height = genHeight,
-            steps = genSteps,
-            sampler = genSampler,
-            batchCount = batchCount
-        )
-    }
-
-    private fun notifyLiveBatchBuilderChanged() {
-        LiveBatchCoordinator.scheduleFromBuilder(this) { pending -> liveBuilderSnapshot(pending) }
-    }
-
-    private fun undoBuilder() {
-        if (builderHistoryCursor <= 0) return
-        builderHistoryCursor--
-        applyBuilderSnapshot(builderHistory[builderHistoryCursor])
-        Toast.makeText(this, "元に戻しました", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun redoBuilder() {
-        if (builderHistoryCursor >= builderHistory.size - 1) return
-        builderHistoryCursor++
-        applyBuilderSnapshot(builderHistory[builderHistoryCursor])
-        Toast.makeText(this, "やり直しました", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun updateColumnSwitchButton() {
-        if (!::btnSwitchColumns.isInitialized) return
-        btnSwitchColumns.contentDescription = "カードの列数（いま ${promptCardColumnCount} 列）"
-    }
-
-    private fun updateUndoRedoButtons() {
-        if (!::btnUndo.isInitialized || !::btnRedo.isInitialized) return
-        val canUndo = builderHistoryCursor > 0
-        val canRedo = builderHistoryCursor in 0..(builderHistory.size - 2)
-        btnUndo.isEnabled = canUndo
-        btnUndo.alpha = if (canUndo) 1f else 0.35f
-        btnRedo.isEnabled = canRedo
-        btnRedo.alpha = if (canRedo) 1f else 0.35f
-    }
-
-    private fun syncGenerationRing() {
-        if (!::generationRing.isInitialized || !::generationOverallRing.isInitialized) return
-        val btn = btnGenerateConcatenatedTop
-        if (btn.width == 0 || btn.height == 0) {
-            btn.post { if (btn.width > 0 && btn.height > 0) syncGenerationRing() }
-            return
-        }
-        if (btn.isInLayout || generationRing.isInLayout || generationOverallRing.isInLayout) {
-            btn.post { syncGenerationRing() }
-            return
-        }
-        val density = resources.displayMetrics.density
-        val stroke = GenerationRingProgressPolicy.STROKE_DP * density
-        val nested = GenerationRingLayoutPolicy.nested(
-            buttonWidth = btn.width,
-            buttonHeight = btn.height,
-            insetLeft = 0,
-            insetTop = btn.insetTop,
-            insetRight = 0,
-            insetBottom = btn.insetBottom,
-            buttonCornerRadius = btn.cornerRadius.toFloat(),
-            strokeWidth = stroke,
-            gap = GenerationRingProgressPolicy.GAP_DP * density
-        )
-        applyRingSpec(generationRing, nested.inner, stroke)
-        applyRingSpec(generationOverallRing, nested.outer, stroke)
-    }
-
-    private fun applyRingSpec(
-        ring: ProgressRingView,
-        spec: GenerationRingLayoutPolicy.Spec,
-        stroke: Float
-    ) {
-        ring.setStrokeWidth(stroke)
-        ring.setCornerRadius(spec.cornerRadius)
-        val lp = ring.layoutParams
-        if (lp is FrameLayout.LayoutParams) {
-            val changed = lp.width != spec.width ||
-                lp.height != spec.height ||
-                lp.leftMargin != spec.left ||
-                lp.topMargin != spec.top ||
-                lp.gravity != android.view.Gravity.NO_GRAVITY
-            if (changed) {
-                lp.width = spec.width
-                lp.height = spec.height
-                lp.leftMargin = spec.left
-                lp.topMargin = spec.top
-                lp.gravity = android.view.Gravity.NO_GRAVITY
-                ring.layoutParams = lp
-            }
-        } else {
-            ring.layoutParams = FrameLayout.LayoutParams(spec.width, spec.height).apply {
-                leftMargin = spec.left
-                topMargin = spec.top
-            }
-        }
-    }
-
-    private fun bindPresetCategoryPicker(field: AutoCompleteTextView, selected: String) {
-        bindCategoryDropdown(
-            field,
-            PresetSavePolicy.selectableCategories(PresetManager.categoryOrder + listOf(selected)),
-            selected.ifBlank { PresetSavePolicy.defaultCategory(PresetManager.categoryOrder) }
-        )
-    }
-
-    private fun bindPromptCardCategoryPicker(field: AutoCompleteTextView, selected: String) {
-        bindCategoryDropdown(
-            field,
-            CategoryPickerPolicy.selectable(PromptCardManager.categoryOrder, selected),
-            selected
-        )
-    }
-
-    private fun bindCategoryDropdown(
-        field: AutoCompleteTextView,
-        categories: List<String>,
-        selected: String
-    ) {
-        val options = CategoryPickerPolicy.selectable(categories, selected)
-        val current = CategoryPickerPolicy.defaultSelected(options, selected)
-        field.inputType = android.text.InputType.TYPE_NULL
-        field.keyListener = null
-        field.isCursorVisible = false
-        field.threshold = Int.MAX_VALUE
-        field.setAdapter(ArrayAdapter(field.context, android.R.layout.simple_list_item_1, options))
-        field.setText(current, false)
-        field.setOnClickListener { field.showDropDown() }
-        field.setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) field.showDropDown()
-        }
-    }
-
-    private fun syncBuilderRestorePipButton() {
-        if (!::btnRestorePip.isInitialized) return
-        val state = GenerationProgressManager.state.value
-        btnRestorePip.visibility = if (
-            GenerationPipExpandPolicy.shouldShowBuilderRestorePip(
-                isGenerating = state.isGenerating,
-                silent = state.silent,
-                pipActive = GenerationPipPresence.isActive
-            )
-        ) {
-            View.VISIBLE
-        } else {
-            View.GONE
-        }
-    }
-
-    private fun showAddPresetDialog(initialCategory: String? = null) {
-        val (_, dialogView) = Md3PopupDialog.inflate(this, R.layout.dialog_edit_prompt_card)
-        val etName = dialogView.findViewById<EditText>(R.id.et_card_label)
-        val etCategory = dialogView.findViewById<AutoCompleteTextView>(R.id.et_card_category)
-        val btnCancel = dialogView.findViewById<Button>(R.id.btn_cancel_edit)
-        val btnSave = dialogView.findViewById<Button>(R.id.btn_save_card)
-        dialogView.findViewById<View>(R.id.et_main_prompt).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.tv_main_prompt_label).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.til_main_prompt).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.btn_ai_convert_prompt_card).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.et_negative_prompt).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.tv_negative_prompt_label).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.til_negative_prompt).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.btn_pick_card_thumbnail).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.btn_generate_card_thumbnail).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.tv_thumbnail_label).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.iv_card_thumbnail_preview).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.ll_applied_tags_block).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.ll_randomizer_block).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.btn_overwrite_preset_selection).visibility = View.GONE
-        dialogView.findViewById<View>(R.id.btn_delete_card).visibility = View.GONE
-        dialogView.findViewById<TextView>(R.id.tv_dialog_title).text = "現在の状態をプリセット保存"
-        etName.hint = "プリセット名"
-        etName.setText(PresetSavePolicy.defaultName(genWidth, genHeight))
-        bindPresetCategoryPicker(
-            etCategory,
-            PresetSavePolicy.saveDialogCategory(initialCategory, PresetManager.categoryOrder)
-        )
-        val dialog = Md3PopupDialog.show(this, dialogView)
-        btnCancel.setOnClickListener { dialog.dismiss() }
-        btnSave.setOnClickListener {
-            val name = etName.text.toString().trim()
-            val category = etCategory.text.toString().trim()
-                .ifEmpty { PresetSavePolicy.defaultCategory(PresetManager.categoryOrder) }
-            if (name.isEmpty()) {
-                Toast.makeText(this, "名称を入力してください。", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            val preset = Preset(
-                id = UUID.randomUUID().toString(),
-                name = name,
-                category = category,
-                activePromptStates = PromptCardManager.selectionLevels.toMap(),
-                width = genWidth,
-                height = genHeight,
-                steps = genSteps,
-                batchCount = genBatchCount,
-                sampler = genSampler,
-                randomEnabledCategories = PromptCardManager.randomEnabledCategories.toSet()
-            )
-            PresetManager.addPreset(this, preset)
-            presetAdapter.updateList(PresetManager.presets)
-            Toast.makeText(this, "プリセットを保存しました。", Toast.LENGTH_SHORT).show()
-            dialog.dismiss()
-        }
-    }
-
-    private fun applyPreset(preset: Preset) {
-        suspendBuilderHistory = true
-        try {
-            val availableCardIds = PromptCardManager.promptCards.mapTo(mutableSetOf()) { it.id }
-            PromptCardManager.selectionLevels.clear()
-            // 削除済みカードの古いIDがプリセットに残っていても、現在利用できる
-            // カードだけを適用する。適用直後に一致判定が崩れる原因を除く。
-            PromptCardManager.selectionLevels.putAll(
-                preset.activePromptStates.filterKeys { it in availableCardIds }
-            )
-            PromptCardManager.randomEnabledCategories.clear()
-            PromptCardManager.randomEnabledCategories.addAll(preset.randomEnabledCategories)
-            genWidth = preset.width
-            genHeight = preset.height
-            genSteps = preset.steps
-            genBatchCount = preset.batchCount
-            genSampler = preset.sampler
-
-            saveGenSettings()
-            PromptCardManager.saveCards(this)
-            promptCardAdapter.updateList(PromptCardManager.promptCards)
-            updateSelectedCardStrip()
-        } finally {
-            suspendBuilderHistory = false
-        }
-        commitBuilderState()
-        // RecyclerViewのクリック処理が完了した次フレームでも再同期し、
-        // pressed状態や再bindのタイミングで枠が消えるのを防止する。
-        refreshPresetMatchHighlight(forceRebind = true)
-        recyclerViewPresets.post { refreshPresetMatchHighlight(forceRebind = true) }
-        Toast.makeText(this, "プリセット『${preset.name}』を適用しました。", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun showAddPresetCategoryDialog() {
-        val input = EditText(this).apply { hint = "例：ポートレート、夜"; setTextColor(Color.WHITE) }
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle(PresetSavePolicy.ADD_CATEGORY_LABEL)
-            .setView(input)
-            .setPositiveButton("追加") { _, _ ->
-                val text = input.text.toString().trim()
-                if (text.isNotEmpty()) {
-                    PresetManager.addCategory(this, text)
-                    presetAdapter.updateList(PresetManager.presets)
-                }
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
-    }
-
-    private fun showAddPromptCategoryDialog() {
-        val input = EditText(this).apply { hint = "例：ポーズ、背景など"; setTextColor(Color.WHITE) }
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("新しいカテゴリーを追加")
-            .setView(input)
-            .setPositiveButton("追加") { _, _ ->
-                val text = input.text.toString().trim()
-                if (text.isNotEmpty()) {
-                    PromptCardManager.addCategory(this, text)
-                    promptCardAdapter.updateList(PromptCardManager.promptCards)
-                }
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
-    }
-
-    private fun showPromptCategorySettingsDialog(category: String) {
-        CategorySettingsDialog.show(
-            activity = this,
-            category = category,
-            title = "カテゴリーの設定",
-            deleteMessage = "カテゴリー『$category』および含まれるすべてのカードを削除します。よろしいですか？",
-            onSave = { newName ->
-                PromptCardManager.renameCategory(this, category, newName)
-                promptCardAdapter.updateList(PromptCardManager.promptCards)
-                notifyLiveBatchBuilderChanged()
-            },
-            onDelete = {
-                PromptCardManager.deleteCategory(this, category)
-                promptCardAdapter.updateList(PromptCardManager.promptCards)
-                notifyLiveBatchBuilderChanged()
-            },
-            onBulkThumbnails = { showBulkThumbnailGenerationDialog(category) }
-        )
-    }
-
-    private fun getConcatenatedPromptForCard(targetMainPrompt: String, targetNegativePrompt: String): Pair<String, String> {
-        val baseSelectedWithLevels = promptCardAdapter.getSelectedCardsWithLevels()
-        val allAppliedPrompts = baseSelectedWithLevels.toMutableList()
-        
-        val finalMainPrompt = (allAppliedPrompts.map { (card, level) ->
-            when (level) {
-                2 -> "(${card.mainPrompt}:1.2)"
-                3 -> "(${card.mainPrompt}:1.6)"
-                else -> card.mainPrompt
-            }
-        } + targetMainPrompt).filter { it.isNotEmpty() }.joinToString(", ").trim()
-        
-        val finalNegativePrompt = (allAppliedPrompts.map { it.first.negativePrompt } + targetNegativePrompt)
-            .filter { it.isNotEmpty() }.distinct().joinToString(", ").trim()
-            
-        return finalMainPrompt to finalNegativePrompt
-    }
-
-    private fun showBulkThumbnailGenerationDialog(category: String) {
-        val cards = PromptCardManager.promptCards.filter { it.category == category }
-        BulkThumbnailDialog.show(
-            activity = this,
-            title = "カードの一括サムネイル",
-            entries = cards.map { BulkThumbnailPickerPolicy.entry(it.id, it.label, it.thumbnailUri?.toString()) }
-        ) { ids ->
-            val selected = cards.filter { it.id in ids.toSet() }
-            val items = selected.map { card ->
-                val (p, np) = getConcatenatedPromptForCard(card.mainPrompt, card.negativePrompt)
-                ThumbnailBindPolicy.Item(
-                    ThumbnailBindPolicy.Target.card(card.id),
-                    thumbnailRequest(p, np)
-                )
-            }
-            ThumbnailGenerationCoordinator.start(this, items)
-        }
-    }
-
-    private fun showBulkPresetThumbnailGenerationDialog(category: String) {
-        val presets = PresetManager.presets.filter { it.category == category }
-        BulkThumbnailDialog.show(
-            activity = this,
-            title = "プリセットの一括サムネイル",
-            entries = presets.map { BulkThumbnailPickerPolicy.entry(it.id, it.name, it.thumbnailUri?.toString()) }
-        ) { ids ->
-            val selected = presets.filter { it.id in ids.toSet() }
-            val items = selected.mapNotNull { preset ->
-                val request = thumbnailRequestForPreset(preset) ?: return@mapNotNull null
-                ThumbnailBindPolicy.Item(ThumbnailBindPolicy.Target.preset(preset.id), request)
-            }
-            if (items.isEmpty()) {
-                Toast.makeText(this, "カードもランダム対象も無い。", Toast.LENGTH_SHORT).show()
-                return@show
-            }
-            ThumbnailGenerationCoordinator.start(this, items)
-        }
-    }
-
-    private fun thumbnailRequestForPreset(preset: Preset): AgentGenerationRequest? =
-        PresetThumbnailPromptPolicy.request(
-            preset = preset,
-            roster = PromptCardManager.promptCards.toList(),
-            randomizerIncludedIds = PromptCardManager.randomizerIncludedIds.toSet(),
-            chance = { Random.nextInt(100) },
-            pickIndex = { size -> Random.nextInt(size) }
-        )
-
     private fun requestIgnoreBatteryOptimizations() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val intent = Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
@@ -2609,391 +1804,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
-    private fun showPresetCategorySettingsDialog(category: String) {
-        CategorySettingsDialog.show(
-            activity = this,
-            category = category,
-            title = "プリセット分類の設定",
-            deleteMessage = "カテゴリー『$category』および含まれるすべてのプリセットを削除します。よろしいですか？",
-            onSave = { newName ->
-                PresetManager.renameCategory(this, category, newName)
-                presetAdapter.updateList(PresetManager.presets)
-            },
-            onDelete = {
-                PresetManager.deleteCategory(this, category)
-                presetAdapter.updateList(PresetManager.presets)
-            },
-            onBulkThumbnails = { showBulkPresetThumbnailGenerationDialog(category) }
-        )
-    }
-
-    private fun updateGenSettingsUI() {
-        tvSettingResolution.text = previewOf(BuilderGenSettingPolicy.Kind.RESOLUTION)
-        tvSettingSteps.text = previewOf(BuilderGenSettingPolicy.Kind.STEPS)
-        tvSettingBatch.text = previewOf(BuilderGenSettingPolicy.Kind.BATCH)
-        tvSettingSampler.text = previewOf(BuilderGenSettingPolicy.Kind.SAMPLER)
-    }
-
-    private fun previewOf(kind: BuilderGenSettingPolicy.Kind): String =
-        BuilderGenSettingPolicy.preview(kind, builderGenSettings())
-
-    private fun saveGenSettings() {
-        getSharedPreferences("settings", Context.MODE_PRIVATE).edit().apply {
-            putInt("gen_width", genWidth)
-            putInt("gen_height", genHeight)
-            putInt("gen_steps", genSteps)
-            putInt("gen_batch_count", genBatchCount)
-            putString("gen_sampler", genSampler)
-        }.apply()
-        updateGenSettingsUI()
-        // ユーザーによる設定変更なら履歴へ。復元/プリセット適用/リセット中は suspend されており無視される。
-        commitBuilderState()
-    }
-
-    /** Builder 上部4ボタン共通のポップアップ。スワイプと数値入力を同じ画面で扱う。 */
-    private fun showGenSettingDialog(kind: BuilderGenSettingPolicy.Kind) {
-        GenSettingDialog.show(this, kind, builderGenSettings()) { settings ->
-            genWidth = settings.width
-            genHeight = settings.height
-            genSteps = settings.steps
-            genBatchCount = settings.batch
-            genSampler = settings.sampler
-            saveGenSettings()
-        }
-    }
-
-    private fun builderGenSettings(): BuilderGenSettingPolicy.Settings =
-        BuilderGenSettingPolicy.Settings(genWidth, genHeight, genSteps, genBatchCount, genSampler)
-
-    private fun showEditPromptCardDialog(card: PromptCard?, initialCategory: String = "未分類") {
-        val (_, dialogView) = Md3PopupDialog.inflate(this, R.layout.dialog_edit_prompt_card)
-        val etCategory = dialogView.findViewById<AutoCompleteTextView>(R.id.et_card_category)
-        val etLabel = dialogView.findViewById<EditText>(R.id.et_card_label)
-        val etMainPrompt = dialogView.findViewById<EditText>(R.id.et_main_prompt)
-        val etNegativePrompt = dialogView.findViewById<EditText>(R.id.et_negative_prompt)
-        val tvAppliedTags = dialogView.findViewById<TextView>(R.id.tv_applied_tags_display)
-        val btnEditAppliedTags = dialogView.findViewById<Button>(R.id.btn_edit_applied_tags)
-        ivDialogThumbnailPreview = dialogView.findViewById(R.id.iv_card_thumbnail_preview)
-        val btnPickThumbnail = dialogView.findViewById<Button>(R.id.btn_pick_card_thumbnail)
-        val btnGenerateThumbnail = dialogView.findViewById<Button>(R.id.btn_generate_card_thumbnail)
-        val btnAiConvertPrompt = dialogView.findViewById<View>(R.id.btn_ai_convert_prompt_card)
-        val btnDelete = dialogView.findViewById<Button>(R.id.btn_delete_card)
-        val btnCancel = dialogView.findViewById<Button>(R.id.btn_cancel_edit)
-        val btnSave = dialogView.findViewById<Button>(R.id.btn_save_card)
-
-        val cbUseRandomizer = dialogView.findViewById<android.widget.CompoundButton>(R.id.cb_use_individual_randomizer)
-        val llRandomizerSettings = dialogView.findViewById<LinearLayout>(R.id.ll_randomizer_settings)
-        val etRandomProbability = dialogView.findViewById<android.widget.TextView>(R.id.et_random_probability)
-        val sbRandomProbability = dialogView.findViewById<com.google.android.material.slider.Slider>(R.id.sb_random_probability)
-
-        val tempAppliedTags = mutableSetOf<String>()
-        var boundCardId = card?.id
-
-        if (card != null) {
-            bindPromptCardCategoryPicker(etCategory, card.category)
-            etLabel.setText(card.label)
-            etMainPrompt.setText(card.mainPrompt)
-            etNegativePrompt.setText(card.negativePrompt)
-            tempAppliedTags.addAll(card.appliedTags)
-            tempCardThumbnailUri = card.thumbnailUri
-            loadThumbnailPreview(card.thumbnailUri)
-            cbUseRandomizer.isChecked = card.useIndividualRandomizer
-            etRandomProbability.setText(card.randomizerProbability.toString())
-            sbRandomProbability.value = card.randomizerProbability.toFloat()
-            btnDelete.visibility = View.VISIBLE
-        } else {
-            bindPromptCardCategoryPicker(etCategory, initialCategory)
-            tempCardThumbnailUri = null
-            loadThumbnailPreview(null)
-            cbUseRandomizer.isChecked = false
-            etRandomProbability.setText("50")
-            sbRandomProbability.value = 50f
-        }
-
-        llRandomizerSettings.visibility = if (cbUseRandomizer.isChecked) View.VISIBLE else View.GONE
-        cbUseRandomizer.setOnCheckedChangeListener { _, isChecked ->
-            llRandomizerSettings.visibility = if (isChecked) View.VISIBLE else View.GONE
-        }
-
-        sbRandomProbability.addOnChangeListener { slider, value, fromUser ->
-            if (fromUser) {
-                etRandomProbability.text = value.toInt().toString()
-            }
-        }
-
-
-
-        fun updateAppliedTagsDisplay() {
-            if (tempAppliedTags.isEmpty()) {
-                tvAppliedTags.text = "なし"
-                tvAppliedTags.setTextColor(Color.GRAY)
-            } else {
-                tvAppliedTags.text = tempAppliedTags.joinToString(", ")
-                tvAppliedTags.setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
-            }
-        }
-        updateAppliedTagsDisplay()
-
-        btnEditAppliedTags.setOnClickListener {
-            val pickerDialogView = LayoutInflater.from(this).inflate(R.layout.dialog_tag_picker, null)
-            val rvTags = pickerDialogView.findViewById<RecyclerView>(R.id.recycler_view_tags)
-            val btnDone = pickerDialogView.findViewById<Button>(R.id.btn_dialog_done)
-            val pickerAdapter = CategorizedTagPickerAdapter(tempAppliedTags) { _, _ -> }
-            rvTags.layoutManager = GridLayoutManager(this, 3)
-            rvTags.adapter = pickerAdapter
-            pickerAdapter.refreshItems(this)
-            val pickerDialog = AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper).setView(pickerDialogView).create()
-            btnDone.setOnClickListener { updateAppliedTagsDisplay(); pickerDialog.dismiss() }
-            pickerDialog.show()
-        }
-
-        btnAiConvertPrompt.setOnClickListener {
-            PromptCardAiDialog(this).show(
-                cardLabel = etLabel.text.toString(),
-                existingMain = etMainPrompt.text.toString(),
-                existingNegative = etNegativePrompt.text.toString()
-            ) { converted ->
-                etMainPrompt.setText(converted.mainPrompt)
-                etNegativePrompt.setText(converted.negativePrompt)
-            }
-        }
-
-        val previewListener = ThumbnailBinder.Listener { target, uri ->
-            if (target.kind == ThumbnailBindPolicy.KIND_CARD && target.id == boundCardId) {
-                tempCardThumbnailUri = uri
-                loadThumbnailPreview(uri)
-            }
-        }
-        ThumbnailBinder.addListener(previewListener)
-
-        btnGenerateThumbnail.setOnClickListener {
-            val pMain = etMainPrompt.text.toString().trim()
-            val pNeg = etNegativePrompt.text.toString().trim()
-            if (pMain.isEmpty()) {
-                Toast.makeText(this, "プロンプトを入力してください。", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            if (boundCardId == null) boundCardId = UUID.randomUUID().toString()
-            val (p, np) = getConcatenatedPromptForCard(pMain, pNeg)
-            ThumbnailGenerationCoordinator.start(
-                this,
-                listOf(
-                    ThumbnailBindPolicy.Item(
-                        ThumbnailBindPolicy.Target.card(boundCardId!!),
-                        thumbnailRequest(p, np)
-                    )
-                )
-            )
-        }
-
-        val dialog = Md3PopupDialog.show(this, dialogView)
-        val editorKey = card?.id ?: UUID.randomUUID().toString()
-        dialogView.findViewById<View>(R.id.btn_card_concierge).apply {
-            visibility = View.VISIBLE
-            setOnClickListener {
-                ConciergeEditorDialog.show(this@MainActivity, read = {
-                    if (dialog.isShowing) {
-                        ConciergeEditorPolicy.Draft(
-                            editorKey, ConciergeEditorPolicy.Kind.CARD,
-                            "${etCategory.text} / ${etLabel.text}",
-                            etMainPrompt.text.toString(), etNegativePrompt.text.toString()
-                        )
-                    } else {
-                        null
-                    }
-                }, apply = { draft ->
-                    etMainPrompt.setText(draft.main)
-                    etNegativePrompt.setText(draft.negative)
-                })
-            }
-        }
-
-        dialog.setOnDismissListener { ThumbnailBinder.removeListener(previewListener) }
-
-        btnPickThumbnail.setOnClickListener {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "image/*"
-            }
-            pickCardThumbnailLauncher.launch(intent)
-        }
-
-        btnDelete.setOnClickListener {
-            if (card != null) {
-                PromptCardManager.deleteCard(this, card)
-                promptCardAdapter.updateList(PromptCardManager.promptCards)
-                notifyLiveBatchBuilderChanged()
-                dialog.dismiss()
-            }
-        }
-
-        btnCancel.setOnClickListener { dialog.dismiss() }
-
-        btnSave.setOnClickListener {
-            val label = etLabel.text.toString().trim()
-            val category = etCategory.text.toString().trim().ifEmpty { "未分類" }
-            if (label.isEmpty()) {
-                Toast.makeText(this, "ラベルを入力してね", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            if (card == null) {
-                val newId = boundCardId ?: UUID.randomUUID().toString()
-                val newCard = PromptCard(
-                    id = newId,
-                    label = label,
-                    mainPrompt = etMainPrompt.text.toString().trim(),
-                    negativePrompt = etNegativePrompt.text.toString().trim(),
-                    thumbnailUri = ThumbnailBinder.resolveForSave(
-                        this,
-                        ThumbnailBindPolicy.KIND_CARD,
-                        newId,
-                        tempCardThumbnailUri
-                    ),
-                    category = category,
-                    appliedTags = tempAppliedTags,
-                    useIndividualRandomizer = cbUseRandomizer.isChecked,
-                    randomizerProbability = sbRandomProbability.value.toInt()
-                )
-                PromptCardManager.addCard(this, newCard)
-            } else {
-                card.label = label
-                card.category = category
-                card.mainPrompt = etMainPrompt.text.toString().trim()
-                card.negativePrompt = etNegativePrompt.text.toString().trim()
-                card.thumbnailUri = ThumbnailBinder.resolveForSave(
-                    this,
-                    ThumbnailBindPolicy.KIND_CARD,
-                    card.id,
-                    tempCardThumbnailUri
-                )
-                card.appliedTags.clear()
-                card.appliedTags.addAll(tempAppliedTags)
-                card.useIndividualRandomizer = cbUseRandomizer.isChecked
-                card.randomizerProbability = sbRandomProbability.value.toInt()
-                PromptCardManager.saveCards(this)
-            }
-            promptCardAdapter.updateList(PromptCardManager.promptCards)
-            notifyLiveBatchBuilderChanged()
-            dialog.dismiss()
-        }
-    }
-
-    private fun showResetBuilderDialog() {
-        val prefs = getSharedPreferences("reset_builder_prefs", Context.MODE_PRIVATE)
-        val resetSettings = prefs.getBoolean("reset_gen_settings", true)
-        val resetSelection = prefs.getBoolean("reset_card_selection", true)
-        val resetRandomOn = prefs.getBoolean("reset_random_on_off", true)
-        val resetRandomInclusion = prefs.getBoolean("reset_random_inclusion", true)
-
-        val dialogView = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(64, 32, 64, 32)
-            
-            val cbSettings = CheckBox(context).apply { text = "生成設定のリセット"; isChecked = resetSettings; setTextColor(Color.WHITE) }
-            val cbSelection = CheckBox(context).apply { text = "選択中のカードをクリア"; isChecked = resetSelection; setTextColor(Color.WHITE) }
-            val cbRandomOn = CheckBox(context).apply { text = "ランダマイザーのON/OFFを解除"; isChecked = resetRandomOn; setTextColor(Color.WHITE) }
-            val cbRandomInclusion = CheckBox(context).apply { text = "ランダマイザーの個別指定をクリア"; isChecked = resetRandomInclusion; setTextColor(Color.WHITE) }
-            
-            addView(cbSettings)
-            addView(cbSelection)
-            addView(cbRandomOn)
-            addView(cbRandomInclusion)
-        }
-
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("一括リセット")
-            .setView(dialogView)
-            .setPositiveButton("実行") { _, _ ->
-                val cbSettings = (dialogView.getChildAt(0) as CheckBox).isChecked
-                val cbSelection = (dialogView.getChildAt(1) as CheckBox).isChecked
-                val cbRandomOn = (dialogView.getChildAt(2) as CheckBox).isChecked
-                val cbRandomInclusion = (dialogView.getChildAt(3) as CheckBox).isChecked
-
-                prefs.edit().apply {
-                    putBoolean("reset_gen_settings", cbSettings)
-                    putBoolean("reset_card_selection", cbSelection)
-                    putBoolean("reset_random_on_off", cbRandomOn)
-                    putBoolean("reset_random_inclusion", cbRandomInclusion)
-                }.apply()
-
-                suspendBuilderHistory = true
-                try {
-                    if (cbSettings) {
-                        genWidth = 720
-                        genHeight = 1280
-                        genSteps = 20
-                        genBatchCount = 1
-                        genSampler = "Euler a"
-                        saveGenSettings()
-                    }
-                    if (cbSelection) {
-                        PromptCardManager.selectionLevels.clear()
-                    }
-                    if (cbRandomOn) {
-                        PromptCardManager.randomEnabledCategories.clear()
-                    }
-                    if (cbRandomInclusion) {
-                        PromptCardManager.randomizerIncludedIds.clear()
-                        PromptCardManager.promptCards.forEach {
-                            it.useIndividualRandomizer = false
-                            it.randomizerProbability = 50
-                        }
-                    }
-
-                    if (cbSelection || cbRandomOn || cbRandomInclusion) {
-                        PromptCardManager.saveCards(this)
-                        promptCardAdapter.updateList(PromptCardManager.promptCards)
-                        updateSelectedCardStrip()
-                    }
-                } finally {
-                    suspendBuilderHistory = false
-                }
-                commitBuilderState()
-                Toast.makeText(this, "リセットが完了しました。", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
-    }
-
-
-
-
-    private fun thumbnailRequest(
-        prompt: String,
-        negativePrompt: String,
-        steps: Int = 20,
-        sampler: String = "Euler a"
-    ): AgentGenerationRequest = AgentGenerationRequest(
-        prompt = prompt,
-        negativePrompt = negativePrompt,
-        width = 1080,
-        height = 1920,
-        steps = steps,
-        samplerName = sampler,
-        purpose = "thumbnail"
-    )
-
-    private fun showGenerationErrorDialog() {
-        val errorText = StabilityManager.lastErrorText()
-        // 自動でクリップボードにもコピー
-        val clipboard = getSystemService(android.content.ClipboardManager::class.java)
-        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("gen_error", errorText))
-        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-            .setTitle("画像生成エラー")
-            .setMessage(errorText)
-            .setPositiveButton("閉じる", null)
-            .setNegativeButton("コピー") { _, _ ->
-                clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("gen_error", errorText))
-                Toast.makeText(this, "エラー文をコピーしました", Toast.LENGTH_SHORT).show()
-            }
-            .create()
-        dialog.show()
-        // メッセージ部分をスクロール＆選択可能に
-        dialog.findViewById<android.widget.TextView>(android.R.id.message)?.apply {
-            setTextIsSelectable(true)
-            textSize = 12f
-        }
-    }
 
     override fun onBackPressed() {
         if (allImagesAdapter.isSelectionMode) {
@@ -4700,135 +3510,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.edit().putString("xai_api_key", input.text.toString().trim()).apply()
             Toast.makeText(this, "API Keyを保存しました。", Toast.LENGTH_SHORT).show()
         }.setNegativeButton("キャンセル", null).show()
-    }
-
-    private fun showAiPromptDialog() {
-        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
-        val defaultSystemPrompt = """
-            あなたはAIキャラクターチャットのコンテキスト設計におけるスペシャリストです。
-            このアプリは、複数の独立した『タグ』をパズルのように組み合わせることで一人のキャラクターを完成させる『非破壊적・プロシージャル・コンテキスト・システム』を採用しています。
-
-            あなたの任務は、指定されたタグの要素を, 以下の制約を遵守しながらAIチャット内に正しく、かつ奥深く『召喚』するための指示書（プロンプト）を書き出すことです。
-
-            【厳守すべき設計指針】
-            1. **文字数と簡潔さ**: 300文字から500文字以内で簡潔に記述してください。ただし、その要素が正しく, かつ奥深くチャットの中に反映されるような密度の高い内容にしてください。
-            2. **独立性の原則（カプセル化）**: 指定されたタグの 担当領域のみを記述してください。他の領域に干渉することは厳禁です。
-            3. **肉体美と官能性の描写**: 身体部位や容姿に関する入力の場合、その質感、形状、魅力を官能적かつ詩的な語彙で描写し、キャラクター設定として汎用性の高い濃厚な内容にしてください。
-            4. **直接的な召喚**: AIキャラクターがその設定を深く自己に刻み込み、なりきるための『純粋な設定文』のみを出力してください。挨拶や解説は一切不要です。
-            5. **キャラの セリフへの影響防止**: キャラのセリフに直接的な影響を与えないため、例文（セリフ例）は作らないようにしてください。
-
-            【出力例】
-            ターゲットタグ: 「ドヤ顔」
-            出力例:
-            キャラクターは現在の状況と、今自分が身につけている格好に対して、絶対的な自信と強い満足感を抱いています。常に胸を張り、得意げで鼻高々な「ドヤ顔」を浮かべて会話をします。自分の魅力や、今のシチュエーションがいかに自分に有利で似合っているかを隠すことなく全面的にアピールします。会話の端々に「自分のすごさを分かってほしい」「褒められたい」という優越感や自己肯定感の高さがにじみ出ます。
-        """.trimIndent()
-
-        fun getProfiles(): MutableList<JSONObject> {
-            val json = prefs.getString("ai_system_prompt_profiles", null)
-            if (json == null) {
-                val old = prefs.getString("ai_system_prompt", null)
-                val initial = JSONObject().apply { 
-                    put("name", "メイン")
-                    put("content", old ?: defaultSystemPrompt) 
-                }
-                return mutableListOf(initial)
-            }
-            val arr = JSONArray(json)
-            val list = mutableListOf<JSONObject>()
-            for (i in 0 until arr.length()) list.add(arr.getJSONObject(i))
-            return list
-        }
-
-        fun saveProfiles(list: List<JSONObject>) {
-            val arr = JSONArray()
-            list.forEach { arr.put(it) }
-            prefs.edit().putString("ai_system_prompt_profiles", arr.toString()).apply()
-        }
-
-        val profiles = getProfiles()
-        val names = profiles.map { it.getString("name") }.toTypedArray()
-
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("AI指示プロファイル管理")
-            .setItems(names) { _, which ->
-                val profile = profiles[which]
-                val editView = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(64, 32, 64, 32)
-                    val etName = EditText(context).apply { 
-                        setText(profile.getString("name"))
-                        setTextColor(Color.WHITE)
-                        hint = "プロファイル名"
-                    }
-                    val etContent = EditText(context).apply {
-                        setText(profile.getString("content"))
-                        setLines(12)
-                        setTextColor(Color.WHITE)
-                        gravity = android.view.Gravity.TOP
-                        isSingleLine = false
-                        inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                    }
-                    addView(TextView(context).apply { text = "プロファイル名"; setTextColor(Color.GRAY) })
-                    addView(etName)
-                    addView(TextView(context).apply { text = "システムプロンプト内容"; setTextColor(Color.GRAY); setPadding(0, 32, 0, 0) })
-                    addView(etContent)
-                    tag = arrayOf(etName, etContent)
-                }
-
-                AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-                    .setTitle("指示内容の編集")
-                    .setView(editView)
-                    .setPositiveButton("保存") { _, _ ->
-                        val (en, ec) = editView.tag as Array<EditText>
-                        profile.put("name", en.text.toString().trim())
-                        profile.put("content", ec.text.toString().trim())
-                        saveProfiles(profiles)
-                        Toast.makeText(this, "保存したわよ！", Toast.LENGTH_SHORT).show()
-                    }
-                    .setNeutralButton("削除") { _, _ ->
-                        if (profiles.size > 1) {
-                            profiles.removeAt(which)
-                            saveProfiles(profiles)
-                            showAiPromptDialog()
-                        } else {
-                            Toast.makeText(this, "最後の1つは消せないわ！", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                    .setNegativeButton("戻る") { _, _ -> showAiPromptDialog() }
-                    .show()
-            }
-            .setPositiveButton("新規作成") { _, _ ->
-                val addView = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(64, 32, 64, 32)
-                    val etName = EditText(context).apply { hint = "例: 人物設定用"; setTextColor(Color.WHITE) }
-                    val etContent = EditText(context).apply { 
-                        setText(defaultSystemPrompt)
-                        setLines(10); setTextColor(Color.WHITE)
-                        gravity = android.view.Gravity.TOP; isSingleLine = false
-                        inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                    }
-                    addView(etName); addView(etContent)
-                    tag = arrayOf(etName, etContent)
-                }
-                AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-                    .setTitle("プロファイルの追加")
-                    .setView(addView)
-                    .setPositiveButton("追加") { _, _ ->
-                        val (en, ec) = addView.tag as Array<EditText>
-                        val newProfile = JSONObject().apply {
-                            put("name", en.text.toString().trim().ifEmpty { "無題" })
-                            put("content", ec.text.toString().trim())
-                        }
-                        profiles.add(newProfile)
-                        saveProfiles(profiles)
-                        showAiPromptDialog()
-                    }
-                    .setNegativeButton("キャンセル", null)
-                    .show()
-            }
-            .setNegativeButton("閉じる", null)
-            .show()
     }
 
     private fun showQuickSortDialog() {

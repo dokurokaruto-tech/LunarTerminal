@@ -250,12 +250,7 @@
         </service>
 
         <!-- 画像生成用フォアグラウンドサービス -->
-        <service
-            android:name=".GenerationService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
-
-        <!-- ローカルLLM推論用フォアグラウンドサービス -->
+<!-- ローカルLLM推論用フォアグラウンドサービス -->
         <service
             android:name=".LlmForegroundService"
             android:exported="false"

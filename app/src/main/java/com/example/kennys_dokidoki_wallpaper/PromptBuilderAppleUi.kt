@@ -11,6 +11,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.FrameLayout
+import android.text.InputType
+import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -18,7 +20,10 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.widget.NestedScrollView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
@@ -72,6 +77,7 @@ class PromptBuilderAppleUi(
     private var lastAutoProbeMs: Long = 0L
     private var wasBuilderVisible: Boolean = false
     private var visibilityListenerAttached: Boolean = false
+    private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
 
     fun attach() {
         GenerationAgentClient.clearLegacyColabData(activity)
@@ -90,15 +96,26 @@ class PromptBuilderAppleUi(
     private fun attachAutoConnectObserver() {
         if (visibilityListenerAttached) return
         visibilityListenerAttached = true
-        builderRoot.viewTreeObserver.addOnGlobalLayoutListener(
-            ViewTreeObserver.OnGlobalLayoutListener {
-                val isNowVisible = builderRoot.visibility == View.VISIBLE && builderRoot.isShown
-                if (isNowVisible && !wasBuilderVisible) {
-                    autoConnectIfNeeded()
-                }
-                wasBuilderVisible = isNowVisible
+        val listener = ViewTreeObserver.OnGlobalLayoutListener {
+            val isNowVisible = builderRoot.visibility == View.VISIBLE && builderRoot.isShown
+            if (isNowVisible && !wasBuilderVisible) {
+                autoConnectIfNeeded()
             }
-        )
+            wasBuilderVisible = isNowVisible
+        }
+        globalLayoutListener = listener
+        builderRoot.viewTreeObserver.addOnGlobalLayoutListener(listener)
+        activity.lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) {
+                globalLayoutListener?.let { l ->
+                    if (builderRoot.viewTreeObserver.isAlive) {
+                        builderRoot.viewTreeObserver.removeOnGlobalLayoutListener(l)
+                    }
+                }
+                globalLayoutListener = null
+                visibilityListenerAttached = false
+            }
+        })
     }
 
     private fun autoConnectIfNeeded() {
@@ -322,7 +339,7 @@ class PromptBuilderAppleUi(
                         PromptCardManager.toggleCollapsed(activity, cat)
                         onCardListChanged()
                     }
-                    scrollToCardsSection()
+                    scrollToCategory(cat)
                 }
             }
 
@@ -344,11 +361,25 @@ class PromptBuilderAppleUi(
         }
     }
 
-    private fun scrollToCardsSection() {
-        builderScroll.post {
-            val top = recyclerPromptCards.top
-            builderScroll.smoothScrollTo(0, top)
+    private fun scrollToCategory(category: String, attempts: Int = 0) {
+        val adapter = recyclerPromptCards.adapter as? PromptCardAdapter
+        val pos = adapter?.findPositionOfHeader(category) ?: -1
+        if (pos < 0) {
+            builderScroll.post { builderScroll.smoothScrollTo(0, recyclerPromptCards.top) }
+            return
         }
+        val lm = recyclerPromptCards.layoutManager as? LinearLayoutManager
+        val itemView = lm?.findViewByPosition(pos)
+        if (itemView == null) {
+            if (attempts < 8) {
+                recyclerPromptCards.post { scrollToCategory(category, attempts + 1) }
+            } else {
+                builderScroll.post { builderScroll.smoothScrollTo(0, recyclerPromptCards.top) }
+            }
+            return
+        }
+        val target = (recyclerPromptCards.top + itemView.top - dp(12)).coerceAtLeast(0)
+        builderScroll.smoothScrollTo(0, target)
     }
 
     private fun refreshMiniStudioPill() {
@@ -398,194 +429,296 @@ class PromptBuilderAppleUi(
         }
         scroll.addView(root)
 
-        // ハンドル
-        root.addView(View(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(4)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(14)
+        fun renderContent() {
+            root.removeAllViews()
+
+            // ハンドル
+            root.addView(View(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(4)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    bottomMargin = dp(14)
+                }
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#44FFFFFF"))
+                    cornerRadius = dpf(2f)
+                }
+            })
+
+            // タイトル行
+            val headRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(16)
+                }
             }
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#44FFFFFF"))
-                cornerRadius = dpf(2f)
+            headRow.addView(TextView(activity).apply {
+                text = "Generation Studio"
+                textSize = 20f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            headRow.addView(makeChip("閉じる", active = false) { dialog.dismiss() })
+            root.addView(headRow)
+
+            // 1. 生成エンジン（PC Forge 専用）
+            root.addView(makeSectionTitle("接続先"))
+            val engineRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(16)
+                }
             }
-        })
-
-        // タイトル行
-        val headRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(16)
+            val pcStatusText = when {
+                isProbing -> "PC 接続中…"
+                lastEngineReachable == true -> "PC Forge 接続OK"
+                else -> "PC Forge 再接続"
             }
-        }
-        headRow.addView(TextView(activity).apply {
-            text = "Generation Studio"
-            textSize = 20f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        headRow.addView(makeChip("閉じる", active = false) { dialog.dismiss() })
-        root.addView(headRow)
+            engineRow.addView(makeChip(pcStatusText, active = lastEngineReachable == true) {
+                dialog.dismiss()
+                probeActiveEngine(showToast = true)
+            })
+            root.addView(engineRow)
 
-        // 1. 生成エンジン（PC Forge 専用）
-        root.addView(makeSectionTitle("接続先"))
-        val engineRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(16)
+            // 2. 解像度プリセット
+            val prefs = activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            val curW = prefs.getInt("gen_width", BuilderGenSettingPolicy.DEFAULT_WIDTH)
+            val curH = prefs.getInt("gen_height", BuilderGenSettingPolicy.DEFAULT_HEIGHT)
+            val curSteps = prefs.getInt("gen_steps", BuilderGenSettingPolicy.DEFAULT_STEPS)
+            val curBatch = prefs.getInt("gen_batch_count", BuilderGenSettingPolicy.DEFAULT_BATCH)
+            val curSampler = prefs.getString("gen_sampler", BuilderGenSettingPolicy.DEFAULT_SAMPLER)
+                ?: BuilderGenSettingPolicy.DEFAULT_SAMPLER
+            val curCfg = BuilderGenSettingPolicy.sanitizeCfgScale(
+                prefs.getFloat(BuilderGenSettingPolicy.KEY_CFG_SCALE, BuilderGenSettingPolicy.DEFAULT_CFG_SCALE)
+            )
+            val curSeedLock = prefs.getLong(BuilderGenSettingPolicy.KEY_SEED_LOCK, -1L).takeIf { it >= 0L }
+            val curBaseNegative = prefs.getString(BuilderGenSettingPolicy.KEY_BASE_NEGATIVE, "") ?: ""
+
+            root.addView(makeSectionTitle("解像度 ($curW × $curH)"))
+            root.addView(makeHorizontalChipRow(
+                BuilderGenSettingPolicy.SIZE_PRESETS.map { sp ->
+                    "${sp.label} (${sp.width}×${sp.height})" to (sp.width == curW && sp.height == curH)
+                }
+            ) { idx ->
+                val sp = BuilderGenSettingPolicy.SIZE_PRESETS[idx]
+                prefs.edit().putInt("gen_width", sp.width).putInt("gen_height", sp.height).apply()
+                onGenSettingsChanged()
+                renderContent()
+            })
+
+            // 3. バッチ枚数
+            val batchChoices = listOf(1, 2, 4, 8, 12)
+            root.addView(makeSectionTitle("生成枚数 ($curBatch 枚)"))
+            root.addView(makeHorizontalChipRow(
+                batchChoices.map { b -> "${b}枚" to (b == curBatch) }
+            ) { idx ->
+                prefs.edit().putInt("gen_batch_count", batchChoices[idx]).apply()
+                onGenSettingsChanged()
+                renderContent()
+            })
+
+            // 4. Steps
+            val stepChoices = listOf(15, 20, 25, 28, 35)
+            root.addView(makeSectionTitle("Steps ($curSteps)"))
+            root.addView(makeHorizontalChipRow(
+                stepChoices.map { s -> "$s" to (s == curSteps) }
+            ) { idx ->
+                prefs.edit().putInt("gen_steps", stepChoices[idx]).apply()
+                onGenSettingsChanged()
+                renderContent()
+            })
+
+            // 5. Sampler（BuilderGenSettingPolicy と完全統一）
+            val samplerChoices = BuilderGenSettingPolicy.SAMPLERS
+            root.addView(makeSectionTitle("Sampler ($curSampler)"))
+            root.addView(makeHorizontalChipRow(
+                samplerChoices.map { s -> s to (s == curSampler) }
+            ) { idx ->
+                prefs.edit().putString("gen_sampler", samplerChoices[idx]).apply()
+                onGenSettingsChanged()
+                renderContent()
+            })
+
+            // 6. CFG Scale（プロンプト忠実度）
+            val cfgPresets = BuilderGenSettingPolicy.CFG_PRESETS
+            root.addView(makeSectionTitle("CFG Scale (${BuilderGenSettingPolicy.formatCfgScale(curCfg)})"))
+            root.addView(makeHorizontalChipRow(
+                cfgPresets.map { v ->
+                    BuilderGenSettingPolicy.formatCfgScale(v) to (kotlin.math.abs(v - curCfg) < 0.05f)
+                }
+            ) { idx ->
+                prefs.edit().putFloat(BuilderGenSettingPolicy.KEY_CFG_SCALE, cfgPresets[idx]).apply()
+                onGenSettingsChanged()
+                renderContent()
+            })
+
+            // 7. Seed 固定
+            val seedTitle = if (curSeedLock != null) "Seed（固定: $curSeedLock）" else "Seed（毎回ランダム）"
+            root.addView(makeSectionTitle(seedTitle))
+            val seedRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(14)
+                }
             }
-        }
-        val pcStatusText = when {
-            isProbing -> "PC 接続中…"
-            lastEngineReachable == true -> "PC Forge 接続OK"
-            else -> "PC Forge 再接続"
-        }
-        engineRow.addView(makeChip(pcStatusText, active = lastEngineReachable == true) {
-            dialog.dismiss()
-            probeActiveEngine(showToast = true)
-        })
-        root.addView(engineRow)
+            seedRow.addView(makeChip("ランダム", active = curSeedLock == null) {
+                prefs.edit().putLong(BuilderGenSettingPolicy.KEY_SEED_LOCK, -1L).apply()
+                onGenSettingsChanged()
+                renderContent()
+            })
+            seedRow.addView(makeChip(if (curSeedLock != null) "シード変更…" else "シードを固定…", active = curSeedLock != null) {
+                showSeedInputDialog(curSeedLock) { newSeed ->
+                    prefs.edit().putLong(BuilderGenSettingPolicy.KEY_SEED_LOCK, newSeed ?: -1L).apply()
+                    onGenSettingsChanged()
+                    renderContent()
+                }
+            })
+            root.addView(seedRow)
 
-        // 2. 解像度プリセット
-        val prefs = activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
-        val curW = prefs.getInt("gen_width", BuilderGenSettingPolicy.DEFAULT_WIDTH)
-        val curH = prefs.getInt("gen_height", BuilderGenSettingPolicy.DEFAULT_HEIGHT)
-        val curSteps = prefs.getInt("gen_steps", BuilderGenSettingPolicy.DEFAULT_STEPS)
-        val curBatch = prefs.getInt("gen_batch_count", BuilderGenSettingPolicy.DEFAULT_BATCH)
-        val curSampler = prefs.getString("gen_sampler", BuilderGenSettingPolicy.DEFAULT_SAMPLER)
-            ?: BuilderGenSettingPolicy.DEFAULT_SAMPLER
+            // 8. 共通ベースネガティブプロンプト
+            val baseNegLabel = if (curBaseNegative.isBlank()) "共通ネガティブプロンプト（未設定）" else "共通ネガティブプロンプト（設定中）"
+            root.addView(makeSectionTitle(baseNegLabel))
+            root.addView(TextView(activity).apply {
+                text = curBaseNegative.ifBlank { "タップして全生成に共通適用するネガティブプロンプトを編集…" }
+                textSize = 12f
+                maxLines = 3
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(if (curBaseNegative.isBlank()) Color.parseColor("#6E6E76") else colorTextPrimary)
+                setPadding(dp(14), dp(11), dp(14), dp(11))
+                background = GradientDrawable().apply {
+                    setColor(colorSurfaceRaised)
+                    cornerRadius = dpf(14f)
+                    setStroke(dp(1).coerceAtLeast(1), if (curBaseNegative.isBlank()) colorBorder else colorCrimson)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(16)
+                }
+                setOnClickListener {
+                    showBaseNegativeEditDialog(curBaseNegative) { updated ->
+                        prefs.edit().putString(BuilderGenSettingPolicy.KEY_BASE_NEGATIVE, updated.trim()).apply()
+                        onGenSettingsChanged()
+                        renderContent()
+                    }
+                }
+            })
 
-        root.addView(makeSectionTitle("解像度 ($curW × $curH)"))
-        root.addView(makeHorizontalChipRow(
-            BuilderGenSettingPolicy.SIZE_PRESETS.map { sp ->
-                "${sp.label} (${sp.width}×${sp.height})" to (sp.width == curW && sp.height == curH)
+            // 9. 現在のプロンプトプレビュー（categoryOrder 順・実生成と同一の重み 1.2 / 1.6）
+            val catIdx = PromptCardManager.categoryOrder.withIndex().associate { it.value to it.index }
+            val cardIdx = PromptCardManager.promptCards.withIndex().associate { it.value.id to it.index }
+            val selectedCards = PromptCardManager.promptCards.mapNotNull { card ->
+                val lv = PromptCardManager.selectionLevels[card.id] ?: 0
+                if (lv > 0) card to lv else null
+            }.sortedWith(
+                compareBy(
+                    { catIdx[it.first.category] ?: Int.MAX_VALUE },
+                    { cardIdx[it.first.id] ?: Int.MAX_VALUE }
+                )
+            )
+            val randomCats = PromptCardManager.categoryOrder.filter {
+                PromptCardManager.randomEnabledCategories.contains(it)
             }
-        ) { idx ->
-            val sp = BuilderGenSettingPolicy.SIZE_PRESETS[idx]
-            prefs.edit().putInt("gen_width", sp.width).putInt("gen_height", sp.height).apply()
-            onGenSettingsChanged()
-            dialog.dismiss()
-            showStudioSheet()
-        })
-
-        // 3. バッチ枚数
-        val batchChoices = listOf(1, 2, 4, 8, 12)
-        root.addView(makeSectionTitle("生成枚数 ($curBatch 枚)"))
-        root.addView(makeHorizontalChipRow(
-            batchChoices.map { b -> "${b}枚" to (b == curBatch) }
-        ) { idx ->
-            prefs.edit().putInt("gen_batch_count", batchChoices[idx]).apply()
-            onGenSettingsChanged()
-            dialog.dismiss()
-            showStudioSheet()
-        })
-
-        // 4. Steps
-        val stepChoices = listOf(15, 20, 25, 28, 35)
-        root.addView(makeSectionTitle("Steps ($curSteps)"))
-        root.addView(makeHorizontalChipRow(
-            stepChoices.map { s -> "$s" to (s == curSteps) }
-        ) { idx ->
-            prefs.edit().putInt("gen_steps", stepChoices[idx]).apply()
-            onGenSettingsChanged()
-            dialog.dismiss()
-            showStudioSheet()
-        })
-
-        // 5. Sampler
-        val samplerChoices = listOf("Euler a", "DPM++ 2M Karras", "DPM++ SDE Karras", "Euler", "DDIM")
-        root.addView(makeSectionTitle("Sampler ($curSampler)"))
-        root.addView(makeHorizontalChipRow(
-            samplerChoices.map { s -> s to (s == curSampler) }
-        ) { idx ->
-            prefs.edit().putString("gen_sampler", samplerChoices[idx]).apply()
-            onGenSettingsChanged()
-            dialog.dismiss()
-            showStudioSheet()
-        })
-
-        // 6. 現在のプロンプトプレビュー
-        val selectedCards = PromptCardManager.promptCards.mapNotNull { card ->
-            val lv = PromptCardManager.selectionLevels[card.id] ?: 0
-            if (lv > 0) card to lv else null
-        }
-        val previewText = if (selectedCards.isEmpty()) {
-            "（選択中のカードがありません）"
-        } else {
-            selectedCards.joinToString(", ") { (c, lv) ->
+            val positivePreview = selectedCards.joinToString(", ") { (c, lv) ->
                 val p = c.mainPrompt.trim()
                 when (lv) {
                     2 -> "($p:1.2)"
-                    3 -> "($p:1.4)"
+                    3 -> "($p:1.6)"
                     else -> p
                 }
             }
-        }
-        root.addView(makeSectionTitle("組み立てプロンプト（選択 ${selectedCards.size}件）"))
-        root.addView(TextView(activity).apply {
-            text = previewText
-            textSize = 12f
-            setTextColor(colorTextSecondary)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = GradientDrawable().apply {
-                setColor(colorSurfaceRaised)
-                cornerRadius = dpf(14f)
-                setStroke(dp(1).coerceAtLeast(1), colorBorder)
+            val cardNegativePreview = selectedCards.map { it.first.negativePrompt.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .joinToString(", ")
+            val negativePreview = BuilderGenSettingPolicy.mergeNegativePrompt(curBaseNegative, cardNegativePreview)
+            val previewText = buildString {
+                if (positivePreview.isEmpty() && randomCats.isEmpty()) {
+                    append("（選択中のカードがありません）")
+                } else {
+                    if (positivePreview.isNotEmpty()) append(positivePreview)
+                    if (randomCats.isNotEmpty()) {
+                        if (isNotEmpty()) append("\n")
+                        append("🎲 ランダム抽選: ${randomCats.joinToString(" / ")}")
+                    }
+                    if (negativePreview.isNotEmpty()) {
+                        append("\nNegative: $negativePreview")
+                    }
+                }
             }
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(18)
-            }
-        })
+            root.addView(makeSectionTitle("組み立てプロンプト（選択 ${selectedCards.size}件）"))
+            root.addView(TextView(activity).apply {
+                text = previewText
+                textSize = 12f
+                setTextColor(colorTextSecondary)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = GradientDrawable().apply {
+                    setColor(colorSurfaceRaised)
+                    cornerRadius = dpf(14f)
+                    setStroke(dp(1).coerceAtLeast(1), colorBorder)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(18)
+                }
+            })
 
-        // 7. 下部アクション（リセット ＋ 大型赤生成ボタン）
-        val actionRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            // 7. 下部アクション（リセット ＋ 大型赤生成ボタン）
+            val actionRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val resetBtn = TextView(activity).apply {
+                text = "リセット"
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(colorTextPrimary)
+                gravity = Gravity.CENTER
+                setPadding(dp(18), dp(14), dp(18), dp(14))
+                background = GradientDrawable().apply {
+                    setColor(colorSurfaceRaised)
+                    cornerRadius = dpf(16f)
+                    setStroke(dp(1).coerceAtLeast(1), colorBorder)
+                }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(10)
+                }
+                setOnClickListener {
+                    dialog.dismiss()
+                    onRequestReset()
+                }
+            }
+            val genBtn = TextView(activity).apply {
+                text = "✦ PCで生成 ($curBatch 枚)"
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(dp(18), dp(14), dp(18), dp(14))
+                background = GradientDrawable().apply {
+                    setColor(colorCrimson)
+                    cornerRadius = dpf(16f)
+                }
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    dialog.dismiss()
+                    onRequestGenerate()
+                }
+            }
+            actionRow.addView(resetBtn)
+            actionRow.addView(genBtn)
+            root.addView(actionRow)
         }
-        val resetBtn = TextView(activity).apply {
-            text = "リセット"
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(colorTextPrimary)
-            gravity = Gravity.CENTER
-            setPadding(dp(18), dp(14), dp(18), dp(14))
-            background = GradientDrawable().apply {
-                setColor(colorSurfaceRaised)
-                cornerRadius = dpf(16f)
-                setStroke(dp(1).coerceAtLeast(1), colorBorder)
-            }
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(10)
-            }
-            setOnClickListener {
-                dialog.dismiss()
-                onRequestReset()
-            }
-        }
-        val genBtn = TextView(activity).apply {
-            text = "✦ PCで生成 ($curBatch 枚)"
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(dp(18), dp(14), dp(18), dp(14))
-            background = GradientDrawable().apply {
-                setColor(colorCrimson)
-                cornerRadius = dpf(16f)
-            }
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                dialog.dismiss()
-                onRequestGenerate()
-            }
-        }
-        actionRow.addView(resetBtn)
-        actionRow.addView(genBtn)
-        root.addView(actionRow)
+
+        renderContent()
 
         dialog.setContentView(scroll)
         dialog.show()
@@ -648,4 +781,74 @@ class PromptBuilderAppleUi(
         hsv.addView(row)
         return hsv
     }
+
+    private fun showSeedInputDialog(currentSeed: Long?, onSave: (Long?) -> Unit) {
+        val input = EditText(activity).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            hint = "空欄でランダム（0〜4294967295）"
+            setText(currentSeed?.toString() ?: "")
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#888894"))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        androidx.appcompat.app.AlertDialog.Builder(activity, R.style.Theme_Kennys_dokidoki_wallpaper)
+            .setTitle("Seed を固定")
+            .setView(input)
+            .setPositiveButton("適用") { _, _ ->
+                onSave(BuilderGenSettingPolicy.parseSeedLock(input.text.toString()))
+            }
+            .setNeutralButton("ランダム値を作成") { _, _ ->
+                onSave(kotlin.random.Random.nextLong(1L, 2_147_483_647L))
+            }
+            .setNegativeButton("解除") { _, _ ->
+                onSave(null)
+            }
+            .show()
+    }
+
+    private fun showBaseNegativeEditDialog(currentText: String, onSave: (String) -> Unit) {
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(4))
+        }
+        val input = EditText(activity).apply {
+            hint = "例: lowres, bad anatomy, bad hands, worst quality..."
+            setText(currentText)
+            minLines = 3
+            maxLines = 6
+            gravity = Gravity.TOP or Gravity.START
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#888894"))
+        }
+        val quickRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        quickRow.addView(makeChip("標準品質ガードを挿入", active = false) {
+            val cur = input.text.toString().trim()
+            val merged = BuilderGenSettingPolicy.mergeNegativePrompt(cur, BuilderGenSettingPolicy.DEFAULT_QUALITY_NEGATIVE)
+            input.setText(merged)
+        })
+        quickRow.addView(makeChip("クリア", active = false) {
+            input.setText("")
+        })
+        container.addView(input)
+        container.addView(quickRow)
+
+        androidx.appcompat.app.AlertDialog.Builder(activity, R.style.Theme_Kennys_dokidoki_wallpaper)
+            .setTitle("共通ネガティブプロンプト")
+            .setMessage("プロンプトビルダーの全生成に自動で付与されます。")
+            .setView(container)
+            .setPositiveButton("保存") { _, _ ->
+                onSave(input.text.toString().trim())
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
 }
+
