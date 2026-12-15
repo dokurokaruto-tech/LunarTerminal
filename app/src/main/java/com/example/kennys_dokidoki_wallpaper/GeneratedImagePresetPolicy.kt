@@ -17,7 +17,8 @@ object GeneratedImagePresetPolicy {
         val height: Int,
         val steps: Int,
         val sampler: String,
-        val thumbnail: String
+        val thumbnail: String,
+        val hasResolution: Boolean = true
     ) {
         val hasRandomizerChoice: Boolean
             get() = randomEnabledCategories.isNotEmpty() || randomPickedIds.isNotEmpty()
@@ -113,15 +114,18 @@ object GeneratedImagePresetPolicy {
         // 当たり扱いで選択を解除すると二度と出ないので、抽選記録から外す。
         val individualIds = roster.filter { it.useIndividualRandomizer }.map { it.id }.toSet()
         val picked = randomPickedIds.filter { it in cards && it !in individualIds }.toSet()
+        val resolvedWidth = width?.takeIf { it > 0 }
+        val resolvedHeight = height?.takeIf { it > 0 }
         return Source(
             cardStates = cards,
             randomPickedIds = picked,
             randomEnabledCategories = randomEnabledCategories.map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
-            width = width?.takeIf { it > 0 } ?: 720,
-            height = height?.takeIf { it > 0 } ?: 1280,
+            width = resolvedWidth ?: 720,
+            height = resolvedHeight ?: 1280,
             steps = steps?.takeIf { it > 0 } ?: 20,
             sampler = sampler?.takeIf { it.isNotBlank() } ?: "Euler a",
-            thumbnail = thumbnail
+            thumbnail = thumbnail,
+            hasResolution = resolvedWidth != null && resolvedHeight != null
         )
     }
 

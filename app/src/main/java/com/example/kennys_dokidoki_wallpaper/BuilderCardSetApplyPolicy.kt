@@ -28,15 +28,27 @@ object BuilderCardSetApplyPolicy {
         mode: GeneratedImagePresetPolicy.FromImageMode
     ): Set<String> = GeneratedImagePresetPolicy.randomCategoriesForMode(source, mode)
 
+    /** 画像に記録されていた解像度（幅×高さ）を許容範囲に収めて返す。記録が無ければ null。 */
+    fun resolutionFor(source: GeneratedImagePresetPolicy.Source): Pair<Int, Int>? {
+        if (!source.hasResolution || source.width <= 0 || source.height <= 0) return null
+        return source.width.coerceIn(BuilderGenSettingPolicy.SIZE_MIN, BuilderGenSettingPolicy.SIZE_MAX) to
+            source.height.coerceIn(BuilderGenSettingPolicy.SIZE_MIN, BuilderGenSettingPolicy.SIZE_MAX)
+    }
+
     fun requestedLabel(count: Int): String =
         "カード${count}枚を現在のセットへ上書き予約した。ビルダーへ戻ると反映される。"
 
-    fun appliedLabel(cardCount: Int, randomCategories: Set<String>): String {
+    fun appliedLabel(
+        cardCount: Int,
+        randomCategories: Set<String>,
+        resolution: Pair<Int, Int>? = null
+    ): String {
         val randomizer = if (randomCategories.isEmpty()) {
             "ランダマイザーはオフ"
         } else {
             "ランダマイザー${randomCategories.size}分類オン"
         }
-        return "カード${cardCount}枚で現在のセットを上書きした（$randomizer）。"
+        val resolutionPart = resolution?.let { " / ${it.first}×${it.second}" }.orEmpty()
+        return "カード${cardCount}枚で現在のセットを上書きした（$randomizer$resolutionPart）。"
     }
 }

@@ -1,6 +1,7 @@
 package com.example.kennys_dokidoki_wallpaper
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -40,7 +41,17 @@ class BuilderCardSetApplyPolicyTest {
         assertTrue(BuilderCardSetApplyPolicy.appliedLabel(3, setOf("背景")).contains("1"))
         assertTrue(BuilderCardSetApplyPolicy.MODE_AS_IS_LABEL.isNotEmpty())
         assertTrue(BuilderCardSetApplyPolicy.MODE_RANDOMIZER_LABEL.isNotEmpty())
+        assertTrue(BuilderCardSetApplyPolicy.appliedLabel(3, emptySet(), 1100 to 2200).contains("1100×2200"))
         assertTrue(BuilderCardSetApplyPolicy.MISSING_CARDS.isNotEmpty())
         assertTrue(BuilderCardSetApplyPolicy.EMPTY_CARDS.isNotEmpty())
+    }
+
+    @Test
+    fun resolutionForReturnsRecordedDimensionsAndNullWhenMissing() {
+        val custom = source.copy(width = 1100, height = 2200, hasResolution = true)
+        assertEquals(1100 to 2200, BuilderCardSetApplyPolicy.resolutionFor(custom))
+
+        val missing = source.copy(hasResolution = false)
+        assertNull(BuilderCardSetApplyPolicy.resolutionFor(missing))
     }
 }

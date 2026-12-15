@@ -899,12 +899,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         applyPendingBuilderCardSet()
     }
 
-    /** 閲覧画面で確定したカード構成を受け取り、今のセットを上書きする。 */
+    /** 閲覧画面で確定したカード構成（と生成時の解像度）を受け取り、今のセットを上書きする。 */
     private fun applyPendingBuilderCardSet() {
         val request = BuilderCardSetHandoff.consume() ?: return
         val available = PromptCardManager.promptCards.mapTo(mutableSetOf()) { it.id }
         val selection = BuilderCardSetApplyPolicy.selectionFor(request.source, request.mode, available)
         val randomCategories = BuilderCardSetApplyPolicy.randomCategoriesFor(request.source, request.mode)
+        val resolution = BuilderCardSetApplyPolicy.resolutionFor(request.source)
         if (selection.isEmpty() && randomCategories.isEmpty()) {
             Toast.makeText(this, BuilderCardSetApplyPolicy.EMPTY_CARDS, Toast.LENGTH_LONG).show()
             return
@@ -913,11 +914,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         try {
             PromptCardManager.selectionLevels.clear()
             PromptCardManager.selectionLevels.putAll(selection)
-            // そのまま復원은当たりを固定選択にし分類をオフ、ランダマイザー再現は
+            // そのまま復元は当たりを固定選択にし分類をオフ、ランダマイザー再現は
             // 分類をオンのまま残し当たったカードだけ次の抽選に任せ直す。
             PromptCardManager.randomEnabledCategories.clear()
             PromptCardManager.randomEnabledCategories.addAll(randomCategories)
             PromptCardManager.saveInteractiveState(this)
+            if (resolution != null) {
+                genWidth = resolution.first
+                genHeight = resolution.second
+                saveGenSettings()
+            }
             showSection(R.id.nav_builder)
             promptCardAdapter.updateList(PromptCardManager.promptCards)
             updateSelectedCardStrip()
@@ -928,7 +934,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         refreshPresetMatchHighlight(forceRebind = true)
         Toast.makeText(
             this,
-            BuilderCardSetApplyPolicy.appliedLabel(selection.size, randomCategories),
+            BuilderCardSetApplyPolicy.appliedLabel(selection.size, randomCategories, resolution),
             Toast.LENGTH_SHORT
         ).show()
     }
