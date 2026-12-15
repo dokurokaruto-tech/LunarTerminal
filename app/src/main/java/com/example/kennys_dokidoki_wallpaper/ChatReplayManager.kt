@@ -54,15 +54,17 @@ internal object ChatReplayManager {
     fun serializeRollResult(res: PachinkoSGamePolicy.RollResult): String = JSONObject().apply {
         put("route", res.route.name)
         put("outcome", res.outcome.name)
-        put("newLevel", res.newLevel)
-        put("rollPercent", res.rollPercent)
-        put("thresholdPercent", res.thresholdPercent)
-        put("winRateLabel", res.winRateLabel)
-        put("bannerTitle", res.bannerTitle)
-        put("bannerSub", res.bannerSub)
-        put("directiveForThisTurn", res.directiveForThisTurn)
-        put("rushStatusText", res.rushStatusText ?: JSONObject.NULL)
         put("isHit", res.isHit)
+        put("isCeiling", res.isCeiling)
+        put("newLevel", res.newLevel)
+        put("remainingTurns", res.remainingTurns)
+        put("missStreak", res.missStreak)
+        put("ceilingMissCount", res.ceilingMissCount)
+        put("rarityLabel", res.rarityLabel)
+        put("headline", res.headline)
+        put("subline", res.subline)
+        put("flavorLine", res.flavorLine)
+        put("directiveForThisTurn", res.directiveForThisTurn)
     }.toString()
 
     fun deserializeRollResult(raw: String?): PachinkoSGamePolicy.RollResult? {
@@ -77,15 +79,17 @@ internal object ChatReplayManager {
         return PachinkoSGamePolicy.RollResult(
             route = route,
             outcome = outcome,
+            isHit = obj.optBoolean("isHit", false),
+            isCeiling = obj.optBoolean("isCeiling", false),
             newLevel = obj.optInt("newLevel", 0),
-            rollPercent = obj.optInt("rollPercent", 50),
-            thresholdPercent = obj.optInt("thresholdPercent", 50),
-            winRateLabel = obj.optString("winRateLabel", ""),
-            bannerTitle = obj.optString("bannerTitle", ""),
-            bannerSub = obj.optString("bannerSub", ""),
-            directiveForThisTurn = obj.optString("directiveForThisTurn", ""),
-            rushStatusText = obj.optString("rushStatusText", "").takeIf { it.isNotEmpty() && !obj.isNull("rushStatusText") },
-            isHit = obj.optBoolean("isHit", false)
+            remainingTurns = obj.optInt("remainingTurns", 0),
+            missStreak = obj.optInt("missStreak", 0),
+            ceilingMissCount = obj.optInt("ceilingMissCount", 0),
+            rarityLabel = obj.optString("rarityLabel", ""),
+            headline = obj.optString("headline", ""),
+            subline = obj.optString("subline", ""),
+            flavorLine = obj.optString("flavorLine", ""),
+            directiveForThisTurn = obj.optString("directiveForThisTurn", "")
         )
     }
 
