@@ -334,10 +334,8 @@ object ChatUiPresetManager {
         val fullAddon = buildString {
             if (baseAddon.isNotBlank()) append(baseAddon)
             if (extraFromCustom.isNotEmpty()) {
-                if (isNotEmpty()) append("
-")
-                append(extraFromCustom.joinToString("
-"))
+                if (isNotEmpty()) append("\n")
+                append(extraFromCustom.joinToString("\n"))
             }
         }
         return preset.copy(
