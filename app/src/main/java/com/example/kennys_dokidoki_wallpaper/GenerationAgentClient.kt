@@ -283,20 +283,11 @@ object GenerationAgentClient {
             try {
                 val json = requestOnce(context, base, "/api/v1/health", "GET", null)
                 rememberGoodBase(context, base)
-                val desiredDir = getPcOutputDir(context)
-                val currentDir = json.optString("output_dir", "")
-                if (currentDir.isBlank() || normalizePcPath(currentDir) != normalizePcPath(desiredDir)) {
-                    runCatching {
-                        requestOnce(
-                            context,
-                            base,
-                            "/api/v1/config/output-dir",
-                            "POST",
-                            JSONObject().put("output_dir", desiredDir)
-                        )
-                    }.onFailure { err ->
-                        Log.w(TAG, "Failed to sync PC output_dir to $desiredDir: ${err.message}")
-                    }
+                val currentDir = json.optString("output_dir", "").trim()
+                if (currentDir.isNotBlank() && normalizePcPath(currentDir) != normalizePcPath(getPcOutputDir(context))) {
+                    // PC側(LunarHub)の保存先設定を正とし、接続時のヘルスチェックでPC側を無断上書きしない。
+                    // 明示的な変更は設定ダイアログの syncPcOutputDir() 経由でのみPCへ反映する。
+                    setPcOutputDir(context, currentDir)
                 }
                 val diagnosis = AgentConnectionClassifier.fromHealth(
                     service = json.optString("service"),
