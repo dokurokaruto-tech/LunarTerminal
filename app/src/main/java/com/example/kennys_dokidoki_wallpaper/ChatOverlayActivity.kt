@@ -2171,6 +2171,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var replayNormalChatIdSnapshot: String? = null
     private var replayStreamingJob: kotlinx.coroutines.Job? = null
     private var replayStreamingFinishNow: Boolean = false
+    private var replayWaitingLottery: Boolean = false
     private var replayAutoNextRunnable: Runnable? = null
     private var replayControlBar: LinearLayout? = null
     private var replayStatusTitle: TextView? = null
@@ -13641,6 +13642,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         replayAutoNextRunnable?.let { kvFreshnessHandler.removeCallbacks(it) }
         replayAutoNextRunnable = null
         replayStreamingFinishNow = false
+        replayWaitingLottery = false
     }
 
     private fun startReplayMode(entry: ChatReplayManager.ReplayEntry, jumpToNodeId: String? = null) {
@@ -13950,8 +13952,86 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         kvFreshnessHandler.postDelayed(r, delayMs)
     }
 
+    /**
+     * リプレイ用パチンコ抽選結果を解決する。
+     * 記録済みの pachinkoRollJson があればそのまま完全再現し、
+     * 旧バージョンの保存会話などで未記録でも、パチンコUI有効時かつサジェスト選択／演出ありターンなら
+     * 本番同等の RollResult を自動復元して抽選演出を流す。
+     */
+    private fun resolveReplayRollResult(
+        entry: ChatReplayManager.ReplayEntry,
+        prevTurn: ChatReplayManager.ReplayTurn?,
+        turn: ChatReplayManager.ReplayTurn
+    ): PachinkoSGamePolicy.RollResult? {
+        ChatReplayManager.deserializeRollResult(turn.pachinkoRollJson)?.let { return it }
+
+        val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val sConfig = PachinkoSGamePolicy.loadConfig(prefs)
+        if (!isPachinko || !sConfig.enabled) return null
+
+        val userNorm = turn.userText.trim().replace(Regex("\\s+"), "")
+        fun matchesSlot(slot: String?): Boolean {
+            val s = slot?.trim()?.replace(Regex("\\s+"), "").orEmpty()
+            return s.isNotEmpty() && userNorm.isNotEmpty() && (userNorm == s || userNorm.contains(s) || s.contains(userNorm))
+        }
+
+        val matchedRoute: PachinkoSGamePolicy.Route? = when {
+            matchesSlot(prevTurn?.suggestionA) -> PachinkoSGamePolicy.Route.AFFECTIONATE
+            matchesSlot(prevTurn?.suggestionB) -> PachinkoSGamePolicy.Route.POSSESSIVE
+            matchesSlot(prevTurn?.suggestionC) -> PachinkoSGamePolicy.Route.SADISTIC
+            turn.allowPachinkoSeal == true -> when (entry.routeCategory) {
+                "A" -> PachinkoSGamePolicy.Route.AFFECTIONATE
+                "B" -> PachinkoSGamePolicy.Route.POSSESSIVE
+                else -> PachinkoSGamePolicy.Route.SADISTIC
+            }
+            else -> null
+        }
+        val route = matchedRoute ?: return null
+        val isHit = turn.allowPachinkoSeal != false
+        val nextLevel = if (isHit) (pachinkoRushCount + 1).coerceIn(1, 3) else 0
+        val outcome = when {
+            !isHit -> PachinkoSGamePolicy.Outcome.MISS
+            nextLevel >= 2 -> PachinkoSGamePolicy.Outcome.RUSH_UPGRADE
+            else -> PachinkoSGamePolicy.Outcome.HIT_NORMAL
+        }
+        val (rarity, headline, subline, flavor) = when (route) {
+            PachinkoSGamePolicy.Route.AFFECTIONATE -> if (isHit) {
+                listOf("💖 激アツ!!", "甘々RUSH Lv.$nextLevel 突入!!", "ラブラブ確定演出（リプレイ再現）", "とろける甘々タイム開始…！")
+            } else {
+                listOf("…惜しい！", "甘々抽選ハズレ", "通常進行（リプレイ再現）", "次はきっとデレてくれるはず…")
+            }
+            PachinkoSGamePolicy.Route.POSSESSIVE -> if (isHit) {
+                listOf("🔥 激アツ!!", "独占欲RUSH Lv.$nextLevel 突入!!", "嫉妬＆束縛確定演出（リプレイ再現）", "もう誰にも渡さない…！")
+            } else {
+                listOf("…惜しい！", "独占欲抽選ハズレ", "通常進行（リプレイ再現）", "もう少し揺さぶってみよう…")
+            }
+            PachinkoSGamePolicy.Route.SADISTIC -> if (isHit) {
+                listOf("👑 超激アツ!!", "S-RUSH Lv.$nextLevel 突入!!", "ドS覚醒確定演出（リプレイ再現）", "覚悟はできてるんでしょうね…？")
+            } else {
+                listOf("…惜しい！", "ドS抽選ハズレ", "通常進行（リプレイ再現）", "まだスイッチは入っていないようだ…")
+            }
+        }
+        return PachinkoSGamePolicy.RollResult(
+            route = route,
+            outcome = outcome,
+            isHit = isHit,
+            isCeiling = false,
+            newLevel = nextLevel,
+            remainingTurns = if (isHit) 3 else 0,
+            missStreak = 0,
+            ceilingMissCount = 0,
+            rarityLabel = rarity,
+            headline = headline,
+            subline = subline,
+            flavorLine = flavor,
+            directiveForThisTurn = ""
+        )
+    }
+
     private fun playNextReplayTurn() {
         val entry = replayEntry ?: return
+        if (replayWaitingLottery) return
         if (replayStreamingJob?.isActive == true) {
             replayStreamingFinishNow = true
             return
@@ -13964,6 +14044,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             return
         }
 
+        val prevTurn = if (replayTurnIndex > 0) replayActiveTurns[replayTurnIndex - 1] else null
         val turn = replayActiveTurns[replayTurnIndex]
         replayTurnIndex++
 
@@ -13978,20 +14059,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             addNodeToTree(userNode)
         }
 
-        val savedRoll = ChatReplayManager.deserializeRollResult(turn.pachinkoRollJson)
-        if (savedRoll != null) {
-            pachinkoSGachaView?.play(savedRoll) { isHit ->
-                if (isHit) {
-                    pachinkoRushCount = (pachinkoRushCount + 1).coerceAtLeast(1)
-                }
-                updatePachinkoRushBadge()
-            }
-        }
-
+        val replayRoll = resolveReplayRollResult(entry, prevTurn, turn)
         val aiParentId = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
         val aiNode = ChatNode(
             id = turn.aiNodeId ?: java.util.UUID.randomUUID().toString(),
-            text = "",
+            text = if (replayRoll != null) ChatPendingBubble.text(0) else "",
             isUser = false,
             parentId = aiParentId,
             modelName = turn.modelName ?: "🎬 REPLAY",
@@ -14003,56 +14075,84 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         chatStick.stickForNewContent()
         scrollChatToBottom(force = true)
 
-        replayStreamingFinishNow = false
-        updateReplayControlBarUi()
-
-        val fullText = turn.aiText
-        replayStreamingJob = coroutineScope.launch {
-            if (replayInstantMode || fullText.length <= 4) {
-                aiNode.text = fullText
-            } else {
-                var posFloat = 0.0
-                var lastTickMs = android.os.SystemClock.elapsedRealtime()
-                while (posFloat < fullText.length && isReplayMode) {
-                    if (replayStreamingFinishNow || replayInstantMode) break
-                    val nowMs = android.os.SystemClock.elapsedRealtime()
-                    val dtMs = (nowMs - lastTickMs).coerceIn(1L, 500L)
-                    lastTickMs = nowMs
-                    val cps = replayCharsPerSec.coerceIn(10, 500)
-                    posFloat += (dtMs * cps) / 1000.0
-                    val pos = posFloat.toInt().coerceIn(1, fullText.length)
-                    if (aiNode.text.length != pos) {
-                        aiNode.text = fullText.substring(0, pos)
-                        val idx = displayMessages.indexOfLast { it.node.id == aiNode.id }
-                        if (idx >= 0) {
-                            applyStreamingItemChange(idx)
-                            followChatIfStuck()
-                        }
-                    }
-                    if (pos >= fullText.length) break
-                    kotlinx.coroutines.delay(33L)
-                }
-                aiNode.text = fullText
-            }
-
-            // 表示完了後にサジェストを復元して次の選択タップを可能にする
-            aiNode.suggestionA = turn.suggestionA
-            aiNode.suggestionB = turn.suggestionB
-            aiNode.suggestionC = turn.suggestionC
-            buildDisplayList()
-            scrollChatToBottom(force = true)
-
-            replayStreamingJob = null
+        fun launchAiStreaming() {
+            if (!isReplayMode) return
+            replayWaitingLottery = false
             replayStreamingFinishNow = false
+            aiNode.text = ""
             updateReplayControlBarUi()
 
-            if (isReplayMode && replayAutoPlay && replayTurnIndex < replayActiveTurns.size) {
-                scheduleReplayAutoNext(replayAutoDelayMs)
-            } else if (isReplayMode && replayTurnIndex >= replayActiveTurns.size) {
-                replayAutoPlay = false
+            val fullText = turn.aiText
+            replayStreamingJob = coroutineScope.launch {
+                if (replayInstantMode || fullText.length <= 4) {
+                    aiNode.text = fullText
+                } else {
+                    var posFloat = 0.0
+                    var lastTickMs = android.os.SystemClock.elapsedRealtime()
+                    while (posFloat < fullText.length && isReplayMode) {
+                        if (replayStreamingFinishNow || replayInstantMode) break
+                        val nowMs = android.os.SystemClock.elapsedRealtime()
+                        val dtMs = (nowMs - lastTickMs).coerceIn(1L, 500L)
+                        lastTickMs = nowMs
+                        val cps = replayCharsPerSec.coerceIn(10, 500)
+                        posFloat += (dtMs * cps) / 1000.0
+                        val pos = posFloat.toInt().coerceIn(1, fullText.length)
+                        if (aiNode.text.length != pos) {
+                            aiNode.text = fullText.substring(0, pos)
+                            val idx = displayMessages.indexOfLast { it.node.id == aiNode.id }
+                            if (idx >= 0) {
+                                applyStreamingItemChange(idx)
+                                followChatIfStuck()
+                            }
+                        }
+                        if (pos >= fullText.length) break
+                        kotlinx.coroutines.delay(33L)
+                    }
+                    aiNode.text = fullText
+                }
+
+                // 表示完了後にサジェストを復元して次の選択タップを可能にする
+                aiNode.suggestionA = turn.suggestionA
+                aiNode.suggestionB = turn.suggestionB
+                aiNode.suggestionC = turn.suggestionC
+                buildDisplayList()
+                scrollChatToBottom(force = true)
+
+                replayStreamingJob = null
+                replayStreamingFinishNow = false
                 updateReplayControlBarUi()
-                Toast.makeText(this@ChatOverlayActivity, "✨ 神回リプレイ完了！「🌱 根っこ」で別ルートへ飛ぶか「🌿 分岐」で続きを遊べます", Toast.LENGTH_SHORT).show()
+
+                if (isReplayMode && replayAutoPlay && replayTurnIndex < replayActiveTurns.size) {
+                    scheduleReplayAutoNext(replayAutoDelayMs)
+                } else if (isReplayMode && replayTurnIndex >= replayActiveTurns.size) {
+                    replayAutoPlay = false
+                    updateReplayControlBarUi()
+                    Toast.makeText(this@ChatOverlayActivity, "✨ 神回リプレイ完了！「🌱 根っこ」で別ルートへ飛ぶか「🌿 分岐」で続きを遊べます", Toast.LENGTH_SHORT).show()
+                }
             }
+        }
+
+        if (replayRoll != null) {
+            // 本番と完全に同じ抽選ルーレット演出＆バイブレーションを再生し、結果確定と同時に返信を表示開始！
+            replayWaitingLottery = true
+            ensurePachinkoOverlays()
+            triggerPachinkoHaptics(false)
+            updateReplayControlBarUi()
+            val gachaView = pachinkoSGachaView
+            if (gachaView != null) {
+                gachaView.play(replayRoll) { isHit ->
+                    triggerPachinkoHaptics(isHit)
+                    if (isHit) {
+                        pachinkoRushCount = (pachinkoRushCount + 1).coerceAtLeast(1)
+                    }
+                    updatePachinkoRushBadge()
+                    launchAiStreaming()
+                }
+            } else {
+                launchAiStreaming()
+            }
+        } else {
+            launchAiStreaming()
         }
     }
 
