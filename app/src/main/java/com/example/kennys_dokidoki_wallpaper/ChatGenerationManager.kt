@@ -820,9 +820,11 @@ object ChatGenerationManager {
                     }
                     aiNode.completedAtMs = completedNowMs
                     aiNode.elapsedSincePrevTurnSec = elapsedSec
-                    if (usagePromptTokens != null) {
-                        aiNode.promptTokens = usagePromptTokens
-                        aiNode.cachedTokens = usageCachedTokens ?: 0
+                    val finalPromptTokens = usagePromptTokens
+                    if (finalPromptTokens != null) {
+                        val finalCachedTokens = usageCachedTokens ?: 0
+                        aiNode.promptTokens = finalPromptTokens
+                        aiNode.cachedTokens = finalCachedTokens
                         aiNode.cacheWriteTokens = usageCacheWriteTokens
                         aiNode.completionTokens = usageCompletionTokens
                         aiNode.usageCostUsd = usageCostUsd
@@ -832,8 +834,8 @@ object ChatGenerationManager {
                             provider = usageProvider,
                             modelName = modelName,
                             elapsedSec = elapsedSec,
-                            promptTokens = usagePromptTokens,
-                            cachedTokens = usageCachedTokens ?: 0,
+                            promptTokens = finalPromptTokens,
+                            cachedTokens = finalCachedTokens,
                             sameModelAsPrev = (prevAiNode?.modelName == modelName)
                         )
                     }
