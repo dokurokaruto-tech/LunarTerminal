@@ -1901,6 +1901,13 @@ class MyWallpaperService : WallpaperService() {
                         }
                     }
                     launch {
+                        ExternalMediaHub.mediaSwitcherOpen.collect {
+                            if (engineVisible && activeSourceKind == WallpaperSourceKind.MUSIC) {
+                                draw()
+                            }
+                        }
+                    }
+                    launch {
                         MusicLibraryStore.snapshot.collect {
                             if (engineVisible && activeSourceKind == WallpaperSourceKind.MUSIC) {
                                 draw()
@@ -1981,6 +1988,7 @@ class MyWallpaperService : WallpaperService() {
          * 先行描画しておく。これにより次回の電源ON時にホーム画面レイアウトが一瞬映るのを防ぐ。
          */
         private fun prepareLockFrameForNextWake() {
+            musicRenderer.closeMediaSwitcher()
             lockMorphAnimator?.cancel()
             lockMorphAnimator = null
             lockMorphProgress = 1f
@@ -1992,6 +2000,7 @@ class MyWallpaperService : WallpaperService() {
 
         /** ロック解除時にロック画面レイアウト(1f)からホーム画面レイアウト(0f)へ滑らかにモーフィングする */
         private fun startLockToHomeMorph() {
+            musicRenderer.closeMediaSwitcher()
             lockMorphAnimator?.cancel()
             val startVal = lockMorphProgress.coerceIn(0f, 1f)
             if (startVal <= 0.001f) {

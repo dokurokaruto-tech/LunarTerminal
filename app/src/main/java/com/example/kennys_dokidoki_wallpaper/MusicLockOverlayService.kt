@@ -267,9 +267,25 @@ class MusicLockOverlayService : AccessibilityService() {
 
             layoutJob?.cancel()
             layoutJob = serviceScope.launch {
-                MusicWallpaperLayoutStore.activeLockLayout.collect {
-                    if (overlayView != null) {
-                        updateOverlayPosition()
+                launch {
+                    MusicWallpaperLayoutStore.activeLockLayout.collect {
+                        if (overlayView != null) {
+                            updateOverlayPosition()
+                        }
+                    }
+                }
+                launch {
+                    ExternalMediaHub.mediaSwitcherOpen.collect {
+                        if (overlayView != null) {
+                            updateOverlayPosition()
+                        }
+                    }
+                }
+                launch {
+                    ExternalMediaHub.state.collect {
+                        if (overlayView != null && ExternalMediaHub.mediaSwitcherOpen.value) {
+                            updateOverlayPosition()
+                        }
                     }
                 }
             }
@@ -476,21 +492,37 @@ class MusicLockOverlayService : AccessibilityService() {
     private fun removeOverlay() {
         val view = overlayView ?: return
         overlayView = null
+        ExternalMediaHub.closeMediaSwitcher()
         runCatching { windowManager?.removeView(view) }
     }
 
     private fun buildOverlayParams(): WindowManager.LayoutParams {
         val (w, h) = realScreenSize()
         val lockLayout = MusicWallpaperLayoutStore.activeLockLayout.value
-        val strip = MusicWallpaperRenderer.controlsStripBounds(w.toFloat(), h.toFloat(), lockLayout)
+        val switcherOpen = ExternalMediaHub.mediaSwitcherOpen.value
+        val localState = MusicPlayerController.state.value
+        val strip = MusicWallpaperRenderer.controlsStripBounds(
+            w = w.toFloat(),
+            h = h.toFloat(),
+            layout = lockLayout,
+            isMediaSwitcherOpen = switcherOpen,
+            state = localState,
+            library = MusicLibraryStore.snapshot.value,
+            extState = ExternalMediaHub.state.value,
+            externalSession = ExternalMediaHub.activeDisplaySession(localState)
+        )
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (switcherOpen) {
+            flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+        }
         return WindowManager.LayoutParams(
             strip.width().toInt().coerceAtLeast(1),
             strip.height().toInt().coerceAtLeast(1),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            flags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -506,7 +538,20 @@ class MusicLockOverlayService : AccessibilityService() {
         val y = event.rawY
 
         val lockLayout = MusicWallpaperLayoutStore.activeLockLayout.value
+        val switcherOpen = ExternalMediaHub.mediaSwitcherOpen.value
+        val localState = MusicPlayerController.state.value
+        val library = MusicLibraryStore.snapshot.value
+        val extState = ExternalMediaHub.state.value
+        val extSession = ExternalMediaHub.activeDisplaySession(localState)
         when (event.actionMasked) {
+            MotionEvent.ACTION_OUTSIDE -> {
+                if (switcherOpen) {
+                    ExternalMediaHub.closeMediaSwitcher()
+                    updateOverlayPosition()
+                }
+                return false
+            }
+
             MotionEvent.ACTION_DOWN -> {
                 // PIN 入力画面の出現直後にイベント到着が僅かに遅れた場合の安全ガード
                 if (isLockInputOrSystemUiBlocking()) {
@@ -516,7 +561,18 @@ class MusicLockOverlayService : AccessibilityService() {
                 downX = x
                 downY = y
                 downButtonHandled = false
-                val hit = MusicWallpaperRenderer.hitTestForBounds(w.toFloat(), h.toFloat(), x, y, lockLayout)
+                val hit = MusicWallpaperRenderer.hitTestForBounds(
+                    w = w.toFloat(),
+                    h = h.toFloat(),
+                    x = x,
+                    y = y,
+                    layout = lockLayout,
+                    isMediaSwitcherOpen = switcherOpen,
+                    state = localState,
+                    library = library,
+                    extState = extState,
+                    externalSession = extSession
+                )
                 if (hit is MusicWallpaperHit.Seek) {
                     downButtonHandled = true
                     applySeek(hit.fraction)
@@ -541,7 +597,18 @@ class MusicLockOverlayService : AccessibilityService() {
                 }
                 val moved = abs(x - downX) + abs(y - downY)
                 if (moved <= TAP_SLOP_DP * dp) {
-                    val hit = MusicWallpaperRenderer.hitTestForBounds(w.toFloat(), h.toFloat(), x, y, lockLayout)
+                    val hit = MusicWallpaperRenderer.hitTestForBounds(
+                        w = w.toFloat(),
+                        h = h.toFloat(),
+                        x = x,
+                        y = y,
+                        layout = lockLayout,
+                        isMediaSwitcherOpen = switcherOpen,
+                        state = localState,
+                        library = library,
+                        extState = extState,
+                        externalSession = extSession
+                    )
                     if (hit != MusicWallpaperHit.PlayPause &&
                         hit != MusicWallpaperHit.Previous &&
                         hit != MusicWallpaperHit.Next &&
@@ -615,11 +682,37 @@ class MusicLockOverlayService : AccessibilityService() {
                 }
             }
             is MusicWallpaperHit.Seek -> applySeek(hit.fraction)
+            MusicWallpaperHit.ToggleMediaSwitcher -> {
+                ExternalMediaHub.ensureStarted(applicationContext)
+                ExternalMediaHub.refresh(applicationContext)
+                ExternalMediaHub.toggleMediaSwitcher()
+                MusicTapSoundPlayer.play(applicationContext, lockLayout.effectiveSfx(MusicTapSound.KEYPRESS), lockLayout.sfxVolume)
+                updateOverlayPosition()
+            }
+            is MusicWallpaperHit.SelectMediaSource -> {
+                ExternalMediaHub.closeMediaSwitcher()
+                val pkg = hit.packageName
+                if (pkg == null) {
+                    ExternalMediaHub.selectLocalSource()
+                } else {
+                    if (localState.isPlaying) {
+                        MusicPlayerController.togglePlayPause(applicationContext)
+                    }
+                    ExternalMediaHub.selectExternalPackage(pkg)
+                }
+                MusicTapSoundPlayer.play(applicationContext, lockLayout.effectiveSfx(MusicTapSound.NOTES), lockLayout.sfxVolume)
+                updateOverlayPosition()
+            }
+            MusicWallpaperHit.DismissMediaSwitcher -> {
+                ExternalMediaHub.closeMediaSwitcher()
+                updateOverlayPosition()
+            }
+            MusicWallpaperHit.OpenExternalMediaSettings -> {
+                ExternalMediaHub.closeMediaSwitcher()
+                ExternalMediaHub.openNotificationAccessSettings(applicationContext)
+                updateOverlayPosition()
+            }
             MusicWallpaperHit.OpenColorPicker,
-            MusicWallpaperHit.ToggleMediaSwitcher,
-            is MusicWallpaperHit.SelectMediaSource,
-            MusicWallpaperHit.DismissMediaSwitcher,
-            MusicWallpaperHit.OpenExternalMediaSettings,
             MusicWallpaperHit.None -> Unit
         }
     }

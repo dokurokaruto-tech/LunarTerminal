@@ -132,6 +132,9 @@ object ExternalMediaHub {
     private val _state = MutableStateFlow(ExternalMediaState())
     val state: StateFlow<ExternalMediaState> = _state.asStateFlow()
 
+    private val _mediaSwitcherOpen = MutableStateFlow(false)
+    val mediaSwitcherOpen: StateFlow<Boolean> = _mediaSwitcherOpen.asStateFlow()
+
     private var appContext: Context? = null
     private var sessionManager: MediaSessionManager? = null
     private var sessionsListenerRegistered: Boolean = false
@@ -436,6 +439,24 @@ object ExternalMediaHub {
             // 外部ソースを一巡したら LunarTune に戻る
             _state.value = st.copy(preferLocalMode = true)
             "LunarTune"
+        }
+    }
+
+    fun setMediaSwitcherOpen(open: Boolean) {
+        if (_mediaSwitcherOpen.value != open) {
+            _mediaSwitcherOpen.value = open
+        }
+    }
+
+    fun toggleMediaSwitcher(): Boolean {
+        val next = !_mediaSwitcherOpen.value
+        _mediaSwitcherOpen.value = next
+        return next
+    }
+
+    fun closeMediaSwitcher() {
+        if (_mediaSwitcherOpen.value) {
+            _mediaSwitcherOpen.value = false
         }
     }
 

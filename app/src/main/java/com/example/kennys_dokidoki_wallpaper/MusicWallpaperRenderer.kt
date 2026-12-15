@@ -45,18 +45,200 @@ internal class MusicWallpaperRenderer {
         private const val HIT_SLOP_RATIO = 0.25f
         private const val MIN_VISUALIZER_BAR_RATIO = 0.003f
 
+        internal data class SwitcherRowEntry(
+            val label: String,
+            val subtitle: String,
+            val isPlaying: Boolean,
+            val isSelected: Boolean,
+            val isActionHint: Boolean,
+            val hit: MusicWallpaperHit
+        )
+
+        internal data class MediaSwitcherDropdownGeometry(
+            val panelRect: RectF,
+            val rowRects: List<RectF>,
+            val rowHits: List<MusicWallpaperHit>,
+            val padV: Float,
+            val padH: Float,
+            val rowH: Float
+        )
+
+        /** 曲名＋メディア切替アイコンのタップ領域を算出する（ホーム画面・ロック画面共用） */
+        fun titleSwitcherBounds(
+            w: Float,
+            h: Float,
+            layout: MusicWallpaperLayout = MusicWallpaperLayoutStore.activeLayout.value
+        ): RectF {
+            if (w <= 0f || h <= 0f) {
+                return RectF()
+            }
+            val unit = min(w, h)
+            val safeMargin = w * layout.controlsMarginX.coerceIn(0.04f, 0.30f)
+            val panelWidth = (w - safeMargin * 2f).coerceAtLeast(unit * 0.38f)
+            val panelCenterX = (w * layout.controlsCenterX.coerceIn(0.20f, 0.80f))
+                .coerceIn(panelWidth / 2f, (w - panelWidth / 2f).coerceAtLeast(panelWidth / 2f))
+            val controlsY = h * layout.controlsY.coerceIn(0.20f, 0.95f)
+            val seekY = controlsY - unit * 0.095f
+            val titleY = seekY - unit * 0.064f
+            val titleSize = unit * 0.042f
+            val hitHalfW = (panelWidth * 0.50f).coerceAtLeast(unit * 0.24f)
+            return RectF(
+                (panelCenterX - hitHalfW).coerceAtLeast(0f),
+                (titleY - titleSize * 1.15f).coerceAtLeast(0f),
+                (panelCenterX + hitHalfW).coerceAtMost(w),
+                (titleY + titleSize * 0.48f).coerceAtMost(h)
+            )
+        }
+
+        internal fun buildMediaSwitcherRows(
+            state: MusicPlaybackState,
+            library: MusicLibrarySnapshot,
+            extState: ExternalMediaState = ExternalMediaHub.state.value,
+            externalSession: ExternalMediaSessionInfo? = ExternalMediaHub.activeDisplaySession(state)
+        ): List<SwitcherRowEntry> {
+            val rows = ArrayList<SwitcherRowEntry>()
+            val localTrack = state.currentTrack ?: library.tracks.firstOrNull()
+            val localSub = localTrack?.title?.ifBlank { "内蔵プレーヤー" } ?: "内蔵プレーヤー"
+            rows.add(
+                SwitcherRowEntry(
+                    label = "LunarTune",
+                    subtitle = localSub,
+                    isPlaying = state.isPlaying,
+                    isSelected = (externalSession == null),
+                    isActionHint = false,
+                    hit = MusicWallpaperHit.SelectMediaSource(null)
+                )
+            )
+            for (session in extState.availableSessions) {
+                val sub = buildString {
+                    append(session.title.ifBlank { session.appLabel })
+                    if (session.artist.isNotBlank() && session.artist != session.title) {
+                        append(" · ")
+                        append(session.artist)
+                    }
+                }
+                rows.add(
+                    SwitcherRowEntry(
+                        label = session.appLabel,
+                        subtitle = sub,
+                        isPlaying = session.isPlaying,
+                        isSelected = (externalSession?.packageName == session.packageName),
+                        isActionHint = false,
+                        hit = MusicWallpaperHit.SelectMediaSource(session.packageName)
+                    )
+                )
+            }
+            if (!extState.hasPermission) {
+                rows.add(
+                    SwitcherRowEntry(
+                        label = "外部アプリ連携を許可する",
+                        subtitle = "タップして通知アクセス設定を開く",
+                        isPlaying = false,
+                        isSelected = false,
+                        isActionHint = true,
+                        hit = MusicWallpaperHit.OpenExternalMediaSettings
+                    )
+                )
+            } else if (extState.availableSessions.isEmpty()) {
+                rows.add(
+                    SwitcherRowEntry(
+                        label = "他のメディアは未検出",
+                        subtitle = "Brave や YouTube 等で再生するとここに並びます",
+                        isPlaying = false,
+                        isSelected = false,
+                        isActionHint = true,
+                        hit = MusicWallpaperHit.DismissMediaSwitcher
+                    )
+                )
+            }
+            return rows.take(6)
+        }
+
+        internal fun computeMediaSwitcherDropdownGeometry(
+            w: Float,
+            h: Float,
+            layout: MusicWallpaperLayout,
+            rows: List<SwitcherRowEntry>
+        ): MediaSwitcherDropdownGeometry {
+            val unit = min(w, h)
+            val safeMargin = w * layout.controlsMarginX.coerceIn(0.04f, 0.30f)
+            val panelWidth = (w - safeMargin * 2f).coerceAtLeast(unit * 0.38f)
+            val panelCenterX = (w * layout.controlsCenterX.coerceIn(0.20f, 0.80f))
+                .coerceIn(panelWidth / 2f, (w - panelWidth / 2f).coerceAtLeast(panelWidth / 2f))
+            val controlsY = h * layout.controlsY.coerceIn(0.20f, 0.95f)
+            val seekY = controlsY - unit * 0.095f
+            val titleY = seekY - unit * 0.064f
+
+            val menuW = (panelWidth * 0.98f).coerceIn(unit * 0.58f, w * 0.90f)
+            val menuLeft = (panelCenterX - menuW / 2f).coerceIn(w * 0.04f, (w - menuW - w * 0.04f).coerceAtLeast(w * 0.04f))
+            val padV = unit * 0.016f
+            val padH = unit * 0.022f
+            val rowH = unit * 0.104f
+            val menuH = padV * 2f + rowH * rows.size
+            val preferredTop = titleY + unit * 0.024f
+            val maxTop = (h - menuH - unit * 0.04f).coerceAtLeast(unit * 0.06f)
+            val menuTop = preferredTop.coerceAtMost(maxTop)
+
+            val panelRect = RectF(menuLeft, menuTop, menuLeft + menuW, menuTop + menuH)
+            val rowRects = ArrayList<RectF>(rows.size)
+            val rowHits = ArrayList<MusicWallpaperHit>(rows.size)
+            for (i in rows.indices) {
+                val rTop = menuTop + padV + i * rowH
+                val rBottom = rTop + rowH
+                rowRects.add(
+                    RectF(
+                        menuLeft + unit * 0.012f,
+                        rTop + unit * 0.004f,
+                        menuLeft + menuW - unit * 0.012f,
+                        rBottom - unit * 0.004f
+                    )
+                )
+                rowHits.add(rows[i].hit)
+            }
+            return MediaSwitcherDropdownGeometry(
+                panelRect = panelRect,
+                rowRects = rowRects,
+                rowHits = rowHits,
+                padV = padV,
+                padH = padH,
+                rowH = rowH
+            )
+        }
+
         /** 画面サイズと現在レイアウトから直接タップ判定を行う（ロック画面透明オーバーレイ共用） */
         fun hitTestForBounds(
             w: Float,
             h: Float,
             x: Float,
             y: Float,
-            layout: MusicWallpaperLayout = MusicWallpaperLayoutStore.activeLayout.value
+            layout: MusicWallpaperLayout = MusicWallpaperLayoutStore.activeLayout.value,
+            isMediaSwitcherOpen: Boolean = false,
+            state: MusicPlaybackState = MusicPlayerController.state.value,
+            library: MusicLibrarySnapshot = MusicLibraryStore.snapshot.value,
+            extState: ExternalMediaState = ExternalMediaHub.state.value,
+            externalSession: ExternalMediaSessionInfo? = ExternalMediaHub.activeDisplaySession(state)
         ): MusicWallpaperHit {
             if (w <= 0f || h <= 0f) {
                 return MusicWallpaperHit.None
             }
             val unit = min(w, h)
+            val titleRect = titleSwitcherBounds(w, h, layout)
+            if (isMediaSwitcherOpen) {
+                if (!titleRect.isEmpty && titleRect.contains(x, y)) {
+                    return MusicWallpaperHit.ToggleMediaSwitcher
+                }
+                val rows = buildMediaSwitcherRows(state, library, extState, externalSession)
+                val dropdown = computeMediaSwitcherDropdownGeometry(w, h, layout, rows)
+                for (i in dropdown.rowRects.indices) {
+                    if (dropdown.rowRects[i].contains(x, y)) {
+                        return dropdown.rowHits[i]
+                    }
+                }
+                return MusicWallpaperHit.DismissMediaSwitcher
+            }
+            if (!titleRect.isEmpty && titleRect.contains(x, y)) {
+                return MusicWallpaperHit.ToggleMediaSwitcher
+            }
 
             if (layout.showPaletteIcon && layout.backgroundStyle == MusicBackgroundStyle.SOLID) {
                 val pSize = unit * 0.092f
@@ -110,11 +292,16 @@ internal class MusicWallpaperRenderer {
             }
         }
 
-        /** 下部操作パネル（シークバー＋5ボタン）の正確な外接矩形を返す（ロック画面の透明タッチ帯用） */
+        /** 下部操作パネル（曲名切替＋シークバー＋5ボタン、展開時はドロップダウン含む）の外接矩形を返す（ロック画面の透明タッチ帯用） */
         fun controlsStripBounds(
             w: Float,
             h: Float,
-            layout: MusicWallpaperLayout = MusicWallpaperLayoutStore.activeLayout.value
+            layout: MusicWallpaperLayout = MusicWallpaperLayoutStore.activeLayout.value,
+            isMediaSwitcherOpen: Boolean = false,
+            state: MusicPlaybackState = MusicPlayerController.state.value,
+            library: MusicLibrarySnapshot = MusicLibraryStore.snapshot.value,
+            extState: ExternalMediaState = ExternalMediaHub.state.value,
+            externalSession: ExternalMediaSessionInfo? = ExternalMediaHub.activeDisplaySession(state)
         ): RectF {
             val unit = min(w, h)
             val safeMargin = w * layout.controlsMarginX.coerceIn(0.04f, 0.30f)
@@ -130,10 +317,20 @@ internal class MusicWallpaperRenderer {
             val half = btnSize / 2f
             val slop = btnSize * HIT_SLOP_RATIO
 
-            val top = (seekY - unit * 0.045f).coerceAtLeast(0f)
-            val bottom = (controlsY + half * 1.25f + slop).coerceAtMost(h)
-            val left = (panelLeft - slop).coerceAtLeast(0f)
-            val right = (panelRight + slop).coerceAtMost(w)
+            val titleRect = titleSwitcherBounds(w, h, layout)
+            var left = minOf(panelLeft - slop, titleRect.left).coerceAtLeast(0f)
+            var top = minOf(seekY - unit * 0.045f, titleRect.top).coerceAtLeast(0f)
+            var right = maxOf(panelRight + slop, titleRect.right).coerceAtMost(w)
+            var bottom = maxOf(controlsY + half * 1.25f + slop, titleRect.bottom).coerceAtMost(h)
+
+            if (isMediaSwitcherOpen) {
+                val rows = buildMediaSwitcherRows(state, library, extState, externalSession)
+                val dropdown = computeMediaSwitcherDropdownGeometry(w, h, layout, rows)
+                left = minOf(left, dropdown.panelRect.left).coerceAtLeast(0f)
+                top = minOf(top, dropdown.panelRect.top).coerceAtLeast(0f)
+                right = maxOf(right, dropdown.panelRect.right).coerceAtMost(w)
+                bottom = maxOf(bottom, dropdown.panelRect.bottom).coerceAtMost(h)
+            }
             return RectF(left, top, right, bottom)
         }
 
@@ -227,34 +424,25 @@ internal class MusicWallpaperRenderer {
         textAlign = Paint.Align.RIGHT
     }
 
-    private data class SwitcherRowEntry(
-        val label: String,
-        val subtitle: String,
-        val isPlaying: Boolean,
-        val isSelected: Boolean,
-        val isActionHint: Boolean,
-        val hit: MusicWallpaperHit
-    )
-
-    var isMediaSwitcherOpen: Boolean = false
-        private set
+    val isMediaSwitcherOpen: Boolean
+        get() = ExternalMediaHub.mediaSwitcherOpen.value
 
     private val dropdownPanelRect = RectF()
     private val dropdownRowRects = ArrayList<RectF>()
     private val dropdownRowHits = ArrayList<MusicWallpaperHit>()
 
     fun toggleMediaSwitcher(): Boolean {
-        isMediaSwitcherOpen = !isMediaSwitcherOpen
-        if (!isMediaSwitcherOpen) {
+        val next = ExternalMediaHub.toggleMediaSwitcher()
+        if (!next) {
             dropdownPanelRect.setEmpty()
             dropdownRowRects.clear()
             dropdownRowHits.clear()
         }
-        return isMediaSwitcherOpen
+        return next
     }
 
     fun closeMediaSwitcher() {
-        isMediaSwitcherOpen = false
+        ExternalMediaHub.closeMediaSwitcher()
         dropdownPanelRect.setEmpty()
         dropdownRowRects.clear()
         dropdownRowHits.clear()
@@ -568,85 +756,7 @@ internal class MusicWallpaperRenderer {
         unit: Float,
         layout: MusicWallpaperLayout
     ) {
-        val safeMargin = w * layout.controlsMarginX.coerceIn(0.04f, 0.30f)
-        val panelWidth = (w - safeMargin * 2f).coerceAtLeast(unit * 0.38f)
-        val panelCenterX = (w * layout.controlsCenterX.coerceIn(0.20f, 0.80f))
-            .coerceIn(panelWidth / 2f, (w - panelWidth / 2f).coerceAtLeast(panelWidth / 2f))
-        val controlsY = h * layout.controlsY.coerceIn(0.20f, 0.95f)
-        val seekY = controlsY - unit * 0.095f
-        val titleY = seekY - unit * 0.064f
-        val titleSize = unit * 0.042f
-        val hitHalfW = (panelWidth * 0.50f).coerceAtLeast(unit * 0.24f)
-        titleSwitcherRect.set(
-            panelCenterX - hitHalfW,
-            titleY - titleSize * 1.15f,
-            panelCenterX + hitHalfW,
-            titleY + titleSize * 0.48f
-        )
-    }
-
-    private fun buildMediaSwitcherRows(
-        state: MusicPlaybackState,
-        library: MusicLibrarySnapshot,
-        externalSession: ExternalMediaSessionInfo?
-    ): List<SwitcherRowEntry> {
-        val extState = ExternalMediaHub.state.value
-        val rows = ArrayList<SwitcherRowEntry>()
-        val localTrack = state.currentTrack ?: library.tracks.firstOrNull()
-        val localSub = localTrack?.title?.ifBlank { "内蔵プレーヤー" } ?: "内蔵プレーヤー"
-        rows.add(
-            SwitcherRowEntry(
-                label = "LunarTune",
-                subtitle = localSub,
-                isPlaying = state.isPlaying,
-                isSelected = (externalSession == null),
-                isActionHint = false,
-                hit = MusicWallpaperHit.SelectMediaSource(null)
-            )
-        )
-        for (session in extState.availableSessions) {
-            val sub = buildString {
-                append(session.title.ifBlank { session.appLabel })
-                if (session.artist.isNotBlank() && session.artist != session.title) {
-                    append(" · ")
-                    append(session.artist)
-                }
-            }
-            rows.add(
-                SwitcherRowEntry(
-                    label = session.appLabel,
-                    subtitle = sub,
-                    isPlaying = session.isPlaying,
-                    isSelected = (externalSession?.packageName == session.packageName),
-                    isActionHint = false,
-                    hit = MusicWallpaperHit.SelectMediaSource(session.packageName)
-                )
-            )
-        }
-        if (!extState.hasPermission) {
-            rows.add(
-                SwitcherRowEntry(
-                    label = "外部アプリ連携を許可する",
-                    subtitle = "タップして通知アクセス設定を開く",
-                    isPlaying = false,
-                    isSelected = false,
-                    isActionHint = true,
-                    hit = MusicWallpaperHit.OpenExternalMediaSettings
-                )
-            )
-        } else if (extState.availableSessions.isEmpty()) {
-            rows.add(
-                SwitcherRowEntry(
-                    label = "他のメディアは未検出",
-                    subtitle = "Brave や YouTube 等で再生するとここに並びます",
-                    isPlaying = false,
-                    isSelected = false,
-                    isActionHint = true,
-                    hit = MusicWallpaperHit.DismissMediaSwitcher
-                )
-            )
-        }
-        return rows.take(6)
+        titleSwitcherRect.set(titleSwitcherBounds(w, h, layout))
     }
 
     private fun drawMediaSwitcherDropdown(
@@ -660,14 +770,6 @@ internal class MusicWallpaperRenderer {
         theme: MusicThemeColors,
         externalSession: ExternalMediaSessionInfo?
     ) {
-        val safeMargin = w * layout.controlsMarginX.coerceIn(0.04f, 0.30f)
-        val panelWidth = (w - safeMargin * 2f).coerceAtLeast(unit * 0.38f)
-        val panelCenterX = (w * layout.controlsCenterX.coerceIn(0.20f, 0.80f))
-            .coerceIn(panelWidth / 2f, (w - panelWidth / 2f).coerceAtLeast(panelWidth / 2f))
-        val controlsY = h * layout.controlsY.coerceIn(0.20f, 0.95f)
-        val seekY = controlsY - unit * 0.095f
-        val titleY = seekY - unit * 0.064f
-
         // 開いている間、左の切替アイコンをアクセントリングでハイライト
         if (!titleSwitchIconRect.isEmpty) {
             iconStrokePaint.color = theme.accentArgb
@@ -680,18 +782,16 @@ internal class MusicWallpaperRenderer {
             )
         }
 
-        val rows = buildMediaSwitcherRows(state, library, externalSession)
-        val menuW = (panelWidth * 0.98f).coerceIn(unit * 0.58f, w * 0.90f)
-        val menuLeft = (panelCenterX - menuW / 2f).coerceIn(w * 0.04f, (w - menuW - w * 0.04f).coerceAtLeast(w * 0.04f))
-        val padV = unit * 0.016f
-        val padH = unit * 0.022f
-        val rowH = unit * 0.104f
-        val menuH = padV * 2f + rowH * rows.size
-        val preferredTop = titleY + unit * 0.024f
-        val maxTop = (h - menuH - unit * 0.04f).coerceAtLeast(unit * 0.06f)
-        val menuTop = preferredTop.coerceAtMost(maxTop)
+        val rows = buildMediaSwitcherRows(state, library, ExternalMediaHub.state.value, externalSession)
+        val geometry = computeMediaSwitcherDropdownGeometry(w, h, layout, rows)
+        val menuLeft = geometry.panelRect.left
+        val menuTop = geometry.panelRect.top
+        val menuW = geometry.panelRect.width()
+        val padV = geometry.padV
+        val padH = geometry.padH
+        val rowH = geometry.rowH
 
-        dropdownPanelRect.set(menuLeft, menuTop, menuLeft + menuW, menuTop + menuH)
+        dropdownPanelRect.set(geometry.panelRect)
         val corner = unit * 0.036f
 
         // 影
