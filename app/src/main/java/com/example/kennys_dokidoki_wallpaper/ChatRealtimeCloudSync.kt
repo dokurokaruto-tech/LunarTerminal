@@ -80,7 +80,7 @@ object ChatRealtimeCloudSync {
         PachinkoSGamePolicy.CONFIG_SYNC_KEY,
         ChatUiPresetManager.PREF_ACTIVE_PRESET_ID,
         ChatUiPresetManager.PREF_OVERRIDES_JSON
-    ) + ChatRichTextFormatter.PACHINKO_SYNC_STRING_KEYS
+    ) + ChatRichTextFormatter.PACHINKO_SYNC_STRING_KEYS + ChatSuggestionRetry.RETRY_SYNC_STRING_KEYS
 
     private val CHAT_SETTINGS_BOOLEAN_KEYS = listOf(
         "chat_suggest_reply"

@@ -717,19 +717,25 @@ object ChatRichTextFormatter {
         return prefs.getBoolean(PREF_MARKUP_PROMPT_KEY, true)
     }
 
-    fun markupPromptInstruction(allowSeal: Boolean = true): String = buildString {
+    /** KVキャッシュ維持用の固定マークアップ基本ルール（ターンごとの封印可否を含めない） */
+    fun markupPromptBaseInstruction(): String = buildString {
         append("\n\n【テキスト演出マークアップ（自然な範囲で使用可）】\n")
         append("・全てのセリフ（「...」や『...』）の直前には、キャラクターでもユーザー（ケニー）でも必ず話者名を明記すること（例：タマモクロス「…」、ケニー「…」）。名前を省略して「…」だけにしないこと。\n")
         append("・感情が強くこもった決めゼリフやドキッとする強調部分は **テキスト** で囲むと光って大きく表示される。\n")
         append("・耳元の囁きや小さな吐息・小声は ~テキスト~ で囲むと小さく斜体で表示される。\n")
         append("・特に視線を惹きつけたい艶めかしい単語は ==単語== で囲むとハイライト表示される。\n")
-        if (allowSeal) {
-            append("・物語の核心や特に官能的なクライマックスの1段落だけ ||テキスト|| で囲むと、封印シールで焦らした後にタップで激アツ解放演出が発動する（1返信につき最大1箇所まで）。\n")
-        } else {
-            append("・このターンでは封印シール（||...||）は絶対に使わないこと（通常テキストのみで描写する）。\n")
-        }
         append("・キャラクターの心の声（モノローグ）は独立した行で（...）のように丸括弧で囲むと見やすく演出される。")
     }
+
+    /** ターンごとに切り替わる封印シール可否（KVキャッシュを守るため最新ターン末尾へ注入する） */
+    fun sealTurnDirective(allowSeal: Boolean): String = if (allowSeal) {
+        "■【今回の封印シール演出】物語の核心や特に官能的なクライマックスの1段落だけ ||テキスト|| で囲むと、封印シールで焦らした後にタップで激アツ解放演出が発動する（1返信につき最大1箇所まで）。"
+    } else {
+        "■【今回の封印シール禁止】このターンでは封印シール（||...||）は絶対に使わないこと（通常テキストのみで描写する）。"
+    }
+
+    fun markupPromptInstruction(allowSeal: Boolean = true): String =
+        markupPromptBaseInstruction() + "\n" + sealTurnDirective(allowSeal)
 
     const val PREF_PACHINKO_CLIMAX_PROMPT_ENABLED = "pachinko_climax_prompt_enabled"
     const val PREF_PACHINKO_CLIMAX_PROMPT_TEXT = "pachinko_climax_prompt_text"
@@ -794,21 +800,34 @@ object ChatRichTextFormatter {
      * パチンコ激アツプリセット選択中かつ専用プロンプトONのときだけシステムプロンプトへ自動注入する指示文。
      * 他プリセット選択時は空文字を返すためペルソナ本体に影響しない。
      */
-    fun pachinkoClimaxPromptInstruction(context: Context, allowSeal: Boolean = true): String {
+    /** KVキャッシュ維持用の固定 Drive UIプリセット演出指示（systemPrompt へ配置） */
+    fun driveUiPresetAddonInstruction(context: Context): String {
         val drivePreset = ChatUiPresetManager.getActivePreset(context)
-        val sb = StringBuilder()
+        val addon = drivePreset?.promptAddon?.trim().orEmpty()
+        if (addon.isEmpty()) return ""
+        return "\n\n【UIプリセット演出指示（${drivePreset?.name ?: "Drive"}）】\n$addon"
+    }
+
+    /** ターン変動するパチンコ激アツ演出・クライマックス構成指示（最新ユーザー発言末尾へ配置） */
+    fun pachinkoClimaxTurnDirective(context: Context, allowSeal: Boolean = true): String {
+        val drivePreset = ChatUiPresetManager.getActivePreset(context)
         val sealAllowedByPreset = drivePreset?.effects?.enableFrostedSeal ?: true
         if (allowSeal && sealAllowedByPreset && currentPreset(context) == Preset.PACHINKO_FEVER && isPachinkoClimaxPromptEnabled(context)) {
             val body = getPachinkoClimaxPromptText(context).trim()
             if (body.isNotEmpty()) {
-                sb.append("\n\n【パチンコ激アツ演出・クライマックス構成指示】\n").append(body)
+                return "【パチンコ激アツ演出・クライマックス構成指示】\n$body"
             }
         }
-        val addon = drivePreset?.promptAddon?.trim().orEmpty()
-        if (addon.isNotEmpty()) {
-            sb.append("\n\n【UIプリセット演出指示（").append(drivePreset?.name ?: "Drive").append("）】\n").append(addon)
+        return ""
+    }
+
+    fun pachinkoClimaxPromptInstruction(context: Context, allowSeal: Boolean = true): String {
+        val climax = pachinkoClimaxTurnDirective(context, allowSeal)
+        val addon = driveUiPresetAddonInstruction(context)
+        return buildString {
+            if (climax.isNotEmpty()) append("\n\n").append(climax)
+            if (addon.isNotEmpty()) append(addon)
         }
-        return sb.toString()
     }
 
     /** Strips lightweight markup symbols so copied plain text stays clean. */

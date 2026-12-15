@@ -535,8 +535,9 @@ object ChatGenerationManager {
 
             // systemPrompt の KVキャッシュを保ちつつ、文字数・パート分割指示とサジェスト必須リマインドは
             // 直近バイアスが効く最新ユーザー発言の末尾へ注入する。
+            val stableSystemPrompt = systemPrompt.trim()
             val jsonArray = JSONArray().apply {
-                put(JSONObject().put("role", "system").put("content", systemPrompt))
+                put(JSONObject().put("role", "system").put("content", stableSystemPrompt))
             }
             for (i in history.indices) {
                 val msg = history[i]

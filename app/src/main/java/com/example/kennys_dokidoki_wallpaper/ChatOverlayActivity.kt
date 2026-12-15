@@ -4686,6 +4686,97 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 .show()
         }
 
+        // サジェスト失敗時の再生成（リトライ）専用モデル設定カード（無料モデル等を別指定可能・Drive同期）
+        var pendingRetryModelId = ChatSuggestionRetry.getRetryModelId(prefs)
+        var pendingRetryProviderTag = ChatSuggestionRetry.getRetryProviderTag(prefs)
+        var pendingRetryModelLabel = ChatSuggestionRetry.getRetryModelLabel(prefs)
+
+        fun formatPendingRetrySummary(): String {
+            if (pendingRetryModelId.isBlank()) return "メインモデルと同じ（デフォルト）"
+            val label = pendingRetryModelLabel.ifBlank { pendingRetryModelId }
+            val tag = pendingRetryProviderTag?.takeIf { it.isNotBlank() }
+            return if (tag != null) "$label [$tag]" else label
+        }
+
+        val retryModelContainer = (content as? ViewGroup)?.let { rootVg ->
+            if (rootVg is LinearLayout) rootVg
+            else (0 until rootVg.childCount).map { rootVg.getChildAt(it) }.firstOrNull { it is LinearLayout } as? LinearLayout
+        }
+        if (retryModelContainer != null) {
+            val retryCard = LinearLayout(md3Context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(14.dp(), 12.dp(), 14.dp(), 12.dp())
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#241F2E"))
+                    cornerRadius = 14.dp().toFloat()
+                    setStroke(1.dp(), Color.parseColor("#55A888FF"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = 14.dp()
+                    bottomMargin = 6.dp()
+                }
+            }
+            retryCard.addView(TextView(md3Context).apply {
+                text = "🔄 サジェスト失敗時の再生成専用モデル（Drive同期）"
+                setTextColor(Color.parseColor("#E0D4FF"))
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+            })
+            retryCard.addView(TextView(md3Context).apply {
+                text = "返信生成時にサジェストが抜けて再生成するときだけ使うモデルを指定できます（OpenRouterの無料モデル等におすすめ）。"
+                setTextColor(Color.parseColor("#B8B0C8"))
+                textSize = 11.5f
+                setPadding(0, 4.dp(), 0, 8.dp())
+            })
+            val tvRetryModelCurrent = TextView(md3Context).apply {
+                text = "現在: ${formatPendingRetrySummary()}"
+                setTextColor(Color.parseColor("#80D8FF"))
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(0, 0, 0, 8.dp())
+            }
+            retryCard.addView(tvRetryModelCurrent)
+
+            val btnRow = LinearLayout(md3Context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val btnPickRetryModel = MaterialButton(md3Context).apply {
+                text = "モデルを変更"
+                textSize = 12f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = 6.dp()
+                }
+                setOnClickListener {
+                    showSuggestRetryModelPickerDialog(
+                        currentModelId = pendingRetryModelId,
+                        currentProviderTag = pendingRetryProviderTag
+                    ) { newId, newTag, newLabel ->
+                        pendingRetryModelId = newId
+                        pendingRetryProviderTag = newTag
+                        pendingRetryModelLabel = newLabel
+                        tvRetryModelCurrent.text = "現在: ${formatPendingRetrySummary()}"
+                    }
+                }
+            }
+            val btnResetRetryModel = MaterialButton(md3Context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = "メインと同じに戻す"
+                textSize = 11.5f
+                setOnClickListener {
+                    pendingRetryModelId = ""
+                    pendingRetryProviderTag = null
+                    pendingRetryModelLabel = ""
+                    tvRetryModelCurrent.text = "現在: ${formatPendingRetrySummary()}"
+                }
+            }
+            btnRow.addView(btnPickRetryModel)
+            btnRow.addView(btnResetRetryModel)
+            retryCard.addView(btnRow)
+            retryModelContainer.addView(retryCard)
+        }
+
         bindSelectedProfile()
         bindSelectedTargetLength()
 
@@ -4718,6 +4809,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 ChatSuggestProfileStore.save(this@ChatOverlayActivity, profilesToSave, selected.id)
                 ChatSuggestProfileStore.saveTargetCharacters(this@ChatOverlayActivity, targetLengths)
                 prefs.edit().putBoolean("chat_suggest_reply", suggestSwitch.isChecked).apply()
+                ChatSuggestionRetry.saveRetryModel(
+                    prefs,
+                    pendingRetryModelId,
+                    pendingRetryProviderTag,
+                    pendingRetryModelLabel
+                )
+                ChatRealtimeCloudSync.schedulePushConfig(this@ChatOverlayActivity)
 
                 Toast.makeText(this@ChatOverlayActivity, "サジェスト設定を保存しました。", Toast.LENGTH_SHORT).show()
                 dialog.dismiss()
@@ -4728,6 +4826,86 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
         }
         dialog.show()
+    }
+
+    private fun showSuggestRetryModelPickerDialog(
+        currentModelId: String,
+        currentProviderTag: String?,
+        onPicked: (modelId: String, providerTag: String?, label: String) -> Unit
+    ) {
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        if (openRouterModels.isEmpty()) {
+            loadCachedOpenRouterModels()
+        }
+        data class Choice(val title: String, val modelId: String, val providerTag: String?, val label: String)
+        val choices = mutableListOf<Choice>()
+        choices += Choice(
+            title = "🔄 メインのチャットモデルと同じ（デフォルト）",
+            modelId = "",
+            providerTag = null,
+            label = ""
+        )
+        val seenKeys = mutableSetOf<String>()
+        val modelNameMap = openRouterModels.associateBy { it.id }
+
+        // 1. お気に入りモデル（無料モデルを先頭寄り）
+        val favorites = ModelFavorites.loadEntries(prefs).sortedByDescending { entry ->
+            entry.normalizedModelId.endsWith(":free", ignoreCase = true) || (modelNameMap[entry.normalizedModelId]?.isFree == true)
+        }
+        for (fav in favorites) {
+            val id = fav.normalizedModelId
+            val tag = fav.normalizedTag
+            val key = "$id|${tag.orEmpty()}"
+            if (!seenKeys.add(key)) continue
+            val isFree = id.endsWith(":free", ignoreCase = true) || (modelNameMap[id]?.isFree == true)
+            val baseName = modelNameMap[id]?.name ?: id
+            val prov = fav.normalizedProviderName ?: tag ?: "自動"
+            val prefix = if (isFree) "🆓★" else "★"
+            val displayTitle = "$prefix $baseName ($prov)"
+            choices += Choice(displayTitle, id, tag, baseName)
+        }
+
+        // 2. OpenRouterのキャッシュ済み無料モデル一覧（新しい順・最大30件）
+        val freeModels = openRouterModels
+            .filter { it.isFree || it.id.endsWith(":free", ignoreCase = true) }
+            .sortedByDescending { it.created }
+            .take(30)
+        for (m in freeModels) {
+            val key = "${m.id}|"
+            if (!seenKeys.add(key)) continue
+            choices += Choice("🆓 ${m.name} (${m.id})", m.id, null, m.name)
+        }
+
+        // 3. 自由入力オプション
+        val customInputIndex = choices.size
+        val labels = (choices.map { it.title } + "✏️ OpenRouterモデルIDを直接入力...").toTypedArray()
+
+        MaterialAlertDialogBuilder(md3Context)
+            .setTitle("サジェスト再生成専用モデルを選択")
+            .setItems(labels) { _, which ->
+                if (which == customInputIndex) {
+                    val input = EditText(md3Context).apply {
+                        hint = "例: meta/muse-ember-1.1:free"
+                        setText(currentModelId)
+                        setSingleLine(true)
+                        setPadding(20.dp(), 16.dp(), 20.dp(), 16.dp())
+                    }
+                    MaterialAlertDialogBuilder(md3Context)
+                        .setTitle("OpenRouterモデルIDを直接入力")
+                        .setView(input)
+                        .setNegativeButton("キャンセル", null)
+                        .setPositiveButton("設定") { _, _ ->
+                            val typed = input.text?.toString().orEmpty().trim()
+                            onPicked(typed, null, typed)
+                        }
+                        .show()
+                } else {
+                    val c = choices[which]
+                    onPicked(c.modelId, c.providerTag, c.label)
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
     }
 
     private fun showApiKeysMenu() {
@@ -5016,32 +5194,28 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val engine = prefs.getString("chat_llm_engine", "CLOUD") ?: "CLOUD"
         
         val userNode = chatTree.nodes[parentId] ?: return
-        var systemPrompt = ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)) + "\n" + getUserPersonaPrompt() + getActiveImageTagsPrompt() + getMemoriesPrompt()
-        if (ChatRichTextFormatter.isMarkupPromptEnabled(this)) {
-            systemPrompt += ChatRichTextFormatter.markupPromptInstruction(allowSeal = allowSealRegen)
-        }
-        systemPrompt += ChatRichTextFormatter.pachinkoClimaxPromptInstruction(this, allowSeal = allowSealRegen)
-
         val sStateRegenForPrompt = PachinkoSGamePolicy.loadState(prefs, currentPachinkoScopeKey())
         val allowMazoRegen = sStateRegenForPrompt.isInRouteRush(PachinkoSGamePolicy.Route.SADISTIC)
-        if (isPachinkoRegen && sConfigRegen.enabled && !allowMazoRegen && !sStateRegenForPrompt.hasCompletedLv3Climax) {
-            systemPrompt += "\n\n" + PachinkoSGamePolicy.effectivePreSadisticNoMazoRule(sConfigRegen)
-        }
-
-        val isSuggestEnabledRegen = prefs.getBoolean("chat_suggest_reply", true)
-        if (isSuggestEnabledRegen) {
-            systemPrompt += "\n\n" + ChatInstructionPolicy.generationSuggestRules(
-                prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
-                prefs.getString("chat_suggest_custom_instructions", "") ?: ""
-            )
-            if (isPachinkoRegen && sConfigRegen.enabled) {
-                systemPrompt += "\n\n" + PachinkoSGamePolicy.effectiveSuggestRule(sConfigRegen, sStateRegenForPrompt)
-            }
-        }
+        val (systemPrompt, turnDirectiveRegen) = buildKvOptimizedSystemAndTurnDirectives(
+            prefs = prefs,
+            allowPachinkoSeal = allowSealRegen,
+            allowMazoAddress = allowMazoRegen,
+            baseExtraTurnDirective = ""
+        )
 
         val sessionId = currentChatId ?: ""
-        
-        ChatGenerationManager.startGeneration(this, engine, sessionId, systemPrompt, chatTree, userNode, newAiNode, currentImageEntry?.uri?.toString())
+
+        ChatGenerationManager.startGeneration(
+            this,
+            engine,
+            sessionId,
+            systemPrompt,
+            chatTree,
+            userNode,
+            newAiNode,
+            currentImageEntry?.uri?.toString(),
+            extraTurnDirective = turnDirectiveRegen
+        )
         updateSendButtonForGeneration()
     }
 
@@ -10500,7 +10674,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 node.suggestionC = parsed.suggestionC
                 currentChatId?.let { ChatSessionManager.saveSessionData(this@ChatOverlayActivity, it, chatTree) }
             } else {
-                Toast.makeText(this@ChatOverlayActivity, ChatSuggestionUiPolicy.FAILED_TOAST, Toast.LENGTH_SHORT).show()
+                val retryId = ChatSuggestionRetry.getRetryModelId(prefs)
+                val failMsg = if (retryId.isNotEmpty()) {
+                    "${ChatSuggestionUiPolicy.FAILED_TOAST}（${ChatSuggestionRetry.formatRetryModelSummary(prefs)}）"
+                } else {
+                    ChatSuggestionUiPolicy.FAILED_TOAST
+                }
+                Toast.makeText(this@ChatOverlayActivity, failMsg, Toast.LENGTH_SHORT).show()
             }
             adapter.retryingSuggestionNodeId = null
             refreshSuggestionRow(node.id)
@@ -10602,29 +10782,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         val engine = prefs.getString("chat_llm_engine", "CLOUD") ?: "CLOUD"
 
-        var systemPrompt = ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)) + "\n" + getUserPersonaPrompt() + getActiveImageTagsPrompt() + getMemoriesPrompt()
-        if (ChatRichTextFormatter.isMarkupPromptEnabled(this)) {
-            systemPrompt += ChatRichTextFormatter.markupPromptInstruction(allowSeal = allowPachinkoSeal)
-        }
-        systemPrompt += ChatRichTextFormatter.pachinkoClimaxPromptInstruction(this, allowSeal = allowPachinkoSeal)
-
-        val isPachinkoForSGame = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
-        val sGameConfig = PachinkoSGamePolicy.loadConfig(prefs)
-        val sGameState = PachinkoSGamePolicy.loadState(prefs, currentPachinkoScopeKey())
-        if (isPachinkoForSGame && sGameConfig.enabled && !allowMazoAddress && !sGameState.hasCompletedLv3Climax) {
-            systemPrompt += "\n\n" + PachinkoSGamePolicy.effectivePreSadisticNoMazoRule(sGameConfig)
-        }
-
-        val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
-        if (isSuggestEnabled) {
-            systemPrompt += "\n\n" + ChatInstructionPolicy.generationSuggestRules(
-                prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
-                prefs.getString("chat_suggest_custom_instructions", "") ?: ""
-            )
-            if (isPachinkoForSGame && sGameConfig.enabled) {
-                systemPrompt += "\n\n" + PachinkoSGamePolicy.effectiveSuggestRule(sGameConfig, sGameState)
-            }
-        }
+        val (systemPrompt, combinedTurnDirective) = buildKvOptimizedSystemAndTurnDirectives(
+            prefs = prefs,
+            allowPachinkoSeal = allowPachinkoSeal,
+            allowMazoAddress = allowMazoAddress,
+            baseExtraTurnDirective = extraTurnDirective
+        )
 
         val sessionId = currentChatId ?: ""
         ChatGenerationManager.startGeneration(
@@ -10636,10 +10799,94 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             userNode,
             aiNode,
             currentImageEntry?.uri?.toString(),
-            extraTurnDirective = extraTurnDirective,
+            extraTurnDirective = combinedTurnDirective,
             targetReplyCharsOverride = targetReplyCharsOverride
         )
         updateSendButtonForGeneration()
+    }
+
+    /**
+     * KVプレフィックスキャッシュを最大限ヒットさせるため、
+     * 1) systemPrompt にはセッション中ずっと変化しない静的ブロック（基本ロール→ユーザーペルソナ→画像・タグ→固定マークアップ→固定UI演出→固定サジェスト→記憶）のみを固定順序で配置し、
+     * 2) ターンごとに変動する条件付き指示（封印シール可否・激アツクライマックス構成・非演出時のスパイシー/マゾ禁止・Lv.3達成後サジェスト切替・抽選演出）はすべて最新ユーザー発言末尾（extraTurnDirective）へ完全分離する。
+     */
+    private fun buildKvOptimizedSystemAndTurnDirectives(
+        prefs: SharedPreferences,
+        allowPachinkoSeal: Boolean,
+        allowMazoAddress: Boolean,
+        baseExtraTurnDirective: String
+    ): Pair<String, String> {
+        val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
+        val sGameConfig = PachinkoSGamePolicy.loadConfig(prefs)
+        val sGameState = PachinkoSGamePolicy.loadState(prefs, currentPachinkoScopeKey())
+        val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
+        val markupEnabled = ChatRichTextFormatter.isMarkupPromptEnabled(this)
+
+        // 1. 静的 systemPrompt（変わらない要素を先頭から固定順に積む）
+        val systemBuilder = StringBuilder()
+        systemBuilder.append(ChatInstructionPolicy.roleText(prefs.getString(ChatInstructionPolicy.ROLE_KEY, null)))
+        val personaBlock = getUserPersonaPrompt()
+        if (personaBlock.isNotBlank()) {
+            systemBuilder.append("\n").append(personaBlock)
+        }
+        val imageTagsBlock = getActiveImageTagsPrompt()
+        if (imageTagsBlock.isNotBlank()) {
+            systemBuilder.append(imageTagsBlock)
+        }
+        if (markupEnabled) {
+            systemBuilder.append(ChatRichTextFormatter.markupPromptBaseInstruction())
+        }
+        val uiAddon = ChatRichTextFormatter.driveUiPresetAddonInstruction(this)
+        if (uiAddon.isNotBlank()) {
+            systemBuilder.append(uiAddon)
+        }
+        if (isSuggestEnabled) {
+            systemBuilder.append("\n\n").append(
+                ChatInstructionPolicy.generationSuggestRules(
+                    prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
+                    prefs.getString("chat_suggest_custom_instructions", "") ?: ""
+                )
+            )
+            if (isPachinko && sGameConfig.enabled) {
+                val basePachinkoSuggest = if (sGameConfig.actionTeaserMode) {
+                    sGameConfig.actionTeaserSuggestRule
+                } else {
+                    sGameConfig.choiceCSuggestRule
+                }
+                if (basePachinkoSuggest.isNotBlank()) {
+                    systemBuilder.append("\n\n").append(basePachinkoSuggest)
+                }
+            }
+        }
+        // 記憶は会話途中で増える可能性があるため systemPrompt の最後尾に配置（前半のKVキャッシュを維持）
+        val memoriesBlock = getMemoriesPrompt()
+        if (memoriesBlock.isNotBlank()) {
+            systemBuilder.append(memoriesBlock)
+        }
+
+        // 2. 毎ターン変動する動的指示（最新ユーザーメッセージ末尾へ分離）
+        val turnParts = mutableListOf<String>()
+        if (markupEnabled) {
+            turnParts.add(ChatRichTextFormatter.sealTurnDirective(allowPachinkoSeal))
+        }
+        val climaxTurn = ChatRichTextFormatter.pachinkoClimaxTurnDirective(this, allowPachinkoSeal)
+        if (climaxTurn.isNotBlank()) {
+            turnParts.add(climaxTurn)
+        }
+        if (isPachinko && sGameConfig.enabled && !allowMazoAddress && !sGameState.hasCompletedLv3Climax) {
+            turnParts.add(PachinkoSGamePolicy.effectivePreSadisticNoMazoRule(sGameConfig))
+        }
+        if (isPachinko && sGameConfig.enabled && isSuggestEnabled && sGameState.hasCompletedLv3Climax) {
+            val postLv3Suggest = sGameConfig.postLv3SuggestRule.trim()
+            if (postLv3Suggest.isNotEmpty()) {
+                turnParts.add("■【今回のサジェスト特別上書き（Lv.3達成後）】\n$postLv3Suggest")
+            }
+        }
+        if (baseExtraTurnDirective.isNotBlank()) {
+            turnParts.add(baseExtraTurnDirective.trim())
+        }
+
+        return systemBuilder.toString().trim() to turnParts.joinToString("\n\n")
     }
 
     private fun showOpenRouterKeySelector() {
