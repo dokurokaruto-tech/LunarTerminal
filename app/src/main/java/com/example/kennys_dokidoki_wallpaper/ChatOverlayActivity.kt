@@ -2148,6 +2148,24 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     private lateinit var tvOpenRouterCounter: TextView
     private var kvFreshnessContainer: LinearLayout? = null
+    private val autoRetriedSuggestionNodeIds = mutableSetOf<String>()
+
+    // --- 神回リプレイモード状態 ---
+    private var isReplayMode: Boolean = false
+    private var replayEntry: ChatReplayManager.ReplayEntry? = null
+    private var replayTurnIndex: Int = 0
+    private var replayAutoPlay: Boolean = false
+    private var replaySpeedMode: Int = 0 // 0=1xリアル, 1=2x高速, 2=即時
+    private var replayNormalTreeSnapshot: ChatTree? = null
+    private var replayNormalChatIdSnapshot: String? = null
+    private var replayStreamingJob: kotlinx.coroutines.Job? = null
+    private var replayStreamingFinishNow: Boolean = false
+    private var replayAutoNextRunnable: Runnable? = null
+    private var replayControlBar: LinearLayout? = null
+    private var replayStatusTitle: TextView? = null
+    private var replayNextButton: TextView? = null
+    private var replayAutoButton: TextView? = null
+    private var replaySpeedButton: TextView? = null
     private var kvFreshnessLabel: TextView? = null
     private var kvFreshnessProgressFill: View? = null
     private val kvFreshnessHandler = Handler(Looper.getMainLooper())
@@ -3273,22 +3291,26 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 scrollChatToBottom(force = true)
             },
             onSelectSuggestion = { text ->
-                sendSuggestedMessage(text)
+                if (isReplayMode) handleReplayChoiceTap(text) else sendSuggestedMessage(text)
             },
             onRetrySuggestions = { node ->
-                retrySuggestions(node)
+                if (isReplayMode) {
+                    Toast.makeText(this, "リプレイ再生中はAPIを使わず記録済みの展開を再生します", Toast.LENGTH_SHORT).show()
+                } else {
+                    retrySuggestions(node)
+                }
             },
             onRevealSeal = { nodeId, hitCount, sealRect ->
                 triggerPachinkoSealReveal(nodeId, hitCount, sealRect)
             },
             onSelectSuggestionA = { text ->
-                triggerChoiceAPachinkoAffectionateSend(text)
+                if (isReplayMode) handleReplayChoiceTap(text) else triggerChoiceAPachinkoAffectionateSend(text)
             },
             onSelectSuggestionB = { text ->
-                triggerChoiceBPachinkoGachaAndSend(text)
+                if (isReplayMode) handleReplayChoiceTap(text) else triggerChoiceBPachinkoGachaAndSend(text)
             },
             onSelectSuggestionC = { text ->
-                triggerChoiceCPachinkoGachaAndSend(text)
+                if (isReplayMode) handleReplayChoiceTap(text) else triggerChoiceCPachinkoGachaAndSend(text)
             },
             pachinkoScopeKeyProvider = { currentPachinkoScopeKey() }
         )
@@ -4501,6 +4523,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         val items = listOf(
             Triple("Storylines", R.drawable.ic_md3_chat, { showSessionSelectionDialog() }),
+            Triple("Replay", android.R.drawable.ic_media_play, { showReplayTheaterDialog() }),
             Triple("User", R.drawable.ic_md3_person, { showPersonaDialog() }),
             Triple("Character", R.drawable.ic_md3_photo_library, { showEditActiveImageSetDialog() }),
             Triple("Model", R.drawable.ic_md3_smart_toy, { showModelMenu() }),
@@ -7015,9 +7038,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         replyChatResumed = false
         ChatReplyNotifications.leave(replyNoticeOwner)
         super.onPause()
-        persistCurrentChatLink()
-        saveChatViewport()
-        currentChatId?.let { ChatSessionManager.saveSessionData(this, it, chatTree) }
+        if (!isReplayMode) {
+            persistCurrentChatLink()
+            saveChatViewport()
+            currentChatId?.let { ChatSessionManager.saveSessionData(this, it, chatTree) }
+        }
         val settingsPrefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         settingsPrefs.edit().putBoolean("is_chat_active", false).apply()
         ChatGenerationManager.unregisterListener(this)
@@ -7041,6 +7066,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         stopRichTextFeverAnimation()
         stopKvFreshnessTicker()
         cancelActiveVoiceSession()
+        cancelReplayPlaybackJobs()
         clearPendingGrowthCompensation()
         cancelFirstLine()
         ChatReplyNotifications.leave(replyNoticeOwner)
@@ -7059,9 +7085,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             unregisterReceiver(wallpaperChangeReceiver)
         } catch (e: Exception) {
         }
-        persistCurrentChatLink()
-        saveChatViewport()
-        currentChatId?.let { ChatSessionManager.saveSessionData(this, it, chatTree) }
+        if (!isReplayMode) {
+            persistCurrentChatLink()
+            saveChatViewport()
+            currentChatId?.let { ChatSessionManager.saveSessionData(this, it, chatTree) }
+        }
     }
 
     override fun onProgress(text: String, isComplete: Boolean, modelName: String?, error: String?, nodeId: String?) {
@@ -7125,6 +7153,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     triggerPachinkoOnNewReply(text)
                 }
                 updateCounter()
+                updateKvFreshnessBar()
                 val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
                 if (ChatSuggestionUiPolicy.shouldToastFailure(
                         enabled = prefs.getBoolean("chat_suggest_reply", true),
@@ -7135,7 +7164,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         suggestionC = aiNode.suggestionC
                     )
                 ) {
-                    Toast.makeText(this, ChatSuggestionUiPolicy.FAILED_TOAST, Toast.LENGTH_SHORT).show()
+                    val retryModelId = ChatSuggestionRetry.getRetryModelId(prefs)
+                    if (retryModelId.isNotEmpty() && autoRetriedSuggestionNodeIds.add(aiNode.id)) {
+                        retrySuggestions(aiNode, isAutoRetry = true)
+                    } else {
+                        Toast.makeText(this, ChatSuggestionUiPolicy.FAILED_TOAST, Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -9781,34 +9815,44 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val container = kvFreshnessContainer ?: return
         val label = kvFreshnessLabel ?: return
         val fill = kvFreshnessProgressFill ?: return
+        if (isReplayMode) {
+            container.visibility = View.GONE
+            return
+        }
 
         val nodes = displayMessages.map { it.node }
+        val lastNode = nodes.lastOrNull()
+        val isGeneratingThisSession =
+            (ChatGenerationManager.isGenerating && ChatGenerationManager.activeSessionId == currentChatId) ||
+                (lastNode != null && (lastNode.isUser ||
+                    lastNode.text.startsWith("推論中") ||
+                    lastNode.text.startsWith("思考中") ||
+                    ChatPendingBubble.isPending(lastNode.text)))
+        if (lastNode == null || isGeneratingThisSession) {
+            container.visibility = View.GONE
+            return
+        }
+
         val summary = ChatKvCacheMonitor.computeSessionSummary(nodes)
         val lastAi = summary.lastAiNode
-        if (lastAi == null || (summary.turnCount == 0 && lastAi.completedAtMs == null)) {
+        val completedMs = lastAi?.completedAtMs
+        if (lastAi == null || completedMs == null) {
+            container.visibility = View.GONE
+            return
+        }
+
+        val provKey = ChatKvCacheMonitor.normalizeProviderKey(lastAi.cacheProvider, lastAi.modelName)
+        val (ttlSec, isLearned) = ChatKvCacheMonitor.effectiveTtlSec(this, provKey)
+        val elapsedSec = ((System.currentTimeMillis() - completedMs) / 1000L).toInt().coerceAtLeast(0)
+        // 完全にキャッシュ消滅目安を過ぎた古い会話（TTL＋2分超）はバーを自動非表示にして画面をスッキリ保つ
+        if (elapsedSec >= ttlSec + 120) {
             container.visibility = View.GONE
             return
         }
         container.visibility = View.VISIBLE
 
-        val provKey = ChatKvCacheMonitor.normalizeProviderKey(lastAi.cacheProvider, lastAi.modelName)
-        val (ttlSec, isLearned) = ChatKvCacheMonitor.effectiveTtlSec(this, provKey)
         val ttlTag = if (isLearned) "実測目安" else "目安"
         val cumPart = if (summary.turnCount > 0) " · 累計${summary.cumulativeHitPct}%" else ""
-
-        val completedMs = lastAi.completedAtMs
-        if (completedMs == null) {
-            // 過去バージョンで保存されたタイムスタンプ未記録ノードは累積率のみ表示
-            label.text = "⚡ KV統計（$provKey$cumPart · ${summary.turnCount}ターン · タップで詳細）"
-            label.setTextColor(Color.parseColor("#B8E6D0"))
-            val bg = fill.background as? GradientDrawable
-            bg?.setColor(Color.parseColor("#7CE8B8"))
-            fill.scaleX = (summary.cumulativeHitPct / 100f).coerceIn(0.05f, 1f)
-            fill.pivotX = 0f
-            return
-        }
-
-        val elapsedSec = ((System.currentTimeMillis() - completedMs) / 1000L).toInt().coerceAtLeast(0)
         val freshness = ChatKvCacheMonitor.computeFreshness(elapsedSec, ttlSec)
         val elapsedStr = ChatKvCacheMonitor.formatMmSs(freshness.elapsedSec)
         val ttlStr = ChatKvCacheMonitor.formatMmSs(freshness.ttlSec)
@@ -10501,7 +10545,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val savedSessions = allSessions.filter { !it.second.startsWith("⏳ ") }.toMutableList()
         
         if (savedSessions.isEmpty()) {
-            Toast.makeText(this, "保存されたチャットセッションが存在しません。一時チャットに名称を設定して保存してください。", Toast.LENGTH_LONG).show()
+            MaterialAlertDialogBuilder(md3Context)
+                .setTitle("保存されたチャットはまだありません")
+                .setMessage("名前付きの通常チャットはまだありませんが、いまの会話をワンタップで「🎬 神回リプレイ」に保存して、演出つきで何度でも無料で再生できます！")
+                .setPositiveButton("🎬 神回リプレイを開く") { _, _ -> showReplayTheaterDialog() }
+                .setNegativeButton("閉じる", null)
+                .show()
             return
         }
 
@@ -10513,6 +10562,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val dialog = MaterialAlertDialogBuilder(md3Context)
             .setTitle("どのチャットを呼び出す？")
             .setView(rv)
+            .setNeutralButton("🎬 神回リプレイ") { _, _ -> showReplayTheaterDialog() }
             .setNegativeButton("キャンセル", null)
             .create()
 
@@ -10857,16 +10907,24 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             extraTurnDirective = result.directiveForThisTurn,
             allowMazoAddress = allowMazo,
             allowPachinkoSeal = allowSeal,
-            targetReplyCharsOverride = targetCharsLottery
+            targetReplyCharsOverride = targetCharsLottery,
+            pachinkoRollJson = ChatReplayManager.serializeRollResult(result)
         )
     }
 
     /** サジェストだけを作り直す。会話履歴を渡し、返信本文は触らない。 */
-    private fun retrySuggestions(node: ChatNode) {
+    private fun retrySuggestions(node: ChatNode, isAutoRetry: Boolean = false) {
         if (adapter.retryingSuggestionNodeId != null) {
             return
         }
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        if (isAutoRetry) {
+            Toast.makeText(
+                this,
+                "サジェスト未生成のため ${ChatSuggestionRetry.formatRetryModelSummary(prefs)} で自動生成中…",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
         val history = ChatGenerationManager.recentHistory(chatTree, node.id)
         val baseRules = ChatInstructionPolicy.generationSuggestRules(
             prefs.getString(ChatInstructionPolicy.SUGGEST_KEY, null),
@@ -10920,7 +10978,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         extraTurnDirective: String? = null,
         allowMazoAddress: Boolean? = null,
         allowPachinkoSeal: Boolean? = null,
-        targetReplyCharsOverride: Int? = null
+        targetReplyCharsOverride: Int? = null,
+        pachinkoRollJson: String? = null
     ) {
         if (text.isEmpty()) return
         cancelFirstLine()
@@ -10977,7 +11036,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             resolvedDirective,
             allowMazoAddress = resolvedAllowMazo,
             allowPachinkoSeal = resolvedAllowSeal,
-            targetReplyCharsOverride = resolvedTargetChars
+            targetReplyCharsOverride = resolvedTargetChars,
+            pachinkoRollJson = pachinkoRollJson
         )
         chatInput.text.clear()
     }
@@ -10988,13 +11048,15 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         extraTurnDirective: String = "",
         allowMazoAddress: Boolean = false,
         allowPachinkoSeal: Boolean = true,
-        targetReplyCharsOverride: Int? = null
+        targetReplyCharsOverride: Int? = null,
+        pachinkoRollJson: String? = null
     ) {
         val aiNode = ChatNode(
             text = ChatPendingBubble.text(0),
             isUser = false,
             parentId = userNode.id,
-            allowPachinkoSeal = allowPachinkoSeal
+            allowPachinkoSeal = allowPachinkoSeal,
+            pachinkoRollJson = pachinkoRollJson
         )
         addNodeToTree(aiNode)
         chatStick.stickForNewContent()
@@ -13003,6 +13065,704 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 applyStreamingItemChange(idx)
             }
         }
+    }
+
+
+    // =========================================================================
+    // 🎬 神回リプレイ（ワンタップ保存・シアター管理・API無料フル演出リプレイ）
+    // =========================================================================
+
+    private fun currentChatDisplayNameForReplay(): String {
+        val id = if (isReplayMode) replayNormalChatIdSnapshot else currentChatId
+        if (!id.isNullOrBlank()) {
+            val found = ChatSessionManager.getAllSessions(this).firstOrNull { it.first == id }?.second
+            if (!found.isNullOrBlank()) {
+                return found.replace("⏳ ", "").trim()
+            }
+        }
+        val activeTitle = findViewById<TextView>(R.id.tv_chat_active_set)?.text?.toString()?.trim().orEmpty()
+        return activeTitle.ifEmpty { "お気に入り会話" }
+    }
+
+    private fun extractActivePathNodes(tree: ChatTree): List<ChatNode> {
+        val path = mutableListOf<ChatNode>()
+        var trace = tree.currentNodeId
+        while (trace != null) {
+            val node = tree.nodes[trace] ?: break
+            path.add(0, node)
+            trace = node.parentId
+        }
+        return path
+    }
+
+    private fun saveCurrentChatAsReplayOneTap(onSaved: (ChatReplayManager.ReplayEntry) -> Unit) {
+        val sourceTree = if (isReplayMode) (replayNormalTreeSnapshot ?: chatTree) else chatTree
+        val nodes = extractActivePathNodes(sourceTree)
+        val entry = ChatReplayManager.buildEntryFromNodes(
+            nodes = nodes,
+            characterTag = currentChatDisplayNameForReplay()
+        )
+        if (entry == null) {
+            Toast.makeText(this, "保存できる会話ターンがまだありません（1往復以上会話してから保存してね）", Toast.LENGTH_LONG).show()
+            return
+        }
+        ChatReplayManager.saveEntry(this, entry)
+        onSaved(entry)
+    }
+
+    private fun showReplayTheaterDialog() {
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        var activeFilter = "ALL" // "ALL" | "FAV" | "A" | "B" | "C"
+        var dialogRef: AlertDialog? = null
+
+        val root = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+
+        // --- 上部ヒーローカード：ワンタップ神回保存 ---
+        val saveCard = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2A1F3D"))
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Color.parseColor("#FF80AB"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        val saveTitle = TextView(md3Context).apply {
+            text = "⭐ いまの会話をワンタップで神回保存"
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFD54F"))
+        }
+        val saveSub = TextView(md3Context).apply {
+            text = "タイトル入力不要！一時チャットでもそのまま保存でき、演出・ルーレット・封印つきで何度でもAPI無料で再生できます。"
+            textSize = 12f
+            setTextColor(Color.parseColor("#E0D7F5"))
+            setPadding(0, dp(4), 0, 0)
+        }
+        saveCard.addView(saveTitle)
+        saveCard.addView(saveSub)
+        root.addView(saveCard)
+
+        // --- フィルタチップ行 ---
+        val chipScroll = android.widget.HorizontalScrollView(md3Context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        val chipRow = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        chipScroll.addView(chipRow)
+        root.addView(chipScroll)
+
+        // --- リプレイ一覧コンテナ ---
+        val listScroll = android.widget.ScrollView(md3Context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(360)
+            )
+        }
+        val listContainer = LinearLayout(md3Context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        listScroll.addView(listContainer)
+        root.addView(listScroll)
+
+        val filterDefs = listOf(
+            "ALL" to "すべて",
+            "FAV" to "★ お気に入り",
+            "A" to "💖 甘々",
+            "B" to "🔥 独占欲",
+            "C" to "👑 ドS"
+        )
+
+        lateinit var renderContent: () -> Unit
+        renderContent = {
+            chipRow.removeAllViews()
+            for ((code, label) in filterDefs) {
+                val selected = activeFilter == code
+                val chip = TextView(md3Context).apply {
+                    text = label
+                    textSize = 12.5f
+                    setTypeface(null, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                    setTextColor(if (selected) Color.parseColor("#1A1226") else Color.parseColor("#E8E0F0"))
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    background = GradientDrawable().apply {
+                        setColor(if (selected) Color.parseColor("#FFD54F") else Color.parseColor("#2B2638"))
+                        cornerRadius = dp(18).toFloat()
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = dp(6) }
+                    setOnClickListener {
+                        activeFilter = code
+                        renderContent()
+                    }
+                }
+                chipRow.addView(chip)
+            }
+
+            listContainer.removeAllViews()
+            val all = ChatReplayManager.loadAll(this)
+            val filtered = all.filter { entry ->
+                when (activeFilter) {
+                    "FAV" -> entry.favorite
+                    "A" -> entry.routeCategory == "A"
+                    "B" -> entry.routeCategory == "B"
+                    "C" -> entry.routeCategory == "C"
+                    else -> true
+                }
+            }
+
+            if (filtered.isEmpty()) {
+                val emptyTv = TextView(md3Context).apply {
+                    text = if (all.isEmpty()) {
+                        "まだ神回リプレイがありません。\n上の「⭐ いまの会話をワンタップで神回保存」を押すと、すぐここにコレクションされます！"
+                    } else {
+                        "この絞り込みに一致する神回リプレイはありません。"
+                    }
+                    textSize = 13f
+                    setTextColor(Color.parseColor("#B8AFC9"))
+                    setPadding(dp(8), dp(24), dp(8), dp(24))
+                    gravity = Gravity.CENTER
+                }
+                listContainer.addView(emptyTv)
+            } else {
+                for (entry in filtered) {
+                    val card = LinearLayout(md3Context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#221E2E"))
+                            cornerRadius = dp(12).toFloat()
+                            setStroke(
+                                dp(1),
+                                if (entry.favorite) Color.parseColor("#FFD54F") else Color.parseColor("#3E3654")
+                            )
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(10) }
+                    }
+
+                    // タイトル行 + ★ + ⋮
+                    val topRow = LinearLayout(md3Context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val titleTv = TextView(md3Context).apply {
+                        text = entry.title
+                        textSize = 14f
+                        setTypeface(null, android.graphics.Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val favBtn = TextView(md3Context).apply {
+                        text = if (entry.favorite) "★" else "☆"
+                        textSize = 18f
+                        setTextColor(if (entry.favorite) Color.parseColor("#FFD54F") else Color.parseColor("#9A92AC"))
+                        setPadding(dp(8), dp(2), dp(8), dp(2))
+                        setOnClickListener {
+                            ChatReplayManager.toggleFavorite(this@ChatOverlayActivity, entry.id)
+                            renderContent()
+                        }
+                    }
+                    val moreBtn = TextView(md3Context).apply {
+                        text = "⋮"
+                        textSize = 18f
+                        setTextColor(Color.parseColor("#C5BDD6"))
+                        setPadding(dp(8), dp(2), dp(4), dp(2))
+                        setOnClickListener {
+                            val opts = arrayOf("タイトルを変更", "このリプレイを削除")
+                            MaterialAlertDialogBuilder(md3Context)
+                                .setTitle(entry.title)
+                                .setItems(opts) { _, which ->
+                                    if (which == 0) {
+                                        val input = android.widget.EditText(md3Context).apply {
+                                            setText(entry.title)
+                                            setSelection(entry.title.length)
+                                        }
+                                        MaterialAlertDialogBuilder(md3Context)
+                                            .setTitle("リプレイのタイトルを変更")
+                                            .setView(input)
+                                            .setPositiveButton("保存") { _, _ ->
+                                                ChatReplayManager.renameEntry(
+                                                    this@ChatOverlayActivity,
+                                                    entry.id,
+                                                    input.text?.toString().orEmpty()
+                                                )
+                                                renderContent()
+                                            }
+                                            .setNegativeButton("キャンセル", null)
+                                            .show()
+                                    } else {
+                                        MaterialAlertDialogBuilder(md3Context)
+                                            .setTitle("リプレイを削除しますか？")
+                                            .setMessage("「${entry.title}」を削除します。元のチャット履歴には影響しません。")
+                                            .setPositiveButton("削除") { _, _ ->
+                                                ChatReplayManager.deleteEntry(this@ChatOverlayActivity, entry.id)
+                                                renderContent()
+                                            }
+                                            .setNegativeButton("キャンセル", null)
+                                            .show()
+                                    }
+                                }
+                                .show()
+                        }
+                    }
+                    topRow.addView(titleTv)
+                    topRow.addView(favBtn)
+                    topRow.addView(moreBtn)
+                    card.addView(topRow)
+
+                    val metaTv = TextView(md3Context).apply {
+                        text = "${entry.routeBadge}  ·  全${entry.turns.size}ターン  ·  再生 ${entry.playCount}回"
+                        textSize = 12f
+                        setTextColor(Color.parseColor("#B8AFC9"))
+                        setPadding(0, dp(4), 0, dp(8))
+                    }
+                    card.addView(metaTv)
+
+                    val playBtn = TextView(md3Context).apply {
+                        text = "▶ 演出つきでリプレイ再生（API無料）"
+                        textSize = 13.5f
+                        setTypeface(null, android.graphics.Typeface.BOLD)
+                        setTextColor(Color.parseColor("#1A1226"))
+                        gravity = Gravity.CENTER
+                        setPadding(dp(12), dp(9), dp(12), dp(9))
+                        background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#FF80AB"))
+                            cornerRadius = dp(10).toFloat()
+                        }
+                        setOnClickListener {
+                            dialogRef?.dismiss()
+                            startReplayMode(entry)
+                        }
+                    }
+                    card.addView(playBtn)
+                    listContainer.addView(card)
+                }
+            }
+        }
+
+        saveCard.setOnClickListener {
+            saveCurrentChatAsReplayOneTap { saved ->
+                renderContent()
+                MaterialAlertDialogBuilder(md3Context)
+                    .setTitle("🎬 神回リプレイに保存しました！")
+                    .setMessage("「${saved.title}」を保存しました。\n今すぐ最初から演出つきでリプレイ再生しますか？")
+                    .setPositiveButton("▶ 今すぐリプレイ再生") { _, _ ->
+                        dialogRef?.dismiss()
+                        startReplayMode(saved)
+                    }
+                    .setNegativeButton("シアターに残る", null)
+                    .show()
+            }
+        }
+
+        renderContent()
+
+        dialogRef = MaterialAlertDialogBuilder(md3Context)
+            .setTitle("🎬 神回リプレイ シアター")
+            .setView(root)
+            .setNegativeButton("閉じる", null)
+            .create()
+        dialogRef?.show()
+    }
+
+    private fun cancelReplayPlaybackJobs() {
+        replayStreamingJob?.cancel()
+        replayStreamingJob = null
+        replayAutoNextRunnable?.let { kvFreshnessHandler.removeCallbacks(it) }
+        replayAutoNextRunnable = null
+        replayStreamingFinishNow = false
+    }
+
+    private fun startReplayMode(entry: ChatReplayManager.ReplayEntry) {
+        if (entry.turns.isEmpty()) {
+            Toast.makeText(this, "再生できるターンがありません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        cancelReplayPlaybackJobs()
+        if (!isReplayMode) {
+            replayNormalTreeSnapshot = chatTree
+            replayNormalChatIdSnapshot = currentChatId
+        }
+        isReplayMode = true
+        replayEntry = entry
+        replayTurnIndex = 0
+        replayAutoPlay = false
+        pachinkoRushCount = 0
+        ChatRichTextFormatter.resetAllSeals()
+        pachinkoArmedAnnouncedNodeIds.clear()
+        ChatReplayManager.incrementPlayCount(this, entry.id)
+
+        // 通常入力欄とKVキャッシュバーを隠してリプレイバーを表示
+        findViewById<View>(R.id.input_container)?.visibility = View.GONE
+        kvFreshnessContainer?.visibility = View.GONE
+        hideKeyboard()
+        ensureReplayControlBar()
+        replayControlBar?.visibility = View.VISIBLE
+
+        chatTree = ChatTree()
+        buildDisplayList()
+        updateReplayControlBarUi()
+
+        Toast.makeText(this, "🎬 リプレイ開始（API無料）：${entry.title}", Toast.LENGTH_SHORT).show()
+        // 最初のターンがユーザー入力なしの導入なら即再生、そうでなければ最初の選択肢/次へ待機
+        val firstTurn = entry.turns.firstOrNull()
+        if (firstTurn != null && firstTurn.userText.isBlank()) {
+            playNextReplayTurn()
+        }
+    }
+
+    private fun ensureReplayControlBar() {
+        if (replayControlBar != null) return
+        val inputContainer = findViewById<View>(R.id.input_container) ?: return
+        val parent = inputContainer.parent as? ViewGroup ?: return
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E61C162B"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#FF80AB"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(dp(8), dp(4), dp(8), dp(8))
+            }
+        }
+
+        val statusTv = TextView(this).apply {
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFD54F"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        bar.addView(statusTv)
+        replayStatusTitle = statusTv
+
+        // 次のプロンプト / 次へボタン
+        val nextBtn = TextView(this).apply {
+            textSize = 13.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#1A1226"))
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF80AB"))
+                cornerRadius = dp(10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(6)
+            }
+            setOnClickListener { playNextReplayTurn() }
+        }
+        bar.addView(nextBtn)
+        replayNextButton = nextBtn
+
+        // 下段アクションボタン群（自動 / 速度 / 分岐 / 終了）
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        fun makeActionChip(label: String, bgHex: String, textHex: String, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(Color.parseColor(textHex))
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(bgHex))
+                    cornerRadius = dp(8).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(dp(3), 0, dp(3), 0)
+                }
+                setOnClickListener { onClick() }
+            }
+        }
+
+        val autoBtn = makeActionChip("🔁 自動:OFF", "#2F2842", "#E8E0F0") {
+            replayAutoPlay = !replayAutoPlay
+            updateReplayControlBarUi()
+            if (replayAutoPlay && replayStreamingJob == null) {
+                scheduleReplayAutoNext(500L)
+            } else if (!replayAutoPlay) {
+                replayAutoNextRunnable?.let { kvFreshnessHandler.removeCallbacks(it) }
+                replayAutoNextRunnable = null
+            }
+        }
+        val speedBtn = makeActionChip("⚡ 1xリアル", "#2F2842", "#E8E0F0") {
+            replaySpeedMode = (replaySpeedMode + 1) % 3
+            updateReplayControlBarUi()
+        }
+        val branchBtn = makeActionChip("🌿 分岐", "#253D32", "#A5F3C4") {
+            branchFromReplayToLiveChat()
+        }
+        val exitBtn = makeActionChip("✕ 終了", "#422430", "#FFB3C6") {
+            exitReplayMode()
+        }
+
+        replayAutoButton = autoBtn
+        replaySpeedButton = speedBtn
+        btnRow.addView(autoBtn)
+        btnRow.addView(speedBtn)
+        btnRow.addView(branchBtn)
+        btnRow.addView(exitBtn)
+        bar.addView(btnRow)
+
+        val insertIdx = (parent.indexOfChild(inputContainer) + 1).coerceAtMost(parent.childCount)
+        parent.addView(bar, insertIdx)
+        replayControlBar = bar
+    }
+
+    private fun updateReplayControlBarUi() {
+        val entry = replayEntry ?: return
+        val total = entry.turns.size
+        val done = replayTurnIndex.coerceAtMost(total)
+        val isStreaming = replayStreamingJob?.isActive == true
+
+        replayStatusTitle?.text = "🎬 REPLAY（API無料） $done / $total ターン  ·  ${entry.title}"
+        replayAutoButton?.text = if (replayAutoPlay) "🔁 自動:ON" else "🔁 自動:OFF"
+        replaySpeedButton?.text = when (replaySpeedMode) {
+            1 -> "⚡ 2x高速"
+            2 -> "⚡ 即時"
+            else -> "⚡ 1xリアル"
+        }
+
+        val nextBtn = replayNextButton ?: return
+        when {
+            isStreaming -> {
+                nextBtn.text = "⏩ タップでこのターンの表示を完了"
+            }
+            replayTurnIndex >= total -> {
+                nextBtn.text = "🔄 最初からもう一度リプレイする"
+            }
+            else -> {
+                val nextPrompt = entry.turns[replayTurnIndex].userText.trim()
+                nextBtn.text = if (nextPrompt.isNotEmpty()) {
+                    "▶ 次を送信（${replayTurnIndex + 1}/$total）：${nextPrompt.take(28)}${if (nextPrompt.length > 28) "…" else ""}"
+                } else {
+                    "▶ 次の展開を再生（${replayTurnIndex + 1}/$total）"
+                }
+            }
+        }
+    }
+
+    private fun handleReplayChoiceTap(tappedText: String) {
+        val entry = replayEntry ?: return
+        if (replayStreamingJob?.isActive == true) {
+            replayStreamingFinishNow = true
+            return
+        }
+        if (replayTurnIndex >= entry.turns.size) {
+            Toast.makeText(this, "この神回は最後まで再生済みです！「🔄 最初から」または「🌿 分岐」を選んでね", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val expected = entry.turns[replayTurnIndex].userText.trim()
+        val normTap = tappedText.replace(Regex("\\s+"), "")
+        val normExp = expected.replace(Regex("\\s+"), "")
+        if (normExp.isEmpty() || normTap == normExp || normExp.contains(normTap) || normTap.contains(normExp)) {
+            playNextReplayTurn()
+        } else {
+            Toast.makeText(
+                this,
+                "この神回では別の選択肢を選んだよ！別ルートへ進むなら下の「🌿 分岐」をタップしてね",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun scheduleReplayAutoNext(delayMs: Long) {
+        replayAutoNextRunnable?.let { kvFreshnessHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (isReplayMode && replayAutoPlay && replayStreamingJob == null) {
+                val entry = replayEntry
+                if (entry != null && replayTurnIndex < entry.turns.size) {
+                    playNextReplayTurn()
+                } else {
+                    replayAutoPlay = false
+                    updateReplayControlBarUi()
+                }
+            }
+        }
+        replayAutoNextRunnable = r
+        kvFreshnessHandler.postDelayed(r, delayMs)
+    }
+
+    private fun playNextReplayTurn() {
+        val entry = replayEntry ?: return
+        if (replayStreamingJob?.isActive == true) {
+            replayStreamingFinishNow = true
+            return
+        }
+        replayAutoNextRunnable?.let { kvFreshnessHandler.removeCallbacks(it) }
+        replayAutoNextRunnable = null
+
+        if (replayTurnIndex >= entry.turns.size) {
+            // 最初から再再生
+            startReplayMode(entry)
+            return
+        }
+
+        val turn = entry.turns[replayTurnIndex]
+        replayTurnIndex++
+
+        if (turn.userText.isNotBlank()) {
+            val validParentId = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
+            val userNode = ChatNode(
+                text = turn.userText,
+                isUser = true,
+                parentId = validParentId
+            )
+            addNodeToTree(userNode)
+        }
+
+        val savedRoll = ChatReplayManager.deserializeRollResult(turn.pachinkoRollJson)
+        if (savedRoll != null) {
+            pachinkoSGachaView?.play(savedRoll) { isHit ->
+                if (isHit) {
+                    pachinkoRushCount = (pachinkoRushCount + 1).coerceAtLeast(1)
+                }
+                updatePachinkoRushBadge()
+            }
+        }
+
+        val aiParentId = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
+        val aiNode = ChatNode(
+            text = "",
+            isUser = false,
+            parentId = aiParentId,
+            modelName = turn.modelName ?: "🎬 REPLAY",
+            allowPachinkoSeal = turn.allowPachinkoSeal,
+            pachinkoRollJson = turn.pachinkoRollJson
+        )
+        addNodeToTree(aiNode)
+        chatStick.stickForNewContent()
+        scrollChatToBottom(force = true)
+
+        replayStreamingFinishNow = false
+        updateReplayControlBarUi()
+
+        val fullText = turn.aiText
+        replayStreamingJob = coroutineScope.launch {
+            if (replaySpeedMode == 2 || fullText.length <= 4) {
+                aiNode.text = fullText
+            } else {
+                val stepChars = if (replaySpeedMode == 1) 5 else 2
+                val delayMs = if (replaySpeedMode == 1) 14L else 28L
+                var pos = 0
+                while (pos < fullText.length && isReplayMode) {
+                    if (replayStreamingFinishNow) break
+                    pos = (pos + stepChars).coerceAtMost(fullText.length)
+                    aiNode.text = fullText.substring(0, pos)
+                    val idx = displayMessages.indexOfLast { it.node.id == aiNode.id }
+                    if (idx >= 0) {
+                        applyStreamingItemChange(idx)
+                        followChatIfStuck()
+                    }
+                    kotlinx.coroutines.delay(delayMs)
+                }
+                aiNode.text = fullText
+            }
+
+            // 表示完了後にサジェストを復元して次の選択タップを可能にする
+            aiNode.suggestionA = turn.suggestionA
+            aiNode.suggestionB = turn.suggestionB
+            aiNode.suggestionC = turn.suggestionC
+            buildDisplayList()
+            scrollChatToBottom(force = true)
+
+            replayStreamingJob = null
+            replayStreamingFinishNow = false
+            updateReplayControlBarUi()
+
+            if (isReplayMode && replayAutoPlay && replayTurnIndex < entry.turns.size) {
+                scheduleReplayAutoNext(2200L)
+            } else if (isReplayMode && replayTurnIndex >= entry.turns.size) {
+                replayAutoPlay = false
+                updateReplayControlBarUi()
+                Toast.makeText(this@ChatOverlayActivity, "✨ 神回リプレイ完了！もう一度楽しむか「🌿 分岐」で続きをAIと遊べます", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun branchFromReplayToLiveChat() {
+        val entry = replayEntry ?: return
+        if (chatTree.nodes.isEmpty()) {
+            Toast.makeText(this, "まだ再生したターンがありません。1ターン以上再生してから分岐してね", Toast.LENGTH_SHORT).show()
+            return
+        }
+        cancelReplayPlaybackJobs()
+        val branchedTree = chatTree
+        val newTitle = "🌿 ${entry.title.take(24)}"
+        val newId = ChatSessionManager.createNewSession(this, newTitle)
+        ChatSessionManager.saveSessionData(this, newId, branchedTree)
+
+        isReplayMode = false
+        replayEntry = null
+        replayAutoPlay = false
+        replayNormalTreeSnapshot = null
+        replayNormalChatIdSnapshot = null
+        replayControlBar?.visibility = View.GONE
+        findViewById<View>(R.id.input_container)?.visibility = View.VISIBLE
+
+        currentChatId = newId
+        chatTree = branchedTree
+        persistCurrentChatLink()
+        buildDisplayList()
+        scrollChatToBottom(force = true)
+        updateKvFreshnessBar()
+        Toast.makeText(this, "🌿 ここからの続きを新しい通常チャットとして開始しました！", Toast.LENGTH_LONG).show()
+    }
+
+    private fun exitReplayMode() {
+        cancelReplayPlaybackJobs()
+        isReplayMode = false
+        replayEntry = null
+        replayAutoPlay = false
+        replayControlBar?.visibility = View.GONE
+        findViewById<View>(R.id.input_container)?.visibility = View.VISIBLE
+
+        replayNormalTreeSnapshot?.let { chatTree = it }
+        currentChatId = replayNormalChatIdSnapshot
+        replayNormalTreeSnapshot = null
+        replayNormalChatIdSnapshot = null
+
+        buildDisplayList()
+        scrollChatToBottom(force = true)
+        updateKvFreshnessBar()
+        Toast.makeText(this, "元のチャットに戻りました", Toast.LENGTH_SHORT).show()
     }
 
 }

@@ -29,7 +29,8 @@ data class ChatNode(
     var cacheProvider: String? = null,
     var allowPachinkoSeal: Boolean? = null,
     var completedAtMs: Long? = null,
-    var elapsedSincePrevTurnSec: Int? = null
+    var elapsedSincePrevTurnSec: Int? = null,
+    var pachinkoRollJson: String? = null
 ) {
     internal var reasoningPhase: ChatReasoningPolicy.Phase = ChatReasoningPolicy.Phase.NONE
 }
@@ -266,6 +267,7 @@ object ChatSessionManager {
             node.allowPachinkoSeal?.let { nObj.put("allowPachinkoSeal", it) }
             node.completedAtMs?.let { nObj.put("completedAtMs", it) }
             node.elapsedSincePrevTurnSec?.let { nObj.put("elapsedSincePrevTurnSec", it) }
+            node.pachinkoRollJson?.let { nObj.put("pachinkoRollJson", it) }
             val childrenArray = JSONArray()
             node.childrenIds.forEach { childrenArray.put(it) }
             nObj.put("childrenIds", childrenArray)
@@ -318,7 +320,8 @@ object ChatSessionManager {
                         cacheProvider = if (nObj.isNull("cacheProvider")) null else nObj.optString("cacheProvider", null)?.takeIf { it.isNotBlank() },
                         allowPachinkoSeal = if (nObj.has("allowPachinkoSeal") && !nObj.isNull("allowPachinkoSeal")) nObj.optBoolean("allowPachinkoSeal") else null,
                         completedAtMs = if (nObj.isNull("completedAtMs")) null else nObj.optLong("completedAtMs", 0L).takeIf { it > 0L },
-                        elapsedSincePrevTurnSec = if (nObj.isNull("elapsedSincePrevTurnSec")) null else nObj.optInt("elapsedSincePrevTurnSec", -1).takeIf { it >= 0 }
+                        elapsedSincePrevTurnSec = if (nObj.isNull("elapsedSincePrevTurnSec")) null else nObj.optInt("elapsedSincePrevTurnSec", -1).takeIf { it >= 0 },
+                        pachinkoRollJson = if (nObj.isNull("pachinkoRollJson")) null else nObj.optString("pachinkoRollJson", null)?.takeIf { it.isNotBlank() }
                     ).apply {
                         reasoningPhase = if (reasoningText != null) {
                             ChatReasoningPolicy.Phase.FINISHED
