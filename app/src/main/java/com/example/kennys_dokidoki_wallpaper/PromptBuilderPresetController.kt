@@ -175,7 +175,7 @@ internal fun MainActivity.showEditPresetDialog(preset: Preset) {
 
 
 internal fun MainActivity.refreshPresetMatchHighlight(forceRebind: Boolean = false) {
-    if (!::presetAdapter.isInitialized) return
+    if (!isPresetAdapterReady) return
     val availableCardIds = PromptCardManager.promptCards.mapTo(mutableSetOf()) { it.id }
     val matchingIds = PresetManager.presets.asSequence()
         .filter { preset ->

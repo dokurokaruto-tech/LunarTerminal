@@ -30,7 +30,7 @@ import com.google.android.material.textfield.TextInputLayout
 
 internal fun MainActivity.refreshBaseModels(silent: Boolean) {
     val activity = this
-    if (!::baseModelAdapter.isInitialized) {
+    if (!isBaseModelAdapterReady) {
         return
     }
     lifecycleScope.launch {

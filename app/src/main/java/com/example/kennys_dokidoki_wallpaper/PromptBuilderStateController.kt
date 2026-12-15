@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.*
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.bumptech.glide.Glide
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -22,6 +23,19 @@ import kotlin.random.Random
 /**
  * プロンプトビルダーの状態管理・Undo/Redo・選択カードストリップ・生成設定同期。
  */
+internal data class BuilderSnapshot(
+    val selectionLevels: Map<String, Int>,
+    val randomEnabledCategories: Set<String>,
+    val randomizerIncludedIds: Set<String>,
+    val genWidth: Int,
+    val genHeight: Int,
+    val genSteps: Int,
+    val genBatchCount: Int,
+    val genSampler: String,
+    val genCfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
+    val genSeedLock: Long? = null,
+    val genBaseNegativePrompt: String = ""
+)
 
 internal fun MainActivity.queueBuilderNext() {
     val snapshot = GeneratedImageTagBinding.snapshotAtStart(
@@ -41,7 +55,7 @@ internal fun MainActivity.queueBuilderNext() {
 
 
 internal fun MainActivity.scheduleBuilderSelectionUiRefresh() {
-    if (builderSelectionUiRefreshPosted || !::recyclerViewPromptCards.isInitialized) return
+    if (builderSelectionUiRefreshPosted || !isRecyclerViewPromptCardsReady) return
     builderSelectionUiRefreshPosted = true
     recyclerViewPromptCards.postOnAnimation {
         builderSelectionUiRefreshPosted = false
@@ -54,7 +68,7 @@ internal fun MainActivity.scheduleBuilderSelectionUiRefresh() {
 }
 
 internal fun MainActivity.updateSelectedCardStrip() {
-    if (::promptBuilderAppleUi.isInitialized) promptBuilderAppleUi.refreshState()
+    if (isPromptBuilderAppleUiReady) promptBuilderAppleUi.refreshState()
     val selected = promptCardAdapter.getSelectedCardsWithLevels()
     // カテゴリーの並び順(categoryOrder)に準じてソート。
     // カテゴリーを移動させたら、その中のカードも一緒に移動する。
@@ -68,8 +82,8 @@ internal fun MainActivity.updateSelectedCardStrip() {
     )
     selectedStripAdapter.update(sorted)
     centerSelectedStrip()
-    if (::selectedStrip.isInitialized) selectedStrip.refreshPeek()
-    if (::btnGenerateConcatenatedTop.isInitialized) {
+    if (isSelectedStripReady) selectedStrip.refreshPeek()
+    if (isBtnGenerateConcatenatedTopReady) {
         val hasSelection = sorted.isNotEmpty() || PromptCardManager.randomEnabledCategories.isNotEmpty()
         btnGenerateConcatenatedTop.isEnabled = hasSelection
         btnGenerateConcatenatedTop.alpha = if (hasSelection) 1.0f else 0.5f
@@ -198,7 +212,7 @@ internal fun MainActivity.applyBuilderSnapshot(s: BuilderSnapshot) {
 }
 
 internal fun MainActivity.liveBuilderSnapshot(batchCount: Int): GeneratedImageTagBinding.Snapshot {
-    val selected = if (::promptCardAdapter.isInitialized) {
+    val selected = if (isPromptCardAdapterReady) {
         promptCardAdapter.getSelectedCardsWithLevels()
     } else {
         emptyList()
@@ -238,12 +252,12 @@ internal fun MainActivity.redoBuilder() {
 }
 
 internal fun MainActivity.updateColumnSwitchButton() {
-    if (!::btnSwitchColumns.isInitialized) return
+    if (!isBtnSwitchColumnsReady) return
     btnSwitchColumns.contentDescription = "カードの列数（いま ${promptCardColumnCount} 列）"
 }
 
 internal fun MainActivity.updateUndoRedoButtons() {
-    if (!::btnUndo.isInitialized || !::btnRedo.isInitialized) return
+    if (!isUndoRedoReady) return
     val canUndo = builderHistoryCursor > 0
     val canRedo = builderHistoryCursor in 0..(builderHistory.size - 2)
     btnUndo.isEnabled = canUndo
@@ -253,7 +267,7 @@ internal fun MainActivity.updateUndoRedoButtons() {
 }
 
 internal fun MainActivity.syncGenerationRing() {
-    if (!::generationRing.isInitialized || !::generationOverallRing.isInitialized) return
+    if (!isGenerationRingsReady) return
     val btn = btnGenerateConcatenatedTop
     if (btn.width == 0 || btn.height == 0) {
         btn.post { if (btn.width > 0 && btn.height > 0) syncGenerationRing() }
@@ -312,7 +326,7 @@ internal fun MainActivity.applyRingSpec(
 
 
 internal fun MainActivity.syncBuilderRestorePipButton() {
-    if (!::btnRestorePip.isInitialized) return
+    if (!isBtnRestorePipReady) return
     val state = GenerationProgressManager.state.value
     btnRestorePip.visibility = if (
         GenerationPipExpandPolicy.shouldShowBuilderRestorePip(

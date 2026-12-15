@@ -220,9 +220,29 @@ object DriveGeneratedLibraryClient {
         }
     }
 
+    private val TIMESTAMP_GEN_NAME = Regex(
+        """^(20\d{6})_(\d{6}(?:_\d{3})?)_(GEN|THUMB)_(.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun candidateMetadataNames(name: String): Set<String> {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return emptySet()
+        val result = linkedSetOf(trimmed)
+        ImageTimestampPolicy.toCleanTimestampName(trimmed, null)?.let { result.add(it) }
+        TIMESTAMP_GEN_NAME.matchEntire(trimmed)?.let { m ->
+            val ymd = m.groupValues[1]
+            val hms = m.groupValues[2]
+            val tag = m.groupValues[3].uppercase(java.util.Locale.US)
+            val rest = m.groupValues[4]
+            result.add("${tag}_${ymd}_${hms}_$rest")
+        }
+        return result
+    }
+
     private fun findMetadataForName(index: Map<String, JSONObject>, name: String): JSONObject? {
         if (index.isEmpty()) return null
-        for (candidate in GeneratedImageIdentity.equivalentNames(name)) {
+        for (candidate in candidateMetadataNames(name)) {
             index[candidate]?.let { return it }
             index[candidate.lowercase()]?.let { return it }
         }

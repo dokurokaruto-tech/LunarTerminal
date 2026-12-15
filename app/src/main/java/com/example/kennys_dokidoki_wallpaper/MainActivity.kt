@@ -83,20 +83,19 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     internal lateinit var generationOverallRing: ProgressRingView
 
     // ===== プロンプトビルダーの undo/redo =====
-    internal data class BuilderSnapshot(
-        val selectionLevels: Map<String, Int>,
-        val randomEnabledCategories: Set<String>,
-        val randomizerIncludedIds: Set<String>,
-        val genWidth: Int,
-        val genHeight: Int,
-        val genSteps: Int,
-        val genBatchCount: Int,
-        val genSampler: String,
-        val genCfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
-        val genSeedLock: Long? = null,
-        val genBaseNegativePrompt: String = ""
-    )
     internal val builderHistory = mutableListOf<BuilderSnapshot>()
+
+    internal val isBaseModelAdapterReady: Boolean get() = ::baseModelAdapter.isInitialized
+    internal val isPresetAdapterReady: Boolean get() = ::presetAdapter.isInitialized
+    internal val isPromptCardAdapterReady: Boolean get() = ::promptCardAdapter.isInitialized
+    internal val isRecyclerViewPromptCardsReady: Boolean get() = ::recyclerViewPromptCards.isInitialized
+    internal val isPromptBuilderAppleUiReady: Boolean get() = ::promptBuilderAppleUi.isInitialized
+    internal val isSelectedStripReady: Boolean get() = ::selectedStrip.isInitialized
+    internal val isBtnGenerateConcatenatedTopReady: Boolean get() = ::btnGenerateConcatenatedTop.isInitialized
+    internal val isBtnSwitchColumnsReady: Boolean get() = ::btnSwitchColumns.isInitialized
+    internal val isUndoRedoReady: Boolean get() = ::btnUndo.isInitialized && ::btnRedo.isInitialized
+    internal val isGenerationRingsReady: Boolean get() = ::generationRing.isInitialized && ::generationOverallRing.isInitialized
+    internal val isBtnRestorePipReady: Boolean get() = ::btnRestorePip.isInitialized
     internal var builderHistoryCursor = -1
     internal var suspendBuilderHistory = false
     internal var builderSelectionUiRefreshPosted = false
