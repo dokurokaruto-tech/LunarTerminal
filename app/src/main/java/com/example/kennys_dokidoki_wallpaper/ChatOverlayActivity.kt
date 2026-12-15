@@ -2424,8 +2424,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var sealTouchDownRawY: Float = 0f
     private var sealTouchDownTimeMs: Long = 0L
     private var sealRevealDispatchSeq: Int = 0
+    // 封印連打直後の余韻（tapTimeout=350ms）のみ吸収する最小クールダウン
+    private val SEAL_POST_TAP_COOLDOWN_MS = 400L
 
-    private fun cancelWallpaperTapGesture(suppressWindowMs: Long = 2500L) {
+    private fun cancelWallpaperTapGesture(suppressWindowMs: Long = SEAL_POST_TAP_COOLDOWN_MS) {
         tapTimeoutHandler.removeCallbacks(tapRunnable)
         holdRunnable?.let { tapTimeoutHandler.removeCallbacks(it); holdRunnable = null }
         longPressRunnable?.let { tapTimeoutHandler.removeCallbacks(it); longPressRunnable = null }
@@ -2443,12 +2445,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var pachinko3DKakuteiView: Pachinko3DKakuteiBannerView? = null
 
     /**
-     * チャット枠の可視領域（上部透明化フェード終了ライン〜下端）の中央80%（上下10%ずつ内側）に
-     * 未解放のパチンコ封印が少しでも触れているかを判定し、該当する封印ターゲットを返す。
+     * 現在画面上に実際に視認できるチャット領域の上端・下端（画面座標）を返す。
+     * リモコン UI 非表示中や親レイアウトが非表示の場合は null を返す。
      */
-    private fun findArmedPachinkoSealInSweetSpot(): ChatRichTextFormatter.SealHitTarget? {
-        if (!::recyclerView.isInitialized) return null
-        if (ChatRichTextFormatter.currentPreset(this) != ChatRichTextFormatter.Preset.PACHINKO_FEVER) return null
+    private fun computeVisibleChatBounds(): Pair<Float, Float>? {
+        if (remoteUiHidden || !::recyclerView.isInitialized || !recyclerView.isShown) return null
+        val fadeLayout = findViewById<FadingLayout>(R.id.fade_layout)
+        if (fadeLayout != null && !fadeLayout.isShown) return null
 
         val rvLoc = IntArray(2)
         recyclerView.getLocationOnScreen(rvLoc)
@@ -2456,7 +2459,6 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val rvBottom = (rvLoc[1] + recyclerView.height).toFloat()
         if (rvBottom <= rvTop) return null
 
-        val fadeLayout = findViewById<FadingLayout>(R.id.fade_layout)
         val visibleTop = if (fadeLayout != null && fadeLayout.fadeEnabled) {
             val flLoc = IntArray(2)
             fadeLayout.getLocationOnScreen(flLoc)
@@ -2464,6 +2466,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         } else {
             rvTop
         }
+        if (rvBottom <= visibleTop) return null
+        return visibleTop to rvBottom
+    }
+
+    /**
+     * チャット枠の可視領域（上部透明化フェード終了ライン〜下端）の中央80%（上下10%ずつ内側）に
+     * 未解放のパチンコ封印が少しでも触れているかを判定し、該当する封印ターゲットを返す。
+     */
+    private fun findArmedPachinkoSealInSweetSpot(): ChatRichTextFormatter.SealHitTarget? {
+        if (ChatRichTextFormatter.currentPreset(this) != ChatRichTextFormatter.Preset.PACHINKO_FEVER) return null
+        val (visibleTop, rvBottom) = computeVisibleChatBounds() ?: return null
+
         val visibleHeight = (rvBottom - visibleTop).coerceAtLeast(1f)
         val margin = visibleHeight * 0.10f
         val sweetTop = visibleTop + margin
@@ -2472,7 +2486,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         for (i in 0 until recyclerView.childCount) {
             val child = recyclerView.getChildAt(i) ?: continue
             val tv = child.findViewById<TextView>(R.id.text_message_ai) ?: continue
-            if (tv.visibility != View.VISIBLE) continue
+            if (!tv.isShown) continue
             val bounds = ChatRichTextFormatter.findFirstActiveSealBounds(tv) ?: continue
             // 少しでも80%ゾーンに接触していれば激甘タップ判定ON
             if (bounds.rectOnScreen.bottom >= sweetTop && bounds.rectOnScreen.top <= sweetBottom) {
@@ -2538,70 +2552,44 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         return false
     }
 
-    /** Finds an active (unrevealed) Pachinko frosted-glass seal under screen coordinates (rawX, rawY). */
+    /** Finds an active (unrevealed) Pachinko frosted-glass seal under screen coordinates (rawX, rawY) within the visible chat area. */
     private fun findPachinkoSealAtScreenPos(rawX: Float, rawY: Float): ChatRichTextFormatter.SealHitTarget? {
-        if (!::recyclerView.isInitialized) return null
         if (ChatRichTextFormatter.currentPreset(this) != ChatRichTextFormatter.Preset.PACHINKO_FEVER) return null
+        val (visibleTop, visibleBottom) = computeVisibleChatBounds() ?: return null
+        if (rawY < visibleTop || rawY > visibleBottom) return null
         for (i in 0 until recyclerView.childCount) {
             val child = recyclerView.getChildAt(i) ?: continue
             val tv = child.findViewById<TextView>(R.id.text_message_ai) ?: continue
-            if (tv.visibility != View.VISIBLE) continue
+            if (!tv.isShown) continue
+            val bounds = ChatRichTextFormatter.findFirstActiveSealBounds(tv) ?: continue
+            if (bounds.rectOnScreen.bottom <= visibleTop || bounds.rectOnScreen.top >= visibleBottom) continue
             val hit = ChatRichTextFormatter.findActiveSealAt(tv, rawX, rawY)
             if (hit != null) return hit
         }
         return null
     }
 
-    /**
-     * Bounding-box fallback check: returns true if (rawX, rawY) lands inside ANY visible AI bubble
-     * that currently contains an unrevealed Pachinko seal (immune to TextView layout transitions
-     * during RecyclerView notifyItemChanged animations).
-     */
-    private fun isTouchInsideActiveSealBubble(rawX: Float, rawY: Float): Pair<Boolean, String> {
-        if (!::recyclerView.isInitialized) return Pair(false, "rvUninit")
-        if (ChatRichTextFormatter.currentPreset(this) != ChatRichTextFormatter.Preset.PACHINKO_FEVER) {
-            return Pair(false, "notPachinko")
-        }
-        val pad = 16f * resources.displayMetrics.density
-        val loc = IntArray(2)
-        var diag = "noAiChild(${recyclerView.childCount})"
-        for (i in 0 until recyclerView.childCount) {
-            val child = recyclerView.getChildAt(i) ?: continue
-            val bubble = child.findViewById<View>(R.id.bubble_ai) ?: continue
-            val tv = child.findViewById<TextView>(R.id.text_message_ai) ?: continue
-            if (bubble.visibility != View.VISIBLE || tv.visibility != View.VISIBLE) continue
-            bubble.getLocationOnScreen(loc)
-            val left = loc[0] - pad
-            val right = loc[0] + bubble.width + pad
-            val top = loc[1] - pad
-            val bottom = loc[1] + bubble.height + pad
-            if (rawX in left..right && rawY in top..bottom) {
-                val hasActive = ChatRichTextFormatter.hasActiveSealInTextView(tv)
-                val reason = ChatRichTextFormatter.diagnoseSealHitAt(tv, rawX, rawY)
-                if (hasActive) return Pair(true, "bubbleWithSeal:$reason")
-                diag = "bubbleNoActiveSeal:$reason"
-            }
-        }
-        return Pair(false, diag)
-    }
-
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
         val event = ev ?: return super.dispatchTouchEvent(null)
         val nowUptime = android.os.SystemClock.uptimeMillis()
 
-        // 1) Proactive Pachinko seal hit-test: ANY touch on an active frosted-glass seal OR its AI bubble
-        //    immediately suppresses wallpaper multi-tap/hold gestures BEFORE counting taps, and also provides a
-        //    full-width fallback tap trigger if LinkMovementMethod misses (e.g. right edge or mid-shake).
+        // 1) Proactive Pachinko seal hit-test (TouchRouter):
+        //    - チャット可視領域外（上部フェードより上のキャラ・背景エリアや UI 非表示中）のタップは
+        //      常に壁紙ジェスチャーへ通し、未解放シールがあっても妨げない。
+        //    - チャット可視領域内では直タップおよび80%激甘ゾーンを有効にし、該当タッチだけを
+        //      壁紙ジェスチャー集計から分離する（固定2.5秒タイマーではなく400ms最小クールダウンのみ）。
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val preset = ChatRichTextFormatter.currentPreset(this)
-                val sealHit = findPachinkoSealAtScreenPos(event.rawX, event.rawY)
+                val visibleBounds = computeVisibleChatBounds()
+                val inVisibleChatArea = visibleBounds != null && event.rawY >= visibleBounds.first
+                val sealHit = if (inVisibleChatArea) findPachinkoSealAtScreenPos(event.rawX, event.rawY) else null
                 if (sealHit != null) {
                     activeSealTouchTarget = sealHit
                     sealTouchDownRawX = event.rawX
                     sealTouchDownRawY = event.rawY
                     sealTouchDownTimeMs = nowUptime
-                    cancelWallpaperTapGesture(suppressWindowMs = 2500L)
+                    cancelWallpaperTapGesture(suppressWindowMs = SEAL_POST_TAP_COOLDOWN_MS)
                     GestureDebugLog.log(
                         this,
                         "Chat.DOWN",
@@ -2609,15 +2597,15 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     )
                     return super.dispatchTouchEvent(event)
                 }
-                // 激甘判定: 封印がチャット可視領域の中央80%に少しでも入っていれば、操作ボタン以外の画面どこをタップしても砕ける
-                val armedSeal = findArmedPachinkoSealInSweetSpot()
+                // 激甘判定: 封印がチャット可視領域の中央80%に少しでも入っていれば、チャット領域内（フェードより下・操作ボタン以外）のどこをタップしても砕ける
+                val armedSeal = if (inVisibleChatArea) findArmedPachinkoSealInSweetSpot() else null
                 if (armedSeal != null && !isTouchOnInteractiveChatControl(event.rawX, event.rawY)) {
                     pachinkoArmedAnnouncedNodeIds.add(armedSeal.nodeId)
                     activeSealTouchTarget = armedSeal
                     sealTouchDownRawX = event.rawX
                     sealTouchDownRawY = event.rawY
                     sealTouchDownTimeMs = nowUptime
-                    cancelWallpaperTapGesture(suppressWindowMs = 2500L)
+                    cancelWallpaperTapGesture(suppressWindowMs = SEAL_POST_TAP_COOLDOWN_MS)
                     GestureDebugLog.log(
                         this,
                         "Chat.DOWN",
@@ -2625,23 +2613,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     )
                     return super.dispatchTouchEvent(event)
                 }
-                val (inSealBubble, diag) = isTouchInsideActiveSealBubble(event.rawX, event.rawY)
-                if (inSealBubble) {
-                    activeSealTouchTarget = null
-                    cancelWallpaperTapGesture(suppressWindowMs = 2500L)
-                    GestureDebugLog.log(
-                        this,
-                        "Chat.DOWN",
-                        "raw=(${event.rawX.toInt()},${event.rawY.toInt()}) preset=${preset.code} BUBBLE_SEAL_GUARD ($diag)"
-                    )
-                    return super.dispatchTouchEvent(event)
-                }
                 activeSealTouchTarget = null
                 val remMs = (suppressWallpaperTapUntilMs - nowUptime).coerceAtLeast(0L)
+                val zoneTag = if (visibleBounds == null) "uiHidden" else if (inVisibleChatArea) "chatArea" else "upperWallpaperArea"
                 GestureDebugLog.log(
                     this,
                     "Chat.DOWN",
-                    "raw=(${event.rawX.toInt()},${event.rawY.toInt()}) preset=${preset.code} seal=null($diag) supRem=${remMs}ms tapCnt=$tapCount"
+                    "raw=(${event.rawX.toInt()},${event.rawY.toInt()}) preset=${preset.code} seal=null($zoneTag) supRem=${remMs}ms tapCnt=$tapCount"
                 )
             }
             MotionEvent.ACTION_MOVE -> {
@@ -2653,7 +2631,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 val sealTarget = activeSealTouchTarget
                 if (sealTarget != null) {
                     activeSealTouchTarget = null
-                    cancelWallpaperTapGesture(suppressWindowMs = 2500L)
+                    cancelWallpaperTapGesture(suppressWindowMs = SEAL_POST_TAP_COOLDOWN_MS)
                     val seqBefore = sealRevealDispatchSeq
                     val handled = super.dispatchTouchEvent(event)
                     // If LinkMovementMethod didn't fire ClickableSpan (e.g., user tapped empty right side
@@ -2685,7 +2663,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             MotionEvent.ACTION_CANCEL -> {
                 if (activeSealTouchTarget != null) {
                     activeSealTouchTarget = null
-                    cancelWallpaperTapGesture(suppressWindowMs = 2500L)
+                    cancelWallpaperTapGesture(suppressWindowMs = SEAL_POST_TAP_COOLDOWN_MS)
                     GestureDebugLog.log(this, "Chat.CANCEL", "SEAL_CANCEL")
                     return super.dispatchTouchEvent(event)
                 }
@@ -6353,7 +6331,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private fun triggerPachinkoSealReveal(nodeId: String, hitCount: Int, sealRectInWindow: RectF?) {
         sealRevealDispatchSeq++
         // 封印ガラスを連打したときに壁紙のダブル/トリプルタップ（イメージセット切替等）が誤発火するのを完全に抑止
-        cancelWallpaperTapGesture(suppressWindowMs = 2500L)
+        cancelWallpaperTapGesture(suppressWindowMs = SEAL_POST_TAP_COOLDOWN_MS)
         GestureDebugLog.log(this, "Chat.SEAL", "trigger node=${nodeId.take(8)} hits=$hitCount seq=$sealRevealDispatchSeq")
         ensurePachinkoOverlays()
         val shatterView = pachinkoShatterView
@@ -8212,7 +8190,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 val vis = if (remoteUiHidden) View.INVISIBLE else View.VISIBLE
                 findViewById<View>(R.id.fade_layout)?.visibility = vis
                 findViewById<View>(R.id.bottom_controls_container)?.visibility = vis
-                if (remoteUiHidden) stopRemoteHoverScroll()
+                if (remoteUiHidden) {
+                    stopRemoteHoverScroll()
+                    activeSealTouchTarget = null
+                    suppressWallpaperTapUntilMs = 0L
+                    GestureDebugLog.clearWallpaperGestureSuppression()
+                }
             }
             ChatRemoteController.Action.VOICE_INPUT_TOGGLE -> {
                 toggleGeminiVoiceInput()

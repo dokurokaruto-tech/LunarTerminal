@@ -59,6 +59,10 @@ object GestureDebugLog {
         }
     }
 
+    fun clearWallpaperGestureSuppression() {
+        suppressWallpaperGesturesUntilMs = 0L
+    }
+
     fun remainingSuppressionMs(): Long {
         return (suppressWallpaperGesturesUntilMs - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L)
     }
