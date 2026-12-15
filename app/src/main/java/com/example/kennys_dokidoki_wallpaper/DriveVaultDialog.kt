@@ -76,8 +76,7 @@ internal class DriveVaultDialog(
 
         cbAutoSync.isChecked = false
         cbAutoSync.isEnabled = false
-        cbAutoSync.text = "自動クラウド保存は廃止されました（手動同期のみ）"
-        cbAutoSync.alpha = 0.6f
+        cbAutoSync.visibility = View.GONE
         btnFullBackup.setOnClickListener { runFullBackup() }
         btnFullRestore.setOnClickListener { confirmFullRestore() }
         btnConfig.setOnClickListener {

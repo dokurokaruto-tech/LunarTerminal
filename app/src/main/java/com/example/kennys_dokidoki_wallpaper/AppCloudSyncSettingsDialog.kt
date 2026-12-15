@@ -220,25 +220,6 @@ internal object AppCloudSyncSettingsDialog {
             isChecked = PersistentSyncConfigStore.isPersistEnabled(context)
         }
         optCard.addView(
-            LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
-                addView(TextView(context).apply {
-                    text = "同期方式: 手動のみ（自動バックアップ廃止）"
-                    textSize = 14.5f
-                    setTextColor(COLOR_TEXT_PRIMARY)
-                    setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
-                })
-                addView(TextView(context).apply {
-                    text = "意図しない上書きを防ぐため、クラウドへの保存・復元はすべて手動で行います。"
-                    textSize = 12f
-                    setTextColor(COLOR_TEXT_SECONDARY)
-                    setPadding(0, (3 * dp).toInt(), 0, 0)
-                })
-            }
-        )
-        optCard.addView(divider(context, dp))
-        optCard.addView(
             createSwitchRow(
                 context,
                 dp,

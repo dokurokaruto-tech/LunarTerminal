@@ -368,6 +368,12 @@ internal object DriveBackupSync {
             }
 
             TagManager.loadTags(app, forceReload = true)
+            // tags/tags_latest.json 側に新しいキャラ指示書がある場合は非破壊で統合して反映
+            runCatching {
+                if (ChatRealtimeCloudSync.pullTagsFromCloud(app, merge = true)) {
+                    TagManager.loadTags(app, forceReload = true)
+                }
+            }
             DataManager.loadData(app, forceReload = true)
             PromptCardManager.loadCards(app)
             PresetManager.loadPresets(app)
@@ -1317,6 +1323,12 @@ internal object DriveBackupSync {
             val (url, token) = requireConfig(app)
             // Drive 側に新しい日記があれば先に端末へ取り込み、古い日記で上書きしない
             pullNewerDiaryUnlocked(app, url, token)
+            // Drive 側の tags_latest.json に豊富なキャラ指示書がある場合は先に非破壊マージし、欠損上書きを防ぐ
+            runCatching {
+                if (ChatRealtimeCloudSync.pullTagsFromCloud(app, merge = true)) {
+                    TagManager.loadTags(app, forceReload = true)
+                }
+            }
             val out = ByteArrayOutputStream()
             if (!BackupManager.exportBackup(app, out)) {
                 throw IOException("バックアップデータの生成に失敗しました。")
@@ -1341,6 +1353,8 @@ internal object DriveBackupSync {
             }
 
             val savedName = GoogleDriveClient.uploadBackupJson(url, token, json)
+            // 整合性担保: user_data_latest.json と同時に tags/tags_latest.json も最新化
+            runCatching { ChatRealtimeCloudSync.pushTagsToCloud(app, mergeFirst = true) }
             markSynced(app, hash)
             savedName
         }
@@ -1358,7 +1372,28 @@ internal object DriveBackupSync {
         if (cloudStats.first > localStats.first && cloudStats.first - localStats.first >= 5) {
             return true
         }
+        val localPrompts = countPromptVariants(localJson)
+        val cloudPrompts = countPromptVariants(cloudJson)
+        if (cloudPrompts > localPrompts) {
+            return true
+        }
         return false
+    }
+
+    private fun countPromptVariants(rawJson: String): Int {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return 0
+        val promptsObj = root.optJSONObject("tag_manager")?.optJSONObject("prompts") ?: return 0
+        var total = 0
+        val keys = promptsObj.keys()
+        while (keys.hasNext()) {
+            val v = promptsObj.opt(keys.next())
+            total += when (v) {
+                is org.json.JSONArray -> v.length()
+                is String -> if (v.isNotBlank()) 1 else 0
+                else -> 0
+            }
+        }
+        return total
     }
 
     private fun countImagesAndTags(rawJson: String): Pair<Int, Int>? {
