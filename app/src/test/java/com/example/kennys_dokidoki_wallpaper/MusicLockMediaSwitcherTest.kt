@@ -39,23 +39,63 @@ class MusicLockMediaSwitcherTest {
     }
 
     @Test
-    fun lockOverlayStrip_coversTitleAreaAndTriggersToggleMediaSwitcher() {
+    fun externalMediaState_defaultsToLocalModeUntilUserSwitchesManually() {
+        val defaultState = ExternalMediaState()
+        assertTrue("External media should default to preferLocalMode=true", defaultState.preferLocalMode)
+        assertFalse(
+            "Switch icon should be hidden when no external sessions exist",
+            MusicWallpaperRenderer.hasSwitchableExternalMedia(defaultState, null)
+        )
+    }
+
+    @Test
+    fun lockOverlayStrip_hidesTitleSwitcherWhenNoExternalMediaAndShowsWhenAvailable() {
         val w = 1080f
         val h = 2400f
         val layout = MusicWallpaperLayoutStore.activeLockLayout.value
-
         val titleBounds = MusicWallpaperRenderer.titleSwitcherBounds(w, h, layout)
+
+        val emptyExtState = ExternalMediaState(
+            enabled = true,
+            hasPermission = true,
+            activeSession = null,
+            availableSessions = emptyList(),
+            preferLocalMode = true
+        )
+        val noExtHit = MusicWallpaperRenderer.hitTestForBounds(
+            w = w,
+            h = h,
+            x = titleBounds.centerX(),
+            y = titleBounds.centerY(),
+            layout = layout,
+            isMediaSwitcherOpen = false,
+            extState = emptyExtState,
+            externalSession = null
+        )
+        assertEquals(MusicWallpaperHit.None, noExtHit)
+
+        val brave = sampleExternalSession("com.brave.browser", "Brave", "Lo-Fi Radio")
+        val extState = ExternalMediaState(
+            enabled = true,
+            hasPermission = true,
+            activeSession = null,
+            availableSessions = listOf(brave),
+            preferLocalMode = true
+        )
+        assertTrue(MusicWallpaperRenderer.hasSwitchableExternalMedia(extState, null))
+
         val closedStrip = MusicWallpaperRenderer.controlsStripBounds(
             w = w,
             h = h,
             layout = layout,
-            isMediaSwitcherOpen = false
+            isMediaSwitcherOpen = false,
+            extState = extState,
+            externalSession = null
         )
-
-        assertTrue("Closed lock overlay strip should include track title top", closedStrip.top <= titleBounds.top)
-        assertTrue("Closed lock overlay strip should include track title bottom", closedStrip.bottom >= titleBounds.bottom)
-        assertTrue("Closed lock overlay strip should include track title left", closedStrip.left <= titleBounds.left)
-        assertTrue("Closed lock overlay strip should include track title right", closedStrip.right >= titleBounds.right)
+        assertTrue("Closed lock overlay strip should include track title top when external media exists", closedStrip.top <= titleBounds.top)
+        assertTrue("Closed lock overlay strip should include track title bottom when external media exists", closedStrip.bottom >= titleBounds.bottom)
+        assertTrue("Closed lock overlay strip should include track title left when external media exists", closedStrip.left <= titleBounds.left)
+        assertTrue("Closed lock overlay strip should include track title right when external media exists", closedStrip.right >= titleBounds.right)
 
         val hit = MusicWallpaperRenderer.hitTestForBounds(
             w = w,
@@ -63,7 +103,9 @@ class MusicLockMediaSwitcherTest {
             x = titleBounds.centerX(),
             y = titleBounds.centerY(),
             layout = layout,
-            isMediaSwitcherOpen = false
+            isMediaSwitcherOpen = false,
+            extState = extState,
+            externalSession = null
         )
         assertEquals(MusicWallpaperHit.ToggleMediaSwitcher, hit)
     }

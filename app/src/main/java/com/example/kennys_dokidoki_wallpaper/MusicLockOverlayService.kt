@@ -282,10 +282,17 @@ class MusicLockOverlayService : AccessibilityService() {
                     }
                 }
                 launch {
-                    ExternalMediaHub.state.collect {
-                        if (overlayView != null && ExternalMediaHub.mediaSwitcherOpen.value) {
+                    var lastSwitchable = false
+                    ExternalMediaHub.state.collect { extState ->
+                        val localState = MusicPlayerController.state.value
+                        val switchable = MusicWallpaperRenderer.hasSwitchableExternalMedia(
+                            extState = extState,
+                            externalSession = ExternalMediaHub.activeDisplaySession(localState)
+                        )
+                        if (overlayView != null && (ExternalMediaHub.mediaSwitcherOpen.value || switchable != lastSwitchable)) {
                             updateOverlayPosition()
                         }
+                        lastSwitchable = switchable
                     }
                 }
             }

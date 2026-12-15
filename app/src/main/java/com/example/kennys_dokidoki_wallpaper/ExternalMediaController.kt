@@ -73,7 +73,7 @@ data class ExternalMediaState(
     val hasPermission: Boolean = false,
     val activeSession: ExternalMediaSessionInfo? = null,
     val availableSessions: List<ExternalMediaSessionInfo> = emptyList(),
-    val preferLocalMode: Boolean = false,
+    val preferLocalMode: Boolean = true,
     val tickNonce: Long = 0L
 )
 
@@ -231,9 +231,14 @@ object ExternalMediaHub {
             .edit()
             .putBoolean(KEY_ENABLED, enabled)
             .apply()
+        if (!enabled) {
+            selectedPackage = null
+            closeMediaSwitcher()
+        }
         _state.value = _state.value.copy(
             enabled = enabled,
-            preferLocalMode = if (enabled) false else _state.value.preferLocalMode
+            activeSession = if (enabled) _state.value.activeSession else null,
+            preferLocalMode = if (enabled) _state.value.preferLocalMode else true
         )
         if (enabled) {
             ensureStarted(app)
@@ -319,12 +324,14 @@ object ExternalMediaHub {
         if (!hasPerm) {
             unregisterSessionListener()
             clearTrackedControllers()
+            selectedPackage = null
+            closeMediaSwitcher()
             _state.value = ExternalMediaState(
                 enabled = enabled,
                 hasPermission = false,
                 activeSession = null,
                 availableSessions = emptyList(),
-                preferLocalMode = false
+                preferLocalMode = true
             )
             stopTicker()
             return
@@ -414,7 +421,9 @@ object ExternalMediaHub {
         val st = _state.value
         val sessions = st.availableSessions
         if (sessions.isEmpty()) {
-            _state.value = st.copy(preferLocalMode = true)
+            selectedPackage = null
+            _state.value = st.copy(activeSession = null, preferLocalMode = true)
+            stopTicker()
             return "LunarTune"
         }
         if (st.preferLocalMode || localState.isPlaying) {
@@ -437,7 +446,9 @@ object ExternalMediaHub {
             next.appLabel
         } else {
             // 外部ソースを一巡したら LunarTune に戻る
-            _state.value = st.copy(preferLocalMode = true)
+            selectedPackage = null
+            _state.value = st.copy(activeSession = null, preferLocalMode = true)
+            stopTicker()
             "LunarTune"
         }
     }
@@ -462,11 +473,14 @@ object ExternalMediaHub {
 
     /** ドロップダウンから LunarTune（内蔵プレーヤー）を明示選択する */
     fun selectLocalSource() {
+        selectedPackage = null
         val st = _state.value
         _state.value = st.copy(
+            activeSession = null,
             preferLocalMode = true,
             tickNonce = st.tickNonce + 1L
         )
+        stopTicker()
     }
 
     /** ドロップダウンから指定パッケージの外部メディアを明示選択する */
@@ -750,40 +764,29 @@ object ExternalMediaHub {
             sessions.add(info)
         }
 
-        // 新しく再生を開始した外部アプリがあれば preferLocalMode を自動解除
+        // 外部アプリが再生開始しても自動的にフォーカスは奪わない（手動切替時のみ表示）
+        // ただし LunarTune 側の古い一時停止復帰予約は破棄して音声割り込みを防ぐ
         val nowPlayingPkgs = sessions.filter { it.isPlaying }.map { it.packageName }.toSet()
         val newlyStartedPkg = nowPlayingPkgs.firstOrNull { it !in lastKnownPlayingPackages }
         lastKnownPlayingPackages = nowPlayingPkgs
-
-        val prevState = _state.value
-        var preferLocal = prevState.preferLocalMode
         if (newlyStartedPkg != null) {
-            selectedPackage = newlyStartedPkg
-            preferLocal = false
-            // 外部メディアが再生開始したら LunarTune 側の古い一時停止復帰予約を即破棄して割り込み再生を防ぐ
             MusicPlayerController.cancelPendingFocusResume(abandonStaleFocus = true)
         }
 
-        val active: ExternalMediaSessionInfo? = when {
-            sessions.isEmpty() -> null
-            else -> {
-                val bySelected = selectedPackage?.let { sel -> sessions.firstOrNull { it.packageName == sel } }
-                val firstPlaying = sessions.firstOrNull { it.isPlaying }
-                when {
-                    bySelected != null && bySelected.isPlaying -> bySelected
-                    firstPlaying != null -> {
-                        selectedPackage = firstPlaying.packageName
-                        firstPlaying
-                    }
-                    bySelected != null -> bySelected
-                    else -> sessions.first()
-                }
-            }
+        val prevState = _state.value
+        var preferLocal = prevState.preferLocalMode
+        val active: ExternalMediaSessionInfo? = if (!preferLocal && selectedPackage != null) {
+            sessions.firstOrNull { it.packageName == selectedPackage }
+        } else {
+            null
         }
 
         if (active == null) {
             selectedPackage = null
-            preferLocal = false
+            preferLocal = true
+        }
+        if (sessions.isEmpty()) {
+            closeMediaSwitcher()
         }
 
         val enabled = isEnabled(context)

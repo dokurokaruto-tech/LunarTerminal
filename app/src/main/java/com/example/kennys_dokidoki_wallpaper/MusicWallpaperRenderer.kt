@@ -63,6 +63,15 @@ internal class MusicWallpaperRenderer {
             val rowH: Float
         )
 
+        /** 曲名左のメディア切替ボタンを表示すべきか（他に切り替え可能な外部メディアが存在するときのみ true） */
+        fun hasSwitchableExternalMedia(
+            extState: ExternalMediaState = ExternalMediaHub.state.value,
+            externalSession: ExternalMediaSessionInfo? = null
+        ): Boolean {
+            return externalSession != null ||
+                (extState.enabled && extState.hasPermission && extState.availableSessions.isNotEmpty())
+        }
+
         /** 曲名＋メディア切替アイコンのタップ領域を算出する（ホーム画面・ロック画面共用） */
         fun titleSwitcherBounds(
             w: Float,
@@ -222,8 +231,9 @@ internal class MusicWallpaperRenderer {
                 return MusicWallpaperHit.None
             }
             val unit = min(w, h)
-            val titleRect = titleSwitcherBounds(w, h, layout)
-            if (isMediaSwitcherOpen) {
+            val showSwitcher = hasSwitchableExternalMedia(extState, externalSession)
+            val titleRect = if (showSwitcher) titleSwitcherBounds(w, h, layout) else RectF()
+            if (isMediaSwitcherOpen && showSwitcher) {
                 if (!titleRect.isEmpty && titleRect.contains(x, y)) {
                     return MusicWallpaperHit.ToggleMediaSwitcher
                 }
@@ -236,7 +246,7 @@ internal class MusicWallpaperRenderer {
                 }
                 return MusicWallpaperHit.DismissMediaSwitcher
             }
-            if (!titleRect.isEmpty && titleRect.contains(x, y)) {
+            if (showSwitcher && !titleRect.isEmpty && titleRect.contains(x, y)) {
                 return MusicWallpaperHit.ToggleMediaSwitcher
             }
 
@@ -317,13 +327,21 @@ internal class MusicWallpaperRenderer {
             val half = btnSize / 2f
             val slop = btnSize * HIT_SLOP_RATIO
 
-            val titleRect = titleSwitcherBounds(w, h, layout)
-            var left = minOf(panelLeft - slop, titleRect.left).coerceAtLeast(0f)
-            var top = minOf(seekY - unit * 0.045f, titleRect.top).coerceAtLeast(0f)
-            var right = maxOf(panelRight + slop, titleRect.right).coerceAtMost(w)
-            var bottom = maxOf(controlsY + half * 1.25f + slop, titleRect.bottom).coerceAtMost(h)
+            val showSwitcher = hasSwitchableExternalMedia(extState, externalSession)
+            var left = (panelLeft - slop).coerceAtLeast(0f)
+            var top = (seekY - unit * 0.045f).coerceAtLeast(0f)
+            var right = (panelRight + slop).coerceAtMost(w)
+            var bottom = (controlsY + half * 1.25f + slop).coerceAtMost(h)
 
-            if (isMediaSwitcherOpen) {
+            if (showSwitcher) {
+                val titleRect = titleSwitcherBounds(w, h, layout)
+                left = minOf(left, titleRect.left).coerceAtLeast(0f)
+                top = minOf(top, titleRect.top).coerceAtLeast(0f)
+                right = maxOf(right, titleRect.right).coerceAtMost(w)
+                bottom = maxOf(bottom, titleRect.bottom).coerceAtMost(h)
+            }
+
+            if (isMediaSwitcherOpen && showSwitcher) {
                 val rows = buildMediaSwitcherRows(state, library, extState, externalSession)
                 val dropdown = computeMediaSwitcherDropdownGeometry(w, h, layout, rows)
                 left = minOf(left, dropdown.panelRect.left).coerceAtLeast(0f)
@@ -492,9 +510,15 @@ internal class MusicWallpaperRenderer {
         // 3. 動的コントロール部（シークバー・再生時間・5ボタン）
         drawDynamicControls(canvas, w, h, unit, layout, track, state, theme, externalSession)
 
-        // 4. 曲名＋左メディア切替アイコンのタップ領域を常に最新化 & 展開中ドロップダウンを描画
-        updateTitleSwitcherHitArea(w, h, unit, layout)
-        if (isMediaSwitcherOpen) {
+        // 4. 切り替え可能な外部メディアがある場合のみ曲名タップ領域を有効化 & 展開中ドロップダウンを描画
+        val showSwitcher = hasSwitchableExternalMedia(ExternalMediaHub.state.value, externalSession)
+        if (showSwitcher) {
+            updateTitleSwitcherHitArea(w, h, unit, layout)
+        } else {
+            titleSwitcherRect.setEmpty()
+            titleSwitchIconRect.setEmpty()
+        }
+        if (isMediaSwitcherOpen && showSwitcher) {
             drawMediaSwitcherDropdown(canvas, w, h, unit, layout, state, library, theme, externalSession)
         } else {
             dropdownPanelRect.setEmpty()
@@ -565,10 +589,11 @@ internal class MusicWallpaperRenderer {
         val artTop = artCenterY - artSize / 2f
         artRect.set(artLeft, artTop, artLeft + artSize, artTop + artSize)
 
+        val showSwitchIcon = hasSwitchableExternalMedia(ExternalMediaHub.state.value, externalSession)
         val key = if (externalSession != null) {
-            "$cw:$ch:EXT:${externalSession.artworkKey}:${externalSession.appLabel}:${externalSession.title}:${externalSession.artist}:$layout"
+            "$cw:$ch:EXT:${externalSession.artworkKey}:${externalSession.appLabel}:${externalSession.title}:${externalSession.artist}:$showSwitchIcon:$layout"
         } else {
-            "$cw:$ch:${track?.id}:${track?.artPath}:${track?.thumbPath}:${track?.title}:${track?.bgColorArgb}:$layout"
+            "$cw:$ch:${track?.id}:${track?.artPath}:${track?.thumbPath}:${track?.title}:${track?.bgColorArgb}:$showSwitchIcon:$layout"
         }
         val existingBmp = staticCacheBitmap
         val existingTheme = staticCacheTheme
@@ -710,44 +735,57 @@ internal class MusicWallpaperRenderer {
         val titleText = externalSession?.title?.ifBlank { externalSession.appLabel }
             ?: track?.title?.ifBlank { "No Title" }
             ?: "No Songs"
-        val iconSize = unit * 0.048f
-        val iconGap = unit * 0.018f
-        val maxTitleW = (panelWidth - iconSize - iconGap - unit * 0.016f).coerceAtLeast(unit * 0.22f)
-        val ellipsizedTitle = TextUtils.ellipsize(
-            titleText,
-            titlePaint,
-            maxTitleW,
-            TextUtils.TruncateAt.END
-        ).toString()
-        val textW = titlePaint.measureText(ellipsizedTitle)
-        val groupW = iconSize + iconGap + textW
-        val groupLeft = panelCenterX - groupW / 2f
-        val iconCx = groupLeft + iconSize / 2f
-        val iconCy = titleY - titlePaint.textSize * 0.34f
+        val showSwitchIcon = hasSwitchableExternalMedia(ExternalMediaHub.state.value, externalSession)
+        if (showSwitchIcon) {
+            val iconSize = unit * 0.048f
+            val iconGap = unit * 0.018f
+            val maxTitleW = (panelWidth - iconSize - iconGap - unit * 0.016f).coerceAtLeast(unit * 0.22f)
+            val ellipsizedTitle = TextUtils.ellipsize(
+                titleText,
+                titlePaint,
+                maxTitleW,
+                TextUtils.TruncateAt.END
+            ).toString()
+            val textW = titlePaint.measureText(ellipsizedTitle)
+            val groupW = iconSize + iconGap + textW
+            val groupLeft = panelCenterX - groupW / 2f
+            val iconCx = groupLeft + iconSize / 2f
+            val iconCy = titleY - titlePaint.textSize * 0.34f
 
-        // 曲名の左に丸いメディア切替アイコンを配置
-        pillBgPaint.color = withAlpha(theme.foregroundArgb, 42)
-        canvas.drawCircle(iconCx, iconCy, iconSize / 2f, pillBgPaint)
-        iconStrokePaint.color = withAlpha(theme.foregroundArgb, 95)
-        iconStrokePaint.strokeWidth = (unit * 0.0026f).coerceAtLeast(1.2f)
-        canvas.drawCircle(iconCx, iconCy, iconSize / 2f, iconStrokePaint)
-        drawSourceSwitchIcon(
-            canvas,
-            iconCx,
-            iconCy,
-            iconSize * 0.30f,
-            theme.foregroundArgb,
-            (unit * 0.0040f).coerceAtLeast(1.8f)
-        )
-        titleSwitchIconRect.set(
-            iconCx - iconSize / 2f,
-            iconCy - iconSize / 2f,
-            iconCx + iconSize / 2f,
-            iconCy + iconSize / 2f
-        )
+            // 曲名の左に丸いメディア切替アイコンを配置（他アプリのメディアがある時のみ）
+            pillBgPaint.color = withAlpha(theme.foregroundArgb, 42)
+            canvas.drawCircle(iconCx, iconCy, iconSize / 2f, pillBgPaint)
+            iconStrokePaint.color = withAlpha(theme.foregroundArgb, 95)
+            iconStrokePaint.strokeWidth = (unit * 0.0026f).coerceAtLeast(1.2f)
+            canvas.drawCircle(iconCx, iconCy, iconSize / 2f, iconStrokePaint)
+            drawSourceSwitchIcon(
+                canvas,
+                iconCx,
+                iconCy,
+                iconSize * 0.30f,
+                theme.foregroundArgb,
+                (unit * 0.0040f).coerceAtLeast(1.8f)
+            )
+            titleSwitchIconRect.set(
+                iconCx - iconSize / 2f,
+                iconCy - iconSize / 2f,
+                iconCx + iconSize / 2f,
+                iconCy + iconSize / 2f
+            )
 
-        val textCenterX = groupLeft + iconSize + iconGap + textW / 2f
-        canvas.drawText(ellipsizedTitle, textCenterX, titleY, titlePaint)
+            val textCenterX = groupLeft + iconSize + iconGap + textW / 2f
+            canvas.drawText(ellipsizedTitle, textCenterX, titleY, titlePaint)
+        } else {
+            titleSwitchIconRect.setEmpty()
+            val maxTitleW = (panelWidth - unit * 0.016f).coerceAtLeast(unit * 0.22f)
+            val ellipsizedTitle = TextUtils.ellipsize(
+                titleText,
+                titlePaint,
+                maxTitleW,
+                TextUtils.TruncateAt.END
+            ).toString()
+            canvas.drawText(ellipsizedTitle, panelCenterX, titleY, titlePaint)
+        }
     }
 
     private fun updateTitleSwitcherHitArea(
