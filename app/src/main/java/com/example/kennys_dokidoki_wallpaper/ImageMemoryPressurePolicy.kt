@@ -6,14 +6,14 @@ package com.example.kennys_dokidoki_wallpaper
 object ImageMemoryPressurePolicy {
     enum class Band { CALM, WARM, HOT, CRITICAL }
 
-    const val WORKING_SET = 5
-    const val MAX_ORIGINALS_CALM = 5
-    const val MAX_ORIGINALS_WARM = 3
-    const val MAX_ORIGINALS_HOT = 1
+    const val WORKING_SET = 7
+    const val MAX_ORIGINALS_CALM = 7
+    const val MAX_ORIGINALS_WARM = 4
+    const val MAX_ORIGINALS_HOT = 2
     const val MAX_ORIGINALS_CRITICAL = 0
 
-    const val MIN_ORIGINAL_BYTES = 16L * 1024 * 1024
-    const val MAX_ORIGINAL_BYTES = 64L * 1024 * 1024
+    const val MIN_ORIGINAL_BYTES = 24L * 1024 * 1024
+    const val MAX_ORIGINAL_BYTES = 96L * 1024 * 1024
 
     const val GRID_BINDS_PER_CYCLE = 18
     const val CYCLE_MIN_INTERVAL_MS = 12_000L
@@ -27,8 +27,8 @@ object ImageMemoryPressurePolicy {
     const val CARD_THUMB_WIDTH = 240
     const val CARD_THUMB_HEIGHT = 360
 
-    const val GLIDE_MEMORY_MAX_BYTES = 24L * 1024 * 1024
-    const val GLIDE_BITMAP_POOL_MAX_BYTES = 12L * 1024 * 1024
+    const val GLIDE_MEMORY_MAX_BYTES = 80L * 1024 * 1024
+    const val GLIDE_BITMAP_POOL_MAX_BYTES = 32L * 1024 * 1024
     const val GLIDE_DISK_MAX_BYTES = 512L * 1024 * 1024
     const val THUMB_DISK_MAX_BYTES = 80L * 1024 * 1024
 
@@ -42,7 +42,7 @@ object ImageMemoryPressurePolicy {
 
     fun originalBudgetBytes(maxHeap: Long): Long {
         if (maxHeap <= 0L) return MIN_ORIGINAL_BYTES
-        return (maxHeap / 8L).coerceIn(MIN_ORIGINAL_BYTES, MAX_ORIGINAL_BYTES)
+        return (maxHeap / 6L).coerceIn(MIN_ORIGINAL_BYTES, MAX_ORIGINAL_BYTES)
     }
 
     fun bandFromHeap(used: Long, maxHeap: Long): Band {
@@ -137,10 +137,10 @@ object ImageMemoryPressurePolicy {
     fun shouldClearGlideDisk(@Suppress("UNUSED_PARAMETER") band: Band): Boolean = false
 
     fun glideMemoryBytes(calculatorBytes: Long): Long =
-        calculatorBytes.coerceAtMost(GLIDE_MEMORY_MAX_BYTES).coerceAtLeast(8L * 1024 * 1024)
+        calculatorBytes.coerceAtMost(GLIDE_MEMORY_MAX_BYTES).coerceAtLeast(16L * 1024 * 1024)
 
     fun glideBitmapPoolBytes(calculatorBytes: Long): Long =
-        calculatorBytes.coerceAtMost(GLIDE_BITMAP_POOL_MAX_BYTES).coerceAtLeast(4L * 1024 * 1024)
+        calculatorBytes.coerceAtMost(GLIDE_BITMAP_POOL_MAX_BYTES).coerceAtLeast(8L * 1024 * 1024)
 
     fun keepKeys(current: String?, neighbors: Collection<String>): Set<String> {
         val keys = LinkedHashSet<String>()

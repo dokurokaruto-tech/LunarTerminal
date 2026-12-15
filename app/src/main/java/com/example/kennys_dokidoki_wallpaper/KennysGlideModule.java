@@ -11,15 +11,15 @@ import com.bumptech.glide.load.engine.cache.MemorySizeCalculator;
 import com.bumptech.glide.module.AppGlideModule;
 
 /**
- * 一覧のサムネを長く溜めすぎないよう、Glide の上限を端末ヒープより小さくする。
+ * 全画面表示の往復でも再デコードが減るよう、Glide のメモリ上限をポリシー値まで確保する。
  */
 @GlideModule
 public final class KennysGlideModule extends AppGlideModule {
     @Override
     public void applyOptions(Context context, GlideBuilder builder) {
         MemorySizeCalculator calculator = new MemorySizeCalculator.Builder(context)
-                .setMemoryCacheScreens(1.2f)
-                .setBitmapPoolScreens(1.0f)
+                .setMemoryCacheScreens(3.5f)
+                .setBitmapPoolScreens(2.0f)
                 .build();
         builder.setMemoryCache(new LruResourceCache(
                 ImageMemoryPressurePolicy.INSTANCE.glideMemoryBytes(calculator.getMemoryCacheSize())

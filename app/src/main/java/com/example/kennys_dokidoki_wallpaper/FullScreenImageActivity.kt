@@ -51,8 +51,11 @@ class FullScreenImageActivity : AppCompatActivity() {
     private var activeTarget: CustomTarget<Drawable>? = null
     private var progressiveJob: Job? = null
     private var thumbnailTarget: CustomTarget<Drawable>? = null
+    private var previewTarget: CustomTarget<Drawable>? = null
     private lateinit var originalLoading: View
     private var completedSerial = -1L
+    private var previewShownSerial = -1L
+    private var lastTurnDirection = 1
     private var viewerPageJob: Job? = null
     private var viewerCursor: String? = null
     private var prefetchJob: Job? = null
@@ -259,9 +262,7 @@ class FullScreenImageActivity : AppCompatActivity() {
 
     private fun turnPage(goLeft: Boolean) {
         if (currentEntries.isEmpty()) return
-        if (goLeft && currentIndex == 0 && viewerCursor != null) {
-            return
-        }
+        lastTurnDirection = if (goLeft) -1 else 1
         if (!goLeft && currentIndex == currentEntries.lastIndex && viewerCursor != null) {
             loadViewerPage()
             Toast.makeText(this, "次の一覧を読み込み中です。", Toast.LENGTH_SHORT).show()
@@ -732,6 +733,8 @@ class FullScreenImageActivity : AppCompatActivity() {
         activeTarget = null
         thumbnailTarget?.let { glide.clear(it) }
         thumbnailTarget = null
+        previewTarget?.let { glide.clear(it) }
+        previewTarget = null
         imageView.prepareForLoad()
         val albumKey = intent.getStringExtra("VIEWER_ALBUM_KEY")
         if (albumKey != null) {
@@ -759,8 +762,10 @@ class FullScreenImageActivity : AppCompatActivity() {
         savedCheck?.cancel()
         // destroy済みActivityからのGlide取得は例外を投げる。onCreateで確保したマネージャで消す。
         thumbnailTarget?.let { glide.clear(it) }
+        previewTarget?.let { glide.clear(it) }
         activeTarget?.let { glide.clear(it) }
         thumbnailTarget = null
+        previewTarget = null
         activeTarget = null
         super.onDestroy()
     }
@@ -819,12 +824,27 @@ class FullScreenImageActivity : AppCompatActivity() {
         prefetchJob = null
         activeTarget?.let { glide.clear(it) }
         activeTarget = null
-        tvCounter.text = "${currentIndex + 1} / ${currentEntries.size}${if (viewerCursor != null) { "+" } else { "" }}"
-        imageView.prepareForLoad()
-
-        originalLoading.visibility = View.VISIBLE
         thumbnailTarget?.let { glide.clear(it) }
         thumbnailTarget = null
+        previewTarget?.let { glide.clear(it) }
+        previewTarget = null
+        tvCounter.text = "${currentIndex + 1} / ${currentEntries.size}${if (viewerCursor != null) { "+" } else { "" }}"
+
+        val keepSet = workingSetKeys(viewedIndex)
+        if (ImageStoragePolicy.isRemote(entry.uri)) {
+            OriginalImageMemoryCache.cancelStalePrefetches(keepSet)
+            val cachedOriginal = OriginalImageMemoryCache.getFileIfPresent(entry.uri)
+            if (cachedOriginal != null) {
+                originalLoading.visibility = View.GONE
+                displayOriginal(cachedOriginal, entry.uri, serial)
+                startStagedPrefetch(viewedIndex, entry.uri, serial)
+                ImageMemoryGovernor.onViewerWorkingSet(this, keepSet)
+                return
+            }
+        }
+
+        imageView.prepareForLoad()
+        originalLoading.visibility = View.VISIBLE
         val preview = ViewerImageHandoff.preview(entry.uri.toString(), resources)
         if (preview != null) {
             applyImageRatio(preview.intrinsicWidth, preview.intrinsicHeight)
@@ -833,6 +853,9 @@ class FullScreenImageActivity : AppCompatActivity() {
             showThumbnail(entry, serial)
         }
         if (ImageStoragePolicy.isRemote(entry.uri)) {
+            highResPreviewUri(entry.thumbnailUri)?.let { hiResUri ->
+                showHighResPreview(hiResUri, serial)
+            }
             progressiveJob = lifecycleScope.launch {
                 try {
                     val file = OriginalImageMemoryCache.getFile(entry.uri)
@@ -852,7 +875,7 @@ class FullScreenImageActivity : AppCompatActivity() {
         } else {
             displayOriginal(entry.uri, entry.uri, serial)
         }
-        ImageMemoryGovernor.onViewerWorkingSet(this, workingSetKeys(viewedIndex))
+        ImageMemoryGovernor.onViewerWorkingSet(this, keepSet)
     }
 
     private fun loadViewerPage() {
@@ -882,7 +905,7 @@ class FullScreenImageActivity : AppCompatActivity() {
         val model = ThumbnailLocalCache.existingLibrary(this, uri.toString()) ?: uri
         val target = object : CustomTarget<Drawable>(ImageMemoryPressurePolicy.GRID_THUMB_WIDTH, ImageMemoryPressurePolicy.GRID_THUMB_HEIGHT) {
             override fun onResourceReady(resource: Drawable, transition: Transition<in Drawable>?) {
-                if (serial == requestSerial && completedSerial != serial) {
+                if (serial == requestSerial && completedSerial != serial && previewShownSerial != serial) {
                     applyImageRatio(resource.intrinsicWidth, resource.intrinsicHeight)
                     imageView.showCompleteDrawable(resource)
                 }
@@ -891,6 +914,40 @@ class FullScreenImageActivity : AppCompatActivity() {
         }
         thumbnailTarget = target
         glide.load(model).diskCacheStrategy(DiskCacheStrategy.ALL).dontAnimate().into(target)
+    }
+
+    private fun highResPreviewUri(thumbnailUri: Uri?): Uri? {
+        val raw = thumbnailUri?.toString() ?: return null
+        val regex = Regex("""=s\d+(?=$|#)""")
+        if (!regex.containsMatchIn(raw)) return null
+        val targetPx = maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+            .coerceIn(1280, 2048)
+        val upgraded = regex.replace(raw, "=s$targetPx")
+        return if (upgraded != raw) Uri.parse(upgraded) else null
+    }
+
+    private fun showHighResPreview(previewUri: Uri, serial: Long) {
+        val target = object : CustomTarget<Drawable>(
+            resources.displayMetrics.widthPixels,
+            resources.displayMetrics.heightPixels
+        ) {
+            override fun onResourceReady(resource: Drawable, transition: Transition<in Drawable>?) {
+                if (serial == requestSerial && completedSerial != serial) {
+                    previewShownSerial = serial
+                    applyImageRatio(resource.intrinsicWidth, resource.intrinsicHeight)
+                    imageView.showCompleteDrawable(resource)
+                }
+            }
+            override fun onLoadCleared(placeholder: Drawable?) { }
+        }
+        previewTarget = target
+        glide
+            .load(previewUri)
+            .override(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+            .fitCenter()
+            .dontAnimate()
+            .diskCacheStrategy(DiskCacheStrategy.ALL)
+            .into(target)
     }
 
     private fun workingSetKeys(center: Int): Set<String> {
@@ -902,14 +959,13 @@ class FullScreenImageActivity : AppCompatActivity() {
     }
 
     /**
-     * Download order for index 0 of 100 images:
-     * current(0) -> pair(1, 99) -> pair(2, 98) -> stop.
-     * Turning a page cancels this bounded plan and starts the same two-ring plan there.
+     * 現在の画像が完了した後、進行方向の次の画像・1個前の画像を最優先で先読みし、
+     * 続いて進行方向の2つ先・逆方向の2つ前を先読みする。
      */
     private fun startStagedPrefetch(viewedIndex: Int, currentUri: Uri, serial: Long) {
         if (!ImageStoragePolicy.isRemote(currentUri)) return
+        val direction = lastTurnDirection
         prefetchJob = lifecycleScope.launch {
-            // Never start surrounding originals until the viewed original itself is complete.
             if (OriginalImageMemoryCache.getFileIfPresent(currentUri) == null) {
                 try {
                     OriginalImageMemoryCache.getFile(currentUri)
@@ -920,25 +976,32 @@ class FullScreenImageActivity : AppCompatActivity() {
             }
             if (serial != requestSerial || isClosing) return@launch
 
-            for (distance in 1..2) {
-                val candidates = surroundingUris(viewedIndex, distance)
-                coroutineScope {
-                    candidates.map { uri ->
-                        async { OriginalImageMemoryCache.prefetch(uri) }
-                    }.awaitAll()
-                }
+            val orderedUris = directionalPrefetchUris(viewedIndex, direction)
+            for (uri in orderedUris) {
                 if (serial != requestSerial || isClosing) return@launch
+                OriginalImageMemoryCache.prefetch(uri)
             }
-            // Intentionally stop after two pairs. More pairs are admitted only by page turns.
         }
     }
 
-    private fun surroundingUris(center: Int, distance: Int): List<Uri> {
-        val indices = if (viewerCursor != null) {
-            listOf(center - distance, center + distance).filter { it in currentEntries.indices }
-        } else {
-            CircularPrefetchPlanner.ring(center, currentEntries.size, distance)
+    private fun directionalPrefetchUris(center: Int, direction: Int): List<Uri> {
+        val count = currentEntries.size
+        if (count <= 1 || center !in 0 until count) return emptyList()
+        val step = if (direction >= 0) 1 else -1
+        val offsets = listOf(step, -step, step * 2, -step * 2)
+        val seen = LinkedHashSet<Int>()
+        for (offset in offsets) {
+            val idx = ((center + offset) % count + count) % count
+            if (idx != center) {
+                seen.add(idx)
+            }
         }
+        return seen.map { currentEntries[it].uri }
+            .filter { ImageStoragePolicy.isRemote(it) }
+    }
+
+    private fun surroundingUris(center: Int, distance: Int): List<Uri> {
+        val indices = CircularPrefetchPlanner.ring(center, currentEntries.size, distance)
         return indices.map { currentEntries[it].uri }
             .filter { ImageStoragePolicy.isRemote(it) }
     }
