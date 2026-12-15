@@ -27,8 +27,16 @@ object DriveGeneratedLibraryClient {
     private const val PREF_CACHED_ROOT_ID = "drive_generated_images_cached_id"
     private val DATE_PATTERN = Regex("""^\d{4}-\d{2}-\d{2}$""")
 
+    private const val METADATA_INDEX_TTL_MS = 30_000L
+    private const val METADATA_INDEX_MISS_REFRESH_MIN_INTERVAL_MS = 5_000L
+
+    private data class CachedMetadataIndex(
+        val entries: Map<String, JSONObject>,
+        val fetchedAtMs: Long
+    )
+
     private val dateFolderIdCache = ConcurrentHashMap<String, String>()
-    private val metadataIndexCache = ConcurrentHashMap<String, Map<String, JSONObject>>()
+    private val metadataIndexCache = ConcurrentHashMap<String, CachedMetadataIndex>()
     @Volatile
     private var metadataRootIdCache: String? = null
     @Volatile
@@ -177,8 +185,6 @@ object DriveGeneratedLibraryClient {
             val folderId = resolveDateFolderId(context, accessToken, date)
                 ?: return@withDriveToken GenerationAgentClient.ImagePage(emptyList(), null, false)
 
-            val metadataIndex = loadMetadataIndex(context, accessToken, date)
-
             val safeFolder = folderId.trim().replace("'", "\\'")
             val q = URLEncoder.encode(
                 "'$safeFolder' in parents and trashed = false and mimeType contains 'image/'",
@@ -198,21 +204,41 @@ object DriveGeneratedLibraryClient {
                 "&pageSize=${GenerationAgentClient.LIBRARY_PAGE_SIZE}$tokenPart"
             val json = getDriveJson(accessToken, url)
             val files = json.optJSONArray("files")
-            val images = buildList {
+
+            val fileEntries = buildList {
                 if (files != null) {
                     for (i in 0 until files.length()) {
                         val obj = files.optJSONObject(i) ?: continue
                         val id = obj.optString("id").trim()
                         val name = obj.optString("name").trim()
                         if (id.isEmpty() || name.isEmpty()) continue
-                        val encodedName = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
-                        val mediaUrl = "https://www.googleapis.com/drive/v3/files/$id?alt=media#generated/$date/$encodedName"
-                        val rawThumb = obj.optString("thumbnailLink", "").trim()
-                        val thumbUrl = if (rawThumb.isNotEmpty()) normalizeThumbUrl(rawThumb, id) else mediaUrl
-                        val createdAt = obj.optString("createdTime", "").ifBlank { obj.optString("modifiedTime", "") }
-                        val meta = findMetadataForName(metadataIndex, name)
-                        add(buildAgentImage(name, mediaUrl, thumbUrl, createdAt, meta))
+                        add(obj)
                     }
+                }
+            }
+
+            var cachedMeta = loadMetadataIndex(context, accessToken, date, forceRefresh = false)
+            val hasUnmatchedFile = fileEntries.any { obj ->
+                findMetadataForName(cachedMeta.entries, obj.optString("name").trim()) == null
+            }
+            if (hasUnmatchedFile &&
+                (System.currentTimeMillis() - cachedMeta.fetchedAtMs) >= METADATA_INDEX_MISS_REFRESH_MIN_INTERVAL_MS
+            ) {
+                cachedMeta = loadMetadataIndex(context, accessToken, date, forceRefresh = true)
+            }
+            val metadataIndex = cachedMeta.entries
+
+            val images = buildList {
+                for (obj in fileEntries) {
+                    val id = obj.optString("id").trim()
+                    val name = obj.optString("name").trim()
+                    val encodedName = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+                    val mediaUrl = "https://www.googleapis.com/drive/v3/files/$id?alt=media#generated/$date/$encodedName"
+                    val rawThumb = obj.optString("thumbnailLink", "").trim()
+                    val thumbUrl = if (rawThumb.isNotEmpty()) normalizeThumbUrl(rawThumb, id) else mediaUrl
+                    val createdAt = obj.optString("createdTime", "").ifBlank { obj.optString("modifiedTime", "") }
+                    val meta = findMetadataForName(metadataIndex, name)
+                    add(buildAgentImage(name, mediaUrl, thumbUrl, createdAt, meta))
                 }
             }
             val next = json.optString("nextPageToken", "").ifBlank { null }
@@ -325,11 +351,18 @@ object DriveGeneratedLibraryClient {
     private suspend fun loadMetadataIndex(
         context: Context,
         accessToken: String,
-        date: String
-    ): Map<String, JSONObject> {
-        metadataIndexCache[date]?.let { return it }
+        date: String,
+        forceRefresh: Boolean = false
+    ): CachedMetadataIndex {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val cached = metadataIndexCache[date]
+            if (cached != null && (now - cached.fetchedAtMs) < METADATA_INDEX_TTL_MS) {
+                return cached
+            }
+        }
         val loaded = runCatching {
-            val metaRootId = resolveMetadataRootId(context, accessToken) ?: return@runCatching emptyMap()
+            val metaRootId = resolveMetadataRootId(context, accessToken, forceRefresh) ?: return@runCatching emptyMap()
             val safeMetaRoot = metaRootId.trim().replace("'", "\\'")
             val safeDate = date.trim().replace("'", "\\'")
             val folderQuery = URLEncoder.encode(
@@ -373,12 +406,17 @@ object DriveGeneratedLibraryClient {
             }
             map
         }.getOrDefault(emptyMap())
-        metadataIndexCache[date] = loaded
-        return loaded
+        val refreshed = CachedMetadataIndex(loaded, System.currentTimeMillis())
+        metadataIndexCache[date] = refreshed
+        return refreshed
     }
 
-    private suspend fun resolveMetadataRootId(context: Context, accessToken: String): String? {
-        if (metadataRootChecked) return metadataRootIdCache
+    private suspend fun resolveMetadataRootId(
+        context: Context,
+        accessToken: String,
+        forceRefresh: Boolean = false
+    ): String? {
+        if (metadataRootChecked && !(forceRefresh && metadataRootIdCache == null)) return metadataRootIdCache
         val rootId = resolveRootFolderId(context, accessToken)
         val subfolders = GoogleDriveClient.listSubfoldersDirect(accessToken, rootId)
         metadataRootIdCache = subfolders.firstOrNull { it.second == ".metadata" }?.first
