@@ -734,7 +734,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                                     promptCardAdapter.updateList(PromptCardManager.promptCards)
                                 }
                                 if (::selectedStripAdapter.isInitialized) {
-                                    refreshSelectedStrip()
+                                    updateSelectedCardStrip()
                                 }
                             }
                         }
