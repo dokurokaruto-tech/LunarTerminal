@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+DEFAULT_OUTPUT_DIR = r"D:\Drive\AI Generated Images"
 DEFAULT_CHECKPOINT_DIR = (
     r"C:\AI\StabilityMatrix\Data\Packages\stable-diffusion-webui-forge"
     r"\models\Stable-diffusion\sd"
@@ -56,7 +57,7 @@ class AgentConfig:
             listen_host=str(raw.get("listen_host", "0.0.0.0")),
             listen_port=port,
             sd_base_url=str(raw.get("sd_base_url", "http://127.0.0.1:7860")).rstrip("/"),
-            output_dir=resolve(str(raw.get("output_dir", "generated"))),
+            output_dir=resolve(str(raw.get("output_dir") or DEFAULT_OUTPUT_DIR)),
             thumbnail_dir=resolve(str(raw.get("thumbnail_dir", "thumbnails"))),
             mobile_thumbnail_dir=resolve(str(raw.get("mobile_thumbnail_dir", "data/mobile-thumbnails"))),
             progressive_tile_dir=resolve(str(raw.get("progressive_tile_dir", "data/progressive-tiles"))),

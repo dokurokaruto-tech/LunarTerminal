@@ -2,7 +2,7 @@
   "listen_host": "0.0.0.0",
   "listen_port": 3001,
   "sd_base_url": "http://127.0.0.1:7860",
-  "output_dir": "generated",
+  "output_dir": "D:\\Drive\\AI Generated Images",
   "thumbnail_dir": "thumbnails",
   "mobile_thumbnail_dir": "data/mobile-thumbnails",
   "progressive_tile_dir": "data/progressive-tiles",

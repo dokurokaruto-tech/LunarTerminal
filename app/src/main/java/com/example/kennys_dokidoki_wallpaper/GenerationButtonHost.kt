@@ -49,7 +49,13 @@ class GenerationButtonHost @JvmOverloads constructor(
         for (i in 0 until childCount) {
             val child = getChildAt(i)
             if (child is ProgressRingView && child.visibility != GONE) {
-                measureChildWithMargins(child, widthMeasureSpec, 0, heightMeasureSpec, 0)
+                val lp = child.layoutParams as LayoutParams
+                val ringW = if (lp.width > 0) lp.width else 0
+                val ringH = if (lp.height > 0) lp.height else 0
+                child.measure(
+                    MeasureSpec.makeMeasureSpec(ringW, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(ringH, MeasureSpec.EXACTLY)
+                )
             }
         }
     }

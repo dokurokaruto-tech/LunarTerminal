@@ -1588,10 +1588,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             setProgressColor(GenerationRingProgressPolicy.INNER_COLOR)
             setTrackColor(GenerationRingProgressPolicy.INNER_TRACK_COLOR)
         }
-        ringHost.addView(generationOverallRing)
-        ringHost.addView(generationRing)
+        ringHost.addView(generationOverallRing, FrameLayout.LayoutParams(0, 0))
+        ringHost.addView(generationRing, FrameLayout.LayoutParams(0, 0))
         btnGenerateConcatenatedTop.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            syncGenerationRing()
+            btnGenerateConcatenatedTop.post { syncGenerationRing() }
         }
         btnGenerateConcatenatedTop.post { syncGenerationRing() }
 
@@ -2251,7 +2251,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private fun syncGenerationRing() {
         if (!::generationRing.isInitialized || !::generationOverallRing.isInitialized) return
         val btn = btnGenerateConcatenatedTop
-        if (btn.width == 0 || btn.height == 0) return
+        if (btn.width == 0 || btn.height == 0) {
+            btn.post { if (btn.width > 0 && btn.height > 0) syncGenerationRing() }
+            return
+        }
+        if (btn.isInLayout || generationRing.isInLayout || generationOverallRing.isInLayout) {
+            btn.post { syncGenerationRing() }
+            return
+        }
         val density = resources.displayMetrics.density
         val stroke = GenerationRingProgressPolicy.STROKE_DP * density
         val nested = GenerationRingLayoutPolicy.nested(
@@ -2278,12 +2285,19 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         ring.setCornerRadius(spec.cornerRadius)
         val lp = ring.layoutParams
         if (lp is FrameLayout.LayoutParams) {
-            lp.width = spec.width
-            lp.height = spec.height
-            lp.leftMargin = spec.left
-            lp.topMargin = spec.top
-            lp.gravity = android.view.Gravity.NO_GRAVITY
-            ring.layoutParams = lp
+            val changed = lp.width != spec.width ||
+                lp.height != spec.height ||
+                lp.leftMargin != spec.left ||
+                lp.topMargin != spec.top ||
+                lp.gravity != android.view.Gravity.NO_GRAVITY
+            if (changed) {
+                lp.width = spec.width
+                lp.height = spec.height
+                lp.leftMargin = spec.left
+                lp.topMargin = spec.top
+                lp.gravity = android.view.Gravity.NO_GRAVITY
+                ring.layoutParams = lp
+            }
         } else {
             ring.layoutParams = FrameLayout.LayoutParams(spec.width, spec.height).apply {
                 leftMargin = spec.left
@@ -3749,6 +3763,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                             showServerUrlDialog()
                         },
                         SettingsRowSpec(
+                            "PC 生成画像の参照フォルダ",
+                            GenerationAgentClient.getPcOutputDir(this)
+                        ) {
+                            showPcOutputDirDialog()
+                        },
+                        SettingsRowSpec(
                             "PC から画像タグ・迷子タグを一括復元",
                             "PC の生成履歴と端末内画像を照合してタグを自動復元"
                         ) {
@@ -4373,6 +4393,62 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             .putString("remote_server_url_alts", alt.removeSuffix("/"))
             .putString("generation_agent_api_key", rawKey.trim())
             .apply()
+    }
+
+    private fun showPcOutputDirDialog() {
+        val currentDir = GenerationAgentClient.getPcOutputDir(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 16, 48, 0)
+        }
+        val pathInput = EditText(this).apply {
+            setText(currentDir)
+            hint = GenerationAgentClient.DEFAULT_PC_OUTPUT_DIR
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            isSingleLine = true
+        }
+        container.addView(TextView(this).apply {
+            text = "Prompt Builder で取得・保存する PC 側のフォルダパス"
+            setTextColor(Color.LTGRAY)
+        })
+        container.addView(pathInput)
+        container.addView(TextView(this).apply {
+            text = "デフォルト: ${GenerationAgentClient.DEFAULT_PC_OUTPUT_DIR}"
+            setTextColor(Color.GRAY)
+            textSize = 12f
+            setPadding(0, 8, 0, 0)
+        })
+        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
+            .setTitle("PC 生成画像の参照フォルダ")
+            .setView(container)
+            .setPositiveButton("保存") { _, _ ->
+                applyPcOutputDirSetting(pathInput.text?.toString().orEmpty())
+            }
+            .setNeutralButton("デフォルトに戻す") { _, _ ->
+                applyPcOutputDirSetting(GenerationAgentClient.DEFAULT_PC_OUTPUT_DIR)
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun applyPcOutputDirSetting(rawPath: String) {
+        val target = rawPath.trim().ifEmpty { GenerationAgentClient.DEFAULT_PC_OUTPUT_DIR }
+        GenerationAgentClient.setPcOutputDir(this, target)
+        getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+            .remove(GeneratedFolderCachePolicy.KEY)
+            .apply()
+        if (::settingsLayout.isInitialized) {
+            SettingsHubBuilder.refreshRootView(settingsLayout)
+        }
+        lifecycleScope.launch {
+            val result = GenerationAgentClient.syncPcOutputDir(this@MainActivity, target)
+            val msg = result.fold(
+                onSuccess = { applied -> "PC側の参照フォルダを反映しました: $applied" },
+                onFailure = { "設定を保存しました（次回のPC接続時に自動反映されます）" }
+            )
+            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun showThumbnailStorageDialog() {

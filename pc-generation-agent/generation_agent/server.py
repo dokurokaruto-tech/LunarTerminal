@@ -63,7 +63,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 "version": __version__,
                 "insert_next": True,
                 "sd_reachable": self.server.service.sd.health(),
-                "output_dir": str(self.server.config.output_dir),
+                "output_dir": str(self.server.service.config.output_dir),
                 "thumbnail_dir": str(self.server.config.thumbnail_dir),
                 "checkpoint_dir": str(self.server.config.checkpoint_dir),
                 "lora_dir": str(self.server.config.lora_dir),
@@ -115,6 +115,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         if match:
             job = self.server.service.model_imports.get(match.group(1))
             self._json(HTTPStatus.OK, job) if job else self._error(HTTPStatus.NOT_FOUND, "import not found")
+            return
+        if path == "/api/v1/config/output-dir":
+            self._json(HTTPStatus.OK, {"output_dir": str(self.server.service.config.output_dir)})
             return
         if path == "/api/v1/library/dates":
             self._json(HTTPStatus.OK, {"dates": self.server.service.library_dates()})
@@ -257,6 +260,17 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     self._error(HTTPStatus.NOT_FOUND, "job not found")
                 else:
                     self._json(HTTPStatus.ACCEPTED, job)
+            except ValueError as error:
+                self._error(HTTPStatus.BAD_REQUEST, str(error))
+            except Exception as error:
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(error))
+            return
+        if path == "/api/v1/config/output-dir":
+            try:
+                body = self._read_json()
+                new_dir = self.server.service.set_output_dir(str(body.get("output_dir", "")))
+                self.server.config = self.server.service.config
+                self._json(HTTPStatus.OK, {"ok": True, "output_dir": str(new_dir)})
             except ValueError as error:
                 self._error(HTTPStatus.BAD_REQUEST, str(error))
             except Exception as error:

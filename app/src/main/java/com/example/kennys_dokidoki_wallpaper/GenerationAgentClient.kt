@@ -125,6 +125,8 @@ object GenerationAgentClient {
     private const val COLAB_URL_KEY = "colab_server_url"
     private const val COLAB_NOTEBOOK_URL_KEY = "colab_notebook_url"
     const val DEFAULT_COLAB_NOTEBOOK_URL = "https://colab.research.google.com/drive/1S8ASAYfANVdaIibvQQctXaXsjV12vP2D"
+    private const val PC_OUTPUT_DIR_KEY = "pc_generation_output_dir"
+    const val DEFAULT_PC_OUTPUT_DIR = """D:\Drive\AI Generated Images"""
     private const val TAG = "GenerationAgent"
 
     private fun settings(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -151,6 +153,37 @@ object GenerationAgentClient {
         val clean = rawUrl.trim()
         if (clean.isNotBlank()) {
             settings(context).edit().putString(COLAB_NOTEBOOK_URL_KEY, clean).apply()
+        }
+    }
+
+    fun getPcOutputDir(context: Context): String =
+        settings(context).getString(PC_OUTPUT_DIR_KEY, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_PC_OUTPUT_DIR
+
+    fun setPcOutputDir(context: Context, rawPath: String) {
+        val clean = rawPath.trim().ifEmpty { DEFAULT_PC_OUTPUT_DIR }
+        settings(context).edit().putString(PC_OUTPUT_DIR_KEY, clean).apply()
+    }
+
+    private fun normalizePcPath(path: String): String =
+        path.trim().replace('/', '\\').trimEnd('\\').lowercase()
+
+    suspend fun syncPcOutputDir(
+        context: Context,
+        rawPath: String = getPcOutputDir(context)
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val target = rawPath.trim().ifEmpty { DEFAULT_PC_OUTPUT_DIR }
+        if (isColabEngine(context)) return@withContext Result.success(target)
+        runCatching {
+            val response = requestJson(
+                context,
+                "/api/v1/config/output-dir",
+                "POST",
+                JSONObject().put("output_dir", target)
+            )
+            response.optString("output_dir").takeIf { it.isNotBlank() } ?: target
         }
     }
 
@@ -281,6 +314,23 @@ object GenerationAgentClient {
             try {
                 val json = requestOnce(context, base, "/api/v1/health", "GET", null)
                 rememberGoodBase(context, base)
+                if (!isColabEngine(context)) {
+                    val desiredDir = getPcOutputDir(context)
+                    val currentDir = json.optString("output_dir", "")
+                    if (currentDir.isBlank() || normalizePcPath(currentDir) != normalizePcPath(desiredDir)) {
+                        runCatching {
+                            requestOnce(
+                                context,
+                                base,
+                                "/api/v1/config/output-dir",
+                                "POST",
+                                JSONObject().put("output_dir", desiredDir)
+                            )
+                        }.onFailure { err ->
+                            Log.w(TAG, "Failed to sync PC output_dir to $desiredDir: ${err.message}")
+                        }
+                    }
+                }
                 val diagnosis = AgentConnectionClassifier.fromHealth(
                     service = json.optString("service"),
                     sdReachable = if (json.has("sd_reachable")) json.optBoolean("sd_reachable") else null,
