@@ -743,6 +743,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 )
             }
             runCatching {
+                val builderSync = PromptBuilderCloudSync.syncNow(this@MainActivity)
+                if (builderSync.hasChanges) {
+                    withContext(Dispatchers.Main) {
+                        if (!isFinishing && !isDestroyed) {
+                            refreshPromptBuilderUiAfterCloudSync()
+                        }
+                    }
+                }
+            }
+            runCatching {
                 DriveBackupSync.restoreBrokenThumbnailsFromDrive(
                     context = this@MainActivity,
                     onBatchUpdated = {
@@ -897,6 +907,45 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         syncBuilderRestorePipButton()
         resumePendingCivitaiImport()
         applyPendingBuilderCardSet()
+        if (currentSectionId == R.id.nav_builder) {
+            syncPromptBuilderFromCloudAsync(force = false)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        PromptBuilderCloudSync.flushPendingPushesAsync(this)
+    }
+
+    private fun refreshPromptBuilderUiAfterCloudSync() {
+        if (::promptCardAdapter.isInitialized) {
+            promptCardAdapter.updateList(PromptCardManager.promptCards)
+        }
+        if (::presetAdapter.isInitialized) {
+            presetAdapter.updateList(PresetManager.presets)
+        }
+        if (::selectedStripAdapter.isInitialized) {
+            updateSelectedCardStrip()
+        }
+        refreshPresetMatchHighlight(forceRebind = true)
+        if (::promptBuilderAppleUi.isInitialized) {
+            promptBuilderAppleUi.refreshState()
+        }
+    }
+
+    private fun syncPromptBuilderFromCloudAsync(force: Boolean = false) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                PromptBuilderCloudSync.syncNow(this@MainActivity, force = force)
+            }.getOrNull() ?: return@launch
+            if (result.hasChanges) {
+                withContext(Dispatchers.Main) {
+                    if (!isFinishing && !isDestroyed) {
+                        refreshPromptBuilderUiAfterCloudSync()
+                    }
+                }
+            }
+        }
     }
 
     /** 閲覧画面で確定したカード構成（と生成時の解像度）を受け取り、今のセットを上書きする。 */
@@ -1940,6 +1989,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     promptBuilderAppleUi.probeActiveEngine(showToast = false)
                 }
                 refreshBaseModels(silent = true)
+                syncPromptBuilderFromCloudAsync(force = false)
             }
             R.id.nav_settings -> {
                 SettingsHubBuilder.refreshRootView(settingsLayout)

@@ -109,10 +109,11 @@ object PresetManager {
         categoryOrder.addAll(newCategoryOrder)
         collapsedCategories.clear()
         collapsedCategories.addAll(newCollapsed)
+        PromptBuilderCloudSync.onLocalPresetsLoaded(context)
     }
 
     @Synchronized
-    fun savePresets(context: Context) {
+    fun savePresets(context: Context, explicitDeletedIds: Collection<String> = emptyList()) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val array = JSONArray()
         presets.forEach { preset ->
@@ -156,6 +157,7 @@ object PresetManager {
             .apply()
         CloudDirtyTracker.markDirty(context, SyncDomain.VISUAL, "presets")
         DriveBackupSync.scheduleAutoBackupIfEnabled(context)
+        PromptBuilderCloudSync.schedulePushPresets(context, explicitDeletedIds = explicitDeletedIds)
     }
 
     @Synchronized
@@ -181,7 +183,7 @@ object PresetManager {
     @Synchronized
     fun deletePreset(context: Context, preset: Preset) {
         presets.remove(preset)
-        savePresets(context)
+        savePresets(context, explicitDeletedIds = listOf(preset.id))
     }
 
     @Synchronized
@@ -203,9 +205,10 @@ object PresetManager {
     @Synchronized
     fun deleteCategory(context: Context, category: String) {
         categoryOrder.remove(category)
+        val removedIds = presets.filter { it.category == category }.map { it.id }
         presets.removeAll { it.category == category }
         collapsedCategories.remove(category)
-        savePresets(context)
+        savePresets(context, explicitDeletedIds = removedIds)
     }
 
     @Synchronized

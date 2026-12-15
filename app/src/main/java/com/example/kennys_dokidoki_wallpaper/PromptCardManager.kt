@@ -137,6 +137,7 @@ object PromptCardManager {
         collapsedCategories.addAll(newCollapsed)
         randomizerIncludedIds.clear()
         randomizerIncludedIds.addAll(newRandomizerIncluded)
+        PromptBuilderCloudSync.onLocalCardsLoaded(context)
     }
 
     /**
@@ -156,10 +157,11 @@ object PromptCardManager {
             .putString(KEY_RANDOM_CATEGORIES, randomCategories.toString())
             .putString(KEY_RANDOMIZER_INCLUDED_IDS, includedIds.toString())
             .apply()
+        PromptBuilderCloudSync.schedulePushInteractiveState(context)
     }
 
     @Synchronized
-    fun saveCards(context: Context) {
+    fun saveCards(context: Context, explicitDeletedIds: Collection<String> = emptyList()) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         // Save Cards
@@ -213,6 +215,7 @@ object PromptCardManager {
             .apply()
         CloudDirtyTracker.markDirty(context, SyncDomain.VISUAL, "prompt_cards")
         DriveBackupSync.scheduleAutoBackupIfEnabled(context)
+        PromptBuilderCloudSync.schedulePushCards(context, explicitDeletedIds = explicitDeletedIds)
     }
 
     @Synchronized
@@ -229,7 +232,7 @@ object PromptCardManager {
         promptCards.remove(card)
         selectionLevels.remove(card.id)
         randomizerIncludedIds.remove(card.id)
-        saveCards(context)
+        saveCards(context, explicitDeletedIds = listOf(card.id))
     }
 
     @Synchronized
@@ -263,7 +266,7 @@ object PromptCardManager {
             selectionLevels.remove(it.id)
             randomizerIncludedIds.remove(it.id)
         }
-        saveCards(context)
+        saveCards(context, explicitDeletedIds = removedCards.map { it.id })
     }
 
     @Synchronized
