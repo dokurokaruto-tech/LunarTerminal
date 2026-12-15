@@ -18,6 +18,7 @@ internal object ManagedVisualStorage {
     private const val DIR_VISUAL = "visual"
     private const val DIR_IMAGES = "images"
     private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp")
+    private val LEGACY_DATE_DIR = Regex("""^\d{4}-\d{2}-\d{2}$""")
 
     /**
      * 本体ストレージおよび SD カード内の管理画像フォルダ (`MyDigitalRecord/visual/images`) を
@@ -93,44 +94,61 @@ internal object ManagedVisualStorage {
         val seenNames = HashSet<String>()
         val seenCanonKeys = HashSet<String>()
 
+        fun collectFile(file: File) {
+            if (!file.isFile || file.length() <= 0L || file.name.startsWith(".")) {
+                return
+            }
+            val ext = file.extension.lowercase()
+            if (ext !in IMAGE_EXTENSIONS) {
+                return
+            }
+            val nameLower = file.name.lowercase()
+            val canonKey = VisualCloudDiffSync.canonicalImageMatchKey(file.name)
+            if (nameLower in seenNames || (canonKey != null && canonKey in seenCanonKeys)) {
+                return
+            }
+            seenNames.add(nameLower)
+            if (canonKey != null) {
+                seenCanonKeys.add(canonKey)
+            }
+
+            val fileUri = Uri.fromFile(file)
+            val matched = byUri[fileUri.toString()]
+                ?: byName[nameLower]
+                ?: canonKey?.let { byCanon[it] }
+            if (matched != null) {
+                matched.uri = fileUri
+                if (matched.createdAtMs <= 0L) {
+                    matched.createdAtMs = ImageTimestampPolicy.extractTimestampMs(file.name)
+                        ?: file.lastModified()
+                }
+                result.add(matched)
+            } else {
+                val createdMs = ImageTimestampPolicy.extractTimestampMs(file.name)
+                    ?: file.lastModified()
+                result.add(ImageEntry(uri = fileUri, createdAtMs = createdMs))
+            }
+        }
+
         for (dir in dirs) {
             if (!dir.isDirectory) {
                 continue
             }
             val files = dir.listFiles() ?: continue
+            // 1. まず直下のフラット画像を優先登録
             for (file in files) {
-                if (!file.isFile || file.length() <= 0L || file.name.startsWith(".")) {
-                    continue
+                if (file.isFile) {
+                    collectFile(file)
                 }
-                val ext = file.extension.lowercase()
-                if (ext !in IMAGE_EXTENSIONS) {
-                    continue
-                }
-                val nameLower = file.name.lowercase()
-                val canonKey = VisualCloudDiffSync.canonicalImageMatchKey(file.name)
-                if (nameLower in seenNames || (canonKey != null && canonKey in seenCanonKeys)) {
-                    continue
-                }
-                seenNames.add(nameLower)
-                if (canonKey != null) {
-                    seenCanonKeys.add(canonKey)
-                }
-
-                val fileUri = Uri.fromFile(file)
-                val matched = byUri[fileUri.toString()]
-                    ?: byName[nameLower]
-                    ?: canonKey?.let { byCanon[it] }
-                if (matched != null) {
-                    matched.uri = fileUri
-                    if (matched.createdAtMs <= 0L) {
-                        matched.createdAtMs = ImageTimestampPolicy.extractTimestampMs(file.name)
-                            ?: file.lastModified()
+            }
+            // 2. 旧バージョンが日付サブフォルダ (YYYY-MM-DD) へ保存していた画像も救出する
+            for (sub in files) {
+                if (sub.isDirectory && LEGACY_DATE_DIR.matches(sub.name)) {
+                    sub.listFiles()?.forEach { nested ->
+                        if (nested.isFile) {
+                            collectFile(nested)
+                        }
                     }
-                    result.add(matched)
-                } else {
-                    val createdMs = ImageTimestampPolicy.extractTimestampMs(file.name)
-                        ?: file.lastModified()
-                    result.add(ImageEntry(uri = fileUri, createdAtMs = createdMs))
                 }
             }
         }

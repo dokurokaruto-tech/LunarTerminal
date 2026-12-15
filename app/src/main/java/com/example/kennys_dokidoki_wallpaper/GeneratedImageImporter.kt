@@ -8,22 +8,30 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 
-/** Downloads an agent-hosted image before registering it in the local wallpaper library. */
+/** Downloads a remote generated image (Google Drive / PC agent) before registering it in the local wallpaper library. */
 object GeneratedImageImporter {
+    private val VALID_NAME = Regex("""[A-Za-z0-9._-]+""")
+
     suspend fun download(context: Context, remoteUri: Uri, date: String): Uri? = withContext(Dispatchers.IO) {
         val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
         val rootUri = prefs.getString("gen_save_folder_uri", null)?.let(Uri::parse)
         val root = rootUri?.let { DocumentFile.fromTreeUri(context, it)?.takeIf { doc -> doc.exists() && doc.isDirectory } }
-        val safeDate = date.takeIf { it.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) } ?: "downloaded"
-        val rawName = remoteUri.lastPathSegment?.substringAfterLast('/')
-            ?.takeIf { it.matches(Regex("[A-Za-z0-9._-]+")) }
-            ?: "${ImageTimestampPolicy.formatPrefix(System.currentTimeMillis())}_GEN.png"
+        val ref = GeneratedImageIdentity.remoteRef(remoteUri.toString())
+        val safeDate = (ref?.date ?: date).takeIf { it.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) } ?: "downloaded"
+        val candidateName = (ref?.name ?: remoteUri.lastPathSegment?.substringAfterLast('/'))
+            ?.trim()
+            ?.takeIf { VALID_NAME.matches(it) }
+        val rawName = when {
+            candidateName == null -> "${ImageTimestampPolicy.formatPrefix(System.currentTimeMillis())}_GEN.png"
+            '.' in candidateName -> candidateName
+            else -> "$candidateName.png"
+        }
         val createdMs = ImageTimestampPolicy.extractTimestampMs(rawName)
             ?: ImageTimestampPolicy.extractTimestampMs(safeDate)
             ?: System.currentTimeMillis()
         val originalName = ImageTimestampPolicy.ensureTimestampPrefix(rawName, createdMs)
 
-        // 手動 SAF フォルダが未設定なら、アプリ共通の Storage Location (MyDigitalRecord/visual/images) へ保存する
+        // 手動 SAF フォルダが未設定なら、アプリ共通の管理フォルダ (MyDigitalRecord/visual/images 直下) へ保存する
         if (root == null) {
             return@withContext saveToPersistentVisualDir(remoteUri, context, safeDate, originalName, rawName)
         }
@@ -31,10 +39,9 @@ object GeneratedImageImporter {
         val dateFolder = root.findFile(safeDate)?.takeIf { it.isDirectory } ?: root.createDirectory(safeDate)
             ?: return@withContext null
 
-        // Re-importing the same PC image reuses the device file rather than creating "(1)" copies.
-        dateFolder.findFile(originalName)?.takeIf { it.isFile }?.let { return@withContext it.uri }
-        if (rawName != originalName) {
-            dateFolder.findFile(rawName)?.takeIf { it.isFile }?.let { return@withContext it.uri }
+        // Re-importing the same generated image reuses the device file rather than creating "(1)" copies.
+        for (existingName in GeneratedImageIdentity.equivalentNames(originalName) + rawName) {
+            dateFolder.findFile(existingName)?.takeIf { it.isFile }?.let { return@withContext it.uri }
         }
         val extension = originalName.substringAfterLast('.', "png").lowercase()
         val mime = when (extension) {
@@ -62,21 +69,25 @@ object GeneratedImageImporter {
         originalName: String,
         rawName: String
     ): Uri? {
-        val dateDir = File(PersistentStorageResolver.visualImagesDir(context), safeDate).apply { mkdirs() }
-        val existing = File(dateDir, originalName)
-        if (existing.isFile && existing.length() > 0L) {
-            return Uri.fromFile(existing)
-        }
-        if (rawName != originalName) {
-            val legacy = File(dateDir, rawName)
-            if (legacy.isFile && legacy.length() > 0L) {
-                return Uri.fromFile(legacy)
+        val visualRoot = PersistentStorageResolver.visualImagesDir(context).apply { mkdirs() }
+        val legacyDateDir = File(visualRoot, safeDate)
+        val candidateNames = GeneratedImageIdentity.equivalentNames(originalName) + rawName
+        for (candidate in candidateNames) {
+            val inRoot = File(visualRoot, candidate)
+            if (inRoot.isFile && inRoot.length() > 0L) {
+                return Uri.fromFile(inRoot)
+            }
+            val inLegacyDate = File(legacyDateDir, candidate)
+            if (inLegacyDate.isFile && inLegacyDate.length() > 0L) {
+                return Uri.fromFile(inLegacyDate)
             }
         }
+        // ManagedVisualStorage / VisualCloudDiffSync と一致するよう visual/images 直下へフラット保存する
+        val target = File(visualRoot, originalName)
         return runCatching {
             val cached = OriginalImageMemoryCache.getFile(remoteUri)
-            cached.copyTo(existing, overwrite = true)
-            Uri.fromFile(existing)
+            cached.copyTo(target, overwrite = true)
+            Uri.fromFile(target)
         }.getOrNull()
     }
 }

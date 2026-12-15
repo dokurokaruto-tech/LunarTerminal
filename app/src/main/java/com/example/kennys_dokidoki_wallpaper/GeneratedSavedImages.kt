@@ -63,18 +63,18 @@ object GeneratedSavedImages {
             }
         }
 
-        // 2. アプリ共通の永続保存先 (MyDigitalRecord/visual/images/<date>/ および直下) を確認
+        // 2. 本体・SDカードすべての管理フォルダ (MyDigitalRecord/visual/images 直下および日付サブフォルダ) を確認
         runCatching {
-            val visualRoot = PersistentStorageResolver.visualImagesDir(context)
-            val dateDir = File(visualRoot, date)
-            if (dateDir.isDirectory) {
-                dateDir.listFiles()?.forEach { file ->
-                    if (file.isFile && file.length() > 0L) {
-                        register(file.name)
+            for (visualRoot in ManagedVisualStorage.managedImageDirs(context)) {
+                if (!visualRoot.isDirectory) continue
+                val dateDir = File(visualRoot, date)
+                if (dateDir.isDirectory) {
+                    dateDir.listFiles()?.forEach { file ->
+                        if (file.isFile && file.length() > 0L) {
+                            register(file.name)
+                        }
                     }
                 }
-            }
-            if (visualRoot.isDirectory) {
                 visualRoot.listFiles()?.forEach { file ->
                     if (file.isFile && file.length() > 0L) {
                         register(file.name)
@@ -84,7 +84,6 @@ object GeneratedSavedImages {
         }
 
         // 3. ギャラリー（DataManager.allImages）に登録済みのローカル保存画像も照合
-        // （SDカード保存先・別フォルダ・日付またぎ・他端末からのクラウド同期済み画像を取りこぼさない）
         runCatching {
             val snapshot = ArrayList(DataManager.allImages)
             for (entry in snapshot) {

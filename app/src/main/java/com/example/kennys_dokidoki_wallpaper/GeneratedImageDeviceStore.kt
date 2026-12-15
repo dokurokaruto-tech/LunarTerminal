@@ -42,7 +42,17 @@ object GeneratedImageDeviceStore {
         mutex.withLock {
             active.value = source.toString()
             try {
-                val local = GeneratedImageImporter.download(context, source, date) ?: return@withLock null
+                val downloaded = GeneratedImageImporter.download(context, source, date) ?: return@withLock null
+                // 手動SAFフォルダへ保存された場合でも、アプリ管理フォルダ (MyDigitalRecord/visual/images) へ
+                // 複製したURIをDataManagerに登録することで、再起動・サインイン時の消失とクラウド同期漏れを防ぐ。
+                val refName = GeneratedImageIdentity.remoteRef(source.toString())?.name
+                val local = withContext(Dispatchers.IO) {
+                    if (ManagedVisualStorage.isManagedUri(context, downloaded)) {
+                        downloaded
+                    } else {
+                        ManagedVisualStorage.copyIntoManagedDir(context, downloaded, preferredName = refName) ?: downloaded
+                    }
+                }
                 val draft = GeneratedImageDraftStore.get(context, GeneratedImageDraftStore.keyFor(source))
                 val imported = GeneratedImageDraftStore.migrateOnImport(context, source, local)
                 val existing = DataManager.allImages.find { it.uri == local }
