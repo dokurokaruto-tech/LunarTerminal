@@ -515,12 +515,21 @@ class PromptBuilderAppleUi(
             lastEngineReachable = ok
             refreshEngineBar()
             if (showToast) {
-                val msg = if (ok) {
-                    if (GenerationAgentClient.isColabEngine(activity)) "Google Colab に接続しました" else "PC Forge に接続しました"
+                if (ok) {
+                    val msg = if (GenerationAgentClient.isColabEngine(activity)) {
+                        "Google Colab に接続しました"
+                    } else {
+                        "PC Forge に接続しました"
+                    }
+                    Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
                 } else {
-                    diag.reason
+                    val title = if (GenerationAgentClient.isColabEngine(activity)) {
+                        "Google Colab に接続できない"
+                    } else {
+                        "PC Forge に接続できない"
+                    }
+                    AgentConnectionUi.showDiagnosis(activity, diag, title)
                 }
-                Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
             }
             if (ok) onRefreshModels()
         }
