@@ -212,9 +212,10 @@ class GenerationService:
             by_rel.setdefault(rel_key, record)
             by_name.setdefault(name_key, record)
 
-        # 1. Scan metadata/<date>/<name>.json sidecars
-        meta_root = self.config.database_path.parent / "metadata"
-        if meta_root.is_dir():
+        # 1. Scan output_dir/.metadata/<date>/<name>.json and local metadata/<date>/<name>.json sidecars
+        for meta_root in self._metadata_roots():
+            if not meta_root.is_dir():
+                continue
             for date_dir in sorted(meta_root.iterdir(), reverse=True):
                 if not date_dir.is_dir():
                     continue
@@ -279,8 +280,12 @@ class GenerationService:
             return False
         source.unlink(missing_ok=True)
         self.library_index.remove(date, name)
-        metadata = self.config.database_path.parent / "metadata" / date / f"{name}.json"
-        metadata.unlink(missing_ok=True)
+        for meta_root in self._metadata_roots():
+            meta_dir = meta_root / date
+            metadata = meta_dir / f"{name}.json"
+            metadata.unlink(missing_ok=True)
+            if meta_dir.is_dir() and not any(meta_dir.iterdir()):
+                meta_dir.rmdir()
         folder = self.config.output_dir / date
         if folder.is_dir() and not any(folder.iterdir()):
             folder.rmdir()
@@ -781,18 +786,32 @@ class GenerationService:
                 raise ValueError("a task may contain at most 128 ids")
         return values
 
+    def _metadata_roots(self) -> list[Path]:
+        roots = [
+            self.config.output_dir / ".metadata",
+            self.config.database_path.parent / "metadata",
+        ]
+        unique: list[Path] = []
+        for root in roots:
+            if root not in unique:
+                unique.append(root)
+        return unique
+
     def _metadata_path(self, date: str, name: str) -> Path:
-        return self.config.database_path.parent / "metadata" / date / f"{name}.json"
+        return self.config.output_dir / ".metadata" / date / f"{name}.json"
 
     def _read_image_metadata(self, date: str, name: str) -> dict[str, Any]:
-        path = self._metadata_path(date, name)
-        if not path.is_file():
-            return {}
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-        return data if isinstance(data, dict) else {}
+        for meta_root in self._metadata_roots():
+            path = meta_root / date / f"{name}.json"
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                return data
+        return {}
 
     def _read_image_tags(self, date: str, name: str) -> list[str]:
         tags = self._read_image_metadata(date, name).get("tags")
@@ -868,17 +887,7 @@ class GenerationService:
             _, date, name = parts
         else:
             return
-        metadata_dir = self.config.database_path.parent / "metadata" / date
-        metadata_dir.mkdir(parents=True, exist_ok=True)
-        path = metadata_dir / f"{name}.json"
-        existing: dict[str, Any] = {}
-        if path.is_file():
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except Exception:
-                existing = {}
+        existing = self._read_image_metadata(date, name)
         tags = stored_payload.get("_agent_tags") or existing.get("tags") or []
         card_states = stored_payload.get("_agent_card_states") or existing.get("card_states") or {}
         random_picked = stored_payload.get("_agent_random_picked_ids") or existing.get("random_picked_ids") or []
@@ -894,4 +903,8 @@ class GenerationService:
             "random_picked_ids": random_picked if isinstance(random_picked, list) else [],
             "random_categories": random_categories if isinstance(random_categories, list) else [],
         }
-        path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+        serialized = json.dumps(metadata, ensure_ascii=False, indent=2)
+        for meta_root in self._metadata_roots():
+            metadata_dir = meta_root / date
+            metadata_dir.mkdir(parents=True, exist_ok=True)
+            (metadata_dir / f"{name}.json").write_text(serialized, encoding="utf-8")
