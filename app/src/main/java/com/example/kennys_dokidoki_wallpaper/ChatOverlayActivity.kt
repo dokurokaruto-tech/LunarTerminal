@@ -1637,9 +1637,10 @@ class ChatAdapter(
                 holder.btnSuggestA.visibility = if (node.suggestionA.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestB.visibility = if (node.suggestionB.isNullOrBlank()) View.GONE else View.VISIBLE
                 holder.btnSuggestC.visibility = if (node.suggestionC.isNullOrBlank()) View.GONE else View.VISIBLE
+                val aOnCooldown = suggestPrefs?.let { PachinkoSGamePolicy.isRouteOnCooldown(it, PachinkoSGamePolicy.Route.AFFECTIONATE, scopeKey) } ?: false
                 val bOnCooldown = suggestPrefs?.let { PachinkoSGamePolicy.isRouteOnCooldown(it, PachinkoSGamePolicy.Route.POSSESSIVE, scopeKey) } ?: false
                 val cOnCooldown = suggestPrefs?.let { PachinkoSGamePolicy.isRouteOnCooldown(it, PachinkoSGamePolicy.Route.SADISTIC, scopeKey) } ?: false
-                holder.btnSuggestA.alpha = 1f
+                holder.btnSuggestA.alpha = if (aOnCooldown) 0.45f else 1f
                 holder.btnSuggestB.alpha = if (bOnCooldown) 0.45f else 1f
                 holder.btnSuggestC.alpha = if (cOnCooldown) 0.45f else 1f
                 holder.btnSuggestA.setOnClickListener {
@@ -6180,16 +6181,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             return et
         }
 
-        val etNormalTargetChars = addNumberField("初回・通常・選択肢Aの目標文字数", cfg.normalTargetChars, "1000")
-        val etMissTargetChars = addNumberField("選択肢B/C ハズレ時の目標文字数", cfg.missTargetChars, "500")
-        val etHitTargetChars = addNumberField("選択肢B/C 当たり・RUSH中の目標文字数", cfg.hitTargetChars, "2000")
+        val etNormalTargetChars = addNumberField("初回・通常入力の目標文字数", cfg.normalTargetChars, "1000")
+        val etMissTargetChars = addNumberField("選択肢A/B/C ハズレ時の目標文字数", cfg.missTargetChars, "500")
+        val etHitTargetChars = addNumberField("選択肢A/B/C 当たり・RUSH中の目標文字数", cfg.hitTargetChars, "2000")
 
-        val etHitRate = addNumberField("👑 C枠(ドS) 大当たり確率 (% / 1〜100)", cfg.hitRatePercent, "35")
-        val etContinueRate = addNumberField("👑 C枠(ドS) RUSH継続＆昇格率 (%)", cfg.rushContinueRatePercent, "65")
-        val etCeiling = addNumberField("👑 C枠(ドS) 天井回数 (0=なし)", cfg.ceilingMissCount, "5")
+        val etAHitRate = addNumberField("💖 A枠(甘々) 大当たり確率 (% / 1〜100)", cfg.aHitRatePercent, "45")
+        val etAContinueRate = addNumberField("💖 A枠(甘々) RUSH継続＆昇格率 (%)", cfg.aRushContinueRatePercent, "65")
+        val etACeiling = addNumberField("💖 A枠(甘々) 天井回数 (0=なし)", cfg.aCeilingMissCount, "5")
         val etYHitRate = addNumberField("🔥 B枠(独占欲) 大当たり確率 (% / 1〜100)", cfg.yHitRatePercent, "40")
         val etYContinueRate = addNumberField("🔥 B枠(独占欲) RUSH継続＆昇格率 (%)", cfg.yRushContinueRatePercent, "65")
         val etYCeiling = addNumberField("🔥 B枠(独占欲) 天井回数 (0=なし)", cfg.yCeilingMissCount, "5")
+        val etHitRate = addNumberField("👑 C枠(ドS) 大当たり確率 (% / 1〜100)", cfg.hitRatePercent, "35")
+        val etContinueRate = addNumberField("👑 C枠(ドS) RUSH継続＆昇格率 (%)", cfg.rushContinueRatePercent, "65")
+        val etCeiling = addNumberField("👑 C枠(ドS) 天井回数 (0=なし)", cfg.ceilingMissCount, "5")
         val etMissBoost = addNumberField("★ 共通：ハズレ毎の期待度UP (+% / 0〜100)", cfg.missBoostPercent, "20")
         val etSuperRate = addNumberField("★ 共通：初当たりSSR直行率 (% / 0〜100)", cfg.superHitRatePercent, "20")
         val etDuration = addNumberField("★ 共通：RUSH継続ターン数 (1〜20)", cfg.rushDurationTurns, "3")
@@ -6223,7 +6227,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
 
         val etChoiceCRule = addDirectiveField("🎰 3属性ルーレット（A/B/C）サジェスト生成ルール", cfg.choiceCSuggestRule)
-        val etAffDir = addDirectiveField("💚 A枠（溺愛・甘やかし安定）の指示書", cfg.affectionateDirective)
+        val etAMissDir = addDirectiveField("✧ A枠(甘々) ハズレ時の指示書（スルー・告白失敗）", cfg.aMissDirective)
+        val etALv1Dir = addDirectiveField("💕 A枠 甘々RUSH Lv.1（SR・脇の匂い嗅ぎ等）の指示書", cfg.aRushDirectiveLv1)
+        val etALv2Dir = addDirectiveField("💖 A枠 甘々RUSH Lv.2（SSR・脇舐め等）の指示書", cfg.aRushDirectiveLv2)
+        val etALv3Dir = addDirectiveField("💞 A枠 甘々RUSH Lv.3（UR・鼻ホールド脇舐め等）の指示書", cfg.aRushDirectiveLv3)
         val etYMissDir = addDirectiveField("✧ B枠(独占欲) ハズレ時の指示書", cfg.yMissDirective)
         val etYLv1Dir = addDirectiveField("💗 B枠 独占欲RUSH Lv.1（SR・ヤキモチ）の指示書", cfg.yRushDirectiveLv1)
         val etYLv2Dir = addDirectiveField("🔥 B枠 独占欲RUSH Lv.2（SSR・重め束縛）の指示書", cfg.yRushDirectiveLv2)
@@ -6268,11 +6275,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     rushContinueRatePercent = (etContinueRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.rushContinueRatePercent).coerceIn(1, 100),
                     ceilingMissCount = (etCeiling.text?.toString()?.trim()?.toIntOrNull() ?: cfg.ceilingMissCount).coerceIn(0, 99),
                     rushDurationTurns = (etDuration.text?.toString()?.trim()?.toIntOrNull() ?: cfg.rushDurationTurns).coerceIn(1, 20),
+                    aHitRatePercent = (etAHitRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.aHitRatePercent).coerceIn(1, 100),
+                    aRushContinueRatePercent = (etAContinueRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.aRushContinueRatePercent).coerceIn(1, 100),
+                    aCeilingMissCount = (etACeiling.text?.toString()?.trim()?.toIntOrNull() ?: cfg.aCeilingMissCount).coerceIn(0, 99),
                     yHitRatePercent = (etYHitRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.yHitRatePercent).coerceIn(1, 100),
                     yRushContinueRatePercent = (etYContinueRate.text?.toString()?.trim()?.toIntOrNull() ?: cfg.yRushContinueRatePercent).coerceIn(1, 100),
                     yCeilingMissCount = (etYCeiling.text?.toString()?.trim()?.toIntOrNull() ?: cfg.yCeilingMissCount).coerceIn(0, 99),
                     choiceCSuggestRule = etChoiceCRule.text?.toString()?.trim()?.ifEmpty { def.choiceCSuggestRule } ?: def.choiceCSuggestRule,
-                    affectionateDirective = etAffDir.text?.toString()?.trim()?.ifEmpty { def.affectionateDirective } ?: def.affectionateDirective,
+                    affectionateDirective = cfg.affectionateDirective,
+                    aMissDirective = etAMissDir.text?.toString()?.trim()?.ifEmpty { def.aMissDirective } ?: def.aMissDirective,
+                    aRushDirectiveLv1 = etALv1Dir.text?.toString()?.trim()?.ifEmpty { def.aRushDirectiveLv1 } ?: def.aRushDirectiveLv1,
+                    aRushDirectiveLv2 = etALv2Dir.text?.toString()?.trim()?.ifEmpty { def.aRushDirectiveLv2 } ?: def.aRushDirectiveLv2,
+                    aRushDirectiveLv3 = etALv3Dir.text?.toString()?.trim()?.ifEmpty { def.aRushDirectiveLv3 } ?: def.aRushDirectiveLv3,
                     missDirective = etMissDir.text?.toString()?.trim()?.ifEmpty { def.missDirective } ?: def.missDirective,
                     rushDirectiveLv1 = etLv1Dir.text?.toString()?.trim()?.ifEmpty { def.rushDirectiveLv1 } ?: def.rushDirectiveLv1,
                     rushDirectiveLv2 = etLv2Dir.text?.toString()?.trim()?.ifEmpty { def.rushDirectiveLv2 } ?: def.rushDirectiveLv2,
@@ -6283,6 +6297,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     yRushDirectiveLv3 = etYLv3Dir.text?.toString()?.trim()?.ifEmpty { def.yRushDirectiveLv3 } ?: def.yRushDirectiveLv3,
                     actionTeaserMode = swActionTeaser.isChecked,
                     actionTeaserSuggestRule = cfg.actionTeaserSuggestRule,
+                    actionTeaserAMissAddon = cfg.actionTeaserAMissAddon,
                     actionTeaserMissAddon = cfg.actionTeaserMissAddon,
                     actionTeaserYMissAddon = cfg.actionTeaserYMissAddon,
                     preSadisticNoMazoRule = cfg.preSadisticNoMazoRule,
@@ -6681,15 +6696,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         pachinkoRushBadge?.apply {
             if (sRushText != null) {
                 text = sRushText
-                val isPossessive = sState.activeRushRoute == PachinkoSGamePolicy.Route.POSSESSIVE
-                val gradColors = if (isPossessive) {
-                    when (sState.rushLevel) {
+                val gradColors = when (sState.activeRushRoute) {
+                    PachinkoSGamePolicy.Route.AFFECTIONATE -> when (sState.rushLevel) {
+                        3 -> intArrayOf(Color.parseColor("#F5EC407A"), Color.parseColor("#F5FF80AB"), Color.parseColor("#F5FFD600"))
+                        2 -> intArrayOf(Color.parseColor("#F5F06292"), Color.parseColor("#F5FFAB91"))
+                        else -> intArrayOf(Color.parseColor("#F5FF80AB"), Color.parseColor("#F5FFCCBC"))
+                    }
+                    PachinkoSGamePolicy.Route.POSSESSIVE -> when (sState.rushLevel) {
                         3 -> intArrayOf(Color.parseColor("#F5B71C1C"), Color.parseColor("#F5FF1744"), Color.parseColor("#F5FFD600"))
                         2 -> intArrayOf(Color.parseColor("#F5C2185B"), Color.parseColor("#F5FF5252"))
                         else -> intArrayOf(Color.parseColor("#F5D81B60"), Color.parseColor("#F5FF8A80"))
                     }
-                } else {
-                    when (sState.rushLevel) {
+                    PachinkoSGamePolicy.Route.SADISTIC -> when (sState.rushLevel) {
                         3 -> intArrayOf(Color.parseColor("#F59C27B0"), Color.parseColor("#F5FF1744"), Color.parseColor("#F5FFD600"))
                         2 -> intArrayOf(Color.parseColor("#F5D500F9"), Color.parseColor("#F5FF4081"))
                         else -> intArrayOf(Color.parseColor("#F57C4DFF"), Color.parseColor("#F5FF80AB"))
@@ -8534,7 +8552,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 fun refreshLabel() {
                     val sc = PachinkoSGamePolicy.loadConfig(prefs)
                     val onOff = if (sc.enabled) "ON" else "OFF"
-                    text = "🎰 パチンコ 3属性性格ルーレット設定（$onOff・独占欲${sc.yHitRatePercent}% / ドS${sc.hitRatePercent}% / Drive同期）"
+                    text = "🎰 パチンコ 3属性性格ルーレット設定（$onOff・甘々${sc.aHitRatePercent}% / 独占欲${sc.yHitRatePercent}% / ドS${sc.hitRatePercent}% / Drive同期）"
                 }
                 refreshLabel()
                 textSize = 12.5f
@@ -10520,37 +10538,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         submitOutgoingUserMessage(text)
     }
 
-    /** パチンコUI装備時に選択肢A（💚 溺愛・甘やかし安定枠）を押した際の送信 */
+    /** パチンコUI装備時に選択肢A（💖 ラブラブ・甘々ガチャ枠）を押した際の抽選＋送信 */
     private fun triggerChoiceAPachinkoAffectionateSend(text: String) {
-        if (text.isBlank()) return
-        val isPachinko = ChatRichTextFormatter.currentPreset(this) == ChatRichTextFormatter.Preset.PACHINKO_FEVER
-        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
-        val config = PachinkoSGamePolicy.loadConfig(prefs)
-        if (!isPachinko || !config.enabled) {
-            submitOutgoingUserMessage(text)
-            return
-        }
-        if (currentChatId == null) {
-            createNewSessionFromTags(isAutoGenerated = true)
-        }
-        val scopeKey = currentPachinkoScopeKey()
-        val preState = PachinkoSGamePolicy.loadState(prefs, scopeKey)
-        val allowMazo = preState.isInRouteRush(PachinkoSGamePolicy.Route.SADISTIC)
-        val allowSeal = preState.isInRush
-        val directive = PachinkoSGamePolicy.resolveChoiceADirective(prefs, scopeKey)
-        updatePachinkoRushBadge()
-        val targetCharsA = PachinkoSGamePolicy.resolveTargetCharsForState(
-            config = config,
-            isLotteryAttempt = false,
-            isHitOrRush = preState.isInRush
-        )
-        submitOutgoingUserMessage(
-            text,
-            extraTurnDirective = directive,
-            allowMazoAddress = allowMazo,
-            allowPachinkoSeal = allowSeal,
-            targetReplyCharsOverride = targetCharsA
-        )
+        triggerRoutePachinkoGachaAndSend(text, PachinkoSGamePolicy.Route.AFFECTIONATE)
     }
 
     /** パチンコUI装備時に選択肢B（🔥 独占欲・束縛ガチャ枠）を押した際の抽選＋送信 */
@@ -10608,7 +10598,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         if (PachinkoSGamePolicy.isRouteOnCooldown(prefs, route, scopeKey)) {
             Toast.makeText(
                 this,
-                "RUSH終了直後のため、この抽選はあと1ターン待機してください（Aまたは手入力で進行できます）",
+                "RUSH終了直後のため、この抽選はあと1ターン待機してください（別枠または手入力で進行できます）",
                 Toast.LENGTH_SHORT
             ).show()
             return

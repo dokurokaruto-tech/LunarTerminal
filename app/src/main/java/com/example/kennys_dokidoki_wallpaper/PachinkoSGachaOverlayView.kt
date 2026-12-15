@@ -175,8 +175,11 @@ internal class PachinkoSGachaOverlayView(context: Context) : View(context) {
     }
 
     private fun setupWheelForResult(res: PachinkoSGamePolicy.RollResult) {
-        val isPossessive = res.route == PachinkoSGamePolicy.Route.POSSESSIVE
-        val rushLabel = if (isPossessive) "Y-RUSH" else "S-RUSH"
+        val rushLabel = when (res.route) {
+            PachinkoSGamePolicy.Route.AFFECTIONATE -> "甘々RUSH"
+            PachinkoSGamePolicy.Route.POSSESSIVE -> "Y-RUSH"
+            PachinkoSGamePolicy.Route.SADISTIC -> "S-RUSH"
+        }
         val ultraLabel = if (res.isCeiling) "天井777" else "虹777"
 
         // 12マスのパチスロ風円形ルーレット構成（当たり枠とハズレ枠を交互に配置し、寸止め感を最大化）
@@ -298,7 +301,12 @@ internal class PachinkoSGachaOverlayView(context: Context) : View(context) {
         if (progress >= REVEAL_POINT) {
             return if (res.isHit) {
                 // 大当たり後は虹色と金色・マゼンタを高速循環
-                val hue = ((revealT * 720f) + if (isPossessive) 340f else 285f) % 360f
+                val hueOffset = when (res.route) {
+                    PachinkoSGamePolicy.Route.AFFECTIONATE -> 320f
+                    PachinkoSGamePolicy.Route.POSSESSIVE -> 340f
+                    PachinkoSGamePolicy.Route.SADISTIC -> 285f
+                }
+                val hue = ((revealT * 720f) + hueOffset) % 360f
                 hsvColor(hue, 0.95f, 1f)
             } else {
                 Color.parseColor("#4FC3F7")
@@ -326,7 +334,11 @@ internal class PachinkoSGachaOverlayView(context: Context) : View(context) {
         res: PachinkoSGamePolicy.RollResult,
         isPossessive: Boolean
     ) {
-        val baseBg = if (isPossessive) Color.rgb(24, 4, 18) else Color.rgb(8, 6, 28)
+        val baseBg = when (res.route) {
+            PachinkoSGamePolicy.Route.AFFECTIONATE -> Color.rgb(32, 8, 24)
+            PachinkoSGamePolicy.Route.POSSESSIVE -> Color.rgb(24, 4, 18)
+            PachinkoSGamePolicy.Route.SADISTIC -> Color.rgb(8, 6, 28)
+        }
         scrimPaint.color = Color.argb((226 * masterAlpha).toInt(), Color.red(baseBg), Color.green(baseBg), Color.blue(baseBg))
         canvas.drawRect(0f, 0f, w, h, scrimPaint)
 
@@ -407,6 +419,7 @@ internal class PachinkoSGachaOverlayView(context: Context) : View(context) {
             progress >= REVEAL_POINT && res.isHit -> "🌈⚡ FEVER!! 大当り確定!! RUSH突入!! 777 ⚡🌈   "
             progress >= REVEAL_POINT && !res.isHit -> "◆ 通常ルート移行 ◆ 次回チャンスに期待 ◆   "
             res.isCeiling -> "🌈⚡ 天井確定!! SUPER FEVER 777 確定!! ⚡🌈   "
+            res.route == PachinkoSGamePolicy.Route.AFFECTIONATE -> "💖⚡ 甘々RUSH ラブラブルーレット 激アツ抽選中!! ⚡💖   "
             isPossessive -> "🔥⚡ Y-RUSH 独占欲ルーレット 激アツ抽選中!! ⚡🔥   "
             else -> "⚡🔥 S-RUSH 激アツルーレット 超抽選中!! 777 🔥⚡   "
         }
@@ -662,10 +675,10 @@ internal class PachinkoSGachaOverlayView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, hubR, strokePaint)
 
         val hubText = if (progress < REVEAL_POINT) {
-            val slotCycle = if (isPossessive) {
-                listOf("777", "♥Y♥", "激熱", "CHANCE", "999", "RUSH")
-            } else {
-                listOf("777", "★S★", "激熱", "CHANCE", "333", "RUSH")
+            val slotCycle = when (res.route) {
+                PachinkoSGamePolicy.Route.AFFECTIONATE -> listOf("777", "💖甘💖", "激熱", "CHANCE", "LOVE", "RUSH")
+                PachinkoSGamePolicy.Route.POSSESSIVE -> listOf("777", "♥Y♥", "激熱", "CHANCE", "999", "RUSH")
+                PachinkoSGamePolicy.Route.SADISTIC -> listOf("777", "★S★", "激熱", "CHANCE", "333", "RUSH")
             }
             slotCycle[((progress * 55f).toInt()) % slotCycle.size]
         } else if (res.isHit) {
@@ -713,7 +726,11 @@ internal class PachinkoSGachaOverlayView(context: Context) : View(context) {
         // ルーレット上部のステップアップ熱量バナー
         val heatLabel = when {
             res.isCeiling -> "🌈 天井確定!! レインボー777!! 🌈"
-            spinT < 0.28f -> if (isPossessive) "💙 独占欲ルーレット 回転開始!! 💙" else "💙 S-RUSH ルーレット 回転開始!! 💙"
+            spinT < 0.28f -> when (res.route) {
+                PachinkoSGamePolicy.Route.AFFECTIONATE -> "💗 甘々ルーレット 回転開始!! 💗"
+                PachinkoSGamePolicy.Route.POSSESSIVE -> "💙 独占欲ルーレット 回転開始!! 💙"
+                PachinkoSGamePolicy.Route.SADISTIC -> "💙 S-RUSH ルーレット 回転開始!! 💙"
+            }
             spinT < 0.54f -> "💚 チャンスアップ!! 期待度上昇中… 💚"
             spinT < 0.78f -> "❤️‍🔥 激アツ!! 止まる場所を見届けろ!! ❤️‍🔥"
             res.isHit -> "🌟 黄金リーチ!! 大当り目前!! 🌟"
@@ -785,11 +802,13 @@ internal class PachinkoSGachaOverlayView(context: Context) : View(context) {
 
         val topCardColor = when {
             !res.isHit -> Color.argb((242 * masterAlpha).toInt(), 22, 26, 46)
+            res.route == PachinkoSGamePolicy.Route.AFFECTIONATE -> Color.argb((248 * masterAlpha).toInt(), 92, 18, 56)
             isPossessive -> Color.argb((248 * masterAlpha).toInt(), 70, 10, 38)
             else -> Color.argb((248 * masterAlpha).toInt(), 46, 10, 74)
         }
         val botCardColor = when {
             !res.isHit -> Color.argb((242 * masterAlpha).toInt(), 12, 14, 28)
+            res.route == PachinkoSGamePolicy.Route.AFFECTIONATE -> Color.argb((248 * masterAlpha).toInt(), 38, 8, 26)
             isPossessive -> Color.argb((248 * masterAlpha).toInt(), 28, 4, 20)
             else -> Color.argb((248 * masterAlpha).toInt(), 16, 8, 40)
         }

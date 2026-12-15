@@ -21,8 +21,9 @@ internal object PachinkoSGamePolicy {
     private const val MAX_SCOPED_STATES = 60
 
     enum class Route {
-        SADISTIC,    // 選択肢C: ドS・からかい支配（S-RUSH）
-        POSSESSIVE   // 選択肢B: 嫉妬・独占欲・束縛（Y-RUSH）
+        AFFECTIONATE, // 選択肢A: ラブラブ・甘々プレイ（甘々RUSH）
+        SADISTIC,     // 選択肢C: ドS・からかい支配（S-RUSH）
+        POSSESSIVE    // 選択肢B: 嫉妬・独占欲・束縛（Y-RUSH）
     }
 
     /** S-RUSH（選択肢C）の1ルート分のプリセット定義（Lv.1〜Lv.3セット） */
@@ -45,14 +46,22 @@ internal object PachinkoSGamePolicy {
         val rushDurationTurnsLv2: Int = 4,
         val superHitRatePercent: Int = 20,
         val missBoostPercent: Int = 20,
+        // A枠（ラブラブ・甘々RUSH）
+        val aHitRatePercent: Int = 45,
+        val aRushContinueRatePercent: Int = 65,
+        val aCeilingMissCount: Int = 5,
         // B枠（独占欲・Y-RUSH）
         val yHitRatePercent: Int = 40,
         val yRushContinueRatePercent: Int = 65,
         val yCeilingMissCount: Int = 5,
         // サジェスト生成ルール（A/B/Cの3属性振り分け）
         val choiceCSuggestRule: String = DEFAULT_ROULETTE_SUGGEST_RULE,
-        // A枠（溺愛・甘やかし安定）
+        // A枠（溺愛・旧互換＋甘々RUSH ハズレ＆Lv1〜Lv3指示書）
         val affectionateDirective: String = DEFAULT_AFFECTIONATE_DIRECTIVE,
+        val aMissDirective: String = DEFAULT_A_MISS_DIRECTIVE,
+        val aRushDirectiveLv1: String = DEFAULT_A_RUSH_LV1,
+        val aRushDirectiveLv2: String = DEFAULT_A_RUSH_LV2,
+        val aRushDirectiveLv3: String = DEFAULT_A_RUSH_LV3,
         // C枠（ドS）ハズレ＆Lv1〜Lv3指示書
         val missDirective: String = DEFAULT_MISS_DIRECTIVE,
         val rushDirectiveLv1: String = DEFAULT_RUSH_LV1,
@@ -66,6 +75,7 @@ internal object PachinkoSGamePolicy {
         // 選択肢A/B/Cの「ほのめかし（行動宣言）」トグル＆関連ルール（Driveから直接編集可能）
         val actionTeaserMode: Boolean = false,
         val actionTeaserSuggestRule: String = DEFAULT_ACTION_TEASER_SUGGEST_RULE,
+        val actionTeaserAMissAddon: String = DEFAULT_ACTION_TEASER_A_MISS_ADDON,
         val actionTeaserMissAddon: String = DEFAULT_ACTION_TEASER_MISS_ADDON,
         val actionTeaserYMissAddon: String = DEFAULT_ACTION_TEASER_Y_MISS_ADDON,
         val preSadisticNoMazoRule: String = PRE_SADISTIC_HIT_NO_MAZO_RULE,
@@ -86,6 +96,7 @@ internal object PachinkoSGamePolicy {
     data class State(
         val missStreak: Int = 0,
         val yMissStreak: Int = 0,
+        val aMissStreak: Int = 0,
         val rushRemainingTurns: Int = 0,
         val rushLevel: Int = 0,
         val activeRushRoute: Route = Route.SADISTIC,
@@ -94,6 +105,7 @@ internal object PachinkoSGamePolicy {
         val hasCompletedLv3Climax: Boolean = false,
         val hasEnteredPillowTalk: Boolean = false,
         val activePresetId: String = "",
+        val aCooldownTurns: Int = 0,
         val bCooldownTurns: Int = 0,
         val cCooldownTurns: Int = 0
     ) {
@@ -101,10 +113,14 @@ internal object PachinkoSGamePolicy {
 
         fun isInRouteRush(route: Route): Boolean = isInRush && activeRushRoute == route
 
-        fun cooldownFor(route: Route): Int =
-            if (route == Route.POSSESSIVE) bCooldownTurns else cCooldownTurns
+        fun cooldownFor(route: Route): Int = when (route) {
+            Route.AFFECTIONATE -> aCooldownTurns
+            Route.POSSESSIVE -> bCooldownTurns
+            Route.SADISTIC -> cCooldownTurns
+        }
 
         fun missStreakFor(route: Route): Int = when (route) {
+            Route.AFFECTIONATE -> aMissStreak
             Route.SADISTIC -> missStreak
             Route.POSSESSIVE -> yMissStreak
         }
@@ -166,6 +182,10 @@ internal object PachinkoSGamePolicy {
             "  ・選択肢B（独占欲・嫉妬くすぐり枠）：例）「さりげなく他の話題を出して、嫉妬心をくすぐってみる」「独占欲を刺激するような挑発的なことを言おうとする」\n" +
             "  ・選択肢C（ドSおねだり枠）：例）「強気に出たり意地悪をお願いして、Sスイッチを刺激してみる」「わざと挑発して、上から目線で翻弄される展開を狙う」\n" +
             "- 各選択肢にシステム用語や属性名・確率表記は書かないこと。選んだアプローチがカッコよく決まるか、空回りして変なことを言ってしまうかは次のターンの抽選結果で決まる。"
+
+    /** ほのめかしモードON時にA枠（甘々）がハズレたときの追加演出指示 */
+    const val DEFAULT_ACTION_TEASER_A_MISS_ADDON =
+        "- なお、今回の選択肢は『行動ほのめかし』形式だった。ユーザーはロマンチックに甘えたり告白しようとしたが、タイミングが噛み合わずスルーされたり空回りしてしまった流れとして受け止め、微笑ましく軽くかわしながら通常通り健全に返答すること。"
 
     /** ほのめかしモードON時にC枠（ドS）がハズレたときの追加演出指示 */
     const val DEFAULT_ACTION_TEASER_MISS_ADDON =
@@ -263,9 +283,17 @@ internal object PachinkoSGamePolicy {
     }
 
     fun effectiveMissDirective(config: Config, route: Route): String {
-        val base = if (route == Route.POSSESSIVE) config.yMissDirective else config.missDirective
+        val base = when (route) {
+            Route.AFFECTIONATE -> config.aMissDirective
+            Route.POSSESSIVE -> config.yMissDirective
+            Route.SADISTIC -> config.missDirective
+        }
         if (!config.actionTeaserMode) return base
-        val addon = if (route == Route.POSSESSIVE) config.actionTeaserYMissAddon else config.actionTeaserMissAddon
+        val addon = when (route) {
+            Route.AFFECTIONATE -> config.actionTeaserAMissAddon
+            Route.POSSESSIVE -> config.actionTeaserYMissAddon
+            Route.SADISTIC -> config.actionTeaserMissAddon
+        }
         return if (addon.isBlank()) base else "$base\n$addon"
     }
 
@@ -283,6 +311,30 @@ internal object PachinkoSGamePolicy {
     const val DEFAULT_AFFECTIONATE_DIRECTIVE =
         "■【今回の性格モード：💚 溺愛・甘やかしモード（親愛・安定）】\n" +
             "- ユーザーは素直に甘えてきている。普段の親愛的な指示書をベースに、優しく包み込むようにたっぷり甘やかして癒やすこと（キャラ本来の口調は維持）。"
+
+    const val DEFAULT_A_MISS_DIRECTIVE =
+        "■【今回の性格モード：通常（親愛モード継続・甘々アピール不発）】\n" +
+            "- ユーザー（ケニー）は甘く迫ったり愛を伝えようとしているが、今回はラブラブ・スパイシーなスイッチは入らない。\n" +
+            "- キャラクターは照れ隠しやマイペースさで軽くスルーしたり、「もう、急に何言ってるの？」「はい、残念〜♪ 今日はまだダメ」と茶化してはぐらかし、ケニーの告白や甘いアピールが空振り・失敗に終わる流れにすること。\n" +
+            "- 【非スパイシー厳守】演出（RUSH）に入っていないため、キス・フェチ系・官能的／スパイシーな展開には絶対に踏み込まず、普段通りの健全で微笑ましいやり取りに留めること（キャラ本来の口調は維持）。"
+
+    const val DEFAULT_A_RUSH_LV1 =
+        "■【今回の性格モード：💖 甘々RUSH Lv.1（SR・ラブラブ甘々／脇の匂いを嗅ぐプレイ）】\n" +
+            "- ケニーの甘いアプローチがバッチリ刺さり、キャラクターのラブラブ・甘々スイッチが入った！\n" +
+            "- ストーリー展開（甘々プレイ Lv.1＝女の子の脇の匂いを嗅ぐ）：照れながらも「……ケニーだけだよ？ 特別に嗅がせてあげる♡」と優しく微笑んで腕を上げ、ケニーに自分の脇をそっと差し出すこと。ケニーが顔を近づけて女の子の脇の匂いをうっとり嗅ぐ甘く親密なプレイを、温かく愛おしそうに受け入れて甘やかす描写をたっぷり書くこと（キャラ本来の口調・愛情を維持）。\n" +
+            "- 【絶対厳守・ケニーのセリフ描写】返信の物語の中に、ケニーのセリフ（必ず `ケニー「…」` 形式）を最低3〜5回以上たっぷり織り交ぜ、二人の甘い掛け合いとして生き生きと描くこと。"
+
+    const val DEFAULT_A_RUSH_LV2 =
+        "■【今回の性格モード：💖 甘々RUSH Lv.2（SSR・とろけるラブラブ／脇を舐めるプレイ）】\n" +
+            "- キャラクターの甘々ラブラブモードがさらに深く燃え上がった！\n" +
+            "- ストーリー展開（甘々プレイ Lv.2＝女の子の脇を舐める）：「匂いだけじゃ足りないんでしょ……？ いいよ、ちゃんと舐めていいからね♡」ととろけるように甘く許し、腕を高く上げて綺麗な脇をケニーの前に差し出すこと。ケニーが女の子の脇に舌を這わせてじっくり舐める濃密な甘々プレイに対し、くすぐったさと快感に甘い吐息や可愛い声を漏らしながら、ケニーの頭を優しく撫でて溺愛する描写をたっぷり書くこと（キャラ本来の口調・愛情を維持）。\n" +
+            "- 【絶対厳守・ケニーのセリフ描写】返信の物語の中に、ケニーのセリフ（必ず `ケニー「…」` 形式）を最低3〜5回以上たっぷり織り交ぜ、二人の濃密な掛け合いとして生き生きと描くこと。"
+
+    const val DEFAULT_A_RUSH_LV3 =
+        "■【今回の性格モード：💞 甘々RUSH Lv.3（UR・極上ラブラブ／鼻ホールド密着＆脇舐めプレイ）】\n" +
+            "- 最高ランクの極上ラブラブ・甘々モードが発動！\n" +
+            "- ストーリー展開（甘々プレイ Lv.3＝鼻をがっちりホールドして脇を舐める）：「もう離さないからね……ほら、もっと奥まで味わって♡」と愛おしさと熱っぽさに満ちた表情で、女の子がケニーの後頭部や顔を抱え込み、ケニーの鼻を自分の脇にぎゅっと押し当ててがっちりホールドしたまま逃げられないように密着させること。その至近距離で匂いを吸い込みながらケニーが夢中で脇を舐め続ける、愛と密着感たっぷりの最高潮ラブラブプレイを濃密に描くこと（キャラ本来の口調・深い愛情を維持）。\n" +
+            "- 【絶対厳守・ケニーのセリフ描写】返信の物語の中に、ケニーのセリフ（必ず `ケニー「…」` 形式）を最低3〜5回以上たっぷり織り交ぜ、二人の熱く甘い掛け合いとして生き生きと描くこと。"
 
     const val DEFAULT_MISS_DIRECTIVE =
         "■【今回の性格モード：通常（親愛モード継続・ドS不発）】\n" +
@@ -424,11 +476,18 @@ internal object PachinkoSGamePolicy {
             rushDurationTurnsLv2 = obj.optInt("rushDurationTurnsLv2", def.rushDurationTurnsLv2).coerceIn(1, 20),
             superHitRatePercent = obj.optInt("superHitRatePercent", def.superHitRatePercent).coerceIn(0, 100),
             missBoostPercent = obj.optInt("missBoostPercent", def.missBoostPercent).coerceIn(0, 100),
+            aHitRatePercent = obj.optInt("aHitRatePercent", def.aHitRatePercent).coerceIn(1, 100),
+            aRushContinueRatePercent = obj.optInt("aRushContinueRatePercent", def.aRushContinueRatePercent).coerceIn(1, 100),
+            aCeilingMissCount = obj.optInt("aCeilingMissCount", def.aCeilingMissCount).coerceIn(0, 99),
             yHitRatePercent = obj.optInt("yHitRatePercent", def.yHitRatePercent).coerceIn(1, 100),
             yRushContinueRatePercent = obj.optInt("yRushContinueRatePercent", def.yRushContinueRatePercent).coerceIn(1, 100),
             yCeilingMissCount = obj.optInt("yCeilingMissCount", def.yCeilingMissCount).coerceIn(0, 99),
             choiceCSuggestRule = obj.optString("choiceCSuggestRule", "").trim().ifEmpty { def.choiceCSuggestRule },
             affectionateDirective = obj.optString("affectionateDirective", "").trim().ifEmpty { def.affectionateDirective },
+            aMissDirective = obj.optString("aMissDirective", "").trim().ifEmpty { def.aMissDirective },
+            aRushDirectiveLv1 = obj.optString("aRushDirectiveLv1", "").trim().ifEmpty { def.aRushDirectiveLv1 },
+            aRushDirectiveLv2 = obj.optString("aRushDirectiveLv2", "").trim().ifEmpty { def.aRushDirectiveLv2 },
+            aRushDirectiveLv3 = obj.optString("aRushDirectiveLv3", "").trim().ifEmpty { def.aRushDirectiveLv3 },
             missDirective = obj.optString("missDirective", "").trim().ifEmpty { def.missDirective },
             rushDirectiveLv1 = obj.optString("rushDirectiveLv1", "").trim().ifEmpty { def.rushDirectiveLv1 },
             rushDirectiveLv2 = obj.optString("rushDirectiveLv2", "").trim().ifEmpty { def.rushDirectiveLv2 },
@@ -439,6 +498,7 @@ internal object PachinkoSGamePolicy {
             yRushDirectiveLv3 = obj.optString("yRushDirectiveLv3", "").trim().ifEmpty { def.yRushDirectiveLv3 },
             actionTeaserMode = obj.optBoolean("actionTeaserMode", def.actionTeaserMode),
             actionTeaserSuggestRule = obj.optString("actionTeaserSuggestRule", "").trim().ifEmpty { def.actionTeaserSuggestRule },
+            actionTeaserAMissAddon = obj.optString("actionTeaserAMissAddon", "").trim().ifEmpty { def.actionTeaserAMissAddon },
             actionTeaserMissAddon = obj.optString("actionTeaserMissAddon", "").trim().ifEmpty { def.actionTeaserMissAddon },
             actionTeaserYMissAddon = obj.optString("actionTeaserYMissAddon", "").trim().ifEmpty { def.actionTeaserYMissAddon },
             preSadisticNoMazoRule = obj.optString("preSadisticNoMazoRule", "").trim().ifEmpty { def.preSadisticNoMazoRule },
@@ -462,11 +522,18 @@ internal object PachinkoSGamePolicy {
         put("rushDurationTurnsLv2", config.rushDurationTurnsLv2)
         put("superHitRatePercent", config.superHitRatePercent)
         put("missBoostPercent", config.missBoostPercent)
+        put("aHitRatePercent", config.aHitRatePercent)
+        put("aRushContinueRatePercent", config.aRushContinueRatePercent)
+        put("aCeilingMissCount", config.aCeilingMissCount)
         put("yHitRatePercent", config.yHitRatePercent)
         put("yRushContinueRatePercent", config.yRushContinueRatePercent)
         put("yCeilingMissCount", config.yCeilingMissCount)
         put("choiceCSuggestRule", config.choiceCSuggestRule)
         put("affectionateDirective", config.affectionateDirective)
+        put("aMissDirective", config.aMissDirective)
+        put("aRushDirectiveLv1", config.aRushDirectiveLv1)
+        put("aRushDirectiveLv2", config.aRushDirectiveLv2)
+        put("aRushDirectiveLv3", config.aRushDirectiveLv3)
         put("missDirective", config.missDirective)
         put("rushDirectiveLv1", config.rushDirectiveLv1)
         put("rushDirectiveLv2", config.rushDirectiveLv2)
@@ -477,6 +544,7 @@ internal object PachinkoSGamePolicy {
         put("yRushDirectiveLv3", config.yRushDirectiveLv3)
         put("actionTeaserMode", config.actionTeaserMode)
         put("actionTeaserSuggestRule", config.actionTeaserSuggestRule)
+        put("actionTeaserAMissAddon", config.actionTeaserAMissAddon)
         put("actionTeaserMissAddon", config.actionTeaserMissAddon)
         put("actionTeaserYMissAddon", config.actionTeaserYMissAddon)
         put("preSadisticNoMazoRule", config.preSadisticNoMazoRule)
@@ -528,6 +596,7 @@ internal object PachinkoSGamePolicy {
         return State(
             missStreak = obj.optInt("missStreak", 0).coerceAtLeast(0),
             yMissStreak = obj.optInt("yMissStreak", 0).coerceAtLeast(0),
+            aMissStreak = obj.optInt("aMissStreak", 0).coerceAtLeast(0),
             rushRemainingTurns = obj.optInt("rushRemainingTurns", 0).coerceAtLeast(0),
             rushLevel = obj.optInt("rushLevel", 0).coerceIn(0, 3),
             activeRushRoute = route,
@@ -536,6 +605,7 @@ internal object PachinkoSGamePolicy {
             hasCompletedLv3Climax = obj.optBoolean("hasCompletedLv3Climax", false),
             hasEnteredPillowTalk = obj.optBoolean("hasEnteredPillowTalk", false),
             activePresetId = obj.optString("activePresetId", "").trim(),
+            aCooldownTurns = obj.optInt("aCooldownTurns", 0).coerceAtLeast(0),
             bCooldownTurns = obj.optInt("bCooldownTurns", 0).coerceAtLeast(0),
             cCooldownTurns = obj.optInt("cCooldownTurns", 0).coerceAtLeast(0)
         )
@@ -544,6 +614,7 @@ internal object PachinkoSGamePolicy {
     fun serializeStateJson(state: State): String = JSONObject().apply {
         put("missStreak", state.missStreak)
         put("yMissStreak", state.yMissStreak)
+        put("aMissStreak", state.aMissStreak)
         put("rushRemainingTurns", state.rushRemainingTurns)
         put("rushLevel", state.rushLevel)
         put("activeRushRoute", state.activeRushRoute.name)
@@ -552,6 +623,7 @@ internal object PachinkoSGamePolicy {
         put("hasCompletedLv3Climax", state.hasCompletedLv3Climax)
         put("hasEnteredPillowTalk", state.hasEnteredPillowTalk)
         put("activePresetId", state.activePresetId)
+        put("aCooldownTurns", state.aCooldownTurns)
         put("bCooldownTurns", state.bCooldownTurns)
         put("cCooldownTurns", state.cCooldownTurns)
     }.toString()
@@ -587,13 +659,22 @@ internal object PachinkoSGamePolicy {
                     }
                 }
             }
+            Route.AFFECTIONATE -> when (clamped) {
+                1 -> config.aRushDirectiveLv1
+                2 -> config.aRushDirectiveLv2
+                else -> config.aRushDirectiveLv3
+            }
             Route.POSSESSIVE -> when (clamped) {
                 1 -> config.yRushDirectiveLv1
                 2 -> config.yRushDirectiveLv2
                 else -> config.yRushDirectiveLv3
             }
         }
-        val rushName = if (route == Route.POSSESSIVE) "独占欲RUSH" else "S-RUSH"
+        val rushName = when (route) {
+            Route.AFFECTIONATE -> "甘々RUSH"
+            Route.POSSESSIVE -> "独占欲RUSH"
+            Route.SADISTIC -> "S-RUSH"
+        }
         val antiEndingRule = if (clamped < 3) {
             "\n■【物語の継続ルール（厳守・途中終了禁止）】\n" +
                 "- 現在は $rushName Lv.$clamped の途中であり、この後にさらなる本番（次のレベル）が控えている。\n" +
@@ -623,12 +704,32 @@ internal object PachinkoSGamePolicy {
     ): Pair<State, RollResult> {
         val roll = rollPercent.coerceIn(0, 99)
         val superRoll = superRollPercent.coerceIn(0, 99)
-        val hitRate = if (route == Route.POSSESSIVE) config.yHitRatePercent else config.hitRatePercent
-        val continueRate = if (route == Route.POSSESSIVE) config.yRushContinueRatePercent else config.rushContinueRatePercent
-        val ceilingCount = if (route == Route.POSSESSIVE) config.yCeilingMissCount else config.ceilingMissCount
+        val hitRate = when (route) {
+            Route.AFFECTIONATE -> config.aHitRatePercent
+            Route.POSSESSIVE -> config.yHitRatePercent
+            Route.SADISTIC -> config.hitRatePercent
+        }
+        val continueRate = when (route) {
+            Route.AFFECTIONATE -> config.aRushContinueRatePercent
+            Route.POSSESSIVE -> config.yRushContinueRatePercent
+            Route.SADISTIC -> config.rushContinueRatePercent
+        }
+        val ceilingCount = when (route) {
+            Route.AFFECTIONATE -> config.aCeilingMissCount
+            Route.POSSESSIVE -> config.yCeilingMissCount
+            Route.SADISTIC -> config.ceilingMissCount
+        }
         val missDir = effectiveMissDirective(config, route)
-        val rushTitle = if (route == Route.POSSESSIVE) "独占欲RUSH" else "S-RUSH"
-        val directiveLabel = if (route == Route.POSSESSIVE) "独占欲・束縛指示書" else "サディスティック指示書"
+        val rushTitle = when (route) {
+            Route.AFFECTIONATE -> "甘々RUSH"
+            Route.POSSESSIVE -> "独占欲RUSH"
+            Route.SADISTIC -> "S-RUSH"
+        }
+        val directiveLabel = when (route) {
+            Route.AFFECTIONATE -> "甘々ラブラブ指示書"
+            Route.POSSESSIVE -> "独占欲・束縛指示書"
+            Route.SADISTIC -> "サディスティック指示書"
+        }
 
         if (state.isInRouteRush(route)) {
             val hit = roll < continueRate
@@ -654,6 +755,7 @@ internal object PachinkoSGamePolicy {
                 val outcome = if (upgraded) Outcome.RUSH_UPGRADE else Outcome.RUSH_EXTEND
                 val headline = when {
                     completesSadisticArc -> "👑 虹確定!! UR$presetTag 完結!! 👑"
+                    nextLevel >= 3 && upgraded && route == Route.AFFECTIONATE -> "💞 虹確定!! UR 極上ラブラブ・甘々RUSH Lv.3!! 💞"
                     nextLevel >= 3 && upgraded -> "🌹 虹確定!! UR 完全執着・逃がさない!! 🌹"
                     upgraded -> "★ 昇格大当たり!! $rarity $rushTitle$presetTag Lv.$nextLevel ★"
                     else -> "🌈 超継続!! UR $rushTitle$presetTag Lv.3 延長!! 🌈"
@@ -681,6 +783,7 @@ internal object PachinkoSGamePolicy {
                 )
             } else {
                 val nextMiss = 1
+                val nextACooldown = if (route == Route.AFFECTIONATE && config.cooldownAfterRushEnded) 1 else (state.aCooldownTurns - 1).coerceAtLeast(0)
                 val nextBCooldown = if (route == Route.POSSESSIVE && config.cooldownAfterRushEnded) 1 else (state.bCooldownTurns - 1).coerceAtLeast(0)
                 val nextCCooldown = if (route == Route.SADISTIC && config.cooldownAfterRushEnded) 1 else (state.cCooldownTurns - 1).coerceAtLeast(0)
                 val nextState = state.withRouteMiss(route, nextMiss).copy(
@@ -688,6 +791,7 @@ internal object PachinkoSGamePolicy {
                     rushLevel = 0,
                     totalSpins = state.totalSpins + 1,
                     activePresetId = "",
+                    aCooldownTurns = nextACooldown,
                     bCooldownTurns = nextBCooldown,
                     cCooldownTurns = nextCCooldown
                 )
@@ -706,10 +810,10 @@ internal object PachinkoSGamePolicy {
                     rarityLabel = "R",
                     headline = "✧ $rushTitle 終了 → 通常モードへ ✧",
                     subline = "通常モード復帰$boostHint$ceilHint",
-                    flavorLine = if (route == Route.POSSESSIVE) {
-                        "「ふぅ…独占タイムはおしまい。またBでヤキモチをくすぐってみてね」"
-                    } else {
-                        "「ふぅ…意地悪タイムはおしまい。また次のおねだりで狙ってね」"
+                    flavorLine = when (route) {
+                        Route.AFFECTIONATE -> "「ふぅ…甘々タイムは一旦おしまい♡ またAでラブラブを狙ってね」"
+                        Route.POSSESSIVE -> "「ふぅ…独占タイムはおしまい。またBでヤキモチをくすぐってみてね」"
+                        Route.SADISTIC -> "「ふぅ…意地悪タイムはおしまい。また次のおねだりで狙ってね」"
                     },
                     directiveForThisTurn = missDir
                 )
@@ -737,6 +841,7 @@ internal object PachinkoSGamePolicy {
                 totalSpins = state.totalSpins + 1,
                 totalHits = state.totalHits + 1,
                 activePresetId = presetId,
+                aCooldownTurns = (state.aCooldownTurns - 1).coerceAtLeast(0),
                 bCooldownTurns = (state.bCooldownTurns - 1).coerceAtLeast(0),
                 cCooldownTurns = (state.cCooldownTurns - 1).coerceAtLeast(0)
             )
@@ -774,14 +879,28 @@ internal object PachinkoSGamePolicy {
                 rushRemainingTurns = 0,
                 rushLevel = 0,
                 totalSpins = state.totalSpins + 1,
+                aCooldownTurns = (state.aCooldownTurns - 1).coerceAtLeast(0),
                 bCooldownTurns = (state.bCooldownTurns - 1).coerceAtLeast(0),
                 cCooldownTurns = (state.cCooldownTurns - 1).coerceAtLeast(0)
             )
             val ceilHint = ceilingHintText(ceilingCount, nextMiss)
             val nextEffRate = effectiveHitRatePercent(config, nextState, route)
             val boostHint = if (config.missBoostPercent > 0) "｜次回${nextEffRate}% (+${config.missBoostPercent}%UP)" else ""
-            val slotLabel = if (route == Route.POSSESSIVE) "B" else "C"
-            val switchLabel = if (route == Route.POSSESSIVE) "独占欲スイッチ" else "Sスイッチ"
+            val slotLabel = when (route) {
+                Route.AFFECTIONATE -> "A"
+                Route.POSSESSIVE -> "B"
+                Route.SADISTIC -> "C"
+            }
+            val switchLabel = when (route) {
+                Route.AFFECTIONATE -> "甘々スイッチ"
+                Route.POSSESSIVE -> "独占欲スイッチ"
+                Route.SADISTIC -> "Sスイッチ"
+            }
+            val missHeadline = if (route == Route.AFFECTIONATE) {
+                "✧ 甘々アピール不発（スルー・通常継続）✧"
+            } else {
+                "✧ 通常継続（親愛モード）✧"
+            }
             nextState to RollResult(
                 route = route,
                 outcome = Outcome.MISS,
@@ -792,7 +911,7 @@ internal object PachinkoSGamePolicy {
                 missStreak = nextMiss,
                 ceilingMissCount = ceilingCount,
                 rarityLabel = "R",
-                headline = "✧ 通常継続（親愛モード）✧",
+                headline = missHeadline,
                 subline = "通常続行$boostHint$ceilHint",
                 flavorLine = if (config.missBoostPercent > 0) {
                     "「不発！ でも次の$slotLabel は当選率${nextEffRate}%にUPしてるよ！」"
@@ -807,6 +926,10 @@ internal object PachinkoSGamePolicy {
     /** 選択肢C（ドS枠）タップ時に抽選を実行し、状態を永続化して結果を返す。 */
     fun rollOnChoiceC(prefs: SharedPreferences, rng: Random = Random.Default, scopeKey: String? = null): RollResult =
         rollForRoute(prefs, Route.SADISTIC, rng, scopeKey)
+
+    /** 選択肢A（甘々・ラブラブ枠）タップ時に抽選を実行し、状態を永続化して結果を返す。 */
+    fun rollOnChoiceA(prefs: SharedPreferences, rng: Random = Random.Default, scopeKey: String? = null): RollResult =
+        rollForRoute(prefs, Route.AFFECTIONATE, rng, scopeKey)
 
     /** 選択肢B（独占欲枠）タップ時に抽選を実行し、状態を永続化して結果を返す。 */
     fun rollOnChoiceB(prefs: SharedPreferences, rng: Random = Random.Default, scopeKey: String? = null): RollResult =
@@ -872,10 +995,11 @@ internal object PachinkoSGamePolicy {
     }
 
     private fun tickCooldownsIfNeeded(prefs: SharedPreferences, state: State, scopeKey: String?) {
-        if (state.bCooldownTurns <= 0 && state.cCooldownTurns <= 0) return
+        if (state.aCooldownTurns <= 0 && state.bCooldownTurns <= 0 && state.cCooldownTurns <= 0) return
         saveState(
             prefs,
             state.copy(
+                aCooldownTurns = (state.aCooldownTurns - 1).coerceAtLeast(0),
                 bCooldownTurns = (state.bCooldownTurns - 1).coerceAtLeast(0),
                 cCooldownTurns = (state.cCooldownTurns - 1).coerceAtLeast(0)
             ),
@@ -883,22 +1007,36 @@ internal object PachinkoSGamePolicy {
         )
     }
 
-    /** サジェストAボタンの先頭に付けるバッジ文言 */
+    /** サジェストAボタン（甘々・ラブラブ抽選枠）の先頭に付けるバッジ文言 */
     fun choiceABadgePrefix(prefs: SharedPreferences, scopeKey: String? = null): String {
         val config = loadConfig(prefs)
         if (!config.enabled) return ""
         val state = loadState(prefs, scopeKey)
-        return if (state.isInRush) {
-            val rushName = if (state.activeRushRoute == Route.POSSESSIVE) "独占欲RUSH" else "S-RUSH"
-            "💚 安定進行（$rushName 残${state.rushRemainingTurns}G）\n"
+        if (config.cooldownAfterRushEnded && state.aCooldownTurns > 0) {
+            return "⏳ クールダウン中（RUSH終了直後のためあと${state.aCooldownTurns}ターン待機）\n"
+        }
+        return if (state.isInRouteRush(Route.AFFECTIONATE)) {
+            "💖 甘々RUSH Lv.${state.rushLevel} 継続＆昇格（残${state.rushRemainingTurns}G / ${config.aRushContinueRatePercent}%）\n"
         } else {
-            "💚 溺愛・甘やかし（安定）\n"
+            val rem = state.remainingToCeiling(config.aCeilingMissCount, Route.AFFECTIONATE)
+            val eff = effectiveHitRatePercent(config, state, Route.AFFECTIONATE)
+            val upTag = if (state.aMissStreak > 0 && config.missBoostPercent > 0) " UP!" else ""
+            when {
+                rem == 1 -> "⚡ 天井確定!! 甘々CHANCE（100%大当たり）\n"
+                eff >= 100 -> "⚡ 超確定!! 甘々CHANCE（100%大当たり）\n"
+                rem > 1 -> "💖 甘々CHANCE（${eff}%${upTag}・天井まであと${rem}回）\n"
+                else -> "💖 甘々CHANCE（${eff}%${upTag}）\n"
+            }
         }
     }
 
     /** ハズレ回数に応じた次回当選確率（基本確率 + 連続ハズレ回数 × missBoostPercent、最大100%） */
     fun effectiveHitRatePercent(config: Config, state: State, route: Route): Int {
-        val base = if (route == Route.POSSESSIVE) config.yHitRatePercent else config.hitRatePercent
+        val base = when (route) {
+            Route.AFFECTIONATE -> config.aHitRatePercent
+            Route.POSSESSIVE -> config.yHitRatePercent
+            Route.SADISTIC -> config.hitRatePercent
+        }
         val misses = state.missStreakFor(route)
         return (base + misses * config.missBoostPercent).coerceIn(1, 100)
     }
@@ -974,6 +1112,11 @@ internal object PachinkoSGamePolicy {
             }
         }
         return when (state.activeRushRoute) {
+            Route.AFFECTIONATE -> when (state.rushLevel) {
+                3 -> "💞 UR 極上甘々RUSH Lv.3（残${state.rushRemainingTurns}G）"
+                2 -> "💖 SSR 甘々RUSH Lv.2（残${state.rushRemainingTurns}G）"
+                else -> "💕 SR 甘々RUSH Lv.1（残${state.rushRemainingTurns}G）"
+            }
             Route.POSSESSIVE -> when (state.rushLevel) {
                 3 -> "🌹 UR 完全執着・Lv.3（残${state.rushRemainingTurns}G）"
                 2 -> "🔥 SSR 独占欲RUSH Lv.2（残${state.rushRemainingTurns}G）"
@@ -991,6 +1134,7 @@ internal object PachinkoSGamePolicy {
     }
 
     private fun State.withRouteMiss(route: Route, newMiss: Int): State = when (route) {
+        Route.AFFECTIONATE -> copy(aMissStreak = newMiss)
         Route.SADISTIC -> copy(missStreak = newMiss)
         Route.POSSESSIVE -> copy(yMissStreak = newMiss)
     }
@@ -1003,6 +1147,15 @@ internal object PachinkoSGamePolicy {
     }
 
     private fun flavorForHit(route: Route, level: Int, isContinue: Boolean): String = when (route) {
+        Route.AFFECTIONATE -> when (level) {
+            3 -> "「……もう離さないよ？ ぎゅってしたまま、たっぷり甘えてね♡」"
+            2 -> if (isContinue) {
+                "「もっと近くに来て……今日はとことん甘やかしてあげる♡」"
+            } else {
+                "「ふふっ、そんなに甘えられたら……特別にいっぱい許しちゃう♡」"
+            }
+            else -> "「もう、しょうがないなぁ……ケニーだけだよ？ こっちおいで♡」"
+        }
         Route.POSSESSIVE -> when (level) {
             3 -> "「……絶対に逃がさないよ？ ずっと私だけを見ていてね♡」"
             2 -> if (isContinue) {
