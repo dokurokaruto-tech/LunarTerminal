@@ -5506,6 +5506,290 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     /** パチンコUI「選択肢C Sガチャ＆RUSH」の確率・天井・指示書をアプリ内で編集し、Driveへ即時同期するダイアログ */
+    private fun showDriveUiPresetSettingsDialog(
+        dialogContext: Context,
+        preset: ChatUiPresetManager.ChatUiPreset,
+        onSaved: (() -> Unit)? = null
+    ) {
+        val density = resources.displayMetrics.density
+        fun Int.dp(): Int = (this * density).toInt()
+        val currentOv = ChatUiPresetManager.getPresetOverrides(this, preset.id)
+
+        val scroll = android.widget.ScrollView(dialogContext)
+        val container = LinearLayout(dialogContext).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16.dp(), 12.dp(), 16.dp(), 10.dp())
+        }
+        scroll.addView(container)
+
+        val metaTv = TextView(dialogContext).apply {
+            text = buildString {
+                append(preset.displayTitle)
+                append(" (v${preset.version})")
+                if (preset.sourceFileName.isNotBlank()) append("\nDriveファイル: ${preset.sourceFileName}")
+                if (preset.description.isNotBlank()) append("\n${preset.description}")
+            }
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#C8C2D4"))
+            setPadding(10.dp(), 8.dp(), 10.dp(), 8.dp())
+            background = GradientDrawable().apply {
+                cornerRadius = 10.dp().toFloat()
+                setColor(Color.parseColor("#1D1A29"))
+                setStroke(1.dp(), Color.parseColor("#4D80D8FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 10.dp() }
+        }
+        container.addView(metaTv)
+
+        // 1. このDrive UIプリセット固有の専用設定（customSettings）
+        val customValueGetters = LinkedHashMap<String, () -> String>()
+        if (preset.customSettings.isNotEmpty()) {
+            val secTitle = TextView(dialogContext).apply {
+                text = "✨ このUI専用の固有設定"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#FFD54F"))
+                setPadding(0, 4.dp(), 0, 6.dp())
+            }
+            container.addView(secTitle)
+
+            for (spec in preset.customSettings) {
+                val curVal = preset.customValues[spec.key] ?: spec.defaultValue
+                when (spec.type) {
+                    "boolean" -> {
+                        val sw = SwitchCompat(dialogContext).apply {
+                            text = spec.label
+                            textSize = 12.5f
+                            setTextColor(Color.parseColor("#F3EDF7"))
+                            isChecked = curVal.equals("true", ignoreCase = true)
+                            setPadding(0, 4.dp(), 0, 2.dp())
+                        }
+                        container.addView(sw)
+                        customValueGetters[spec.key] = { sw.isChecked.toString() }
+                    }
+                    "choice" -> {
+                        val lbl = TextView(dialogContext).apply {
+                            text = spec.label
+                            textSize = 12.5f
+                            setTextColor(Color.parseColor("#F3EDF7"))
+                            setPadding(0, 6.dp(), 0, 4.dp())
+                        }
+                        container.addView(lbl)
+                        var picked = curVal.ifBlank { spec.choices.firstOrNull().orEmpty() }
+                        val row = LinearLayout(dialogContext).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = 4.dp() }
+                        }
+                        val pills = mutableListOf<Pair<String, TextView>>()
+                        fun refreshPills() {
+                            for ((opt, tv) in pills) {
+                                val act = opt == picked
+                                tv.background = GradientDrawable().apply {
+                                    cornerRadius = 8.dp().toFloat()
+                                    setColor(if (act) Color.parseColor("#7C4DFF") else Color.parseColor("#252333"))
+                                    setStroke(1.dp(), Color.parseColor(if (act) "#FFFFF59D" else "#4A4458"))
+                                }
+                                tv.setTextColor(if (act) Color.WHITE else Color.parseColor("#CAC4D0"))
+                                tv.setTypeface(null, if (act) Typeface.BOLD else Typeface.NORMAL)
+                            }
+                        }
+                        spec.choices.forEachIndexed { idx, opt ->
+                            val tv = TextView(dialogContext).apply {
+                                text = opt
+                                textSize = 11.5f
+                                gravity = android.view.Gravity.CENTER
+                                setPadding(6.dp(), 7.dp(), 6.dp(), 7.dp())
+                                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                    if (idx > 0) marginStart = 6.dp()
+                                }
+                                setOnClickListener {
+                                    picked = opt
+                                    refreshPills()
+                                }
+                            }
+                            pills.add(opt to tv)
+                            row.addView(tv)
+                        }
+                        refreshPills()
+                        container.addView(row)
+                        customValueGetters[spec.key] = { picked }
+                    }
+                    "int" -> {
+                        val row = LinearLayout(dialogContext).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = android.view.Gravity.CENTER_VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = 4.dp(); bottomMargin = 4.dp() }
+                        }
+                        val lbl = TextView(dialogContext).apply {
+                            text = "${spec.label} (${spec.min}〜${spec.max})"
+                            textSize = 12f
+                            setTextColor(Color.parseColor("#F3EDF7"))
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        val et = EditText(dialogContext).apply {
+                            setText(curVal.ifBlank { spec.defaultValue })
+                            inputType = InputType.TYPE_CLASS_NUMBER
+                            textSize = 13f
+                            gravity = android.view.Gravity.CENTER
+                            setTextColor(Color.WHITE)
+                            setPadding(8.dp(), 6.dp(), 8.dp(), 6.dp())
+                            background = GradientDrawable().apply {
+                                cornerRadius = 8.dp().toFloat()
+                                setColor(Color.parseColor("#181224"))
+                                setStroke(1.dp(), Color.parseColor("#5A4475"))
+                            }
+                            layoutParams = LinearLayout.LayoutParams(76.dp(), LinearLayout.LayoutParams.WRAP_CONTENT)
+                        }
+                        row.addView(lbl)
+                        row.addView(et)
+                        container.addView(row)
+                        customValueGetters[spec.key] = {
+                            val parsed = et.text?.toString()?.trim()?.toIntOrNull()
+                            (parsed?.coerceIn(spec.min, spec.max) ?: spec.defaultValue.toIntOrNull() ?: spec.min).toString()
+                        }
+                    }
+                    else -> {
+                        val lbl = TextView(dialogContext).apply {
+                            text = spec.label
+                            textSize = 12f
+                            setTextColor(Color.parseColor("#F3EDF7"))
+                            setPadding(0, 6.dp(), 0, 2.dp())
+                        }
+                        val et = EditText(dialogContext).apply {
+                            setText(curVal)
+                            textSize = 12.5f
+                            setTextColor(Color.WHITE)
+                            setHintTextColor(Color.parseColor("#8C7E96"))
+                            setPadding(10.dp(), 7.dp(), 10.dp(), 7.dp())
+                            background = GradientDrawable().apply {
+                                cornerRadius = 8.dp().toFloat()
+                                setColor(Color.parseColor("#181224"))
+                                setStroke(1.dp(), Color.parseColor("#5A4475"))
+                            }
+                        }
+                        container.addView(lbl)
+                        container.addView(et)
+                        customValueGetters[spec.key] = { et.text?.toString()?.trim().orEmpty() }
+                    }
+                }
+                if (spec.description.isNotBlank()) {
+                    val desc = TextView(dialogContext).apply {
+                        text = spec.description
+                        textSize = 10.5f
+                        setTextColor(Color.parseColor("#9E98A6"))
+                        setPadding(0, 0, 0, 6.dp())
+                    }
+                    container.addView(desc)
+                }
+            }
+        }
+
+        // 2. このUI個別の演出設定（バナー・封印・保留玉・追加プロンプト）
+        val commonTitle = TextView(dialogContext).apply {
+            text = "🎛 このUIの演出・表示設定"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#80D8FF"))
+            setPadding(0, 12.dp(), 0, 6.dp())
+        }
+        container.addView(commonTitle)
+
+        fun makeEditRow(label: String, initial: String, numeric: Boolean = false): EditText {
+            val lbl = TextView(dialogContext).apply {
+                text = label
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#E6E1E5"))
+                setPadding(0, 4.dp(), 0, 2.dp())
+            }
+            val et = EditText(dialogContext).apply {
+                setText(initial)
+                if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
+                textSize = 12.5f
+                setTextColor(Color.WHITE)
+                setPadding(10.dp(), 7.dp(), 10.dp(), 7.dp())
+                background = GradientDrawable().apply {
+                    cornerRadius = 8.dp().toFloat()
+                    setColor(Color.parseColor("#181224"))
+                    setStroke(1.dp(), Color.parseColor("#5A4475"))
+                }
+            }
+            container.addView(lbl)
+            container.addView(et)
+            return et
+        }
+
+        val etBannerTop = makeEditRow("3Dバナー上部サブタイトル", preset.effects.bannerTopLabel ?: "DOKIDOKI CHANCE")
+        val etBannerMain = makeEditRow("3Dバナー中央メイン文字", preset.effects.bannerMainText ?: "激熱突入")
+        val etSealHits = makeEditRow("封印シール解放タップ回数 (1〜5)", preset.effects.sealMaxHits.toString(), numeric = true)
+
+        val swSeal = SwitchCompat(dialogContext).apply {
+            text = "封印シール演出を有効にする"
+            textSize = 12f
+            setTextColor(Color.parseColor("#F3EDF7"))
+            isChecked = preset.effects.enableFrostedSeal
+            setPadding(0, 6.dp(), 0, 2.dp())
+        }
+        val swOrb = SwitchCompat(dialogContext).apply {
+            text = "保留玉変化（待機演出）を有効にする"
+            textSize = 12f
+            setTextColor(Color.parseColor("#F3EDF7"))
+            isChecked = preset.effects.enableReserveOrb
+            setPadding(0, 2.dp(), 0, 2.dp())
+        }
+        val sw3d = SwitchCompat(dialogContext).apply {
+            text = "3D確定バナー演出を有効にする"
+            textSize = 12f
+            setTextColor(Color.parseColor("#F3EDF7"))
+            isChecked = preset.effects.enable3dBanner
+            setPadding(0, 2.dp(), 0, 4.dp())
+        }
+        container.addView(swSeal)
+        container.addView(swOrb)
+        container.addView(sw3d)
+
+        val baseAddonInitial = if (currentOv.has("promptAddon")) currentOv.optString("promptAddon", "") else ""
+        val etPromptAddon = makeEditRow("このUI専用の追加演出プロンプト（任意）", baseAddonInitial)
+
+        MaterialAlertDialogBuilder(dialogContext)
+            .setTitle("⚙ ${preset.name} 専用設定")
+            .setView(scroll)
+            .setPositiveButton("保存して適用") { _, _ ->
+                val ov = org.json.JSONObject().apply {
+                    put("bannerTopLabel", etBannerTop.text?.toString()?.trim().orEmpty())
+                    put("bannerMainText", etBannerMain.text?.toString()?.trim().orEmpty())
+                    put("sealMaxHits", etSealHits.text?.toString()?.trim()?.toIntOrNull()?.coerceIn(1, 5) ?: preset.effects.sealMaxHits)
+                    put("enableFrostedSeal", swSeal.isChecked)
+                    put("enableReserveOrb", swOrb.isChecked)
+                    put("enable3dBanner", sw3d.isChecked)
+                    put("promptAddon", etPromptAddon.text?.toString()?.trim().orEmpty())
+                    val customObj = org.json.JSONObject()
+                    for ((k, getter) in customValueGetters) {
+                        customObj.put(k, getter())
+                    }
+                    put("custom", customObj)
+                }
+                ChatUiPresetManager.savePresetOverrides(this@ChatOverlayActivity, preset.id, ov)
+                onSaved?.invoke()
+                Toast.makeText(this@ChatOverlayActivity, "「${preset.name}」の専用設定を保存しました", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("初期値に戻す") { _, _ ->
+                ChatUiPresetManager.resetPresetOverrides(this@ChatOverlayActivity, preset.id)
+                onSaved?.invoke()
+                Toast.makeText(this@ChatOverlayActivity, "「${preset.name}」の設定を初期値に戻しました", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
     private fun showPachinkoSGameSettingsDialog(
         dialogContext: Context,
         onSaved: (() -> Unit)? = null
@@ -5667,6 +5951,24 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         container.addView(presetHintTv)
 
+        val targetCharsHeaderTv = TextView(dialogContext).apply {
+            text = "📝 状態別の目標文字数（パチンコ専用・Drive同期）"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#80D8FF"))
+            setPadding(0, 4.dp(), 0, 4.dp())
+        }
+        container.addView(targetCharsHeaderTv)
+
+        val swDynamicTargetChars = SwitchCompat(dialogContext).apply {
+            text = "通常・ハズレ・当たりで目標文字数を自動切替する"
+            textSize = 12f
+            setTextColor(Color.parseColor("#FFF0FF"))
+            isChecked = cfg.dynamicTargetCharsEnabled
+            setPadding(0, 2.dp(), 0, 6.dp())
+        }
+        container.addView(swDynamicTargetChars)
+
         fun addNumberField(label: String, initialValue: Int, hintText: String): EditText {
             val row = LinearLayout(dialogContext).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -5703,6 +6005,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             container.addView(row)
             return et
         }
+
+        val etNormalTargetChars = addNumberField("初回・通常・選択肢Aの目標文字数", cfg.normalTargetChars, "1000")
+        val etMissTargetChars = addNumberField("選択肢B/C ハズレ時の目標文字数", cfg.missTargetChars, "500")
+        val etHitTargetChars = addNumberField("選択肢B/C 当たり・RUSH中の目標文字数", cfg.hitTargetChars, "2000")
 
         val etHitRate = addNumberField("👑 C枠(ドS) 大当たり確率 (% / 1〜100)", cfg.hitRatePercent, "35")
         val etContinueRate = addNumberField("👑 C枠(ドS) RUSH継続＆昇格率 (%)", cfg.rushContinueRatePercent, "65")
@@ -5821,7 +6127,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                             preset.copy(enabled = updatedEnabled)
                         }
                     },
-                    cooldownAfterRushEnded = swCooldownAfterRushEnded.isChecked
+                    cooldownAfterRushEnded = swCooldownAfterRushEnded.isChecked,
+                    dynamicTargetCharsEnabled = swDynamicTargetChars.isChecked,
+                    normalTargetChars = etNormalTargetChars.text?.toString()?.trim()?.toIntOrNull()?.coerceIn(0, 6000) ?: cfg.normalTargetChars,
+                    missTargetChars = etMissTargetChars.text?.toString()?.trim()?.toIntOrNull()?.coerceIn(0, 6000) ?: cfg.missTargetChars,
+                    hitTargetChars = etHitTargetChars.text?.toString()?.trim()?.toIntOrNull()?.coerceIn(0, 6000) ?: cfg.hitTargetChars
                 )
                 PachinkoSGamePolicy.saveConfig(prefs, newConfig)
                 ChatRealtimeCloudSync.schedulePushConfig(
@@ -7830,6 +8140,23 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         textCol.addView(descTv)
                     }
                     row.addView(textCol)
+
+                    val presetGearBtn = TextView(md3Context).apply {
+                        text = "⚙"
+                        textSize = 15f
+                        gravity = android.view.Gravity.CENTER
+                        setTextColor(Color.parseColor("#80D8FF"))
+                        setPadding(8.dp(), 6.dp(), 8.dp(), 6.dp())
+                        setOnClickListener {
+                            showDriveUiPresetSettingsDialog(md3Context, dpPreset) {
+                                rebuildDrivePresetList()
+                                refreshPresetButtons()
+                                applyVisualConfigs()
+                                if (::adapter.isInitialized) adapter.notifyDataSetChanged()
+                            }
+                        }
+                    }
+                    row.addView(presetGearBtn)
 
                     val delBtn = TextView(md3Context).apply {
                         text = "🗑"
@@ -10038,11 +10365,17 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val allowSeal = preState.isInRush
         val directive = PachinkoSGamePolicy.resolveChoiceADirective(prefs, scopeKey)
         updatePachinkoRushBadge()
+        val targetCharsA = PachinkoSGamePolicy.resolveTargetCharsForState(
+            config = config,
+            isLotteryAttempt = false,
+            isHitOrRush = preState.isInRush
+        )
         submitOutgoingUserMessage(
             text,
             extraTurnDirective = directive,
             allowMazoAddress = allowMazo,
-            allowPachinkoSeal = allowSeal
+            allowPachinkoSeal = allowSeal,
+            targetReplyCharsOverride = targetCharsA
         )
     }
 
@@ -10067,11 +10400,17 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 // Lv.3クライマックス完結済みのセッションでは抽選を行わず、ピロートーク（振り返り）として直接送信（特別演出として封印シール適用）
                 PachinkoSGamePolicy.markPillowTalkEntered(prefs, scopeKey)
                 updatePachinkoRushBadge()
+                val targetCharsPillow = PachinkoSGamePolicy.resolveTargetCharsForState(
+                    config = config,
+                    isLotteryAttempt = false,
+                    isHitOrRush = true
+                )
                 submitOutgoingUserMessage(
                     text,
                     extraTurnDirective = config.postLv3AftercareDirective,
                     allowMazoAddress = true,
-                    allowPachinkoSeal = true
+                    allowPachinkoSeal = true,
+                    targetReplyCharsOverride = targetCharsPillow
                 )
                 return
             }
@@ -10112,12 +10451,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         val allowMazo = route == PachinkoSGamePolicy.Route.SADISTIC && result.isHit
         val allowSeal = result.isHit
+        val targetCharsLottery = PachinkoSGamePolicy.resolveTargetCharsForState(
+            config = config,
+            isLotteryAttempt = true,
+            isHitOrRush = result.isHit
+        )
         // ガチャ演出を再生しつつ、裏でAI返信の生成を即座にスタートして待ち時間を短縮
         submitOutgoingUserMessage(
             text,
             extraTurnDirective = result.directiveForThisTurn,
             allowMazoAddress = allowMazo,
-            allowPachinkoSeal = allowSeal
+            allowPachinkoSeal = allowSeal,
+            targetReplyCharsOverride = targetCharsLottery
         )
     }
 
@@ -10173,7 +10518,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         text: String,
         extraTurnDirective: String? = null,
         allowMazoAddress: Boolean? = null,
-        allowPachinkoSeal: Boolean? = null
+        allowPachinkoSeal: Boolean? = null,
+        targetReplyCharsOverride: Int? = null
     ) {
         if (text.isEmpty()) return
         cancelFirstLine()
@@ -10215,12 +10561,22 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val validParentId = chatTree.currentNodeId?.takeIf { chatTree.nodes.containsKey(it) }
         val newNode = ChatNode(text = text, isUser = true, parentId = validParentId)
         addNodeToTree(newNode)
+        val resolvedTargetChars = targetReplyCharsOverride ?: if (isPachinkoSend && sConfigSend.enabled) {
+            PachinkoSGamePolicy.resolveTargetCharsForState(
+                config = sConfigSend,
+                isLotteryAttempt = false,
+                isHitOrRush = preStateSend?.isInRush == true
+            )
+        } else {
+            null
+        }
         sendToLlm(
             newNode,
             recyclerView,
             resolvedDirective,
             allowMazoAddress = resolvedAllowMazo,
-            allowPachinkoSeal = resolvedAllowSeal
+            allowPachinkoSeal = resolvedAllowSeal,
+            targetReplyCharsOverride = resolvedTargetChars
         )
         chatInput.text.clear()
     }
@@ -10230,7 +10586,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         recyclerView: RecyclerView,
         extraTurnDirective: String = "",
         allowMazoAddress: Boolean = false,
-        allowPachinkoSeal: Boolean = true
+        allowPachinkoSeal: Boolean = true,
+        targetReplyCharsOverride: Int? = null
     ) {
         val aiNode = ChatNode(
             text = ChatPendingBubble.text(0),
@@ -10279,7 +10636,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             userNode,
             aiNode,
             currentImageEntry?.uri?.toString(),
-            extraTurnDirective = extraTurnDirective
+            extraTurnDirective = extraTurnDirective,
+            targetReplyCharsOverride = targetReplyCharsOverride
         )
         updateSendButtonForGeneration()
     }

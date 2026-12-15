@@ -357,26 +357,39 @@ internal object VisualCloudSyncDialog {
             val trashSuffix = if (trashCount > 0) "  /  クラウド削除: ${trashCount}件" else ""
 
             if (running) {
-                executeBox.visibility = if (activeTotal > 0) View.VISIBLE else View.GONE
-                tvDockHint.text = "同期中に追加可能: " +
-                    (if (mergeCount > 0) "統合 ${mergeCount}件 / " else "") +
-                    "取得 ${downCount}件 / 保存 ${upCount}件" +
-                    (if (trashCount > 0) " / 削除 ${trashCount}件" else "")
-                btnExecute.isEnabled = activeTotal > 0
+                executeBox.visibility = View.VISIBLE
+                tvDockHint.text = "同期を実行中… すぐ下のボタンでいつでも停止できます"
+                btnExecute.isEnabled = true
                 btnExecute.alpha = 1f
-                btnExecute.text = "＋ キューへ追加 (${activeTotal}件)"
+                btnExecute.text = "⏹ 同期を停止"
+                btnExecute.setTextColor(Color.WHITE)
+                btnExecute.background = GradientDrawable().apply {
+                    cornerRadius = 14f * dp
+                    setColor(Color.parseColor("#B71C1C"))
+                    setStroke((1.5f * dp).toInt().coerceAtLeast(1), Color.parseColor("#FF8A80"))
+                }
             } else if (isScanning) {
                 executeBox.visibility = View.VISIBLE
                 tvDockHint.text = "スキャン中でも検出済みを即実行可能 · ${mergePrefix}取得: ${downCount}件  /  保存: ${upCount}件$trashSuffix"
                 btnExecute.isEnabled = activeTotal > 0
                 btnExecute.alpha = if (activeTotal > 0) 1f else 0.45f
                 btnExecute.text = if (activeTotal > 0) "検出済みの${activeTotal}件を今すぐ同期" else "スキャン中..."
+                btnExecute.setTextColor(Color.BLACK)
+                btnExecute.background = GradientDrawable().apply {
+                    cornerRadius = 14f * dp
+                    setColor(COLOR_ACCENT)
+                }
             } else {
                 executeBox.visibility = View.VISIBLE
                 tvDockHint.text = "${mergePrefix}端末へ取得: ${downCount}件  /  クラウドへ保存: ${upCount}件$trashSuffix"
                 btnExecute.isEnabled = activeTotal > 0
                 btnExecute.alpha = if (activeTotal > 0) 1f else 0.4f
                 btnExecute.text = if (activeTotal > 0) "${activeTotal}件の同期を実行" else "実行対象なし"
+                btnExecute.setTextColor(Color.BLACK)
+                btnExecute.background = GradientDrawable().apply {
+                    cornerRadius = 14f * dp
+                    setColor(COLOR_ACCENT)
+                }
             }
         }
         onActionUpdated = { updateDock() }
@@ -821,6 +834,11 @@ internal object VisualCloudSyncDialog {
         }
 
         btnExecute.setOnClickListener {
+            if (VisualCloudDiffSync.isSyncRunning()) {
+                VisualCloudDiffSync.stopBackgroundSync()
+                updateDock()
+                return@setOnClickListener
+            }
             val queued = VisualCloudDiffSync.queuedKeys()
             val toQueue = syncItems.filter { it.action != VisualSyncAction.SKIP && it.id !in queued }
             if (toQueue.isEmpty()) {

@@ -75,7 +75,12 @@ internal object PachinkoSGamePolicy {
         // S-RUSH ランダム抽選用プリセット一覧（ONのルートから初当たり時にランダム選択・Driveから自由に追加可能）
         val sRushPresets: List<SRushPreset> = defaultSRushPresets(),
         // RUSH継続失敗で終了した直後、次の1ターンだけその抽選ルートを送信不可（クールダウン）にする
-        val cooldownAfterRushEnded: Boolean = true
+        val cooldownAfterRushEnded: Boolean = true,
+        // パチンコ状態別の目標文字数自動切替（通常・初回・A / B・Cハズレ / B・C当たり・RUSH中）
+        val dynamicTargetCharsEnabled: Boolean = true,
+        val normalTargetChars: Int = 1000,
+        val missTargetChars: Int = 500,
+        val hitTargetChars: Int = 2000
     )
 
     data class State(
@@ -440,7 +445,11 @@ internal object PachinkoSGamePolicy {
             postLv3SuggestRule = obj.optString("postLv3SuggestRule", "").trim().ifEmpty { def.postLv3SuggestRule },
             postLv3AftercareDirective = obj.optString("postLv3AftercareDirective", "").trim().ifEmpty { def.postLv3AftercareDirective },
             sRushPresets = finalPresets,
-            cooldownAfterRushEnded = obj.optBoolean("cooldownAfterRushEnded", def.cooldownAfterRushEnded)
+            cooldownAfterRushEnded = obj.optBoolean("cooldownAfterRushEnded", def.cooldownAfterRushEnded),
+            dynamicTargetCharsEnabled = obj.optBoolean("dynamicTargetCharsEnabled", def.dynamicTargetCharsEnabled),
+            normalTargetChars = obj.optInt("normalTargetChars", def.normalTargetChars).coerceIn(0, 6000),
+            missTargetChars = obj.optInt("missTargetChars", def.missTargetChars).coerceIn(0, 6000),
+            hitTargetChars = obj.optInt("hitTargetChars", def.hitTargetChars).coerceIn(0, 6000)
         )
     }
 
@@ -486,7 +495,30 @@ internal object PachinkoSGamePolicy {
             }
         })
         put("cooldownAfterRushEnded", config.cooldownAfterRushEnded)
+        put("dynamicTargetCharsEnabled", config.dynamicTargetCharsEnabled)
+        put("normalTargetChars", config.normalTargetChars)
+        put("missTargetChars", config.missTargetChars)
+        put("hitTargetChars", config.hitTargetChars)
     }.toString()
+
+    /**
+     * パチンコモード時の状態別目標文字数を返す（OFF時は null を返し通常の文字数設定へフォールバック）。
+     * - 初回送信・通常入力・選択肢A（非RUSH）: normalTargetChars（既定 1000）
+     * - 選択肢B/C 抽選ハズレ: missTargetChars（既定 500）
+     * - 選択肢B/C 当たり・RUSH継続中・ピロートーク: hitTargetChars（既定 2000）
+     */
+    fun resolveTargetCharsForState(
+        config: Config,
+        isLotteryAttempt: Boolean,
+        isHitOrRush: Boolean
+    ): Int? {
+        if (!config.enabled || !config.dynamicTargetCharsEnabled) return null
+        return when {
+            isHitOrRush -> config.hitTargetChars.coerceIn(0, 6000)
+            isLotteryAttempt -> config.missTargetChars.coerceIn(0, 6000)
+            else -> config.normalTargetChars.coerceIn(0, 6000)
+        }
+    }
 
     fun parseStateJson(raw: String?): State {
         if (raw.isNullOrBlank()) return State()

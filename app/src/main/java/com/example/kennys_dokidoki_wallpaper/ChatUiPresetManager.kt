@@ -20,6 +20,7 @@ import java.io.File
 object ChatUiPresetManager {
 
     const val PREF_ACTIVE_PRESET_ID = "chat_active_drive_ui_preset_id"
+    const val PREF_OVERRIDES_JSON = "chat_drive_ui_preset_overrides_v1"
     private const val SYNC_PREFS_NAME = "chat_ui_preset_sync_prefs"
     private const val KEY_PRESETS_FOLDER_ID = "ui_presets_folder_id"
     private const val KEY_LAST_AUTO_SYNC_MS = "ui_presets_last_auto_sync_ms"
@@ -86,6 +87,19 @@ object ChatUiPresetManager {
         val spotlightEnabled: Boolean = true
     )
 
+    /** 各Drive UIプリセットが独自に定義できる専用設定項目（boolean / int / string / choice） */
+    data class CustomSettingSpec(
+        val key: String,
+        val label: String,
+        val type: String = "boolean",
+        val description: String = "",
+        val defaultValue: String = "",
+        val min: Int = 0,
+        val max: Int = 100,
+        val choices: List<String> = emptyList(),
+        val promptTemplate: String = ""
+    )
+
     data class EffectsSpec(
         val enableReserveOrb: Boolean = true,
         val reserveStages: List<ReserveStage> = emptyList(),
@@ -114,6 +128,8 @@ object ChatUiPresetManager {
         val bubble: BubbleSpec = BubbleSpec(),
         val effects: EffectsSpec = EffectsSpec(),
         val promptAddon: String = "",
+        val customSettings: List<CustomSettingSpec> = emptyList(),
+        val customValues: Map<String, String> = emptyMap(),
         val sourceFileName: String = "",
         val driveFileId: String = "",
         val remoteModifiedTimeMs: Long = 0L
@@ -238,6 +254,99 @@ object ChatUiPresetManager {
         cachedPresets = null
     }
 
+    private fun loadAllOverridesRoot(context: Context): JSONObject {
+        val raw = context.applicationContext
+            .getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .getString(PREF_OVERRIDES_JSON, null)
+            ?.trim()
+        if (raw.isNullOrEmpty()) return JSONObject()
+        return runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    }
+
+    fun getPresetOverrides(context: Context, presetId: String): JSONObject {
+        return loadAllOverridesRoot(context).optJSONObject(sanitizeId(presetId)) ?: JSONObject()
+    }
+
+    fun savePresetOverrides(context: Context, presetId: String, overrideObj: JSONObject) {
+        val app = context.applicationContext
+        val root = loadAllOverridesRoot(app)
+        root.put(sanitizeId(presetId), overrideObj)
+        app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_OVERRIDES_JSON, root.toString())
+            .apply()
+        invalidateCache()
+        listLocalPresets(app, forceReload = true)
+        ChatRichTextFormatter.loadActiveUiPreset(app)
+        ChatRealtimeCloudSync.schedulePushConfig(
+            app,
+            immediate = true,
+            changedKey = PREF_OVERRIDES_JSON
+        )
+    }
+
+    fun resetPresetOverrides(context: Context, presetId: String) {
+        val app = context.applicationContext
+        val root = loadAllOverridesRoot(app)
+        root.remove(sanitizeId(presetId))
+        app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_OVERRIDES_JSON, root.toString())
+            .apply()
+        invalidateCache()
+        listLocalPresets(app, forceReload = true)
+        ChatRichTextFormatter.loadActiveUiPreset(app)
+        ChatRealtimeCloudSync.schedulePushConfig(
+            app,
+            immediate = true,
+            changedKey = PREF_OVERRIDES_JSON
+        )
+    }
+
+    private fun applyUserOverrides(context: Context, preset: ChatUiPreset): ChatUiPreset {
+        val ov = getPresetOverrides(context, preset.id)
+        val mergedCustom = LinkedHashMap<String, String>(preset.customValues)
+        val customObj = ov.optJSONObject("custom")
+        if (customObj != null) {
+            val ks = customObj.keys()
+            while (ks.hasNext()) {
+                val k = ks.next()
+                mergedCustom[k] = customObj.optString(k, "")
+            }
+        }
+        val effects = preset.effects.copy(
+            enableReserveOrb = if (ov.has("enableReserveOrb")) ov.optBoolean("enableReserveOrb", preset.effects.enableReserveOrb) else preset.effects.enableReserveOrb,
+            enableFrostedSeal = if (ov.has("enableFrostedSeal")) ov.optBoolean("enableFrostedSeal", preset.effects.enableFrostedSeal) else preset.effects.enableFrostedSeal,
+            sealMaxHits = if (ov.has("sealMaxHits")) ov.optInt("sealMaxHits", preset.effects.sealMaxHits).coerceIn(1, 5) else preset.effects.sealMaxHits,
+            enable3dBanner = if (ov.has("enable3dBanner")) ov.optBoolean("enable3dBanner", preset.effects.enable3dBanner) else preset.effects.enable3dBanner,
+            bannerTopLabel = ov.optNonBlank("bannerTopLabel") ?: preset.effects.bannerTopLabel,
+            bannerMainText = ov.optNonBlank("bannerMainText") ?: preset.effects.bannerMainText,
+            enablePuchun = if (ov.has("enablePuchun")) ov.optBoolean("enablePuchun", preset.effects.enablePuchun) else preset.effects.enablePuchun,
+            enableSGame = if (ov.has("enableSGame")) ov.optBoolean("enableSGame", preset.effects.enableSGame) else preset.effects.enableSGame
+        )
+        val baseAddon = if (ov.has("promptAddon")) ov.optString("promptAddon", "").trim() else preset.promptAddon
+        val extraFromCustom = preset.customSettings.mapNotNull { spec ->
+            val v = mergedCustom[spec.key]?.trim().orEmpty()
+            if (spec.promptTemplate.isBlank() || v.isEmpty()) return@mapNotNull null
+            if (spec.type == "boolean" && !v.equals("true", ignoreCase = true)) return@mapNotNull null
+            spec.promptTemplate.replace("{{value}}", v)
+        }
+        val fullAddon = buildString {
+            if (baseAddon.isNotBlank()) append(baseAddon)
+            if (extraFromCustom.isNotEmpty()) {
+                if (isNotEmpty()) append("
+")
+                append(extraFromCustom.joinToString("
+"))
+            }
+        }
+        return preset.copy(
+            effects = effects,
+            promptAddon = fullAddon,
+            customValues = mergedCustom
+        )
+    }
+
     fun listLocalPresets(context: Context, forceReload: Boolean = false): List<ChatUiPreset> {
         if (!forceReload) {
             cachedPresets?.let { return it }
@@ -261,7 +370,7 @@ object ChatUiPresetManager {
                 driveFileId = metaObj?.optString("driveFileId").orEmpty(),
                 remoteModifiedTimeMs = metaObj?.optLong("remoteModifiedTimeMs", 0L) ?: 0L
             ) ?: continue
-            result.add(parsed)
+            result.add(applyUserOverrides(app, parsed))
         }
         val sorted = result.sortedWith(compareBy<ChatUiPreset>({ it.sortOrder }, { it.name.lowercase() }))
         cachedPresets = sorted
@@ -383,6 +492,29 @@ object ChatUiPresetManager {
             }
 
             val promptAddon = root.optString("promptAddon", "").trim()
+            val csArr = root.optJSONArray("customSettings")
+            val customSettings = ArrayList<CustomSettingSpec>()
+            if (csArr != null) {
+                for (i in 0 until csArr.length()) {
+                    val o = csArr.optJSONObject(i) ?: continue
+                    val key = o.optString("key", "").trim()
+                    val label = o.optString("label", "").trim()
+                    if (key.isEmpty() || label.isEmpty()) continue
+                    customSettings.add(
+                        CustomSettingSpec(
+                            key = key,
+                            label = label,
+                            type = o.optString("type", "boolean").trim().lowercase(),
+                            description = o.optString("description", "").trim(),
+                            defaultValue = o.optString("defaultValue", "").trim(),
+                            min = o.optInt("min", 0),
+                            max = o.optInt("max", 100),
+                            choices = readStringList(o.optJSONArray("choices")),
+                            promptTemplate = o.optString("promptTemplate", "").trim()
+                        )
+                    )
+                }
+            }
 
             ChatUiPreset(
                 id = id,
@@ -400,6 +532,8 @@ object ChatUiPresetManager {
                 bubble = bubble,
                 effects = effects,
                 promptAddon = promptAddon,
+                customSettings = customSettings,
+                customValues = customSettings.associate { it.key to it.defaultValue },
                 sourceFileName = sourceFileName,
                 driveFileId = driveFileId,
                 remoteModifiedTimeMs = remoteModifiedTimeMs

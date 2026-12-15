@@ -481,6 +481,29 @@ internal object VisualCloudDiffSync {
 
     fun isSyncRunning(): Boolean = _sessionState.value.running
 
+    /** 実行中のバックグラウンドビジュアル同期を即座にキャンセル・停止する。 */
+    fun stopBackgroundSync(): Boolean {
+        val jobToCancel: Job?
+        synchronized(sessionLock) {
+            if (!_sessionState.value.running && activeSyncJob == null) {
+                return false
+            }
+            jobToCancel = activeSyncJob
+            activeSyncJob = null
+            pendingQueue.clear()
+            queuedKeySet.clear()
+            currentActiveItems = emptyList()
+        }
+        jobToCancel?.cancel()
+        val cur = _sessionState.value
+        _sessionState.value = cur.copy(
+            running = false,
+            phaseTitle = "同期を停止しました",
+            completedSummary = "同期を停止しました"
+        )
+        return true
+    }
+
     fun activeSessionItems(): List<VisualSyncItem> = currentActiveItems
 
     fun queuedKeys(): Set<String> = synchronized(sessionLock) { HashSet(queuedKeySet) }
@@ -584,6 +607,7 @@ internal object VisualCloudDiffSync {
                     }
                     val finalSnap = tracker.currentSnapshot()
                     synchronized(sessionLock) {
+                        activeSyncJob = null
                         queuedKeySet.clear()
                         currentActiveItems = emptyList()
                     }
@@ -591,9 +615,23 @@ internal object VisualCloudDiffSync {
                         running = false,
                         completedSummary = summary
                     )
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    val finalSnap = tracker.currentSnapshot()
+                    synchronized(sessionLock) {
+                        activeSyncJob = null
+                        queuedKeySet.clear()
+                        currentActiveItems = emptyList()
+                        pendingQueue.clear()
+                    }
+                    _sessionState.value = finalSnap.copy(
+                        running = false,
+                        phaseTitle = "同期を停止しました",
+                        completedSummary = "同期を停止しました"
+                    )
                 } catch (e: Exception) {
                     val finalSnap = tracker.currentSnapshot()
                     synchronized(sessionLock) {
+                        activeSyncJob = null
                         queuedKeySet.clear()
                         currentActiveItems = emptyList()
                         pendingQueue.clear()

@@ -258,7 +258,8 @@ object ChatGenerationManager {
         userNode: ChatNode,
         aiNode: ChatNode,
         imageUri: String? = null,
-        extraTurnDirective: String = ""
+        extraTurnDirective: String = "",
+        targetReplyCharsOverride: Int? = null
     ) {
         // すでに動いていたら一度安全にキャンセル
         cancelActiveGeneration(context)
@@ -288,7 +289,7 @@ object ChatGenerationManager {
             if (engine == "LOCAL") {
                 runLocalResponse(app, epoch, sessionId, systemPrompt, chatTree, userNode, aiNode)
             } else {
-                runCloudResponse(app, epoch, sessionId, systemPrompt, chatTree, userNode, aiNode, extraTurnDirective)
+                runCloudResponse(app, epoch, sessionId, systemPrompt, chatTree, userNode, aiNode, extraTurnDirective, targetReplyCharsOverride)
             }
         }
     }
@@ -485,7 +486,8 @@ object ChatGenerationManager {
         chatTree: ChatTree,
         userNode: ChatNode,
         aiNode: ChatNode,
-        extraTurnDirective: String = ""
+        extraTurnDirective: String = "",
+        targetReplyCharsOverride: Int? = null
     ) {
         var tick = 0
         aiNode.text = ChatPendingBubble.text(tick)
@@ -528,7 +530,7 @@ object ChatGenerationManager {
             LlmForegroundService.updateNotification(context, "$modelName で返信を生成中... 🧠✨")
 
             val history = getRecentHistory(chatTree, aiNode.parentId)
-            val targetReplyChars = ChatReplyLengthPolicy.fromPrefs(prefs)
+            val targetReplyChars = targetReplyCharsOverride ?: ChatReplyLengthPolicy.fromPrefs(prefs)
             val isSuggestEnabled = prefs.getBoolean("chat_suggest_reply", true)
 
             // systemPrompt の KVキャッシュを保ちつつ、文字数・パート分割指示とサジェスト必須リマインドは
