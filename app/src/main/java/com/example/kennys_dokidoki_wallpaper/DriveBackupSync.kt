@@ -24,6 +24,7 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class DriveAutoBackupMode {
@@ -126,6 +127,8 @@ internal object DriveBackupSync {
 
     @Volatile
     private var startupPromptShown = false
+
+    private val thumbAutoRestoreRunning = AtomicBoolean(false)
 
     fun consumeStartupPromptTicket(): Boolean {
         if (startupPromptShown) {
@@ -285,9 +288,9 @@ internal object DriveBackupSync {
             val modeTag = if (directSession != null) "高速6並列" else "互換モード"
 
             onProgress("クラウドの既存メディア一覧を確認中 ($modeTag)...")
-            val remoteDiary = ConcurrentHashMap(listRemoteMedia(url, token, directSession, VaultMediaCategory.DIARY))
-            val remoteThumbs = ConcurrentHashMap(listRemoteMedia(url, token, directSession, VaultMediaCategory.THUMBNAILS))
-            val remoteImages = ConcurrentHashMap(listRemoteMedia(url, token, directSession, VaultMediaCategory.IMAGES))
+            val remoteDiary = ConcurrentHashMap(listRemoteMedia(app, url, token, directSession, VaultMediaCategory.DIARY))
+            val remoteThumbs = ConcurrentHashMap(listRemoteMedia(app, url, token, directSession, VaultMediaCategory.THUMBNAILS))
+            val remoteImages = ConcurrentHashMap(listRemoteMedia(app, url, token, directSession, VaultMediaCategory.IMAGES))
 
             val pendingDiary = collectDiaryPhotoNames(app, DiaryStore.savedDates(app))
                 .filter { !manifest.containsKey("$DIARY_IMG_PREFIX$it") && DiaryStore.hasImage(app, it) }
@@ -369,7 +372,7 @@ internal object DriveBackupSync {
             BackupManager.initializeLastKnownCounts(app)
             markSynced(app, sha256OfPayload(json))
 
-            val manifest = loadManifest(app)
+            val manifest = ConcurrentHashMap(loadManifest(app))
             var downloadedImages = 0
             var downloadedThumbs = 0
             var downloadedDiary = 0
@@ -377,6 +380,7 @@ internal object DriveBackupSync {
             var imagesChanged = false
             var cardsChanged = false
             var presetsChanged = false
+            var manifestChanged = false
 
             val diaryPhotos = collectDiaryPhotoNames(app, DiaryStore.savedDates(app))
             for ((idx, fileName) in diaryPhotos.withIndex()) {
@@ -408,16 +412,38 @@ internal object DriveBackupSync {
                 }
             }
 
-            for (card in PromptCardManager.promptCards) {
+            val brokenCards = PromptCardManager.promptCards.filter { card ->
+                val cur = card.thumbnailUri
+                cur != null && !canOpenUri(app, cur)
+            }
+            val brokenPresets = PresetManager.presets.filter { preset ->
+                val cur = preset.thumbnailUri
+                cur != null && !canOpenUri(app, cur)
+            }
+            val needsRemoteThumbLookup = brokenCards.any { !manifest.containsKey(it.thumbnailUri.toString()) } ||
+                brokenPresets.any { !manifest.containsKey(it.thumbnailUri.toString()) }
+            val remoteThumbs: Map<String, String> = if (needsRemoteThumbLookup) {
+                onProgress("Google Drive のサムネイル一覧を照合中...")
+                val direct = acquireDirectSession(app, url, token)
+                listRemoteMedia(app, url, token, direct, VaultMediaCategory.THUMBNAILS)
+            } else {
+                emptyMap()
+            }
+
+            for (card in brokenCards) {
                 val cur = card.thumbnailUri ?: continue
-                if (canOpenUri(app, cur)) {
-                    continue
-                }
-                val rec = manifest[cur.toString()] ?: continue
+                val rec = manifest[cur.toString()]
+                    ?: matchRemoteThumbnail(cur, remoteThumbs)?.let { (cloudName, fileId) ->
+                        VaultMediaRecord(VaultMediaCategory.THUMBNAILS, cloudName, fileId)
+                    }
+                    ?: continue
                 onProgress("カードサムネイルを復元中: ${card.label}...")
                 val localUri = restoreMediaFile(app, url, token, rec, RESTORED_THUMBS_DIR)
                 if (localUri != null) {
                     card.thumbnailUri = localUri
+                    manifest[cur.toString()] = rec
+                    manifest[localUri.toString()] = rec
+                    manifestChanged = true
                     downloadedThumbs++
                     cardsChanged = true
                 } else {
@@ -425,16 +451,20 @@ internal object DriveBackupSync {
                 }
             }
 
-            for (preset in PresetManager.presets) {
+            for (preset in brokenPresets) {
                 val cur = preset.thumbnailUri ?: continue
-                if (canOpenUri(app, cur)) {
-                    continue
-                }
-                val rec = manifest[cur.toString()] ?: continue
+                val rec = manifest[cur.toString()]
+                    ?: matchRemoteThumbnail(cur, remoteThumbs)?.let { (cloudName, fileId) ->
+                        VaultMediaRecord(VaultMediaCategory.THUMBNAILS, cloudName, fileId)
+                    }
+                    ?: continue
                 onProgress("プリセットサムネイルを復元中: ${preset.name}...")
                 val localUri = restoreMediaFile(app, url, token, rec, RESTORED_THUMBS_DIR)
                 if (localUri != null) {
                     preset.thumbnailUri = localUri
+                    manifest[cur.toString()] = rec
+                    manifest[localUri.toString()] = rec
+                    manifestChanged = true
                     downloadedThumbs++
                     presetsChanged = true
                 } else {
@@ -442,6 +472,9 @@ internal object DriveBackupSync {
                 }
             }
 
+            if (manifestChanged) {
+                saveManifest(app, manifest)
+            }
             if (imagesChanged) {
                 DataManager.saveData(app, createBackup = false)
             }
@@ -621,13 +654,209 @@ internal object DriveBackupSync {
         }.getOrNull()
     }
 
+    private suspend fun resolveCategoryFolderId(
+        app: Context,
+        direct: DriveDirectSession?,
+        category: VaultMediaCategory
+    ): String? {
+        if (direct != null) {
+            val rootPair = DriveRootResolver.getRootFolder(app)
+            if (rootPair != null) {
+                val layout = runCatching {
+                    DriveRootResolver.resolveLayoutCached(
+                        context = app,
+                        accessToken = direct.accessToken,
+                        rootFolderId = rootPair.first,
+                        rootFolderName = rootPair.second
+                    )
+                }.getOrNull()
+                val fromRoot = when (category) {
+                    VaultMediaCategory.THUMBNAILS -> layout?.thumbsMediaFolderId ?: DriveRootResolver.getCachedThumbsMediaFolderId(app)
+                    VaultMediaCategory.IMAGES -> layout?.imagesMediaFolderId ?: DriveRootResolver.getCachedImagesMediaFolderId(app)
+                    VaultMediaCategory.DIARY -> layout?.diaryMediaFolderId
+                }
+                if (!fromRoot.isNullOrBlank()) {
+                    return fromRoot
+                }
+            } else if (category == VaultMediaCategory.THUMBNAILS) {
+                DriveRootResolver.getCachedThumbsMediaFolderId(app)?.let { return it }
+            }
+            direct.folderIds[category]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * ローカル URI のファイル名から、Google Drive (user data/thumbnails/media) 上の実ファイルを特定する。
+     * アップロード時に ImageTimestampPolicy.toCleanTimestampName() で日時先頭形式へ変換されているケース
+     * (例: THUMB_20260526_132828_689.jpg -> 20260526_132828_THUMB_689.jpg) や、
+     * 旧ハッシュ接頭辞付きファイル名にも対応する。
+     */
+    internal fun matchRemoteThumbnail(
+        uri: Uri,
+        remoteThumbs: Map<String, String>
+    ): Pair<String, String>? {
+        if (remoteThumbs.isEmpty()) {
+            return null
+        }
+        val origName = extractSafeName(uri)
+        val cleanName = ImageTimestampPolicy.toCleanTimestampName(origName, null)
+        if (!cleanName.isNullOrBlank()) {
+            remoteThumbs[cleanName]?.let { return cleanName to it }
+        }
+        remoteThumbs[origName]?.let { return origName to it }
+
+        val origLower = origName.lowercase()
+        val cleanLower = cleanName?.lowercase()
+        for ((name, id) in remoteThumbs) {
+            val nl = name.lowercase()
+            if (nl == cleanLower || nl == origLower) {
+                return name to id
+            }
+        }
+        val origSuffix = "_$origLower"
+        val cleanSuffix = cleanLower?.let { "_$it" }
+        for ((name, id) in remoteThumbs) {
+            val nl = name.lowercase()
+            if (nl.endsWith(origSuffix) || (cleanSuffix != null && nl.endsWith(cleanSuffix))) {
+                return name to id
+            }
+        }
+        return null
+    }
+
+    /**
+     * 端末側で開けなくなったプロンプトカード／プリセットのサムネイルを
+     * Google Drive (My digital record/user data/thumbnails/media) から並列自動復元し、
+     * ローカル file:// URI へ張り替える。すべて開ける場合は通信せず即終了する。
+     */
+    suspend fun restoreBrokenThumbnailsFromDrive(
+        context: Context,
+        onProgress: (String) -> Unit = {},
+        onBatchUpdated: (() -> Unit)? = null
+    ): Int = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        val (url, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+        if (url.isBlank() || token.isBlank()) {
+            return@withContext 0
+        }
+        if (!thumbAutoRestoreRunning.compareAndSet(false, true)) {
+            return@withContext 0
+        }
+        try {
+            val cardsSnapshot = PromptCardManager.promptCards.toList()
+            val presetsSnapshot = PresetManager.presets.toList()
+            val brokenCards = cardsSnapshot.filter { card ->
+                val cur = card.thumbnailUri
+                cur != null && !canOpenUri(app, cur)
+            }
+            val brokenPresets = presetsSnapshot.filter { preset ->
+                val cur = preset.thumbnailUri
+                cur != null && !canOpenUri(app, cur)
+            }
+            if (brokenCards.isEmpty() && brokenPresets.isEmpty()) {
+                return@withContext 0
+            }
+
+            val manifest = ConcurrentHashMap(loadManifest(app))
+            val direct = acquireDirectSession(app, url, token)
+            val remoteThumbs = listRemoteMedia(app, url, token, direct, VaultMediaCategory.THUMBNAILS)
+            if (remoteThumbs.isEmpty() && manifest.isEmpty()) {
+                return@withContext 0
+            }
+
+            val totalTargets = brokenCards.size + brokenPresets.size
+            val semaphore = Semaphore(MAX_PARALLEL_UPLOADS)
+            val restoredCount = AtomicInteger(0)
+            val cardsDirty = AtomicBoolean(false)
+            val presetsDirty = AtomicBoolean(false)
+            val manifestDirty = AtomicBoolean(false)
+
+            coroutineScope {
+                val cardJobs = brokenCards.map { card ->
+                    async(Dispatchers.IO) {
+                        val cur = card.thumbnailUri ?: return@async
+                        val rec = manifest[cur.toString()]
+                            ?: matchRemoteThumbnail(cur, remoteThumbs)?.let { (cloudName, fileId) ->
+                                VaultMediaRecord(VaultMediaCategory.THUMBNAILS, cloudName, fileId)
+                            }
+                            ?: return@async
+                        semaphore.withPermit {
+                            val localUri = restoreMediaFile(app, url, token, rec, RESTORED_THUMBS_DIR)
+                            if (localUri != null) {
+                                card.thumbnailUri = localUri
+                                manifest[cur.toString()] = rec
+                                manifest[localUri.toString()] = rec
+                                cardsDirty.set(true)
+                                manifestDirty.set(true)
+                                val done = restoredCount.incrementAndGet()
+                                onProgress("サムネイル復元中 ($done / $totalTargets)...")
+                                if (done % 8 == 0) {
+                                    onBatchUpdated?.invoke()
+                                }
+                            }
+                        }
+                    }
+                }
+                val presetJobs = brokenPresets.map { preset ->
+                    async(Dispatchers.IO) {
+                        val cur = preset.thumbnailUri ?: return@async
+                        val rec = manifest[cur.toString()]
+                            ?: matchRemoteThumbnail(cur, remoteThumbs)?.let { (cloudName, fileId) ->
+                                VaultMediaRecord(VaultMediaCategory.THUMBNAILS, cloudName, fileId)
+                            }
+                            ?: return@async
+                        semaphore.withPermit {
+                            val localUri = restoreMediaFile(app, url, token, rec, RESTORED_THUMBS_DIR)
+                            if (localUri != null) {
+                                preset.thumbnailUri = localUri
+                                manifest[cur.toString()] = rec
+                                manifest[localUri.toString()] = rec
+                                presetsDirty.set(true)
+                                manifestDirty.set(true)
+                                val done = restoredCount.incrementAndGet()
+                                onProgress("サムネイル復元中 ($done / $totalTargets)...")
+                                if (done % 8 == 0) {
+                                    onBatchUpdated?.invoke()
+                                }
+                            }
+                        }
+                    }
+                }
+                (cardJobs + presetJobs).awaitAll()
+            }
+
+            if (manifestDirty.get()) {
+                saveManifest(app, manifest)
+            }
+            if (cardsDirty.get()) {
+                PromptCardManager.saveCards(app)
+            }
+            if (presetsDirty.get()) {
+                PresetManager.savePresets(app)
+            }
+            val finalRestored = restoredCount.get()
+            if (finalRestored > 0) {
+                onBatchUpdated?.invoke()
+                Log.i(TAG, "Auto-restored $finalRestored broken thumbnails from Google Drive")
+            }
+            finalRestored
+        } catch (e: Exception) {
+            Log.w(TAG, "Auto-restore broken thumbnails failed: ${e.message}")
+            0
+        } finally {
+            thumbAutoRestoreRunning.set(false)
+        }
+    }
+
     private suspend fun listRemoteMedia(
+        app: Context,
         url: String,
         token: String,
         direct: DriveDirectSession?,
         category: VaultMediaCategory
     ): Map<String, String> {
-        val folderId = direct?.folderIds?.get(category)
+        val folderId = resolveCategoryFolderId(app, direct, category)
         if (direct != null && !folderId.isNullOrBlank()) {
             val directList = runCatching {
                 GoogleDriveClient.listFolderFilesDirect(direct.accessToken, folderId)

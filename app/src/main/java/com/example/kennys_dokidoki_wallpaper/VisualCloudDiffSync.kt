@@ -1640,11 +1640,12 @@ internal object VisualCloudDiffSync {
                 }.orEmpty()
                 val detectedThumbs = ArrayList<VisualSyncItem>()
                 for (uriStr in thumbUris) {
+                    val parsedUri = Uri.parse(uriStr)
                     val recObj = manifestObj.optJSONObject(uriStr)
                     val mappedName = recObj?.optString("fileName").orEmpty()
-                    val inCloud = mappedName.isNotBlank() && remoteThumbs.containsKey(mappedName)
+                    val inCloud = (mappedName.isNotBlank() && remoteThumbs.containsKey(mappedName)) ||
+                        DriveBackupSync.matchRemoteThumbnail(parsedUri, remoteThumbs) != null
                     if (!inCloud) {
-                        val parsedUri = Uri.parse(uriStr)
                         if (canOpenUriFast(app, parsedUri)) {
                             val name = extractDisplayNameFast(app, parsedUri, isManaged = parsedUri.scheme.equals("file", ignoreCase = true))
                             detectedThumbs.add(
@@ -3101,6 +3102,12 @@ internal object VisualCloudDiffSync {
         }
         PromptCardManager.loadCards(app)
         PresetManager.loadPresets(app)
+        runCatching {
+            DriveBackupSync.restoreBrokenThumbnailsFromDrive(
+                context = app,
+                onProgress = { msg -> onDetail(msg) }
+            )
+        }
         BackupManager.initializeLastKnownCounts(app)
         recordMetaBaseline(
             app = app,

@@ -724,6 +724,26 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 DataManager.loadData(this@MainActivity)
             }
             runCatching { ThumbnailLocalCache.adoptExisting(this@MainActivity) }
+            runCatching {
+                DriveBackupSync.restoreBrokenThumbnailsFromDrive(
+                    context = this@MainActivity,
+                    onBatchUpdated = {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                if (::promptCardAdapter.isInitialized) {
+                                    promptCardAdapter.updateList(PromptCardManager.promptCards)
+                                }
+                                if (::selectedStripAdapter.isInitialized) {
+                                    updateSelectedCardStrip()
+                                }
+                                if (::presetAdapter.isInitialized) {
+                                    presetAdapter.updateList(PresetManager.presets)
+                                }
+                            }
+                        }
+                    }
+                )
+            }
             runCatching { BackupManager.initializeLastKnownCounts(this@MainActivity) }
             runCatching { BackupManager.createAutoBackup(this@MainActivity) }
             if (loadedNow) {
