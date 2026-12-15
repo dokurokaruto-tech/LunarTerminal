@@ -22,20 +22,35 @@ class SelectedCardStripAdapter(
     private val onLongClick: (PromptCard) -> Unit
 ) : RecyclerView.Adapter<SelectedCardStripAdapter.VH>() {
 
-    private var items: List<Pair<PromptCard, Int>> = emptyList()
+    private data class StripItem(
+        val card: PromptCard,
+        val level: Int,
+        val label: String,
+        val thumbnailUriText: String?
+    )
+
+    private var items: List<StripItem> = emptyList()
 
     fun update(cards: List<Pair<PromptCard, Int>>) {
         val oldItems = items
-        val newItems = cards.toList()
+        val newItems = cards.map { (card, level) ->
+            StripItem(
+                card = card,
+                level = level,
+                label = card.label,
+                thumbnailUriText = card.thumbnailUri?.toString()
+            )
+        }
         val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
             override fun getOldListSize() = oldItems.size
             override fun getNewListSize() = newItems.size
             override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
-                oldItems[oldItemPosition].first.id == newItems[newItemPosition].first.id
+                oldItems[oldItemPosition].card.id == newItems[newItemPosition].card.id
 
             override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
-                oldItems[oldItemPosition].second == newItems[newItemPosition].second &&
-                    oldItems[oldItemPosition].first.thumbnailUri == newItems[newItemPosition].first.thumbnailUri
+                oldItems[oldItemPosition].level == newItems[newItemPosition].level &&
+                    oldItems[oldItemPosition].label == newItems[newItemPosition].label &&
+                    oldItems[oldItemPosition].thumbnailUriText == newItems[newItemPosition].thumbnailUriText
         })
         items = newItems
         diff.dispatchUpdatesTo(this)
@@ -54,7 +69,9 @@ class SelectedCardStripAdapter(
     }
 
     override fun onBindViewHolder(holder: VH, position: Int) {
-        val (card, level) = items[position]
+        val item = items[position]
+        val card = item.card
+        val level = item.level
         holder.label.text = card.label
 
         if (ImageStoragePolicy.canDisplayWithoutNetwork(card.thumbnailUri)) {

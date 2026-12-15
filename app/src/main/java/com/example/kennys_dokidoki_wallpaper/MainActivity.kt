@@ -725,6 +725,23 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
             runCatching { ThumbnailLocalCache.adoptExisting(this@MainActivity) }
             runCatching {
+                DriveBackupSync.pullPromptCardInboxIfNeeded(
+                    context = this@MainActivity,
+                    onCardsUpdated = {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                if (::promptCardAdapter.isInitialized) {
+                                    promptCardAdapter.updateList(PromptCardManager.promptCards)
+                                }
+                                if (::selectedStripAdapter.isInitialized) {
+                                    refreshSelectedStrip()
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+            runCatching {
                 DriveBackupSync.restoreBrokenThumbnailsFromDrive(
                     context = this@MainActivity,
                     onBatchUpdated = {

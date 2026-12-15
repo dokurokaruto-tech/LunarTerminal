@@ -102,6 +102,7 @@ internal object DriveBackupSync {
     private const val KEY_LAST_SYNC_MS = "last_sync_at_ms"
     private const val KEY_LAST_HASH = "last_uploaded_sha256"
     private const val KEY_LAST_PULLED_DIARY_MS = "last_pulled_diary_remote_ms"
+    private const val KEY_LAST_PROMPT_INBOX_MS = "last_prompt_cards_inbox_ms"
     private const val MANIFEST_FILE = "drive_vault_manifest.json"
     private const val DIARY_IMG_PREFIX = "diary_img:"
     private const val RESTORED_IMAGES_DIR = "vault_restored/images"
@@ -129,6 +130,7 @@ internal object DriveBackupSync {
     private var startupPromptShown = false
 
     private val thumbAutoRestoreRunning = AtomicBoolean(false)
+    private val promptInboxRunning = AtomicBoolean(false)
 
     fun consumeStartupPromptTicket(): Boolean {
         if (startupPromptShown) {
@@ -723,6 +725,241 @@ internal object DriveBackupSync {
             }
         }
         return null
+    }
+
+    /**
+     * PC / AI (LunarHub SdGenPlugin) が Google Drive 上の
+     * `My digital record/user data/prompt_builder/prompt_cards_inbox.json` に書き込んだ
+     * 新規プロンプトカードや生成済みサムネイル紐付けを安全に端末へ取り込む。
+     * 既存カードは id または (category + label) で照合し、非空フィールドのみ上書きする。
+     */
+    suspend fun pullPromptCardInboxIfNeeded(
+        context: Context,
+        force: Boolean = false,
+        onCardsUpdated: (() -> Unit)? = null
+    ): Int = withContext(Dispatchers.IO) {
+        if (!promptInboxRunning.compareAndSet(false, true)) {
+            return@withContext 0
+        }
+        try {
+            val app = context.applicationContext
+            val (url, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+            if (url.isBlank() || token.isBlank()) {
+                return@withContext 0
+            }
+            val direct = acquireDirectSession(app, url, token, SessionFetchMode.USE_CACHE)
+                ?: return@withContext 0
+
+            val userDataFolderId = run {
+                val rootPair = DriveRootResolver.getRootFolder(app)
+                val fromRoot = if (rootPair != null) {
+                    runCatching {
+                        DriveRootResolver.resolveLayoutCached(
+                            context = app,
+                            accessToken = direct.accessToken,
+                            rootFolderId = rootPair.first,
+                            rootFolderName = rootPair.second
+                        )?.userDataFolderId
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                if (!fromRoot.isNullOrBlank()) {
+                    fromRoot
+                } else {
+                    val diaryMediaId = direct.folderIds[VaultMediaCategory.DIARY].orEmpty()
+                    if (diaryMediaId.isNotBlank()) {
+                        runCatching {
+                            GoogleDriveClient.resolveUserDataFolderCached(direct.accessToken, diaryMediaId)
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                }
+            } ?: return@withContext 0
+
+            val subfolders = runCatching {
+                GoogleDriveClient.listSubfoldersDirect(direct.accessToken, userDataFolderId)
+            }.getOrDefault(emptyList())
+            val promptBuilderFolderId = subfolders.firstOrNull { (_, name) ->
+                name.equals("prompt_builder", ignoreCase = true)
+            }?.first ?: return@withContext 0
+
+            val files = runCatching {
+                GoogleDriveClient.listFolderFileMetaDirect(direct.accessToken, promptBuilderFolderId)
+            }.getOrDefault(emptyList())
+            val inboxMeta = files.firstOrNull {
+                it.name.equals("prompt_cards_inbox.json", ignoreCase = true)
+            } ?: return@withContext 0
+
+            val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val lastProcessedMs = prefs.getLong(KEY_LAST_PROMPT_INBOX_MS, 0L)
+            if (!force && inboxMeta.modifiedTimeMs > 0L && inboxMeta.modifiedTimeMs <= lastProcessedMs) {
+                return@withContext 0
+            }
+
+            val rawJson = runCatching {
+                GoogleDriveClient.downloadFileTextDirect(direct.accessToken, inboxMeta.id)
+            }.getOrNull() ?: return@withContext 0
+            val rootObj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return@withContext 0
+            val jsonUpdatedAtMs = rootObj.optLong("updatedAtMs", 0L)
+            val effectiveRemoteMs = maxOf(inboxMeta.modifiedTimeMs, jsonUpdatedAtMs)
+            if (!force && effectiveRemoteMs > 0L && effectiveRemoteMs <= lastProcessedMs) {
+                return@withContext 0
+            }
+
+            val cardsArr = rootObj.optJSONArray("cards") ?: return@withContext 0
+            if (cardsArr.length() == 0) {
+                if (effectiveRemoteMs > lastProcessedMs) {
+                    prefs.edit().putLong(KEY_LAST_PROMPT_INBOX_MS, effectiveRemoteMs).apply()
+                }
+                return@withContext 0
+            }
+
+            if (PromptCardManager.promptCards.isEmpty()) {
+                PromptCardManager.loadCards(app)
+            }
+
+            val thumbsFolderId = resolveCategoryFolderId(app, direct, VaultMediaCategory.THUMBNAILS)
+            var remoteThumbsCache: Map<String, String>? = null
+            val manifest = ConcurrentHashMap(loadManifest(app))
+            val thumbsDir = PersistentStorageResolver.visualThumbsDir(app).apply {
+                if (!exists()) mkdirs()
+            }
+
+            var changedCount = 0
+            for (i in 0 until cardsArr.length()) {
+                val item = cardsArr.optJSONObject(i) ?: continue
+                val entryUpdatedMs = item.optLong("updatedAtMs", 0L)
+                if (!force && entryUpdatedMs > 0L && entryUpdatedMs <= lastProcessedMs) {
+                    continue
+                }
+
+                val entryId = item.optString("id").trim()
+                val entryLabel = item.optString("label").trim()
+                val entryCategory = item.optString("category").trim()
+                val entryMainPrompt = item.optString("mainPrompt").trim()
+                val entryNegPrompt = item.optString("negativePrompt").trim()
+                val thumbFileName = item.optString("thumbnailFileName").trim()
+                if (entryId.isBlank() && entryLabel.isBlank()) {
+                    continue
+                }
+
+                // Resolve & download thumbnail if specified
+                var resolvedThumbUri: Uri? = null
+                if (thumbFileName.isNotBlank()) {
+                    val destFile = File(thumbsDir, thumbFileName)
+                    if (destFile.isFile && destFile.length() > 0L) {
+                        resolvedThumbUri = Uri.fromFile(destFile)
+                    } else if (!thumbsFolderId.isNullOrBlank()) {
+                        if (remoteThumbsCache == null) {
+                            remoteThumbsCache = runCatching {
+                                GoogleDriveClient.listFolderFilesDirect(direct.accessToken, thumbsFolderId)
+                            }.getOrDefault(emptyMap())
+                        }
+                        val remoteId = remoteThumbsCache?.get(thumbFileName)
+                            ?: remoteThumbsCache?.entries?.firstOrNull {
+                                it.key.equals(thumbFileName, ignoreCase = true)
+                            }?.value
+                        if (!remoteId.isNullOrBlank()) {
+                            val ok = runCatching {
+                                GoogleDriveClient.downloadFileDirect(direct.accessToken, remoteId, destFile)
+                                destFile.isFile && destFile.length() > 0L
+                            }.getOrDefault(false)
+                            if (ok) {
+                                val fileUri = Uri.fromFile(destFile)
+                                resolvedThumbUri = fileUri
+                                manifest[fileUri.toString()] = VaultMediaRecord(
+                                    category = VaultMediaCategory.THUMBNAILS,
+                                    cloudFileName = thumbFileName,
+                                    driveFileId = remoteId
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val tagsArr = item.optJSONArray("appliedTags")
+                val entryTags = LinkedHashSet<String>()
+                if (tagsArr != null) {
+                    for (t in 0 until tagsArr.length()) {
+                        val tag = tagsArr.optString(t).trim()
+                        if (tag.isNotBlank()) {
+                            entryTags.add(tag)
+                        }
+                    }
+                }
+
+                val existing = PromptCardManager.promptCards.firstOrNull { c ->
+                    (entryId.isNotBlank() && c.id == entryId) ||
+                        (entryLabel.isNotBlank() &&
+                            c.label.trim().equals(entryLabel, ignoreCase = true) &&
+                            (entryCategory.isBlank() || c.category.trim().equals(entryCategory, ignoreCase = true)))
+                }
+
+                if (existing != null) {
+                    var cardModified = false
+                    if (entryLabel.isNotBlank() && existing.label != entryLabel) {
+                        existing.label = entryLabel
+                        cardModified = true
+                    }
+                    if (entryCategory.isNotBlank() && existing.category != entryCategory) {
+                        existing.category = entryCategory
+                        cardModified = true
+                    }
+                    if (entryMainPrompt.isNotBlank() && existing.mainPrompt != entryMainPrompt) {
+                        existing.mainPrompt = entryMainPrompt
+                        cardModified = true
+                    }
+                    if (entryNegPrompt.isNotBlank() && existing.negativePrompt != entryNegPrompt) {
+                        existing.negativePrompt = entryNegPrompt
+                        cardModified = true
+                    }
+                    if (entryTags.isNotEmpty()) {
+                        if (existing.appliedTags.addAll(entryTags)) {
+                            cardModified = true
+                        }
+                    }
+                    if (resolvedThumbUri != null && existing.thumbnailUri != resolvedThumbUri) {
+                        existing.thumbnailUri = resolvedThumbUri
+                        cardModified = true
+                    }
+                    if (cardModified) {
+                        changedCount++
+                    }
+                } else if (entryLabel.isNotBlank()) {
+                    val newCard = PromptCard(
+                        id = entryId.ifBlank { java.util.UUID.randomUUID().toString() },
+                        label = entryLabel,
+                        mainPrompt = entryMainPrompt,
+                        negativePrompt = entryNegPrompt,
+                        thumbnailUri = resolvedThumbUri,
+                        category = entryCategory.ifBlank { "未分類" },
+                        appliedTags = entryTags.toMutableSet(),
+                        useIndividualRandomizer = item.optBoolean("useIndividualRandomizer", false),
+                        randomizerProbability = item.optInt("randomizerProbability", 50).coerceIn(0, 100)
+                    )
+                    PromptCardManager.promptCards.add(newCard)
+                    changedCount++
+                }
+            }
+
+            if (changedCount > 0) {
+                saveManifest(app, manifest)
+                PromptCardManager.saveCards(app)
+                onCardsUpdated?.invoke()
+                Log.i(TAG, "Pulled $changedCount prompt card updates from Drive inbox")
+            }
+            if (effectiveRemoteMs > lastProcessedMs) {
+                prefs.edit().putLong(KEY_LAST_PROMPT_INBOX_MS, effectiveRemoteMs).apply()
+            }
+            changedCount
+        } catch (e: Exception) {
+            Log.w(TAG, "pullPromptCardInboxIfNeeded failed: ${e.message}")
+            0
+        } finally {
+            promptInboxRunning.set(false)
+        }
     }
 
     /**

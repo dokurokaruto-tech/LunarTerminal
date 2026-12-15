@@ -3103,6 +3103,12 @@ internal object VisualCloudDiffSync {
         PromptCardManager.loadCards(app)
         PresetManager.loadPresets(app)
         runCatching {
+            DriveBackupSync.pullPromptCardInboxIfNeeded(
+                context = app,
+                force = true
+            )
+        }
+        runCatching {
             DriveBackupSync.restoreBrokenThumbnailsFromDrive(
                 context = app,
                 onProgress = { msg -> onDetail(msg) }
