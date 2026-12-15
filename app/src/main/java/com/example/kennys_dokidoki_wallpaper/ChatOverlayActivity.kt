@@ -11197,8 +11197,17 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         if (climaxTurn.isNotBlank()) {
             turnParts.add(climaxTurn)
         }
-        if (isPachinko && sGameConfig.enabled && !allowMazoAddress && !sGameState.hasCompletedLv3Climax) {
-            turnParts.add(PachinkoSGamePolicy.effectivePreSadisticNoMazoRule(sGameConfig))
+        if (isPachinko && sGameConfig.enabled && !allowMazoAddress) {
+            val isAffectionateTurn = sGameState.isInRouteRush(PachinkoSGamePolicy.Route.AFFECTIONATE) ||
+                baseExtraTurnDirective.contains("甘々RUSH") ||
+                baseExtraTurnDirective.contains("甘々アピール")
+            if (isAffectionateTurn) {
+                if (!baseExtraTurnDirective.contains("純愛ラブラブ・甘々専用ガード")) {
+                    turnParts.add(PachinkoSGamePolicy.AFFECTIONATE_PURE_LOVE_GUARD)
+                }
+            } else if (!sGameState.hasCompletedLv3Climax) {
+                turnParts.add(PachinkoSGamePolicy.effectivePreSadisticNoMazoRule(sGameConfig))
+            }
         }
         if (isPachinko && sGameConfig.enabled && isSuggestEnabled && sGameState.hasCompletedLv3Climax) {
             val postLv3Suggest = sGameConfig.postLv3SuggestRule.trim()

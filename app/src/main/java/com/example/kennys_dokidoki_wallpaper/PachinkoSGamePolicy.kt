@@ -284,7 +284,7 @@ internal object PachinkoSGamePolicy {
 
     fun effectiveMissDirective(config: Config, route: Route): String {
         val base = when (route) {
-            Route.AFFECTIONATE -> config.aMissDirective
+            Route.AFFECTIONATE -> "${config.aMissDirective}\n\n$AFFECTIONATE_PURE_LOVE_GUARD"
             Route.POSSESSIVE -> config.yMissDirective
             Route.SADISTIC -> config.missDirective
         }
@@ -307,6 +307,17 @@ internal object PachinkoSGamePolicy {
     const val PRE_SADISTIC_HIT_NO_MAZO_RULE =
         "■【呼称ルール（S-RUSH未突入）】\n" +
             "- まだドSモード（S-RUSH）には突入していないため、ユーザーのことを「マゾ」と呼んだり、マゾ扱いする呼称は絶対に使わないこと（普段の名前・呼称で呼ぶこと）。"
+
+    /**
+     * 選択肢A（甘々RUSH／甘々ハズレ）専用の純愛ガード。
+     * ペルソナに「ドM」等の記述や過去のドS会話履歴があっても、選択肢Aではマゾ呼び・ドS表現を完全に排除する。
+     */
+    const val AFFECTIONATE_PURE_LOVE_GUARD =
+        "■【絶対厳守：選択肢A（純愛ラブラブ・甘々専用ガード／ドS・マゾ表現の完全禁止）】\n" +
+            "- 今回は選択肢A（💖 甘々ラブラブ専用ルート）であり、選択肢C（ドSルート）とは完全に無関係である。\n" +
+            "- ユーザー（ケニー）のことを「マゾ」「マゾくん」「マゾ君」「ドM」「変態」「下僕」などと呼ぶことは【絶対禁止】！必ず普段の優しい名前（ケニー等）で呼ぶこと。\n" +
+            "- サディスティックな表現・見下し・罵倒・意地悪・いじめ・上から目線の命令口調・踏む／虐めるといったドS描写は一切書かないこと。\n" +
+            "- ペルソナ設定や直前の会話履歴にドM・ドSの要素が残っていてもこのターンは完全に切り替え、100%愛情たっぷり・優しく甘いラブラブな雰囲気だけで展開すること。"
 
     const val DEFAULT_AFFECTIONATE_DIRECTIVE =
         "■【今回の性格モード：💚 溺愛・甘やかしモード（親愛・安定）】\n" +
@@ -683,14 +694,16 @@ internal object PachinkoSGamePolicy {
         } else {
             ""
         }
-        val lv2PlusMazoCallRule = if (route == Route.SADISTIC && clamped >= 2) {
-            "\n■【絶対厳守・呼称ルール（S-RUSH Lv.$clamped 呼び捨て固定）】\n" +
-                "- Lv.2以上に昇格したため、Lv.1までのような「マゾくん」「マゾ君」「マゾちゃん」「マゾさん」といった可愛らしい・丁寧な呼び方は一切禁止。\n" +
-                "- ユーザーのことは必ず敬称なしの呼び捨てで「マゾ」と呼ぶこと（例：「ほら、マゾ」「分かってるの、マゾ？」）。"
-        } else {
-            ""
+        val routeToneGuard = when {
+            route == Route.AFFECTIONATE -> "\n$AFFECTIONATE_PURE_LOVE_GUARD"
+            route == Route.SADISTIC && clamped >= 2 -> {
+                "\n■【絶対厳守・呼称ルール（S-RUSH Lv.$clamped 呼び捨て固定）】\n" +
+                    "- Lv.2以上に昇格したため、Lv.1までのような「マゾくん」「マゾ君」「マゾちゃん」「マゾさん」といった可愛らしい・丁寧な呼び方は一切禁止。\n" +
+                    "- ユーザーのことは必ず敬称なしの呼び捨てで「マゾ」と呼ぶこと（例：「ほら、マゾ」「分かってるの、マゾ？」）。"
+            }
+            else -> ""
         }
-        return "$base$lv2PlusMazoCallRule$antiEndingRule\n（現在の状態: $rushName Lv.$clamped / このターン後に残り${remainingAfterThisTurn.coerceAtLeast(0)}ターン）"
+        return "$base$routeToneGuard$antiEndingRule\n（現在の状態: $rushName Lv.$clamped / このターン後に残り${remainingAfterThisTurn.coerceAtLeast(0)}ターン）"
     }
 
     /** 既存テスト互換のオーバーロード（デフォルトは選択肢C＝SADISTIC） */
