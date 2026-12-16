@@ -64,4 +64,32 @@
         <item name="android:windowMinWidthMajor">50%</item>
         <item name="android:windowMinWidthMinor">92%</item>
     </style>
+    <!-- Apple Music 風の浮遊ダークポップアップ用テーマ（総合設定以外の全機能設定で使用） -->
+    <style name="ThemeOverlay.Kennys.ApplePopup" parent="Theme.Material3.Dark.Dialog">
+        <item name="colorPrimary">#FA2D48</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">#3A161C</item>
+        <item name="colorOnPrimaryContainer">#FFD9DF</item>
+        <item name="colorSecondary">#8E8E93</item>
+        <item name="colorSecondaryContainer">#242428</item>
+        <item name="colorOnSecondaryContainer">#F5F5F7</item>
+        <item name="colorError">#FF453A</item>
+        <item name="colorOutline">#2C2C30</item>
+        <item name="colorOutlineVariant">#26262A</item>
+        <item name="colorSurface">#141418</item>
+        <item name="colorSurfaceContainerLow">#1C1C1E</item>
+        <item name="colorOnSurface">#F5F5F7</item>
+        <item name="colorSurfaceVariant">#242428</item>
+        <item name="colorOnSurfaceVariant">#8E8E93</item>
+        <item name="android:colorBackground">#141418</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.68</item>
+        <item name="android:windowMinWidthMajor">50%</item>
+        <item name="android:windowMinWidthMinor">92%</item>
+    </style>
 </resources>

@@ -3,7 +3,7 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#1C1B1F">
+    android:background="#0B0B0D">
 
     <!-- ヘッダー -->
     <LinearLayout
@@ -22,13 +22,13 @@
             android:background="?attr/selectableItemBackgroundBorderless"
             android:src="@android:drawable/ic_menu_revert"
             android:contentDescription="Back"
-            app:tint="#D0BCFF" />
+            app:tint="#FA2D48" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="LOCAL LLM MANAGER"
-            android:textColor="#D0BCFF"
+            android:textColor="#FA2D48"
             android:textSize="18sp"
             android:textStyle="bold"
             android:letterSpacing="0.1"
@@ -52,7 +52,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="NEW MODEL DOWNLOAD"
-                android:textColor="#D0BCFF"
+                android:textColor="#FA2D48"
                 android:textSize="12sp"
                 android:textStyle="bold"
                 android:letterSpacing="0.2" />
@@ -75,14 +75,14 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
                 android:text="DOWNLOAD START"
-                android:backgroundTint="#D0BCFF"
+                android:backgroundTint="#FA2D48"
                 android:textColor="#000000"
                 android:textStyle="bold" />
 
             <View
                 android:layout_width="match_parent"
                 android:layout_height="1dp"
-                android:background="#2B2930"
+                android:background="#1C1C1E"
                 android:layout_marginTop="32dp"
                 android:layout_marginBottom="32dp" />
 
@@ -107,7 +107,7 @@
                     android:layout_height="20dp"
                     android:importantForAccessibility="no"
                     android:src="@drawable/ic_md3_psychology"
-                    app:tint="#D0BCFF" />
+                    app:tint="#FA2D48" />
 
                 <LinearLayout
                     android:layout_width="0dp"
@@ -146,7 +146,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="INSTALLED MODELS"
-                android:textColor="#D0BCFF"
+                android:textColor="#FA2D48"
                 android:textSize="12sp"
                 android:textStyle="bold"
                 android:letterSpacing="0.2" />
