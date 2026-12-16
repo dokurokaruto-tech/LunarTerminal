@@ -20,6 +20,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -28,6 +32,7 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 data class LunarScriptItem(
     val fileName: String,
@@ -481,6 +486,72 @@ internal object LunarDriveScriptHelper {
             JSONObject().put("id", id).put("name", fileName)
         }
     }
+
+    private val sharedHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+
+    suspend fun httpRequest(
+        url: String,
+        method: String,
+        headersObj: JSONObject?,
+        body: String?,
+        timeoutMs: Long
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+            throw IllegalArgumentException("URL は http:// または https:// で始まる必要があります")
+        }
+        val normalizedMethod = method.trim().uppercase(Locale.US).ifBlank { "GET" }
+        val safeTimeout = timeoutMs.coerceIn(2_000L, 60_000L)
+        val client = sharedHttpClient.newBuilder()
+            .connectTimeout(safeTimeout, TimeUnit.MILLISECONDS)
+            .readTimeout(safeTimeout, TimeUnit.MILLISECONDS)
+            .writeTimeout(safeTimeout, TimeUnit.MILLISECONDS)
+            .build()
+
+        var contentType: String? = null
+        val reqBuilder = Request.Builder().url(cleanUrl)
+        if (headersObj != null) {
+            val keys = headersObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = headersObj.optString(k, "")
+                if (k.equals("content-type", ignoreCase = true)) {
+                    contentType = v
+                }
+                reqBuilder.header(k, v)
+            }
+        }
+
+        val allowsBody = normalizedMethod != "GET" && normalizedMethod != "HEAD"
+        val reqBody = if (allowsBody) {
+            val mediaType = (contentType ?: "application/json; charset=utf-8").toMediaTypeOrNull()
+            (body ?: "").toRequestBody(mediaType)
+        } else {
+            null
+        }
+        reqBuilder.method(normalizedMethod, reqBody)
+
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            val respBody = resp.body?.string().orEmpty()
+            val respHeaders = JSONObject()
+            for (i in 0 until resp.headers.size) {
+                respHeaders.put(resp.headers.name(i).lowercase(Locale.US), resp.headers.value(i))
+            }
+            JSONObject()
+                .put("ok", resp.isSuccessful)
+                .put("status", resp.code)
+                .put("headers", respHeaders)
+                .put("body", respBody)
+        }
+    }
 }
 
 interface LunarScriptHost {
@@ -488,6 +559,8 @@ interface LunarScriptHost {
     fun getPickedFile(fileId: String): PickedFileInfo?
     suspend fun onPrompt(title: String, defaultValue: String, hint: String): String?
     suspend fun onConfirm(title: String, message: String): Boolean
+    suspend fun onOpenUi(title: String, html: String, bindBridge: (WebView) -> Unit)
+    fun onCloseUi()
     fun onLog(message: String)
     fun onProgress(percent: Int, status: String)
     fun onFinished(success: Boolean, errorMessage: String?)
@@ -501,43 +574,16 @@ class LunarScriptRunner(
     private var scopeJob: Job = SupervisorJob()
     private var scope: CoroutineScope = CoroutineScope(scopeJob + Dispatchers.IO)
     private var webView: WebView? = null
+    private var uiWebView: WebView? = null
 
     @Volatile
     private var isRunning = false
 
     fun isRunning(): Boolean = isRunning
 
-    @SuppressLint("SetJavaScriptEnabled")
-    fun runScript(script: LunarScriptItem) {
-        cancel()
-        scopeJob = SupervisorJob()
-        scope = CoroutineScope(scopeJob + Dispatchers.IO)
-        isRunning = true
-
-        mainHandler.post {
-            val wv = WebView(context.applicationContext).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                webChromeClient = object : WebChromeClient() {
-                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
-                        consoleMessage?.message()?.let { msg ->
-                            host.onLog("[JS] $msg")
-                        }
-                        return true
-                    }
-                }
-                addJavascriptInterface(JsBridge(), "AndroidBridge")
-            }
-            webView = wv
-
-            val escapedCode = JSONObject.quote(script.code)
-            val html = """
-<!doctype html>
-<html>
-<head><meta charset="utf-8"></head>
-<body>
-<script>
+    private fun buildLunarBootstrapJs(): String = """
 (function() {
+  if (window.Lunar && window.__lunarResolve) return;
   let seq = 1;
   const pending = new Map();
 
@@ -573,6 +619,21 @@ class LunarScriptRunner(
     progress: (percent, status) => AndroidBridge.progress(Number(percent) || 0, String(status || "")),
     toast: (msg) => AndroidBridge.toast(String(msg || "")),
     copy: (text) => AndroidBridge.copy(String(text || "")),
+    closeUi: () => AndroidBridge.closeUi(),
+    openUi: (html, title) => callNative("openUi", {
+      html: String(html == null ? "" : html),
+      title: String(title || "Lunar Script")
+    }),
+    httpRequest: (opts) => {
+      const o = (typeof opts === "string") ? { url: opts } : (opts || {});
+      return callNative("httpRequest", {
+        url: String(o.url || ""),
+        method: String(o.method || "GET"),
+        headers: (o.headers && typeof o.headers === "object") ? o.headers : {},
+        body: (o.body == null) ? null : (typeof o.body === "string" ? o.body : JSON.stringify(o.body)),
+        timeoutMs: Number(o.timeoutMs) || 20000
+      });
+    },
     pickFile: (mimeType) => callNative("pickFile", { mimeType: mimeType || "*/*" }),
     prompt: (title, defaultValue, hint) => callNative("prompt", {
       title: String(title || "入力"),
@@ -601,7 +662,51 @@ class LunarScriptRunner(
       mimeType: String(mimeType || "text/plain")
     })
   };
+})();
+""".trimIndent()
 
+    private fun injectBridgeIntoHtml(rawHtml: String): String {
+        val scriptTag = "<script>\n${buildLunarBootstrapJs()}\n</script>"
+        val headMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(rawHtml)
+        return if (headMatch != null) {
+            rawHtml.substring(0, headMatch.range.last + 1) + "\n" + scriptTag + "\n" + rawHtml.substring(headMatch.range.last + 1)
+        } else {
+            scriptTag + "\n" + rawHtml
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun runScript(script: LunarScriptItem) {
+        cancel()
+        scopeJob = SupervisorJob()
+        scope = CoroutineScope(scopeJob + Dispatchers.IO)
+        isRunning = true
+
+        mainHandler.post {
+            val wv = WebView(context.applicationContext).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                webChromeClient = object : WebChromeClient() {
+                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                        consoleMessage?.message()?.let { msg ->
+                            host.onLog("[JS] $msg")
+                        }
+                        return true
+                    }
+                }
+                addJavascriptInterface(JsBridge { webView }, "AndroidBridge")
+            }
+            webView = wv
+
+            val escapedCode = JSONObject.quote(script.code)
+            val html = """
+<!doctype html>
+<html>
+<head><meta charset="utf-8"></head>
+<body>
+<script>
+${buildLunarBootstrapJs()}
+(function() {
   async function __run() {
     try {
       const userCode = $escapedCode;
@@ -628,21 +733,25 @@ class LunarScriptRunner(
     fun cancel() {
         isRunning = false
         scopeJob.cancel()
+        host.onCloseUi()
         mainHandler.post {
+            uiWebView = null
             webView?.stopLoading()
             webView?.destroy()
             webView = null
         }
     }
 
-    private fun resolveJs(callId: Int, ok: Boolean, payloadJson: String) {
+    private fun resolveJs(target: WebView?, callId: Int, ok: Boolean, payloadJson: String) {
         val quoted = JSONObject.quote(payloadJson)
         mainHandler.post {
-            webView?.evaluateJavascript("window.__lunarResolve($callId, $ok, $quoted);", null)
+            target?.evaluateJavascript("window.__lunarResolve($callId, $ok, $quoted);", null)
         }
     }
 
-    private inner class JsBridge {
+    private inner class JsBridge(
+        private val targetWebViewProvider: () -> WebView?
+    ) {
         @JavascriptInterface
         fun log(message: String) {
             host.onLog(message)
@@ -669,6 +778,11 @@ class LunarScriptRunner(
         }
 
         @JavascriptInterface
+        fun closeUi() {
+            host.onCloseUi()
+        }
+
+        @JavascriptInterface
         fun finish(success: Boolean, errorMessage: String) {
             isRunning = false
             host.onFinished(success, errorMessage.takeIf { it.isNotBlank() })
@@ -680,6 +794,26 @@ class LunarScriptRunner(
                 try {
                     val args = runCatching { JSONObject(argsJson) }.getOrDefault(JSONObject())
                     val resultJson: String = when (method) {
+                        "openUi" -> {
+                            val title = args.optString("title", "Lunar Script")
+                            val rawHtml = args.optString("html", "")
+                            val wrapped = injectBridgeIntoHtml(rawHtml)
+                            host.onOpenUi(title, wrapped) { dialogWv ->
+                                uiWebView = dialogWv
+                                dialogWv.addJavascriptInterface(JsBridge { uiWebView }, "AndroidBridge")
+                            }
+                            uiWebView = null
+                            "true"
+                        }
+
+                        "httpRequest" -> {
+                            val url = args.optString("url", "")
+                            val reqMethod = args.optString("method", "GET")
+                            val headers = args.optJSONObject("headers")
+                            val body = if (args.isNull("body")) null else args.optString("body", "")
+                            val timeoutMs = args.optLong("timeoutMs", 20_000L)
+                            LunarDriveScriptHelper.httpRequest(url, reqMethod, headers, body, timeoutMs).toString()
+                        }
                         "pickFile" -> {
                             val mime = args.optString("mimeType", "*/*").ifBlank { "*/*" }
                             val picked = host.onPickFile(mime)
@@ -754,11 +888,11 @@ class LunarScriptRunner(
 
                         else -> throw IllegalArgumentException("未対応のAPIです: $method")
                     }
-                    resolveJs(callId, true, resultJson)
+                    resolveJs(targetWebViewProvider(), callId, true, resultJson)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
-                    resolveJs(callId, false, JSONObject.quote(t.message ?: t.javaClass.simpleName))
+                    resolveJs(targetWebViewProvider(), callId, false, JSONObject.quote(t.message ?: t.javaClass.simpleName))
                 }
             }
         }

@@ -1,5 +1,7 @@
 package com.example.kennys_dokidoki_wallpaper
 
+import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -16,9 +18,14 @@ import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
+import android.webkit.WebView
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -141,6 +148,8 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
     private val logBuilder = StringBuilder()
     private var activeNativeJob: Job? = null
     private var isSyncingScripts = false
+    private var activeScriptUiDialog: Dialog? = null
+    private var activeScriptUiDeferred: CompletableDeferred<Unit>? = null
 
     private val pickFileLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         val deferred = pendingFilePick
@@ -197,6 +206,10 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
     override fun onDestroy() {
         pendingFilePick?.complete(null)
         pendingFilePick = null
+        activeScriptUiDialog?.dismiss()
+        activeScriptUiDialog = null
+        activeScriptUiDeferred?.complete(Unit)
+        activeScriptUiDeferred = null
         activeNativeJob?.cancel()
         LunarScreenAgentService.lastStateChangeListener = null
         runner.cancel()
@@ -1866,6 +1879,105 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
                 .show()
             deferred.await()
         }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override suspend fun onOpenUi(title: String, html: String, bindBridge: (WebView) -> Unit) {
+        val deferred = CompletableDeferred<Unit>()
+        withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) {
+                deferred.complete(Unit)
+                return@withContext
+            }
+            activeScriptUiDialog?.dismiss()
+            activeScriptUiDeferred?.complete(Unit)
+            activeScriptUiDeferred = deferred
+
+            val dialog = Dialog(this@ScriptsActivity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+            dialog.window?.apply {
+                setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                statusBarColor = Color.parseColor("#090A0F")
+                navigationBarColor = Color.parseColor("#090A0F")
+            }
+
+            val container = FrameLayout(this@ScriptsActivity).apply {
+                setBackgroundColor(Color.parseColor("#090A0F"))
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+
+            val wv = WebView(this@ScriptsActivity).apply {
+                setBackgroundColor(Color.parseColor("#090A0F"))
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.databaseEnabled = true
+                settings.allowFileAccess = false
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
+                webChromeClient = object : WebChromeClient() {
+                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                        consoleMessage?.message()?.let { msg -> onLog("[UI] $msg") }
+                        return true
+                    }
+                }
+            }
+            bindBridge(wv)
+            container.addView(wv)
+            ViewCompat.setOnApplyWindowInsetsListener(container) { v, insets ->
+                val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
+
+            dialog.setContentView(container)
+            dialog.setCancelable(true)
+            dialog.setCanceledOnTouchOutside(false)
+            dialog.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    wv.evaluateJavascript(
+                        "(function(){try{return (typeof window.__lunarOnBack==='function'&&window.__lunarOnBack())?'handled':'close';}catch(e){return 'close';}})();"
+                    ) { result ->
+                        if (result == null || !result.contains("handled")) {
+                            dialog.dismiss()
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            dialog.setOnDismissListener {
+                if (activeScriptUiDialog === dialog) {
+                    activeScriptUiDialog = null
+                }
+                if (activeScriptUiDeferred === deferred) {
+                    activeScriptUiDeferred = null
+                }
+                runCatching {
+                    wv.stopLoading()
+                    wv.destroy()
+                }
+                deferred.complete(Unit)
+            }
+
+            activeScriptUiDialog = dialog
+            wv.loadDataWithBaseURL("https://lunar.local/", html, "text/html", "UTF-8", null)
+            dialog.show()
+        }
+        deferred.await()
+    }
+
+    override fun onCloseUi() {
+        runOnUiThread {
+            activeScriptUiDialog?.dismiss()
+            activeScriptUiDialog = null
+        }
+    }
 
     override fun onLog(message: String) {
         runOnUiThread {
