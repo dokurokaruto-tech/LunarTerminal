@@ -2427,9 +2427,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     private var pendingGrowthCompensationSeq: Int = -1
     private var pendingGrowthPreDrawListener: android.view.ViewTreeObserver.OnPreDrawListener? = null
 
-    /** チャット画面のダイアログ類だけ本物の Material Design 3（Google公式アプリ風）を当てるためのコンテキスト */
+    /** チャット画面のダイアログ類を Apple Music 風のポップアップテーマで統一するためのコンテキスト */
     private val md3Context: Context by lazy {
-        ContextThemeWrapper(this, com.google.android.material.R.style.Theme_Material3_Dark_NoActionBar)
+        AppleMusicSettingsUi.wrapContext(this)
     }
 
     private fun md3Color(attr: Int): Int = MaterialColors.getColor(md3Context, attr, 0)
@@ -3464,13 +3464,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             val priorityMap = allTagsOrdered.withIndex().associate { it.value to it.index }
             val tags = currentImageEntry?.tags?.toList()?.sortedBy { priorityMap[it] ?: Int.MAX_VALUE } ?: emptyList()
             
-            val dialog = MaterialAlertDialogBuilder(md3Context).create()
+            val dialog = ApplePopupAlertDialogBuilder(md3Context).create()
             
             val dialogView = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(64, 64, 64, 64)
                 background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(android.graphics.Color.parseColor("#1C1B1F"))
+                    setColor(android.graphics.Color.parseColor("#141418"))
                     setStroke(3, android.graphics.Color.parseColor("#49454F"))
                     cornerRadius = 48f
                 }
@@ -3481,7 +3481,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
                 addView(TextView(this@ChatOverlayActivity).apply {
                     text = "ACTIVE CONTEXT"
-                    setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+                    setTextColor(android.graphics.Color.parseColor("#FA2D48"))
                     textSize = 12f
                     letterSpacing = 0.2f
                     setTypeface(null, android.graphics.Typeface.BOLD)
@@ -3530,7 +3530,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                             gravity = android.view.Gravity.CENTER_VERTICAL
                             setPadding(48, 32, 48, 32)
                             background = android.graphics.drawable.GradientDrawable().apply {
-                                setColor(android.graphics.Color.parseColor("#2B2930"))
+                                setColor(android.graphics.Color.parseColor("#1C1C1E"))
                                 setStroke(2, android.graphics.Color.parseColor("#49454F"))
                                 cornerRadius = 24f
                             }
@@ -3543,7 +3543,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                             
                             addView(TextView(this@ChatOverlayActivity).apply {
                                 text = "# "
-                                setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+                                setTextColor(android.graphics.Color.parseColor("#FA2D48"))
                                 textSize = 16f
                                 setTypeface(null, android.graphics.Typeface.BOLD)
                             })
@@ -3567,7 +3567,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                             
                             addView(TextView(this@ChatOverlayActivity).apply {
                                 text = "EDIT"
-                                setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+                                setTextColor(android.graphics.Color.parseColor("#FA2D48"))
                                 textSize = 12f
                                 letterSpacing = 0.1f
                                 setTypeface(null, android.graphics.Typeface.BOLD)
@@ -3591,7 +3591,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 2).apply {
                         setMargins(0, 48, 0, 32)
                     }
-                    setBackgroundColor(android.graphics.Color.parseColor("#2B2930"))
+                    setBackgroundColor(android.graphics.Color.parseColor("#1C1C1E"))
                 })
 
                 val viewAllPromptsBtn = LinearLayout(this@ChatOverlayActivity).apply {
@@ -3599,7 +3599,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     gravity = android.view.Gravity.CENTER
                     setPadding(32, 24, 32, 24)
                     background = android.graphics.drawable.GradientDrawable().apply {
-                        setColor(android.graphics.Color.parseColor("#2B2930"))
+                        setColor(android.graphics.Color.parseColor("#1C1C1E"))
                         setStroke(2, android.graphics.Color.parseColor("#49454F"))
                         cornerRadius = 24f
                     }
@@ -3612,7 +3612,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     
                     addView(TextView(this@ChatOverlayActivity).apply {
                         text = ChatInstructionCopy.TITLE
-                        setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+                        setTextColor(android.graphics.Color.parseColor("#FA2D48"))
                         textSize = 14f
                         letterSpacing = 0.1f
                         setTypeface(null, android.graphics.Typeface.BOLD)
@@ -3629,7 +3629,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     gravity = android.view.Gravity.CENTER
                     setPadding(32, 24, 32, 24)
                     background = android.graphics.drawable.GradientDrawable().apply {
-                        setColor(android.graphics.Color.parseColor("#1C1B1F"))
+                        setColor(android.graphics.Color.parseColor("#141418"))
                         cornerRadius = 24f
                     }
                     
@@ -3741,7 +3741,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             generateFirstLine(currentInput)
             return
         }
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("最初のセリフを生成")
             .setMessage("入力中の文章を生成したセリフに置き換えますか？")
             .setPositiveButton("生成して置き換える") { _, _ -> generateFirstLine(currentInput) }
@@ -3848,7 +3848,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             setFirstLine(generated)
             return
         }
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("入力欄が変更されました")
             .setMessage("生成中に入力した文章があります。生成文で置き換えるか、末尾へ追加できます。")
             .setPositiveButton("置き換える") { _, _ -> setFirstLine(generated) }
@@ -4019,8 +4019,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
      * 開くたびに必ずモデルリストを最新化してから表示する。
      */
     private fun showMaterialModelPicker() {
-        // ベースラインの Material3（ダーク）テーマで包み、この画面だけ本物の MD3 配色にする
-        val md3 = ContextThemeWrapper(this, com.google.android.material.R.style.Theme_Material3_Dark_NoActionBar)
+        // Apple Music 風ポップアップテーマで統一する
+        val md3 = AppleMusicSettingsUi.wrapContext(this)
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         val currentModel = prefs.getString("chat_openrouter_model", null)
 
@@ -4713,7 +4713,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 setPadding(24.dp(), 8.dp(), 24.dp(), 4.dp())
                 addView(nameLayout)
             }
-            val addDialog = MaterialAlertDialogBuilder(md3Context)
+            val addDialog = ApplePopupAlertDialogBuilder(md3Context)
                 .setTitle("Suggestプロフィールを追加")
                 .setView(addContent)
                 .setNegativeButton("キャンセル", null)
@@ -4746,7 +4746,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
             captureCurrentProfile()
             val deleting = profiles[selectedProfileIndex]
-            MaterialAlertDialogBuilder(md3Context)
+            ApplePopupAlertDialogBuilder(md3Context)
                 .setTitle("プロフィールを削除")
                 .setMessage("「${deleting.name}」を削除しますか？")
                 .setNegativeButton("キャンセル", null)
@@ -4853,7 +4853,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         bindSelectedProfile()
         bindSelectedTargetLength()
 
-        val dialog = MaterialAlertDialogBuilder(md3Context)
+        val dialog = ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("サジェスト設定")
             .setView(content)
             .setNegativeButton("キャンセル", null)
@@ -4953,7 +4953,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val customInputIndex = choices.size
         val labels = (choices.map { it.title } + "✏️ OpenRouterモデルIDを直接入力...").toTypedArray()
 
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("サジェスト再生成専用モデルを選択")
             .setItems(labels) { _, which ->
                 if (which == customInputIndex) {
@@ -4963,7 +4963,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         setSingleLine(true)
                         setPadding(20.dp(), 16.dp(), 20.dp(), 16.dp())
                     }
-                    MaterialAlertDialogBuilder(md3Context)
+                    ApplePopupAlertDialogBuilder(md3Context)
                         .setTitle("OpenRouterモデルIDを直接入力")
                         .setView(input)
                         .setNegativeButton("キャンセル", null)
@@ -5127,7 +5127,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             return
         }
 
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("チャットのリセット")
             .setMessage("現在の会話履歴をすべて消去し、最初からやり直しますか？\n保存されていないデータは失われます。")
             .setPositiveButton("リセット") { _, _ ->
@@ -5298,7 +5298,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             setText(userNode.text)
             setTextColor(Color.WHITE)
         }
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("メッセージを編集して再送信")
             .setView(input)
             .setPositiveButton("送信") { _, _ ->
@@ -5691,7 +5691,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         setSingleLine(true)
                         setSelection(text.length)
                     }
-                    com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+                    ApplePopupAlertDialogBuilder(dialogContext)
                         .setTitle("${slot.label} のカラーコード")
                         .setView(input)
                         .setPositiveButton("適用") { _, _ ->
@@ -5740,7 +5740,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         container.addView(logBtn)
 
-        com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+        ApplePopupAlertDialogBuilder(dialogContext)
             .setTitle("⚡ パチンコ激アツ 設定")
             .setView(scroll)
             .setNeutralButton("初期の原色に戻す") { _, _ ->
@@ -6007,7 +6007,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val baseAddonInitial = if (currentOv.has("promptAddon")) currentOv.optString("promptAddon", "") else ""
         val etPromptAddon = makeEditRow("このUI専用の追加演出プロンプト（任意）", baseAddonInitial)
 
-        MaterialAlertDialogBuilder(dialogContext)
+        ApplePopupAlertDialogBuilder(dialogContext)
             .setTitle("⚙ ${preset.name} 専用設定")
             .setView(scroll)
             .setPositiveButton("保存して適用") { _, _ ->
@@ -6321,7 +6321,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         container.addView(syncHintTv)
 
-        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+        val dialog = ApplePopupAlertDialogBuilder(dialogContext)
             .setTitle("🎰 パチンコ 3属性性格ルーレット設定")
             .setView(scroll)
             .setNeutralButton("初期値に戻す") { _, _ ->
@@ -6452,7 +6452,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         scroll.addView(tv)
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
 
-        com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+        ApplePopupAlertDialogBuilder(dialogContext)
             .setTitle("📋 タッチ／ジェスチャー診断ログ")
             .setView(scroll)
             .setPositiveButton("📋 全文コピー") { _, _ ->
@@ -7468,7 +7468,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
      * Material Design 3 の選択画面：タグごとに「どの性格を発動させるか」を選ぶ。
      */
     private fun showTagVariantPickerDialog(imageKey: String, multiTags: List<String>) {
-        val (_, view) = Md3PopupDialog.inflate(this, R.layout.dialog_tag_variant_picker)
+        val (_, view) = AppleMusicSettingsUi.inflatePopupLayout(this, R.layout.dialog_tag_variant_picker)
         val sections = view.findViewById<LinearLayout>(R.id.ll_variant_picker_sections)
 
         val selections = mutableMapOf<String, String>()
@@ -7542,7 +7542,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             sections.addView(group)
         }
 
-        val dialog = Md3PopupDialog.show(this, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(this, view)
 
         view.findViewById<View>(R.id.btn_variant_picker_close).setOnClickListener {
             dialog.dismiss()
@@ -7700,7 +7700,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 add("推論・エフォート設定（現在: $reasoningSummary）" to { showReasoningOptions() })
             }
         }
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("チャットオプション")
             .setItems(entries.map { it.first }.toTypedArray()) { _, which ->
                 entries.getOrNull(which)?.second?.invoke()
@@ -7721,7 +7721,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         } else {
             efforts.indexOf(currentEffort).let { if (it >= 0) it + 1 else 2 }
         }
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("推論（思考）とエフォート設定")
             .setSingleChoiceItems(labels, current) { dialog, which ->
                 dialog.dismiss()
@@ -7754,7 +7754,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val tvValue = TextView(md3Context).apply {
             textSize = 20f
             setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+            setTextColor(android.graphics.Color.parseColor("#FA2D48"))
         }
         val tvDetail = TextView(md3Context).apply {
             textSize = 12f
@@ -7849,7 +7849,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         container.addView(rangeRow)
         container.addView(presetRow)
 
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("返信の目標文字数")
             .setView(container)
             .setPositiveButton("保存") { _, _ ->
@@ -7867,7 +7867,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     private fun showReplyNoticeOptions() {
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("返信通知（開始・完了）")
             .setSingleChoiceItems(arrayOf("OFF", "ON"), if (ChatReplyNotifications.enabled(this)) { 1 } else { 0 }) { dialog, which ->
                 dialog.dismiss()
@@ -7904,7 +7904,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             addView(cbDelete)
             addView(cbApplyToOthers)
         }
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("新しいチャットを開始")
             .setView(content)
             .setPositiveButton("開始") { _, _ ->
@@ -8443,7 +8443,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         gravity = android.view.Gravity.CENTER
                         setPadding(8.dp(), 6.dp(), 8.dp(), 6.dp())
                         setOnClickListener {
-                            MaterialAlertDialogBuilder(md3Context)
+                            ApplePopupAlertDialogBuilder(md3Context)
                                 .setTitle("ローカルから削除")
                                 .setMessage("「${dpPreset.displayTitle}」をこの端末から削除しますか？（Googleドライブ上のファイルは残ります）")
                                 .setPositiveButton("削除") { _, _ ->
@@ -8550,7 +8550,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                                 val title = e.localPreset?.displayTitle ?: e.meta.name.removeSuffix(".json")
                                 "$status $title (${e.meta.name})"
                             }.toTypedArray()
-                            MaterialAlertDialogBuilder(md3Context)
+                            ApplePopupAlertDialogBuilder(md3Context)
                                 .setTitle("DriveのUIプリセットを選択してDL")
                                 .setItems(labels) { _, which ->
                                     val picked = entries[which]
@@ -8755,7 +8755,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             rootContainer.addView(btnVoiceConfig)
         }
 
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setView(dialogView)
             .setPositiveButton("閉じる", null)
             .show()
@@ -9261,7 +9261,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 setTextColor(Color.parseColor("#E6E1E5"))
                 setPadding(20.dp(), 16.dp(), 20.dp(), 10.dp())
             }
-            val learnDialog = MaterialAlertDialogBuilder(md3Context)
+            val learnDialog = ApplePopupAlertDialogBuilder(md3Context)
                 .setTitle("ボタンを学習中…")
                 .setView(msg)
                 .setNeutralButton("割り当て解除") { _, _ ->
@@ -9340,7 +9340,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     setTextColor(Color.WHITE)
                     setHintTextColor(Color.parseColor("#888896"))
                 }
-                MaterialAlertDialogBuilder(md3Context)
+                ApplePopupAlertDialogBuilder(md3Context)
                     .setTitle("新しいコントローラーを追加")
                     .setView(input)
                     .setPositiveButton("追加") { _, _ ->
@@ -9355,7 +9355,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     setText(active.name)
                     setTextColor(Color.WHITE)
                 }
-                MaterialAlertDialogBuilder(md3Context)
+                ApplePopupAlertDialogBuilder(md3Context)
                     .setTitle("プリセット名を変更")
                     .setView(input)
                     .setPositiveButton("保存") { _, _ ->
@@ -9555,7 +9555,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         rebuildUi.invoke()
 
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("Bluetooth リモコン設定")
             .setView(rootScroll)
             .setPositiveButton("閉じる", null)
@@ -9950,7 +9950,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
 
         val dialogContext = ContextThemeWrapper(this, com.google.android.material.R.style.Theme_Material3_Dark_NoActionBar)
-        com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+        ApplePopupAlertDialogBuilder(dialogContext)
             .setTitle("⚡ KVキャッシュ鮮度・TTLモニター")
             .setMessage(sb.toString().trim())
             .setPositiveButton("閉じる", null)
@@ -9962,7 +9962,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     "10分（600秒・長め）"
                 )
                 val values = arrayOf<Int?>(null, 180, 300, 600)
-                com.google.android.material.dialog.MaterialAlertDialogBuilder(dialogContext)
+                ApplePopupAlertDialogBuilder(dialogContext)
                     .setTitle("KVキャッシュ目安寿命（TTL）")
                     .setItems(labels) { _, which ->
                         ChatKvCacheMonitor.setCustomTtlSec(this, values[which])
@@ -10225,7 +10225,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val tvToggleKey = TextView(md3Context).apply {
             text = "APIキーを表示"
             textSize = 11.5f
-            setTextColor(Color.parseColor("#D0BCFF"))
+            setTextColor(Color.parseColor("#FA2D48"))
             setPadding(2.dp(), 5.dp(), 0, 4.dp())
             setOnClickListener {
                 keyVisible = !keyVisible
@@ -10506,7 +10506,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     setTextColor(Color.WHITE)
                     setHintTextColor(Color.parseColor("#888896"))
                 }
-                MaterialAlertDialogBuilder(md3Context)
+                ApplePopupAlertDialogBuilder(md3Context)
                     .setTitle("スタイルプリセットを追加")
                     .setView(input)
                     .setPositiveButton("追加") { _, _ ->
@@ -10524,7 +10524,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     setText(active.name)
                     setTextColor(Color.WHITE)
                 }
-                MaterialAlertDialogBuilder(md3Context)
+                ApplePopupAlertDialogBuilder(md3Context)
                     .setTitle("プリセット名を変更")
                     .setView(input)
                     .setPositiveButton("保存") { _, _ ->
@@ -10553,7 +10553,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         rebuildVoiceUi.invoke()
 
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("Gemini 音声入力設定")
             .setView(rootScroll)
             .setPositiveButton("保存") { _, _ ->
@@ -10586,7 +10586,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val savedSessions = allSessions.filter { !it.second.startsWith("⏳ ") }.toMutableList()
         
         if (savedSessions.isEmpty()) {
-            MaterialAlertDialogBuilder(md3Context)
+            ApplePopupAlertDialogBuilder(md3Context)
                 .setTitle("保存されたチャットはまだありません")
                 .setMessage("名前付きの通常チャットはまだありませんが、いまの会話をワンタップで「🎬 神回リプレイ」に保存して、演出つきで何度でも無料で再生できます！")
                 .setPositiveButton("🎬 神回リプレイを開く") { _, _ -> showReplayTheaterDialog() }
@@ -10600,7 +10600,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             layoutManager = LinearLayoutManager(this@ChatOverlayActivity)
         }
 
-        val dialog = MaterialAlertDialogBuilder(md3Context)
+        val dialog = ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("どのチャットを呼び出す？")
             .setView(rv)
             .setNeutralButton("🎬 神回リプレイ") { _, _ -> showReplayTheaterDialog() }
@@ -10647,20 +10647,20 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             }
         }
         
-        val dialog = MaterialAlertDialogBuilder(md3Context).create()
+        val dialog = ApplePopupAlertDialogBuilder(md3Context).create()
         
         val dialogView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(64, 64, 64, 64)
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.parseColor("#1C1B1F"))
+                setColor(android.graphics.Color.parseColor("#141418"))
                 setStroke(3, android.graphics.Color.parseColor("#49454F"))
                 cornerRadius = 48f
             }
             
             addView(TextView(this@ChatOverlayActivity).apply {
                 text = "PREVIEW: $sessionName"
-                setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+                setTextColor(android.graphics.Color.parseColor("#FA2D48"))
                 textSize = 14f
                 letterSpacing = 0.1f
                 setTypeface(null, android.graphics.Typeface.BOLD)
@@ -10685,7 +10685,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 2).apply {
                     setMargins(0, 32, 0, 32)
                 }
-                setBackgroundColor(android.graphics.Color.parseColor("#2B2930"))
+                setBackgroundColor(android.graphics.Color.parseColor("#1C1C1E"))
             })
             
             val btnLayout = LinearLayout(this@ChatOverlayActivity).apply {
@@ -10697,8 +10697,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     setPadding(32, 24, 32, 24)
                     gravity = android.view.Gravity.CENTER
                     background = android.graphics.drawable.GradientDrawable().apply {
-                        setColor(android.graphics.Color.parseColor("#1C1B1F"))
-                        setStroke(2, android.graphics.Color.parseColor("#D0BCFF"))
+                        setColor(android.graphics.Color.parseColor("#141418"))
+                        setStroke(2, android.graphics.Color.parseColor("#FA2D48"))
                         cornerRadius = 16f
                     }
                     setTypeface(null, android.graphics.Typeface.BOLD)
@@ -10742,7 +10742,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     setPadding(32, 24, 32, 24)
                     gravity = android.view.Gravity.CENTER
                     background = android.graphics.drawable.GradientDrawable().apply {
-                        setColor(android.graphics.Color.parseColor("#2B2930"))
+                        setColor(android.graphics.Color.parseColor("#1C1C1E"))
                         setStroke(2, android.graphics.Color.parseColor("#F2B8B5"))
                         cornerRadius = 16f
                     }
@@ -10754,7 +10754,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     }
                     setTypeface(null, android.graphics.Typeface.BOLD)
                     setOnClickListener {
-                        MaterialAlertDialogBuilder(md3Context)
+                        ApplePopupAlertDialogBuilder(md3Context)
                             .setTitle("最終確認")
                             .setMessage("『$sessionName』を完全に削除してもいい？\n結びついている画像の履歴も消えてしまうわ。")
                             .setPositiveButton("削除する") { _, _ ->
@@ -10817,12 +10817,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     private fun showSessionContextMenu(sessionId: String, currentName: String, anchor: View, parentDialog: AlertDialog, onUpdate: () -> Unit) {
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle(currentName)
             .setItems(arrayOf("名前を変更", "このチャットを削除")) { _, which ->
                 when (which) {
                     0 -> showRenameInputDialog(sessionId, currentName, onUpdate)
-                    1 -> MaterialAlertDialogBuilder(md3Context)
+                    1 -> ApplePopupAlertDialogBuilder(md3Context)
                         .setTitle("削除の確認")
                         .setMessage("『$currentName』を削除しますか？この操作は取り消せません。")
                         .setPositiveButton("削除") { _, _ ->
@@ -10841,7 +10841,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val input = EditText(md3Context).apply {
             setText(currentName)
         }
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("セッション名の変更")
             .setView(input)
             .setPositiveButton("保存") { _, _ ->
@@ -11232,13 +11232,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val activeKey = OpenRouterManager.getActiveApiKey(this)
         val manualKey = OpenRouterManager.getManualSelectedKey(this)
 
-        val dialog = MaterialAlertDialogBuilder(md3Context).create()
+        val dialog = ApplePopupAlertDialogBuilder(md3Context).create()
         
         val dialogView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(64, 64, 64, 64)
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.parseColor("#1C1B1F"))
+                setColor(android.graphics.Color.parseColor("#141418"))
                 setStroke(3, android.graphics.Color.parseColor("#49454F")) 
                 cornerRadius = 48f
             }
@@ -11246,7 +11246,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         dialogView.addView(TextView(this).apply {
             text = "SELECT ACCOUNT"
-            setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+            setTextColor(android.graphics.Color.parseColor("#FA2D48"))
             textSize = 14f
             letterSpacing = 0.2f
             setTypeface(null, android.graphics.Typeface.BOLD)
@@ -11272,10 +11272,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 else if (isActive) btnText = "○ $btnText (自動選択中)"
                 text = btnText
                 
-                setTextColor(if (isManual || isActive) android.graphics.Color.parseColor("#D0BCFF") else Color.WHITE)
+                setTextColor(if (isManual || isActive) android.graphics.Color.parseColor("#FA2D48") else Color.WHITE)
                 background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(if (isManual || isActive) android.graphics.Color.parseColor("#2B2930") else android.graphics.Color.parseColor("#2B2930"))
-                    setStroke(2, if (isManual || isActive) android.graphics.Color.parseColor("#D0BCFF") else android.graphics.Color.TRANSPARENT)
+                    setColor(if (isManual || isActive) android.graphics.Color.parseColor("#1C1C1E") else android.graphics.Color.parseColor("#1C1C1E"))
+                    setStroke(2, if (isManual || isActive) android.graphics.Color.parseColor("#FA2D48") else android.graphics.Color.TRANSPARENT)
                     cornerRadius = 24f
                 }
                 
@@ -11344,13 +11344,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     private fun showOpenRouterKeyManagerDialog() {
         val entries = OpenRouterManager.getApiKeys(this)
-        val dialog = MaterialAlertDialogBuilder(md3Context).create()
+        val dialog = ApplePopupAlertDialogBuilder(md3Context).create()
         
         val dialogView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(64, 64, 64, 64)
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.parseColor("#1C1B1F"))
+                setColor(android.graphics.Color.parseColor("#141418"))
                 setStroke(3, android.graphics.Color.parseColor("#49454F")) 
                 cornerRadius = 48f
             }
@@ -11358,7 +11358,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         dialogView.addView(TextView(this).apply {
             text = "OPENROUTER API KEYS"
-            setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+            setTextColor(android.graphics.Color.parseColor("#FA2D48"))
             textSize = 14f
             letterSpacing = 0.2f
             setTypeface(null, android.graphics.Typeface.BOLD)
@@ -11467,7 +11467,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 container.addView(inputLabel)
                 container.addView(inputKey)
 
-                MaterialAlertDialogBuilder(md3Context)
+                ApplePopupAlertDialogBuilder(md3Context)
                     .setTitle("アカウントの追加")
                     .setView(container)
                     .setPositiveButton("追加") { _, _ ->
@@ -11492,7 +11492,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         val btnDone = Button(this).apply {
             text = "完了"
-            setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+            setTextColor(android.graphics.Color.parseColor("#FA2D48"))
             background = ContextCompat.getDrawable(context, R.drawable.bg_persona_item)
             val params = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -11519,7 +11519,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             orientation = LinearLayout.VERTICAL
             setPadding(dp24, dp24, dp24, dp24)
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.parseColor("#1C1B1F"))
+                setColor(android.graphics.Color.parseColor("#141418"))
                 setStroke(2, android.graphics.Color.parseColor("#49454F"))
                 cornerRadius = 48f
             }
@@ -11532,7 +11532,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         val chargedTitle = TextView(this).apply {
             text = "CHARGED (課金済みアカウント)"
-            setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+            setTextColor(android.graphics.Color.parseColor("#FA2D48"))
             textSize = 11f
             letterSpacing = 0.1f
             setTypeface(null, android.graphics.Typeface.BOLD)
@@ -11615,7 +11615,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         fun addLabel(text: String) {
             container.addView(TextView(this).apply {
                 this.text = text
-                setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+                setTextColor(android.graphics.Color.parseColor("#FA2D48"))
                 textSize = 11f
                 letterSpacing = 0.1f
                 setPadding(dp12, 0, 0, dp12 / 2)
@@ -11690,7 +11690,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 .also { balanceDebounce.postDelayed(it, 700L) }
         }
 
-        dialog = MaterialAlertDialogBuilder(md3Context)
+        dialog = ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("ACCOUNT CONFIG")
             .setView(scrollView)
             .setPositiveButton("SAVE") { _, _ ->
@@ -11749,7 +11749,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
         val keyName = "xai_api_key"
         
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("${provider} API Key")
             .setMessage("APIキーを入力してください。")
             .setView(input)
@@ -11792,13 +11792,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val snapshot = buildInstructionSnapshot()
         val categories = ChatInstructionPolicy.categories(snapshot)
         val expanded = mutableSetOf<ChatInstructionPolicy.Kind>()
-        val (_, view) = Md3PopupDialog.inflate(this, R.layout.dialog_chat_instructions)
+        val (_, view) = AppleMusicSettingsUi.inflatePopupLayout(this, R.layout.dialog_chat_instructions)
         view.findViewById<TextView>(R.id.tv_instruction_title).text = ChatInstructionCopy.TITLE
         val countView = view.findViewById<TextView>(R.id.tv_instruction_count)
         countView.text = ChatInstructionPolicy.countLine(categories)
         val rv = view.findViewById<RecyclerView>(R.id.rv_instruction_sections)
         rv.layoutManager = LinearLayoutManager(view.context)
-        val dialog = Md3PopupDialog.show(this, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(this, view)
         lateinit var adapter: ChatInstructionAdapter
         fun paint() {
             val latest = ChatInstructionPolicy.categories(buildInstructionSnapshot())
@@ -11865,13 +11865,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     private fun showInstructionDetail(leaf: ChatInstructionPolicy.Leaf, onSaved: () -> Unit) {
-        val (_, view) = Md3PopupDialog.inflate(this, R.layout.dialog_chat_instruction_detail)
+        val (_, view) = AppleMusicSettingsUi.inflatePopupLayout(this, R.layout.dialog_chat_instruction_detail)
         view.findViewById<TextView>(R.id.tv_instruction_detail_title).text = leaf.title
         view.findViewById<TextView>(R.id.tv_instruction_detail_sub).text = leaf.subtitle
         val editor = view.findViewById<EditText>(R.id.et_instruction_detail_body)
         editor.setText(if (leaf.empty) "" else leaf.body)
         editor.setSelection(editor.text?.length ?: 0)
-        val dialog = Md3PopupDialog.show(this, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(this, view)
         view.findViewById<View>(R.id.btn_instruction_detail_back).setOnClickListener { dialog.dismiss() }
         view.findViewById<View>(R.id.btn_instruction_detail_save).setOnClickListener {
             if (saveInstructionLeaf(leaf.target, editor.text?.toString().orEmpty())) {
@@ -11969,27 +11969,27 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val isTemporary = ChatSessionManager.getSessionName(this, currentChatId ?: "")?.startsWith("⏳ ") ?: true
         val sessionName = ChatSessionManager.getSessionName(this, currentChatId ?: "")?.replace("⏳ ", "") ?: "新規チャット"
 
-        val dialog = MaterialAlertDialogBuilder(md3Context).create()
+        val dialog = ApplePopupAlertDialogBuilder(md3Context).create()
         
         val dialogView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(64, 64, 64, 64)
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.parseColor("#1C1B1F"))
+                setColor(android.graphics.Color.parseColor("#141418"))
                 setStroke(3, android.graphics.Color.parseColor("#49454F")) 
                 cornerRadius = 48f
             }
 
             addView(TextView(this@ChatOverlayActivity).apply {
                 text = "CHAT SETTINGS"
-                setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+                setTextColor(android.graphics.Color.parseColor("#FA2D48"))
                 textSize = 14f; letterSpacing = 0.2f; setTypeface(null, android.graphics.Typeface.BOLD)
                 setPadding(0, 0, 0, 8)
             })
             
             addView(TextView(this@ChatOverlayActivity).apply {
                 text = if (isTemporary) "STATUS: TEMPORARY (UNSAVED)" else "STATUS: LINKED SESSION"
-                setTextColor(if (isTemporary) android.graphics.Color.parseColor("#FFCC00") else android.graphics.Color.parseColor("#D0BCFF"))
+                setTextColor(if (isTemporary) android.graphics.Color.parseColor("#FFCC00") else android.graphics.Color.parseColor("#FA2D48"))
                 textSize = 10f; setPadding(0, 0, 0, 32)
             })
 
@@ -12002,7 +12002,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 setText(sessionName)
                 setTextColor(android.graphics.Color.WHITE)
                 background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(android.graphics.Color.parseColor("#2B2930"))
+                    setColor(android.graphics.Color.parseColor("#1C1C1E"))
                     cornerRadius = 12f
                 }
                 setPadding(24, 16, 24, 16)
@@ -12027,7 +12027,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 addView(btnSave)
 
                 addView(android.widget.Space(this@ChatOverlayActivity).apply { layoutParams = LinearLayout.LayoutParams(1, 16) })
-                val btnApplySet = createStyledButton("🔗 今のセット全体に結びつける", "#D0BCFF") {
+                val btnApplySet = createStyledButton("🔗 今のセット全体に結びつける", "#FA2D48") {
                     currentChatId?.let { id ->
                         linkSessionToSet(id)
                         dialog.dismiss()
@@ -12046,7 +12046,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
             addView(View(this@ChatOverlayActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 2).apply { setMargins(0, 0, 0, 32) }
-                setBackgroundColor(android.graphics.Color.parseColor("#2B2930"))
+                setBackgroundColor(android.graphics.Color.parseColor("#1C1C1E"))
             })
             
             val engineBtn = createStyledButton("🧠 エンジン: ${if (currentEngine == "CLOUD") "クラウド" else "ローカル"}") {
@@ -12079,7 +12079,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             gravity = android.view.Gravity.CENTER
             setPadding(32, 24, 32, 24)
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.parseColor("#2B2930"))
+                setColor(android.graphics.Color.parseColor("#1C1C1E"))
                 setStroke(2, android.graphics.Color.parseColor(colorStr))
                 cornerRadius = 16f
             }
@@ -12095,13 +12095,28 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
     }
 
     private fun createChatPopup(view: View): androidx.appcompat.app.AppCompatDialog {
-        val dialog = androidx.appcompat.app.AppCompatDialog(view.context, R.style.ThemeOverlay_Kennys_Md3Popup)
+        AppleMusicSettingsUi.applyAppleThemeToViewTree(view)
+        val dialog = androidx.appcompat.app.AppCompatDialog(view.context, R.style.ThemeOverlay_Kennys_ApplePopup)
         dialog.supportRequestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         dialog.setCanceledOnTouchOutside(true)
 
-        // リストだけを伸縮させ、検索欄と操作ボタンを画面内に保つ。
-        dialog.setContentView(
+        val container = FrameLayout(view.context).apply {
+            background = AppleMusicSettingsUi.roundedBg(
+                view.context,
+                AppleMusicSettingsUi.COLOR_SURFACE,
+                22f,
+                AppleMusicSettingsUi.COLOR_BORDER,
+                1f
+            )
+            clipToOutline = true
+        }
+        (view.parent as? ViewGroup)?.removeView(view)
+        container.addView(
             view,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        dialog.setContentView(
+            container,
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         dialog.setOnShowListener {
@@ -12119,7 +12134,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
     private fun showPersonaDialog() {
         UserPersonaManager.loadPersonas(this)
-        val (_, dialogView) = Md3PopupDialog.inflate(this, R.layout.dialog_user_persona)
+        val (_, dialogView) = AppleMusicSettingsUi.inflatePopupLayout(this, R.layout.dialog_user_persona)
         val rvPersonas = dialogView.findViewById<RecyclerView>(R.id.rv_personas)
         val btnAdd = dialogView.findViewById<View>(R.id.btn_add_persona)
         val btnClear = dialogView.findViewById<View>(R.id.btn_clear_persona)
@@ -12221,19 +12236,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
 
         val currentUri = currentImageEntry?.uri?.toString()
-        val dialog = MaterialAlertDialogBuilder(md3Context).create()
+        val dialog = ApplePopupAlertDialogBuilder(md3Context).create()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(36, 36, 36, 36)
             background = GradientDrawable().apply {
-                setColor(android.graphics.Color.parseColor("#1C1B1F"))
+                setColor(android.graphics.Color.parseColor("#141418"))
                 setStroke(3, Color.parseColor("#49454F"))
                 cornerRadius = 40f
             }
         }
         root.addView(TextView(this).apply {
             text = "SET IMAGES"
-            setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+            setTextColor(android.graphics.Color.parseColor("#FA2D48"))
             textSize = 14f
             letterSpacing = 0.15f
             setTypeface(null, Typeface.BOLD)
@@ -12326,7 +12341,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     onUpdate()
                 }
                 "このペルソナを削除" -> {
-                    MaterialAlertDialogBuilder(md3Context)
+                    ApplePopupAlertDialogBuilder(md3Context)
                         .setTitle("削除の確認")
                         .setMessage("『${persona.name}』を削除しますか？")
                         .setPositiveButton("削除") { _, _ ->
@@ -12355,7 +12370,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         onSave: (String) -> Unit,
         onDelete: () -> Unit
     ) {
-        val (_, detailView) = Md3PopupDialog.inflate(this, R.layout.dialog_edit_instruction)
+        val (_, detailView) = AppleMusicSettingsUi.inflatePopupLayout(this, R.layout.dialog_edit_instruction)
         val etDetail = detailView.findViewById<EditText>(R.id.et_instruction_detail)
         val btnCancel = detailView.findViewById<View>(R.id.btn_cancel_instruction)
         val btnSave = detailView.findViewById<View>(R.id.btn_save_instruction)
@@ -12378,7 +12393,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
 
         btnDelete.setOnClickListener {
-            MaterialAlertDialogBuilder(md3Context)
+            ApplePopupAlertDialogBuilder(md3Context)
                 .setTitle("共通指示書を削除")
                 .setMessage("この指示書を共有一覧と、すべてのペルソナから削除します。よろしいですか？")
                 .setNegativeButton("キャンセル", null)
@@ -12398,7 +12413,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
      * このペルソナ固有なのは、各行を点けるか消すかだけ。
      */
     private fun showEditPersonaDialog(persona: UserPersona?, onUpdate: () -> Unit) {
-        val (_, dialogView) = Md3PopupDialog.inflate(this, R.layout.dialog_edit_persona)
+        val (_, dialogView) = AppleMusicSettingsUi.inflatePopupLayout(this, R.layout.dialog_edit_persona)
         val etName = dialogView.findViewById<EditText>(R.id.et_persona_name)
         val nameInput = dialogView.findViewById<com.google.android.material.textfield.TextInputLayout>(R.id.til_persona_name)
         etName.doAfterTextChanged { nameInput.error = null }
@@ -13209,7 +13224,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 val merged = ChatReplayManager.mergeTreeIntoEntry(this, linkedEntry.id, chatTree)
                 if (merged != null) {
                     dialogRef?.dismiss()
-                    MaterialAlertDialogBuilder(md3Context)
+                    ApplePopupAlertDialogBuilder(md3Context)
                         .setTitle("🌱 分岐ルートを合流しました！")
                         .setMessage("「${merged.title}」に新しい分岐を追加しました（計 ${merged.branchCount} 分岐）。\n根っこマップで確認しますか？")
                         .setPositiveButton("🌱 根っこマップを見る") { _, _ ->
@@ -13394,7 +13409,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         setPadding(dp(8), dp(2), dp(4), dp(2))
                         setOnClickListener {
                             val opts = arrayOf("タイトルを変更", "このリプレイを削除")
-                            MaterialAlertDialogBuilder(md3Context)
+                            ApplePopupAlertDialogBuilder(md3Context)
                                 .setTitle(entry.title)
                                 .setItems(opts) { _, which ->
                                     if (which == 0) {
@@ -13402,7 +13417,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                                             setText(entry.title)
                                             setSelection(entry.title.length)
                                         }
-                                        MaterialAlertDialogBuilder(md3Context)
+                                        ApplePopupAlertDialogBuilder(md3Context)
                                             .setTitle("リプレイのタイトルを変更")
                                             .setView(input)
                                             .setPositiveButton("保存") { _, _ ->
@@ -13416,7 +13431,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                                             .setNegativeButton("キャンセル", null)
                                             .show()
                                     } else {
-                                        MaterialAlertDialogBuilder(md3Context)
+                                        ApplePopupAlertDialogBuilder(md3Context)
                                             .setTitle("リプレイを削除しますか？")
                                             .setMessage("「${entry.title}」を削除します。元のチャット履歴には影響しません。")
                                             .setPositiveButton("削除") { _, _ ->
@@ -13500,7 +13515,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         saveCard.setOnClickListener {
             saveCurrentChatAsReplayOneTap { saved ->
                 renderContent()
-                MaterialAlertDialogBuilder(md3Context)
+                ApplePopupAlertDialogBuilder(md3Context)
                     .setTitle("🎬 神回リプレイに保存しました！")
                     .setMessage("「${saved.title}」を保存しました。\n今すぐ最初から演出つきでリプレイ再生しますか？")
                     .setPositiveButton("▶ 今すぐリプレイ再生") { _, _ ->
@@ -13514,7 +13529,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         renderContent()
 
-        dialogRef = MaterialAlertDialogBuilder(md3Context)
+        dialogRef = ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("🎬 神回リプレイ シアター")
             .setView(root)
             .setNegativeButton("閉じる", null)
@@ -13615,7 +13630,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             "🌱 物語の根っこマップ"
         }
 
-        dialogRef = MaterialAlertDialogBuilder(md3Context)
+        dialogRef = ApplePopupAlertDialogBuilder(md3Context)
             .setTitle(titleText)
             .setView(root)
             .setNegativeButton("閉じる", null)
@@ -14426,7 +14441,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
         refreshUi()
 
-        MaterialAlertDialogBuilder(md3Context)
+        ApplePopupAlertDialogBuilder(md3Context)
             .setTitle("⚡ リプレイ表示速度のカスタム")
             .setView(root)
             .setPositiveButton("閉じる", null)

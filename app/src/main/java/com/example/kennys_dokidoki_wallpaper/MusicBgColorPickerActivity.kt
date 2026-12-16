@@ -136,7 +136,7 @@ class MusicBgColorPickerActivity : AppCompatActivity() {
         val tvSwatchLabel = TextView(this).apply {
             text = "Preset Colors"
             textSize = 12f
-            setTextColor(Color.parseColor("#D0BCFF"))
+            setTextColor(Color.parseColor("#FA2D48"))
             setPadding(0, (12 * dp).toInt(), 0, (6 * dp).toInt())
         }
         root.addView(tvSwatchLabel)
@@ -198,7 +198,7 @@ class MusicBgColorPickerActivity : AppCompatActivity() {
         val btnAuto = Button(this).apply {
             text = "Reset to Auto Artwork Color"
             isAllCaps = false
-            setTextColor(Color.parseColor("#D0BCFF"))
+            setTextColor(Color.parseColor("#FA2D48"))
             background = GradientDrawable().apply {
                 cornerRadius = 10 * dp
                 setColor(0xFF2B2731.toInt())
@@ -213,7 +213,7 @@ class MusicBgColorPickerActivity : AppCompatActivity() {
         }
         root.addView(btnAuto)
 
-        val dlg = AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
+        val dlg = ApplePopupAlertDialogBuilder(this)
             .setTitle("Background Color")
             .setView(scroll)
             .setPositiveButton("Save") { _, _ ->

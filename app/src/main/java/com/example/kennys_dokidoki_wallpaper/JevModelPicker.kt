@@ -35,7 +35,7 @@ internal object JevModelPicker {
     private const val CACHE_KEY = "cached_openrouter_models"
 
     fun show(activity: AppCompatActivity, title: String, currentId: String?, onPick: (String) -> Unit) {
-        val (_, view) = Md3PopupDialog.inflate(activity, R.layout.dialog_model_picker_md3)
+        val (_, view) = AppleMusicSettingsUi.inflatePopupLayout(activity, R.layout.dialog_model_picker_md3)
         view.findViewById<TextView>(R.id.tv_picker_title).text = title
         view.findViewById<TextView>(R.id.tv_provider).text = "OpenRouter"
         val search = view.findViewById<EditText>(R.id.et_model_search)
@@ -53,7 +53,7 @@ internal object JevModelPicker {
         val prefs = activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
         list.layoutManager = LinearLayoutManager(view.context)
-        val dialog = Md3PopupDialog.show(activity, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(activity, view)
 
         var entries = loadCached(activity)
         var filter = ModelListFilter.ALL

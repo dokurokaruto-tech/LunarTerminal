@@ -594,32 +594,30 @@ class AlbumDetailActivity : AppCompatActivity(), SharedPreferences.OnSharedPrefe
         val categoryNames = TagManager.categories.map { it.name }.toTypedArray()
         val checkedItems = BooleanArray(categoryNames.size) { true }
         
-        AlertDialog.Builder(this)
-            .setTitle("どの項目を検査する？")
-            .setMultiChoiceItems(categoryNames, checkedItems) { _, which, isChecked ->
-                checkedItems[which] = isChecked
+        AppleMusicSettingsUi.showMultiChoicePopup(
+            context = this,
+            title = "どの項目を検査する？",
+            items = categoryNames,
+            checkedItems = checkedItems,
+            positiveLabel = "検査開始",
+            negativeLabel = "キャンセル"
+        ) { result ->
+            val targetCategories = ArrayList<String>()
+            for (i in result.indices) {
+                if (result[i]) targetCategories.add(categoryNames[i])
             }
-            .setPositiveButton("検査開始") { _, _ ->
-                val targetCategories = ArrayList<String>()
-                for (i in checkedItems.indices) {
-                    if (checkedItems[i]) targetCategories.add(categoryNames[i])
-                }
-                
-                if (targetCategories.isEmpty()) {
-                    Toast.makeText(this, "検査項目を選択してください。", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-
-                val uris = ArrayList(selectedEntries.map { it.uri.toString() })
-                val intent = Intent(this, InspectionActivity::class.java).apply {
-                    putStringArrayListExtra("IMAGE_URIS", uris)
-                    putStringArrayListExtra("TARGET_CATEGORIES", targetCategories)
-                }
-                startActivity(intent)
-                imageAdapter.stopSelectionMode()
+            if (targetCategories.isEmpty()) {
+                Toast.makeText(this, "検査項目を選択してください。", Toast.LENGTH_SHORT).show()
+                return@showMultiChoicePopup
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+            val uris = ArrayList(selectedEntries.map { it.uri.toString() })
+            val intent = Intent(this, InspectionActivity::class.java).apply {
+                putStringArrayListExtra("IMAGE_URIS", uris)
+                putStringArrayListExtra("TARGET_CATEGORIES", targetCategories)
+            }
+            startActivity(intent)
+            imageAdapter.stopSelectionMode()
+        }
     }
 
     private fun startWallpaper(entry: ImageEntry) {

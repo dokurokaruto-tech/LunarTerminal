@@ -291,15 +291,16 @@ internal object AppCloudSyncSettingsDialog {
             if (cleanupRunning) {
                 return@setOnClickListener
             }
-            MaterialAlertDialogBuilder(context)
-                .setTitle(".ogg 内の無音時間タグを削除")
-                .setMessage(
-                    "端末内の .ogg ファイルから LUNARTUNE_INTRO_SKIP_MS タグのみを削除します。\n\n" +
-                        "・曲名 / アーティスト / ジャケット / 音声データは保持されます\n" +
-                        "・アプリ内（JSON）の冒頭無音スキップ設定は消えません"
-                )
-                .setNegativeButton("キャンセル", null)
-                .setPositiveButton("削除を実行") { _, _ ->
+            AppleMusicSettingsUi.showConfirmPopup(
+                context = context,
+                title = ".ogg 内の無音時間タグを削除",
+                message = "端末内の .ogg ファイルから LUNARTUNE_INTRO_SKIP_MS タグのみを削除します。\n\n" +
+                    "・曲名 / アーティスト / ジャケット / 音声データは保持されます\n" +
+                    "・アプリ内（JSON）の冒頭無音スキップ設定は消えません",
+                positiveLabel = "削除を実行",
+                negativeLabel = "キャンセル",
+                destructive = true
+            ) {
                     cleanupRunning = true
                     btnCleanOggTags.isEnabled = false
                     btnCleanOggTags.alpha = 0.6f
@@ -323,14 +324,15 @@ internal object AppCloudSyncSettingsDialog {
                             }
                             append("\n\nアプリ内の冒頭無音スキップ設定は維持されています。")
                         }
-                        MaterialAlertDialogBuilder(context)
-                            .setTitle("無音時間タグの削除が完了しました")
-                            .setMessage(msg)
-                            .setPositiveButton("OK", null)
-                            .show()
+                        AppleMusicSettingsUi.showConfirmPopup(
+                            context = context,
+                            title = "無音時間タグの削除が完了しました",
+                            message = msg,
+                            positiveLabel = "OK",
+                            negativeLabel = null
+                        ) {}
                     }
                 }
-                .show()
         }
         maintCard.addView(tvMaintSummary)
         maintCard.addView(btnCleanOggTags)
@@ -371,6 +373,7 @@ internal object AppCloudSyncSettingsDialog {
         }
         root.addView(scroll)
 
+        AppleMusicSettingsUi.applyAppleThemeToViewTree(root)
         dialog.setContentView(root)
         dialog.setOnDismissListener { scope.cancel() }
         dialog.show()

@@ -45,7 +45,7 @@ object GenSettingDialog {
         current: BuilderGenSettingPolicy.Settings,
         onApply: (BuilderGenSettingPolicy.Settings) -> Unit
     ) {
-        val (md3, view) = Md3PopupDialog.inflate(activity, R.layout.dialog_gen_setting)
+        val (md3, view) = AppleMusicSettingsUi.inflatePopupLayout(activity, R.layout.dialog_gen_setting)
         view.findViewById<MaterialTextView>(R.id.tv_gen_setting_title).text = kind.title
         view.findViewById<MaterialTextView>(R.id.tv_gen_setting_hint).text = kind.hint
 
@@ -282,7 +282,7 @@ object GenSettingDialog {
             setSnapStep(snapStep + 1)
         }
 
-        val dialog = Md3PopupDialog.showCompact(activity, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(activity, view, compact = true)
 
         // 入力欄がキーボードに沈まないように寄せる。
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)

@@ -494,10 +494,14 @@ internal fun MainActivity.showResetBuilderDialog() {
         addView(cbRandomInclusion)
     }
 
-    AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-        .setTitle("一括リセット")
-        .setView(dialogView)
-        .setPositiveButton("実行") { _, _ ->
+    AppleMusicSettingsUi.showPopup(
+        context = this,
+        title = "一括リセット",
+        subtitle = "リセットする項目を選択してください",
+        contentView = dialogView,
+        positiveLabel = "実行",
+        negativeLabel = "キャンセル"
+    ) {
             val cbSettings = (dialogView.getChildAt(0) as CheckBox).isChecked
             val cbSelection = (dialogView.getChildAt(1) as CheckBox).isChecked
             val cbRandomOn = (dialogView.getChildAt(2) as CheckBox).isChecked
@@ -548,8 +552,6 @@ internal fun MainActivity.showResetBuilderDialog() {
             commitBuilderState()
             Toast.makeText(this, "リセットが完了しました。", Toast.LENGTH_SHORT).show()
         }
-        .setNegativeButton("キャンセル", null)
-        .show()
 }
 
 
@@ -617,85 +619,101 @@ internal fun MainActivity.showAiPromptDialog() {
     val profiles = getProfiles()
     val names = profiles.map { it.getString("name") }.toTypedArray()
 
-    AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-        .setTitle("AI指示プロファイル管理")
-        .setItems(names) { _, which ->
-            val profile = profiles[which]
-            val editView = LinearLayout(this).apply {
+    val scaffold = AppleMusicSettingsUi.createFullScreenScaffold(
+        context = this,
+        title = "AI指示プロファイル管理",
+        subtitle = "システムプロンプトの追加・編集",
+        trailingText = "＋ 新規作成",
+        onTrailingClick = { listDlg ->
+            listDlg.dismiss()
+            val etName = AppleMusicSettingsUi.inputField(this, hint = "例: 人物設定用")
+            val etContent = AppleMusicSettingsUi.inputField(
+                this,
+                hint = "システムプロンプト内容",
+                initialText = defaultSystemPrompt,
+                singleLine = false,
+                minLines = 10
+            )
+            val addView = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(64, 32, 64, 32)
-                val etName = EditText(context).apply { 
-                    setText(profile.getString("name"))
-                    setTextColor(Color.WHITE)
-                    hint = "プロファイル名"
-                }
-                val etContent = EditText(context).apply {
-                    setText(profile.getString("content"))
-                    setLines(12)
-                    setTextColor(Color.WHITE)
-                    gravity = android.view.Gravity.TOP
-                    isSingleLine = false
-                    inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                }
-                addView(TextView(context).apply { text = "プロファイル名"; setTextColor(Color.GRAY) })
+                addView(AppleMusicSettingsUi.sectionHeader(context, "プロファイル名", 0))
                 addView(etName)
-                addView(TextView(context).apply { text = "システムプロンプト内容"; setTextColor(Color.GRAY); setPadding(0, 32, 0, 0) })
+                addView(AppleMusicSettingsUi.sectionHeader(context, "システムプロンプト内容", 14))
                 addView(etContent)
-                tag = arrayOf(etName, etContent)
             }
-
-            AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-                .setTitle("指示内容の編集")
-                .setView(editView)
-                .setPositiveButton("保存") { _, _ ->
-                    val (en, ec) = editView.tag as Array<EditText>
-                    profile.put("name", en.text.toString().trim())
-                    profile.put("content", ec.text.toString().trim())
-                    saveProfiles(profiles)
-                    Toast.makeText(this, "保存したわよ！", Toast.LENGTH_SHORT).show()
+            AppleMusicSettingsUi.showFullScreen(
+                context = this,
+                title = "プロファイルの追加",
+                contentView = addView,
+                positiveLabel = "追加",
+                negativeLabel = "キャンセル"
+            ) {
+                val newProfile = JSONObject().apply {
+                    put("name", etName.text.toString().trim().ifEmpty { "無題" })
+                    put("content", etContent.text.toString().trim())
                 }
-                .setNeutralButton("削除") { _, _ ->
+                profiles.add(newProfile)
+                saveProfiles(profiles)
+                showAiPromptDialog()
+            }
+        }
+    )
+    val group = AppleMusicSettingsUi.cardGroup(this)
+    names.forEachIndexed { which, name ->
+        AppleMusicSettingsUi.addCardRow(
+            this,
+            group,
+            AppleMusicSettingsUi.actionRow(this, title = name) {
+                scaffold.dialog.dismiss()
+                val profile = profiles[which]
+                val etName = AppleMusicSettingsUi.inputField(this, hint = "プロファイル名", initialText = profile.getString("name"))
+                val etContent = AppleMusicSettingsUi.inputField(
+                    this,
+                    hint = "システムプロンプト内容",
+                    initialText = profile.getString("content"),
+                    singleLine = false,
+                    minLines = 12
+                )
+                val editView = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(AppleMusicSettingsUi.sectionHeader(context, "プロファイル名", 0))
+                    addView(etName)
+                    addView(AppleMusicSettingsUi.sectionHeader(context, "システムプロンプト内容", 14))
+                    addView(etContent)
+                }
+                var editDlg: android.app.Dialog? = null
+                editView.addView(AppleMusicSettingsUi.destructiveButton(this, "このプロファイルを削除") {
                     if (profiles.size > 1) {
                         profiles.removeAt(which)
                         saveProfiles(profiles)
+                        editDlg?.dismiss()
                         showAiPromptDialog()
                     } else {
                         Toast.makeText(this, "最後の1つは消せないわ！", Toast.LENGTH_SHORT).show()
                     }
-                }
-                .setNegativeButton("戻る") { _, _ -> showAiPromptDialog() }
-                .show()
-        }
-        .setPositiveButton("新規作成") { _, _ ->
-            val addView = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(64, 32, 64, 32)
-                val etName = EditText(context).apply { hint = "例: 人物設定用"; setTextColor(Color.WHITE) }
-                val etContent = EditText(context).apply { 
-                    setText(defaultSystemPrompt)
-                    setLines(10); setTextColor(Color.WHITE)
-                    gravity = android.view.Gravity.TOP; isSingleLine = false
-                    inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                }
-                addView(etName); addView(etContent)
-                tag = arrayOf(etName, etContent)
-            }
-            AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-                .setTitle("プロファイルの追加")
-                .setView(addView)
-                .setPositiveButton("追加") { _, _ ->
-                    val (en, ec) = addView.tag as Array<EditText>
-                    val newProfile = JSONObject().apply {
-                        put("name", en.text.toString().trim().ifEmpty { "無題" })
-                        put("content", ec.text.toString().trim())
-                    }
-                    profiles.add(newProfile)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = (14 * resources.displayMetrics.density).toInt() }
+                })
+                editDlg = AppleMusicSettingsUi.showFullScreen(
+                    context = this,
+                    title = "指示内容の編集",
+                    contentView = editView,
+                    positiveLabel = "保存",
+                    negativeLabel = "戻る"
+                ) {
+                    profile.put("name", etName.text.toString().trim())
+                    profile.put("content", etContent.text.toString().trim())
                     saveProfiles(profiles)
+                    Toast.makeText(this, "保存したわよ！", Toast.LENGTH_SHORT).show()
                     showAiPromptDialog()
                 }
-                .setNegativeButton("キャンセル", null)
-                .show()
-        }
-        .setNegativeButton("閉じる", null)
-        .show()
+            },
+            showDivider = which < names.lastIndex
+        )
+    }
+    scaffold.body.addView(group)
+    scaffold.dialog.show()
 }

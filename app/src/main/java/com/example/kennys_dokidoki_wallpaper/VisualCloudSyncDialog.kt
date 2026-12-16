@@ -846,14 +846,16 @@ internal object VisualCloudSyncDialog {
             }
             val trashCount = toQueue.count { it.action == VisualSyncAction.TRASH_DRIVE }
             if (trashCount > 0) {
-                android.app.AlertDialog.Builder(context)
-                    .setTitle("クラウド上のファイルを削除")
-                    .setMessage("選択したクラウド側の ${trashCount} 件を Google Drive のゴミ箱へ移動します。よろしいですか？")
-                    .setPositiveButton("実行する") { _, _ ->
-                        launchSyncQueue(toQueue)
-                    }
-                    .setNegativeButton("キャンセル", null)
-                    .show()
+                AppleMusicSettingsUi.showConfirmPopup(
+                    context = context,
+                    title = "クラウド上のファイルを削除",
+                    message = "選択したクラウド側の ${trashCount} 件を Google Drive のゴミ箱へ移動します。よろしいですか？",
+                    positiveLabel = "実行する",
+                    negativeLabel = "キャンセル",
+                    destructive = true
+                ) {
+                    launchSyncQueue(toQueue)
+                }
             } else {
                 launchSyncQueue(toQueue)
             }
@@ -945,16 +947,17 @@ internal object VisualCloudSyncDialog {
             setTextIsSelectable(true)
         }
         scroll.addView(tv)
-        android.app.AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("同期・スキャン処理時間ログ")
-            .setView(scroll)
-            .setPositiveButton("クリップボードにコピー") { _, _ ->
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("visual_sync_timing_log", logText))
-                Toast.makeText(context, "計測ログをコピーしました", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("閉じる", null)
-            .show()
+        AppleMusicSettingsUi.showPopup(
+            context = context,
+            title = "同期・スキャン処理時間ログ",
+            contentView = scroll,
+            positiveLabel = "コピー",
+            negativeLabel = "閉じる"
+        ) {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("visual_sync_timing_log", logText))
+            Toast.makeText(context, "計測ログをコピーしました", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun createNavPill(context: Context, dp: Float, label: String): TextView {

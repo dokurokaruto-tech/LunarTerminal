@@ -1901,40 +1901,45 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             rgForceBehavior.visibility = if (isChecked) View.VISIBLE else View.GONE
         }
 
-        AlertDialog.Builder(this)
-            .setView(dialogView)
-            .setPositiveButton("検査開始") { _, _ ->
-                val targetCategories = ArrayList<String>()
-                for (i in checkBoxes.indices) {
-                    val isChecked = checkBoxes[i].isChecked
-                    val catName = categoryNames[i]
-                    prefs.edit().putBoolean("inspect_cat_$catName", isChecked).apply()
-                    if (isChecked) targetCategories.add(catName)
-                }
-                if (targetCategories.isEmpty()) {
-                    Toast.makeText(this, "検査項目を選択してください。", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                prefs.edit().putBoolean("force_inspection", cbForceInspection.isChecked).apply()
-                prefs.edit().putInt("force_behavior_id", rgForceBehavior.checkedRadioButtonId).apply()
-                val behaviorMode = when (rgForceBehavior.checkedRadioButtonId) {
-                    R.id.rb_behavior_overwrite -> 0
-                    R.id.rb_behavior_select -> 1
-                    R.id.rb_behavior_keep -> 2
-                    else -> 0
-                }
-                val uris = ArrayList(selectedEntries.map { it.uri.toString() })
-                val intent = Intent(this, InspectionActivity::class.java).apply {
-                    putStringArrayListExtra("IMAGE_URIS", uris)
-                    putStringArrayListExtra("TARGET_CATEGORIES", targetCategories)
-                    putExtra("FORCE_INSPECTION", cbForceInspection.isChecked)
-                    putExtra("FORCE_BEHAVIOR_MODE", behaviorMode)
-                }
-                startActivity(intent)
-                allImagesAdapter.stopSelectionMode()
+        dialogView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "検査項目の設定",
+            contentView = dialogView,
+            positiveLabel = "検査開始",
+            negativeLabel = "キャンセル",
+            autoDismissPositive = false
+        ) { dlg ->
+            val targetCategories = ArrayList<String>()
+            for (i in checkBoxes.indices) {
+                val isChecked = checkBoxes[i].isChecked
+                val catName = categoryNames[i]
+                prefs.edit().putBoolean("inspect_cat_$catName", isChecked).apply()
+                if (isChecked) targetCategories.add(catName)
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+            if (targetCategories.isEmpty()) {
+                Toast.makeText(this, "検査項目を選択してください。", Toast.LENGTH_SHORT).show()
+                return@showPopup
+            }
+            prefs.edit().putBoolean("force_inspection", cbForceInspection.isChecked).apply()
+            prefs.edit().putInt("force_behavior_id", rgForceBehavior.checkedRadioButtonId).apply()
+            val behaviorMode = when (rgForceBehavior.checkedRadioButtonId) {
+                R.id.rb_behavior_overwrite -> 0
+                R.id.rb_behavior_select -> 1
+                R.id.rb_behavior_keep -> 2
+                else -> 0
+            }
+            val uris = ArrayList(selectedEntries.map { it.uri.toString() })
+            val intent = Intent(this, InspectionActivity::class.java).apply {
+                putStringArrayListExtra("IMAGE_URIS", uris)
+                putStringArrayListExtra("TARGET_CATEGORIES", targetCategories)
+                putExtra("FORCE_INSPECTION", cbForceInspection.isChecked)
+                putExtra("FORCE_BEHAVIOR_MODE", behaviorMode)
+            }
+            dlg.dismiss()
+            startActivity(intent)
+            allImagesAdapter.stopSelectionMode()
+        }
     }
 
     private fun updateSortDirectionIcon() {
@@ -2201,7 +2206,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         choice.probability?.let { "（確度${(it * 100).toInt()}%）" } ?: ""
 
     private fun showJevSettingsDialog() {
-        val (_, view) = Md3PopupDialog.inflate(this, R.layout.dialog_jev_settings)
+        val (_, view) = AppleMusicSettingsUi.inflatePopupLayout(this, R.layout.dialog_jev_settings)
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
         val etEndpoint = view.findViewById<EditText>(R.id.et_jev_endpoint)
         val etJevModel = view.findViewById<EditText>(R.id.et_jev_model)
@@ -2215,7 +2220,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         etInstruction.setText(prefs.getString("jev_writer_instruction", null)
             ?: JevElementPolicy.DEFAULT_INSTRUCTION)
 
-        val dialog = Md3PopupDialog.show(this, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(this, view)
         view.findViewById<MaterialButton>(R.id.btn_pick_jev).setOnClickListener {
             JevModelPicker.show(this, "判断モデル（Jev）", etJevModel.text.toString().trim()) { id ->
                 etJevModel.setText(id)
@@ -2269,7 +2274,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             "下へ移動",
             "削除する"
         )
-        AlertDialog.Builder(this).setTitle(categoryName).setItems(options) { _, which ->
+        AppleMusicSettingsUi.showChoicePopup(this, categoryName, options) { which ->
             when (which) {
                 0 -> {
                     TagBulkAiGeneratorDialog(this, categoryName) {
@@ -2277,11 +2282,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     }.show()
                 }
                 1 -> {
-                    val input = EditText(this).apply { setText(categoryName) }
-                    AlertDialog.Builder(this).setTitle("名前の変更").setView(input).setPositiveButton("保存") { _, _ ->
-                        TagManager.renameCategory(this, categoryName, input.text.toString().trim())
+                    AppleMusicSettingsUi.showTextInputPopup(
+                        context = this,
+                        title = "名前の変更",
+                        initialText = categoryName,
+                        positiveLabel = "保存"
+                    ) { newName ->
+                        TagManager.renameCategory(this, categoryName, newName.trim())
                         tagPromptAdapter.refreshItemsFromManager(); applyQuickFilter()
-                    }.show()
+                    }
                 }
                 2 -> showSetParentCategoryDialog(categoryName)
                 3 -> { TagManager.moveCategoryUp(this, categoryName); tagPromptAdapter.refreshItemsFromManager() }
@@ -2289,11 +2298,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 5 -> {
                     val category = TagManager.categories.find { it.name == categoryName }
                     if (category != null && category.tags.isNotEmpty()) {
-                        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-                            .setTitle("⚠️ 削除できません")
-                            .setMessage("カテゴリー『$categoryName』内にはまだ ${category.tags.size} 個のタグが存在しているわ！\n危険だから削除は許可しないわよ。削除する前に中のタグを全部別のカテゴリーに移動させてね！")
-                            .setPositiveButton("わかった", null)
-                            .show()
+                        AppleMusicSettingsUi.showConfirmPopup(
+                            context = this,
+                            title = "削除できません",
+                            message = "カテゴリー『$categoryName』内にはまだ ${category.tags.size} 個のタグが存在しているわ！\n危険だから削除は許可しないわよ。削除する前に中のタグを全部別のカテゴリーに移動させてね！",
+                            positiveLabel = "わかった",
+                            negativeLabel = null
+                        ) {}
                     } else {
                         TagManager.deleteCategory(this, categoryName)
                         tagPromptAdapter.refreshItemsFromManager()
@@ -2301,18 +2312,22 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     }
                 }
             }
-        }.show()
+        }
     }
 
     private fun showSetParentCategoryDialog(categoryName: String) {
         val otherCategories = TagManager.categories.map { it.name }.toMutableList()
         otherCategories.remove(categoryName)
         otherCategories.add(0, "(設定しない/オフ)")
-        AlertDialog.Builder(this).setTitle("『$categoryName』の親カテゴリーを選択").setItems(otherCategories.toTypedArray()) { _, which ->
+        AppleMusicSettingsUi.showChoicePopup(
+            context = this,
+            title = "『$categoryName』の親カテゴリーを選択",
+            items = otherCategories.toTypedArray()
+        ) { which ->
             val selected = if (which == 0) null else otherCategories[which]
             TagManager.setParentCategory(this, categoryName, selected)
             tagPromptAdapter.refreshItemsFromManager()
-        }.show()
+        }
     }
 
     private fun showBatchTagPicker() {
@@ -2736,12 +2751,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                             "外部データのインポート (db.json)",
                             "db.json からプロンプトカード・プリセットを移行"
                         ) {
-                            AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-                                .setTitle("データのインポート")
-                                .setMessage("db.json からデータを移行します。現在のプロンプトカード、プリセットは上書きされます。よろしいですか？")
-                                .setPositiveButton("実行") { _, _ -> pickDbJsonLauncher.launch("*/*") }
-                                .setNegativeButton("キャンセル", null)
-                                .show()
+                            AppleMusicSettingsUi.showConfirmPopup(
+                                context = this,
+                                title = "データのインポート",
+                                message = "db.json からデータを移行します。現在のプロンプトカード、プリセットは上書きされます。よろしいですか？",
+                                positiveLabel = "実行",
+                                negativeLabel = "キャンセル"
+                            ) { pickDbJsonLauncher.launch("*/*") }
                         }
                     )
                 }
@@ -2750,21 +2766,40 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun showImageRelinkDialog() {
-        val options = arrayOf(
-            "端末メディアから自動再紐づけ（Download / SDカード一括・推奨）",
-            "フォルダを選んで再紐づけ（SD card/picture/Android-toolkits 等）"
+        val scaffold = AppleMusicSettingsUi.createFullScreenScaffold(
+            context = this,
+            title = "画像の再紐づけ（サムネイル修復）",
+            subtitle = "参照切れになった画像ファイルを端末ストレージから再探索します"
         )
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("画像の再紐づけ（サムネイル修復）")
-            .setItems(options) { _, which ->
-                if (which == 0) {
-                    runRelinkFromMediaStore()
-                } else {
-                    pickRelinkFolderLauncher.launch(null)
-                }
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        val group = AppleMusicSettingsUi.cardGroup(this)
+        AppleMusicSettingsUi.addCardRow(
+            this,
+            group,
+            AppleMusicSettingsUi.actionRow(
+                context = this,
+                title = "端末メディアから自動再紐づけ（推奨）",
+                subtitle = "Download / SDカードなどを一括スキャンして修復"
+            ) {
+                scaffold.dialog.dismiss()
+                runRelinkFromMediaStore()
+            },
+            showDivider = true
+        )
+        AppleMusicSettingsUi.addCardRow(
+            this,
+            group,
+            AppleMusicSettingsUi.actionRow(
+                context = this,
+                title = "フォルダを選んで再紐づけ",
+                subtitle = "SD card / picture / Android-toolkits 等を指定"
+            ) {
+                scaffold.dialog.dismiss()
+                pickRelinkFolderLauncher.launch(null)
+            },
+            showDivider = false
+        )
+        scaffold.body.addView(group)
+        scaffold.dialog.show()
     }
 
     private fun runRelinkFromTree(treeUri: Uri) {
@@ -3029,14 +3064,30 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             formattedTime
         }.toTypedArray()
         
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("過去の状態を選択 (ロールバック)")
-            .setItems(fileNames) { _, index ->
-                val selectedFile = files[index]
-                AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-                    .setTitle("ロールバックの確認")
-                    .setMessage("選択した日時の状態にタイムトラベルする？\n現在の全てのタグ、画像、プロンプトなどのデータが置き換わるわよ！")
-                    .setPositiveButton("タイムトラベルする！") { _, _ ->
+        val scaffold = AppleMusicSettingsUi.createFullScreenScaffold(
+            context = this,
+            title = "自動バックアップから復元",
+            subtitle = "復元したいスナップショットを選択してください（${files.size}件）"
+        )
+        val group = AppleMusicSettingsUi.cardGroup(this)
+        fileNames.forEachIndexed { index, label ->
+            AppleMusicSettingsUi.addCardRow(
+                this,
+                group,
+                AppleMusicSettingsUi.actionRow(
+                    context = this,
+                    title = label,
+                    subtitle = files[index].name
+                ) {
+                    val selectedFile = files[index]
+                    AppleMusicSettingsUi.showConfirmPopup(
+                        context = this,
+                        title = "ロールバックの確認",
+                        message = "選択した日時の状態にタイムトラベルする？\n現在の全てのタグ、画像、プロンプトなどのデータが置き換わるわよ！",
+                        positiveLabel = "タイムトラベルする！",
+                        negativeLabel = "やめておく",
+                        destructive = true
+                    ) {
                         try {
                             java.io.FileInputStream(selectedFile).use { fis ->
                                 if (BackupManager.importBackup(this, fis)) {
@@ -3044,10 +3095,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                                     DataManager.loadData(this, forceReload = true)
                                     PromptCardManager.loadCards(this)
                                     PresetManager.loadPresets(this)
-                                    
                                     BackupManager.initializeLastKnownCounts(this)
                                     refreshAllUI()
-                                    
+                                    scaffold.dialog.dismiss()
                                     Toast.makeText(this, "タイムトラベル成功よ！✨", Toast.LENGTH_SHORT).show()
                                 } else {
                                     Toast.makeText(this, "復元に失敗しちゃった…", Toast.LENGTH_LONG).show()
@@ -3057,11 +3107,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                             Toast.makeText(this, "エラーよ: ${e.message}", Toast.LENGTH_LONG).show()
                         }
                     }
-                    .setNegativeButton("やめておく", null)
-                    .show()
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
+                },
+                showDivider = index < fileNames.lastIndex
+            )
+        }
+        scaffold.body.addView(group)
+        scaffold.dialog.show()
     }
 
     fun refreshAllUI() {
@@ -3086,28 +3137,39 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             else monitorImageDesc
         }
 
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("属性整合性モニターの設定")
-            .setMultiChoiceItems(allItems.toTypedArray(), checkedItems) { _, which, isChecked ->
-                checkedItems[which] = isChecked
+        val group = AppleMusicSettingsUi.cardGroup(this)
+        allItems.forEachIndexed { idx, label ->
+            val (row, _) = AppleMusicSettingsUi.toggleRow(
+                context = this,
+                title = label,
+                initialChecked = checkedItems[idx]
+            ) { checked ->
+                checkedItems[idx] = checked
             }
-            .setPositiveButton("保存") { _, _ ->
-                val selectedCats = mutableSetOf<String>()
-                var selectedImageDesc = false
-                for (i in checkedItems.indices) {
-                    if (checkedItems[i]) {
-                        if (i < tagCats.size) selectedCats.add(tagCats[i])
-                        else selectedImageDesc = true
-                    }
+            AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = idx < allItems.lastIndex)
+        }
+        AppleMusicSettingsUi.showFullScreen(
+            context = this,
+            title = "属性整合性モニターの設定",
+            subtitle = "指定したカテゴリーのタグ欠落をチャット画面で警告します",
+            contentView = group,
+            positiveLabel = "保存",
+            negativeLabel = "キャンセル"
+        ) {
+            val selectedCats = mutableSetOf<String>()
+            var selectedImageDesc = false
+            for (i in checkedItems.indices) {
+                if (checkedItems[i]) {
+                    if (i < tagCats.size) selectedCats.add(tagCats[i])
+                    else selectedImageDesc = true
                 }
-                prefs.edit()
-                    .putStringSet("integrity_monitored_categories", selectedCats)
-                    .putBoolean("integrity_monitor_image_description", selectedImageDesc)
-                    .apply()
-                Toast.makeText(this, "設定を保存しました。チャット画面で反映されるわよ！", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+            prefs.edit()
+                .putStringSet("integrity_monitored_categories", selectedCats)
+                .putBoolean("integrity_monitor_image_description", selectedImageDesc)
+                .apply()
+            Toast.makeText(this, "設定を保存しました。チャット画面で反映されるわよ！", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun runMigration(fileUri: Uri) {
@@ -3269,26 +3331,33 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         container.addView(altInput)
         container.addView(TextView(this).apply { text = "APIキー（任意）"; setTextColor(Color.LTGRAY) })
         container.addView(keyInput)
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("PC生成エージェント接続設定")
-            .setView(container)
-            .setPositiveButton("保存") { _, _ ->
-                saveAgentConnection(prefs, urlInput.text.toString(), altInput.text.toString(), keyInput.text.toString())
-                Toast.makeText(this, "PC生成エージェントの接続設定を保存しました。", Toast.LENGTH_SHORT).show()
+        container.addView(AppleMusicSettingsUi.secondaryButton(this, "接続テストを実行") {
+            saveAgentConnection(prefs, urlInput.text.toString(), altInput.text.toString(), keyInput.text.toString())
+            lifecycleScope.launch {
+                val diagnosis = GenerationAgentClient.probe(this@MainActivity)
+                AgentConnectionUi.showDiagnosis(
+                    this@MainActivity,
+                    diagnosis,
+                    if (diagnosis.code == AgentConnectionClassifier.OK) "接続テスト成功" else "接続テスト失敗"
+                )
             }
-            .setNeutralButton("接続テスト") { _, _ ->
-                saveAgentConnection(prefs, urlInput.text.toString(), altInput.text.toString(), keyInput.text.toString())
-                lifecycleScope.launch {
-                    val diagnosis = GenerationAgentClient.probe(this@MainActivity)
-                    AgentConnectionUi.showDiagnosis(
-                        this@MainActivity,
-                        diagnosis,
-                        if (diagnosis.code == AgentConnectionClassifier.OK) "接続テスト成功" else "接続テスト失敗"
-                    )
-                }
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (14 * resources.displayMetrics.density).toInt() }
+        })
+        AppleMusicSettingsUi.showFullScreen(
+            context = this,
+            title = "PC生成エージェント接続設定",
+            subtitle = "LAN / Tailscale URL と API キー",
+            contentView = container,
+            positiveLabel = "保存",
+            negativeLabel = "キャンセル"
+        ) {
+            saveAgentConnection(prefs, urlInput.text.toString(), altInput.text.toString(), keyInput.text.toString())
+            Toast.makeText(this, "PC生成エージェントの接続設定を保存しました。", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun saveAgentConnection(prefs: SharedPreferences, rawUrl: String, rawAlt: String, rawKey: String) {
@@ -3327,31 +3396,30 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             textSize = 12f
             setPadding(0, 8, 0, 0)
         })
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("生成画像の参照フォルダ（Google Drive）")
-            .setView(container)
-            .setPositiveButton("保存") { _, _ ->
-                val target = nameInput.text?.toString().orEmpty().trim()
-                    .ifEmpty { DriveGeneratedLibraryClient.DEFAULT_DRIVE_FOLDER_NAME }
-                DriveGeneratedLibraryClient.setDriveFolderName(this, target)
-                if (::settingsLayout.isInitialized) {
-                    SettingsHubBuilder.refreshRootView(settingsLayout)
-                }
-                Toast.makeText(this, "Google Drive 参照フォルダを『$target』に設定しました。", Toast.LENGTH_SHORT).show()
+        container.addView(AppleMusicSettingsUi.secondaryButton(this, "デフォルトに戻す") {
+            nameInput.setText(DriveGeneratedLibraryClient.DEFAULT_DRIVE_FOLDER_NAME)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (14 * resources.displayMetrics.density).toInt() }
+        })
+        AppleMusicSettingsUi.showFullScreen(
+            context = this,
+            title = "生成画像の参照フォルダ（Drive）",
+            subtitle = "Prompt Builder で閲覧する Google Drive フォルダ名",
+            contentView = container,
+            positiveLabel = "保存",
+            negativeLabel = "キャンセル"
+        ) {
+            val target = nameInput.text?.toString().orEmpty().trim()
+                .ifEmpty { DriveGeneratedLibraryClient.DEFAULT_DRIVE_FOLDER_NAME }
+            DriveGeneratedLibraryClient.setDriveFolderName(this, target)
+            if (::settingsLayout.isInitialized) {
+                SettingsHubBuilder.refreshRootView(settingsLayout)
             }
-            .setNeutralButton("デフォルトに戻す") { _, _ ->
-                DriveGeneratedLibraryClient.setDriveFolderName(this, DriveGeneratedLibraryClient.DEFAULT_DRIVE_FOLDER_NAME)
-                if (::settingsLayout.isInitialized) {
-                    SettingsHubBuilder.refreshRootView(settingsLayout)
-                }
-                Toast.makeText(
-                    this,
-                    "Google Drive 参照フォルダをデフォルト（${DriveGeneratedLibraryClient.DEFAULT_DRIVE_FOLDER_NAME}）に戻しました。",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
+            Toast.makeText(this, "Google Drive 参照フォルダを『$target』に設定しました。", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun showPcOutputDirDialog() {
@@ -3378,17 +3446,24 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             textSize = 12f
             setPadding(0, 8, 0, 0)
         })
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("PC 生成画像の参照フォルダ")
-            .setView(container)
-            .setPositiveButton("保存") { _, _ ->
-                applyPcOutputDirSetting(pathInput.text?.toString().orEmpty())
-            }
-            .setNeutralButton("デフォルトに戻す") { _, _ ->
-                applyPcOutputDirSetting(GenerationAgentClient.DEFAULT_PC_OUTPUT_DIR)
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        container.addView(AppleMusicSettingsUi.secondaryButton(this, "デフォルトに戻す") {
+            pathInput.setText(GenerationAgentClient.DEFAULT_PC_OUTPUT_DIR)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (14 * resources.displayMetrics.density).toInt() }
+        })
+        AppleMusicSettingsUi.showFullScreen(
+            context = this,
+            title = "PC 生成画像の参照フォルダ",
+            subtitle = "PC 側の保存先フォルダパス",
+            contentView = container,
+            positiveLabel = "保存",
+            negativeLabel = "キャンセル"
+        ) {
+            applyPcOutputDirSetting(pathInput.text?.toString().orEmpty())
+        }
     }
 
     private fun applyPcOutputDirSetting(rawPath: String) {
@@ -3499,72 +3574,87 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         )
 
-        val dialog = AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("サムネイルの保存先と容量")
-            .setView(container)
-            .setPositiveButton("保存") { _, _ ->
-                prefs.edit()
-                    .putString(ThumbnailStoragePolicy.PREF_LOCATION, chosenLocation.name)
-                    .putLong(ThumbnailStoragePolicy.PREF_CAPACITY_BYTES, chosenCapacity)
-                    .apply()
-                lifecycleScope.launch(Dispatchers.IO) {
-                    ThumbnailLocalCache.relocate(applicationContext)
-                    ThumbnailLocalCache.prune(applicationContext)
-                }
-                val where = if (chosenLocation == ThumbnailStoragePolicy.Location.SD_CARD) {
-                    "SDカード"
-                } else {
-                    "本体ストレージ"
-                }
-                Toast.makeText(
-                    this,
-                    "サムネイルの保存先を${where}・上限を${ThumbnailStoragePolicy.label(chosenCapacity)}にしたわ。",
-                    Toast.LENGTH_SHORT
-                ).show()
+        var fullDialog: android.app.Dialog? = null
+        container.addView(AppleMusicSettingsUi.destructiveButton(this, "サムネイルを削除") {
+            fullDialog?.let { confirmThumbnailWipe(it) }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (12 * resources.displayMetrics.density).toInt() }
+        })
+        fullDialog = AppleMusicSettingsUi.showFullScreen(
+            context = this,
+            title = "サムネイルの保存先と容量",
+            subtitle = "圧縮サムネイルの保存ボリュームと上限設定",
+            contentView = container,
+            positiveLabel = "保存",
+            negativeLabel = "キャンセル"
+        ) {
+            prefs.edit()
+                .putString(ThumbnailStoragePolicy.PREF_LOCATION, chosenLocation.name)
+                .putLong(ThumbnailStoragePolicy.PREF_CAPACITY_BYTES, chosenCapacity)
+                .apply()
+            lifecycleScope.launch(Dispatchers.IO) {
+                ThumbnailLocalCache.relocate(applicationContext)
+                ThumbnailLocalCache.prune(applicationContext)
             }
-            .setNegativeButton("キャンセル", null)
-            .setNeutralButton("サムネイルを削除", null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                confirmThumbnailWipe(dialog)
+            val where = if (chosenLocation == ThumbnailStoragePolicy.Location.SD_CARD) {
+                "SDカード"
+            } else {
+                "本体ストレージ"
             }
+            Toast.makeText(
+                this,
+                "サムネイルの保存先を${where}・上限を${ThumbnailStoragePolicy.label(chosenCapacity)}にしたわ。",
+                Toast.LENGTH_SHORT
+            ).show()
         }
-        dialog.show()
     }
 
-    private fun confirmThumbnailWipe(storageDialog: AlertDialog) {
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("サムネイルを削除")
-            .setMessage(
-                "端末に保存した全サムネイル（カード・プリセット・閲覧キャッシュ）を削除する。\n\n" +
-                    "削除後は表示時や次回起動時にPCから自動で取り直してまた保存する。\n" +
-                    "PCに元データが無いサムネイルは戻らない。本当に削除するか？"
-            )
-            .setPositiveButton("削除する") { _, _ ->
-                storageDialog.dismiss()
-                lifecycleScope.launch(Dispatchers.IO) {
-                    val deleted = ThumbnailLocalCache.wipeAll(applicationContext)
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "サムネイル ${deleted}件を削除した。",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+    private fun confirmThumbnailWipe(storageDialog: android.app.Dialog) {
+        AppleMusicSettingsUi.showConfirmPopup(
+            context = this,
+            title = "サムネイルを削除",
+            message = "端末に保存した全サムネイル（カード・プリセット・閲覧キャッシュ）を削除する。\n\n" +
+                "削除後は表示時や次回起動時にPCから自動で取り直してまた保存する。\n" +
+                "PCに元データが無いサムネイルは戻らない。本当に削除するか？",
+            positiveLabel = "削除する",
+            negativeLabel = "キャンセル",
+            destructive = true
+        ) {
+            storageDialog.dismiss()
+            lifecycleScope.launch(Dispatchers.IO) {
+                val deleted = ThumbnailLocalCache.wipeAll(applicationContext)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "サムネイル ${deleted}件を削除した。",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        }
     }
 
     private fun showApiKeyDialog() {
         val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
-        val input = EditText(this).apply { setText(prefs.getString("xai_api_key", "") ?: ""); hint = "xai- から始まるAPI Key"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper).setTitle("API Keyの設定").setView(input).setPositiveButton("保存") { _, _ ->
+        val input = AppleMusicSettingsUi.inputField(
+            context = this,
+            hint = "xai- から始まるAPI Key",
+            initialText = prefs.getString("xai_api_key", "") ?: ""
+        )
+        AppleMusicSettingsUi.showFullScreen(
+            context = this,
+            title = "AI API Key の設定",
+            subtitle = "xAI / Grok API キー管理",
+            contentView = input,
+            positiveLabel = "保存",
+            negativeLabel = "キャンセル"
+        ) {
             prefs.edit().putString("xai_api_key", input.text.toString().trim()).apply()
             Toast.makeText(this, "API Keyを保存しました。", Toast.LENGTH_SHORT).show()
-        }.setNegativeButton("キャンセル", null).show()
+        }
     }
 
     private fun showQuickSortDialog() {

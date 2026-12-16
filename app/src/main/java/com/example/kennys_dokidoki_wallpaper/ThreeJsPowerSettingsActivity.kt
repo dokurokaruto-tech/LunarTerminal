@@ -504,16 +504,16 @@ class ThreeJsPowerSettingsActivity : AppCompatActivity() {
         }.toTypedArray()
         val checkedIndex = items.indexOfFirst { it.value == current }.coerceAtLeast(0)
 
-        AlertDialog.Builder(this)
-            .setTitle(dialogTitle)
-            .setSingleChoiceItems(labels, checkedIndex) { dialog, which ->
-                dialog.dismiss()
-                if (which in items.indices) {
-                    onPicked(items[which].value)
-                }
+        AppleMusicSettingsUi.showChoicePopup(
+            context = this,
+            title = dialogTitle,
+            items = labels,
+            selectedIndex = checkedIndex
+        ) { which ->
+            if (which in items.indices) {
+                onPicked(items[which].value)
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        }
     }
 
     private fun applyUpdatedConfig(next: ThreeJsPowerConfig) {
@@ -531,16 +531,16 @@ class ThreeJsPowerSettingsActivity : AppCompatActivity() {
         private val BANNER_BG_COLOR = Color.parseColor("#111716")
         private val BANNER_STROKE_COLOR = Color.parseColor("#233A31")
         private val CARD_BG_COLOR = Color.parseColor("#13131A")
-        private val SELECTED_CARD_BG_COLOR = Color.parseColor("#1B1729")
-        private val CARD_STROKE_COLOR = Color.parseColor("#22222E")
-        private val PURGE_BG_COLOR = Color.parseColor("#1C1317")
-        private val PURGE_STROKE_COLOR = Color.parseColor("#472631")
-        private val PURGE_TITLE_COLOR = Color.parseColor("#FFB4C0")
-        private val TITLE_TEXT_COLOR = Color.parseColor("#ECECF4")
-        private val SUB_TEXT_COLOR = Color.parseColor("#A8A8B8")
-        private val MUTED_TEXT_COLOR = Color.parseColor("#7E7E8F")
-        private val SECTION_HEADER_COLOR = Color.parseColor("#9A92B8")
-        private val ACCENT_PURPLE_COLOR = Color.parseColor("#D0BCFF")
-        private val ACCENT_GREEN_COLOR = Color.parseColor("#7DD3A8")
+        private val SELECTED_CARD_BG_COLOR = Color.parseColor("#2B161B")
+        private val CARD_STROKE_COLOR = Color.parseColor("#2C2C30")
+        private val PURGE_BG_COLOR = Color.parseColor("#2D1A1D")
+        private val PURGE_STROKE_COLOR = Color.parseColor("#55FF453A")
+        private val PURGE_TITLE_COLOR = Color.parseColor("#FF453A")
+        private val TITLE_TEXT_COLOR = Color.parseColor("#F5F5F7")
+        private val SUB_TEXT_COLOR = Color.parseColor("#8E8E93")
+        private val MUTED_TEXT_COLOR = Color.parseColor("#636366")
+        private val SECTION_HEADER_COLOR = Color.parseColor("#8E8E93")
+        private val ACCENT_PURPLE_COLOR = Color.parseColor("#FA2D48")
+        private val ACCENT_GREEN_COLOR = Color.parseColor("#30D158")
     }
 }

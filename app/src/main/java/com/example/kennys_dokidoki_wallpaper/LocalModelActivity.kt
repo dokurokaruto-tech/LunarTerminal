@@ -29,7 +29,10 @@ class LocalModelActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.statusBarColor = AppleMusicSettingsUi.COLOR_BG_ALT
+        window.navigationBarColor = AppleMusicSettingsUi.COLOR_BG_ALT
         setContentView(R.layout.activity_local_model)
+        AppleMusicSettingsUi.applyAppleThemeToViewTree(findViewById(android.R.id.content))
 
         findViewById<ImageButton>(R.id.btn_back).setOnClickListener { finish() }
 
@@ -108,11 +111,13 @@ class LocalModelActivity : AppCompatActivity() {
                         Toast.makeText(this@LocalModelActivity, "『${model.name}』の準備が完了しました。", Toast.LENGTH_SHORT).show()
                     } else {
                         // 詳細なエラーを表示
-                        AlertDialog.Builder(this@LocalModelActivity)
-                            .setTitle("ロード失敗")
-                            .setMessage(error)
-                            .setPositiveButton("わかった", null)
-                            .show()
+                        AppleMusicSettingsUi.showConfirmPopup(
+                            context = this@LocalModelActivity,
+                            title = "ロード失敗",
+                            message = error,
+                            positiveLabel = "わかった",
+                            negativeLabel = null
+                        ) {}
                     }
                     refreshModelList() // ステータス表示を更新
                 }
@@ -120,22 +125,22 @@ class LocalModelActivity : AppCompatActivity() {
                 refreshModelList()
             },
             onDeleteClick = { model ->
-                AlertDialog.Builder(this)
-                    .setTitle("モデルの削除")
-                    .setMessage("『${model.name}』を削除してもいい？")
-                    .setPositiveButton("削除") { _, _ ->
-                        if (LocalModelManager.deleteModel(model)) {
-                            // もし削除したモデルが選択中なら、エンジンをアンロード
-                            if (LocalModelManager.isSelected(this, model.name)) {
-                                LlmInferenceEngine.unloadModel()
-                            }
-                            Toast.makeText(this, "モデルを削除しました。", Toast.LENGTH_SHORT).show()
-
-                            refreshModelList()
+                AppleMusicSettingsUi.showConfirmPopup(
+                    context = this,
+                    title = "モデルの削除",
+                    message = "『${model.name}』を削除してもいい？",
+                    positiveLabel = "削除",
+                    negativeLabel = "キャンセル",
+                    destructive = true
+                ) {
+                    if (LocalModelManager.deleteModel(model)) {
+                        if (LocalModelManager.isSelected(this, model.name)) {
+                            LlmInferenceEngine.unloadModel()
                         }
+                        Toast.makeText(this, "モデルを削除しました。", Toast.LENGTH_SHORT).show()
+                        refreshModelList()
                     }
-                    .setNegativeButton("キャンセル", null)
-                    .show()
+                }
             },
             context = this
         )
@@ -179,7 +184,7 @@ class LocalModelActivity : AppCompatActivity() {
 
             // 選択中のモデルをハイライト
             if (isSelected) {
-                holder.itemView.setBackgroundColor(Color.parseColor("#1A00F0FF"))
+                holder.itemView.setBackgroundColor(AppleMusicSettingsUi.COLOR_ACCENT_SOFT)
             } else {
                 holder.itemView.setBackgroundColor(Color.TRANSPARENT)
             }

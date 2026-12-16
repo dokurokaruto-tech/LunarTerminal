@@ -118,6 +118,9 @@ class MusicWallpaperDesignerActivity : AppCompatActivity() {
         draft = MusicWallpaperLayoutStore.getActiveLayout(this, activeTarget)
 
         val root = buildUi()
+        window.statusBarColor = AppleMusicSettingsUi.COLOR_BG_ALT
+        window.navigationBarColor = AppleMusicSettingsUi.COLOR_BG_ALT
+        AppleMusicSettingsUi.applyAppleThemeToViewTree(root)
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -718,7 +721,7 @@ class MusicWallpaperDesignerActivity : AppCompatActivity() {
 
     private fun showAddPresetDialog() {
         val input = EditText(this).apply { hint = "Preset name" }
-        AlertDialog.Builder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("New Layout Preset")
             .setView(input)
             .setPositiveButton("Create") { _, _ ->
@@ -734,7 +737,7 @@ class MusicWallpaperDesignerActivity : AppCompatActivity() {
 
     private fun showRenamePresetDialog() {
         val input = EditText(this).apply { setText(draft.name) }
-        AlertDialog.Builder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("Rename Preset")
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
@@ -751,7 +754,7 @@ class MusicWallpaperDesignerActivity : AppCompatActivity() {
     }
 
     private fun confirmDeletePreset() {
-        AlertDialog.Builder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("Delete Preset")
             .setMessage("Delete \"${draft.name}\"?")
             .setPositiveButton("Delete") { _, _ ->
@@ -776,7 +779,7 @@ class MusicWallpaperDesignerActivity : AppCompatActivity() {
     private fun sectionLabel(title: String, dp: Float): TextView = TextView(this).apply {
         text = title
         textSize = 13f
-        setTextColor(Color.parseColor("#D0BCFF"))
+        setTextColor(Color.parseColor("#FA2D48"))
         setPadding(0, (14 * dp).toInt(), 0, (4 * dp).toInt())
     }
 
@@ -906,7 +909,7 @@ class MusicWallpaperDesignerActivity : AppCompatActivity() {
         val tvValue = TextView(this).apply {
             text = formatValue(0)
             textSize = 12f
-            setTextColor(Color.parseColor("#D0BCFF"))
+            setTextColor(Color.parseColor("#FA2D48"))
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             gravity = Gravity.CENTER
             setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
@@ -980,7 +983,7 @@ class MusicWallpaperDesignerActivity : AppCompatActivity() {
             setPadding(pad, (8 * resources.displayMetrics.density).toInt(), pad, 0)
             addView(input)
         }
-        AlertDialog.Builder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle(title)
             .setMessage("Range: $minDisplay ~ $maxDisplay$unitLabel")
             .setView(container)

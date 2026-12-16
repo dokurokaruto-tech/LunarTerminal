@@ -912,12 +912,14 @@ internal object DeviceProfileStore {
         settingsCard.addView(btnRestoreProfile)
         root.addView(settingsCard)
 
-        val scroll = ScrollView(context).apply { addView(root) }
-        val dialog: Dialog = MaterialAlertDialogBuilder(context)
-            .setTitle("この端末の設定・マルチ端末分離")
-            .setView(scroll)
-            .setNegativeButton("閉じる", null)
-            .create()
+        val scaffold = AppleMusicSettingsUi.createFullScreenScaffold(
+            context = context,
+            title = "この端末の設定・マルチ端末分離",
+            subtitle = "端末ニックネーム・保存先・プロファイル同期"
+        )
+        AppleMusicSettingsUi.applyAppleThemeToViewTree(root)
+        scaffold.body.addView(root)
+        val dialog: Dialog = scaffold.dialog
 
         btnSaveName.setOnClickListener {
             setDeviceNickname(context, etNickname.text?.toString().orEmpty())

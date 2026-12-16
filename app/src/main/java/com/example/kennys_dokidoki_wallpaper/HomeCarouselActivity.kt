@@ -112,17 +112,14 @@ class HomeCarouselActivity : AppCompatActivity() {
         selectCharacter(HomeCharacterStore.load(this))
         characterButton.setOnClickListener {
             val characters = HomeCharacter.availableEntries()
-            MaterialAlertDialogBuilder(this)
-                .setTitle(R.string.character_picker_title)
-                .setSingleChoiceItems(
-                    characters.map { getString(it.labelRes) }.toTypedArray(),
-                    characters.indexOf(character)
-                ) { dialog, index ->
-                    selectCharacter(characters[index])
-                    dialog.dismiss()
-                }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
+            AppleMusicSettingsUi.showChoicePopup(
+                context = this,
+                title = getString(R.string.character_picker_title),
+                items = characters.map { getString(it.labelRes) }.toTypedArray(),
+                selectedIndex = characters.indexOf(character)
+            ) { index ->
+                selectCharacter(characters[index])
+            }
         }
     }
 
@@ -268,7 +265,7 @@ class HomeCarouselActivity : AppCompatActivity() {
 
     /** 右上の設定。いまは並び順の入れ替えだけを扱う */
     private fun showHomeSettings() {
-        val (_, view) = Md3PopupDialog.inflate(this, R.layout.dialog_home_carousel_settings)
+        val (_, view) = AppleMusicSettingsUi.inflatePopupLayout(this, R.layout.dialog_home_carousel_settings)
         val recycler = view.findViewById<RecyclerView>(R.id.recycler_home_section_order)
         val adapter = HomeSectionOrderAdapter(sections) { reordered ->
             HomeSectionOrder.save(this, reordered)
@@ -278,7 +275,7 @@ class HomeCarouselActivity : AppCompatActivity() {
         recycler.adapter = adapter
         adapter.attachDrag(recycler)
 
-        val dialog = Md3PopupDialog.show(this, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(this, view)
         view.findViewById<MaterialButton>(R.id.btn_home_cloud_storage_settings).setOnClickListener {
             dialog.dismiss()
             AppCloudSyncSettingsDialog.show(this)

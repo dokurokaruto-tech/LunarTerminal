@@ -710,7 +710,7 @@ internal object MusicDriveDiffDialog {
                 }
             }
 
-            MaterialAlertDialogBuilder(context)
+            ApplePopupAlertDialogBuilder(context)
                 .setTitle(if (destructivePushWarning != null) "クラウド上書きの確認" else "クラウド同期を実行")
                 .setMessage(lines.joinToString("\n") + (destructivePushWarning ?: ""))
                 .setNegativeButton("キャンセル", null)

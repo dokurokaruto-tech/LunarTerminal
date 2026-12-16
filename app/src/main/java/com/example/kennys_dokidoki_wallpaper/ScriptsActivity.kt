@@ -171,6 +171,7 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
         runner = LunarScriptRunner(this, this)
 
         val root = buildUi()
+        AppleMusicSettingsUi.applyAppleThemeToViewTree(root)
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -657,7 +658,7 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
         } else {
             logs.joinToString("\n")
         }
-        MaterialAlertDialogBuilder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("Live Bridge 実行ログ（最新${logs.size}件）")
             .setMessage(msg)
             .setPositiveButton("閉じる", null)
@@ -1366,7 +1367,7 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
 
     private fun ensureAllFilesPermission(): Boolean {
         if (TerminalBridgeEngine.hasAllFilesAccess()) return true
-        MaterialAlertDialogBuilder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("ストレージ権限が必要です")
             .setMessage("スマホ全体の容量スキャンと安全なファイル整理を行うため、「すべてのファイルへのアクセス」を許可してください。")
             .setPositiveButton("設定を開く") { _, _ ->
@@ -1508,7 +1509,7 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
     private fun showInspectRequestDialog(request: TerminalInspectRequest, onAfter: () -> Unit) {
         val preview = request.items.take(8).joinToString("\n") { "• ${it.relativePath} (${it.mode})" } +
             if (request.items.size > 8) "\n…ほか ${request.items.size - 8} 件" else ""
-        MaterialAlertDialogBuilder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("中身確認リクエスト (${request.items.size}件)")
             .setMessage("Gemini が以下のファイルを確認したいとリクエストしています。軽量サムネイルや抜粋（大容量は9MB分割）を Drive の outbox へ送信しますか？\n\n$preview")
             .setPositiveButton("送信する") { _, _ ->
@@ -1549,7 +1550,7 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
         val checked = BooleanArray(plan.items.size) { true }
         val totalBytes = plan.items.sumOf { it.sizeBytes }
 
-        MaterialAlertDialogBuilder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("${plan.title}（合計 ${TerminalBridgePolicy.formatBytes(totalBytes)}）")
             .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
                 checked[which] = isChecked
@@ -1654,7 +1655,7 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
             "${it.originalRelativePath} (${TerminalBridgePolicy.formatBytes(it.sizeBytes)})"
         }.toTypedArray()
 
-        MaterialAlertDialogBuilder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("安全退避ボックス（タップで元に戻す）")
             .setItems(labels) { _, which ->
                 val target = items[which]
@@ -1679,7 +1680,7 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
             return
         }
         val total = TerminalBridgePolicy.formatBytes(items.sumOf { it.sizeBytes })
-        MaterialAlertDialogBuilder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("安全退避ボックスを空にしますか？")
             .setMessage("${items.size} 件（合計 $total）を完全に削除してスマホの空き容量を解放します。この操作は元に戻せません。")
             .setPositiveButton("完全に削除する") { _, _ ->
@@ -1857,7 +1858,7 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
             }
             container.addView(edit)
 
-            MaterialAlertDialogBuilder(this@ScriptsActivity)
+            ApplePopupAlertDialogBuilder(this@ScriptsActivity)
                 .setTitle(title)
                 .setView(container)
                 .setCancelable(false)
@@ -1870,7 +1871,7 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
     override suspend fun onConfirm(title: String, message: String): Boolean =
         withContext(Dispatchers.Main) {
             val deferred = CompletableDeferred<Boolean>()
-            MaterialAlertDialogBuilder(this@ScriptsActivity)
+            ApplePopupAlertDialogBuilder(this@ScriptsActivity)
                 .setTitle(title)
                 .setMessage(message)
                 .setCancelable(false)

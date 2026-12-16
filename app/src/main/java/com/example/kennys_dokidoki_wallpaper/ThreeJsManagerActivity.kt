@@ -257,23 +257,24 @@ class ThreeJsManagerActivity : AppCompatActivity() {
         container.addView(infoLabel)
         container.addView(input)
 
-        AlertDialog.Builder(this)
-            .setTitle("three.js 作品を追加")
-            .setView(container)
-            .setPositiveButton("追加") { _, _ ->
-                val title = input.text?.toString().orEmpty()
-                val res = ThreeJsWorkStore.addUserWork(this, title, rawJson)
-                res.onSuccess { added ->
-                    reloadGallery()
-                    thumbCapturer?.enqueueSingle(added.id)
-                    notifyWallpaperChanged()
-                    Toast.makeText(this, "「${added.title}」を追加しました", Toast.LENGTH_SHORT).show()
-                }.onFailure { err ->
-                    Toast.makeText(this, err.message ?: "追加に失敗しました", Toast.LENGTH_LONG).show()
-                }
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "three.js 作品を追加",
+            contentView = container,
+            positiveLabel = "追加",
+            negativeLabel = "キャンセル"
+        ) {
+            val title = input.text?.toString().orEmpty()
+            val res = ThreeJsWorkStore.addUserWork(this, title, rawJson)
+            res.onSuccess { added ->
+                reloadGallery()
+                thumbCapturer?.enqueueSingle(added.id)
+                notifyWallpaperChanged()
+                Toast.makeText(this, "「${added.title}」を追加しました", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(this, err.message ?: "追加に失敗しました", Toast.LENGTH_LONG).show()
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -327,9 +328,9 @@ class ThreeJsManagerActivity : AppCompatActivity() {
         root.addView(originText)
         root.addView(previewHolder)
 
-        val dialog = AlertDialog.Builder(this)
-            .setView(root)
-            .create()
+        val scaffold = AppleMusicSettingsUi.createPopupScaffold(this, work.title, scrollable = true)
+        scaffold.body.addView(root)
+        val dialog = scaffold.dialog
 
         val btnCaptureFrame = createDialogActionButton("現在のプレビューをサムネイル保存", "#C8C8D6")
         val btnRename = createDialogActionButton("作品名を編集", "#E6E6F0")
@@ -478,20 +479,21 @@ class ThreeJsManagerActivity : AppCompatActivity() {
         }
         holder.addView(edit)
 
-        AlertDialog.Builder(this)
-            .setTitle("作品名を編集")
-            .setView(holder)
-            .setPositiveButton("保存") { _, _ ->
-                val updated = ThreeJsWorkStore.renameWork(this, work.id, edit.text.toString())
-                if (updated != null) {
-                    reloadGallery()
-                    notifyWallpaperChanged()
-                } else {
-                    Toast.makeText(this, "作品名を入力してください", Toast.LENGTH_SHORT).show()
-                }
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "作品名を編集",
+            contentView = holder,
+            positiveLabel = "保存",
+            negativeLabel = "キャンセル"
+        ) {
+            val updated = ThreeJsWorkStore.renameWork(this, work.id, edit.text.toString())
+            if (updated != null) {
+                reloadGallery()
+                notifyWallpaperChanged()
+            } else {
+                Toast.makeText(this, "作品名を入力してください", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        }
     }
 
     private fun openJsonEditorForWork(work: ThreeJsWork) {
@@ -568,64 +570,54 @@ class ThreeJsManagerActivity : AppCompatActivity() {
         root.addView(statusBanner)
         root.addView(scroll)
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("JSON を編集 (${work.title})")
-            .setView(root)
-            .setPositiveButton("保存", null)
-            .setNeutralButton("構文検証", null)
-            .setNegativeButton("キャンセル", null)
-            .create()
-
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                val expanded = ThreeJsInspectorPolicy.expandFromEditor(
-                    editor.text.toString(),
-                    doc
-                )
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "JSON を編集 (${work.title})",
+            contentView = root,
+            positiveLabel = "保存",
+            neutralLabel = "構文検証",
+            negativeLabel = "キャンセル",
+            autoDismissPositive = false,
+            onNeutral = {
+                val expanded = ThreeJsInspectorPolicy.expandFromEditor(editor.text.toString(), doc)
                 val check = ThreeJsInspectorPolicy.inspectJsonText(expanded)
                 statusBanner.text = check.summaryText
                 statusBanner.setTextColor(
-                    if (check.kind.isValidJson()) {
-                        Color.parseColor("#8CE0A8")
-                    } else {
-                        Color.parseColor("#F29B96")
-                    }
+                    if (check.kind.isValidJson()) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_DESTRUCTIVE
                 )
-            }
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val expanded = ThreeJsInspectorPolicy.expandFromEditor(
-                    editor.text.toString(),
-                    doc
-                )
+            },
+            onPositive = { dlg ->
+                val expanded = ThreeJsInspectorPolicy.expandFromEditor(editor.text.toString(), doc)
                 val res = ThreeJsWorkStore.updateWorkJson(this, work.id, expanded)
                 res.onSuccess {
-                    dialog.dismiss()
+                    dlg.dismiss()
                     reloadGallery()
                     thumbCapturer?.enqueueSingle(work.id)
                     notifyWallpaperChanged()
                     Toast.makeText(this, "JSON を保存しました", Toast.LENGTH_SHORT).show()
                 }.onFailure { err ->
                     statusBanner.text = err.message ?: "JSON 構文エラー"
-                    statusBanner.setTextColor(Color.parseColor("#F29B96"))
+                    statusBanner.setTextColor(AppleMusicSettingsUi.COLOR_DESTRUCTIVE)
                 }
             }
-        }
-        dialog.show()
+        )
     }
 
     private fun confirmDeleteWork(work: ThreeJsWork) {
-        AlertDialog.Builder(this)
-            .setTitle("作品を削除")
-            .setMessage("「${work.title}」を一覧から削除しますか？")
-            .setPositiveButton("削除") { _, _ ->
-                if (ThreeJsWorkStore.deleteWork(this, work.id)) {
-                    reloadGallery()
-                    notifyWallpaperChanged()
-                    Toast.makeText(this, "削除しました", Toast.LENGTH_SHORT).show()
-                }
+        AppleMusicSettingsUi.showConfirmPopup(
+            context = this,
+            title = "作品を削除",
+            message = "「${work.title}」を一覧から削除しますか？",
+            positiveLabel = "削除",
+            negativeLabel = "キャンセル",
+            destructive = true
+        ) {
+            if (ThreeJsWorkStore.deleteWork(this, work.id)) {
+                reloadGallery()
+                notifyWallpaperChanged()
+                Toast.makeText(this, "削除しました", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        }
     }
 
     private fun notifyWallpaperChanged() {

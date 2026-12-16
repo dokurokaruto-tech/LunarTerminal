@@ -571,15 +571,18 @@ object ExternalMediaHub {
         }
         container.addView(toggle)
 
-        val builder = MaterialAlertDialogBuilder(context)
-            .setTitle("外部メディア連携 (Brave / YouTube等)")
-            .setView(container)
-            .setPositiveButton("閉じる", null)
-
-        builder.setNeutralButton(if (hasPerm) "通知アクセス設定" else "通知アクセス設定を開く") { _, _ ->
-            openNotificationAccessSettings(context)
-        }
-        builder.show()
+        AppleMusicSettingsUi.showPopup(
+            context = context,
+            title = "外部メディア連携",
+            subtitle = "Brave / YouTube / Spotify 等の再生連携",
+            contentView = container,
+            positiveLabel = "閉じる",
+            neutralLabel = if (hasPerm) "通知アクセス設定" else "権限を開く",
+            onNeutral = { dlg ->
+                dlg.dismiss()
+                openNotificationAccessSettings(context)
+            }
+        )
     }
 
     private fun resolveActiveController(): MediaController? {

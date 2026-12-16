@@ -17,7 +17,7 @@ object CategorySettingsDialog {
         onDelete: () -> Unit,
         onBulkThumbnails: () -> Unit
     ) {
-        val (_, view) = Md3PopupDialog.inflate(activity, R.layout.dialog_category_settings)
+        val (_, view) = AppleMusicSettingsUi.inflatePopupLayout(activity, R.layout.dialog_category_settings)
         val tvTitle = view.findViewById<MaterialTextView>(R.id.tv_category_settings_title)
         val etName = view.findViewById<TextInputEditText>(R.id.et_category_name)
         val btnBulk = view.findViewById<MaterialButton>(R.id.btn_bulk_thumbnails)
@@ -26,7 +26,7 @@ object CategorySettingsDialog {
         val btnSave = view.findViewById<MaterialButton>(R.id.btn_save_category)
         tvTitle.text = title
         etName.setText(category)
-        val dialog = Md3PopupDialog.show(activity, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(activity, view, compact = true)
         btnBulk.setOnClickListener {
             dialog.dismiss()
             onBulkThumbnails()
@@ -42,15 +42,17 @@ object CategorySettingsDialog {
             dialog.dismiss()
         }
         btnDelete.setOnClickListener {
-            AlertDialog.Builder(activity, R.style.Theme_Kennys_dokidoki_wallpaper)
-                .setTitle("本当に削除する？")
-                .setMessage(deleteMessage)
-                .setPositiveButton("削除する") { _, _ ->
-                    onDelete()
-                    dialog.dismiss()
-                }
-                .setNegativeButton("やめとく", null)
-                .show()
+            AppleMusicSettingsUi.showConfirmPopup(
+                context = activity,
+                title = "本当に削除する？",
+                message = deleteMessage,
+                positiveLabel = "削除する",
+                negativeLabel = "やめとく",
+                destructive = true
+            ) {
+                onDelete()
+                dialog.dismiss()
+            }
         }
     }
 }

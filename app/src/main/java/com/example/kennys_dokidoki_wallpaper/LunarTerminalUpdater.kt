@@ -777,14 +777,30 @@ internal object LunarTerminalUpdater {
             return
         }
         val shortFormatted = formatBuildErrorForGemini(buildShortenedLog(raw))
-        AlertDialog.Builder(context)
-            .setTitle("Log Text Is Very Long")
-            .setMessage(
-                "This error log is ${fullFormatted.length} characters long.\n" +
-                    "Very long logs may lag or get truncated when pasted into chat.\n\n" +
-                    "How would you like to copy it?"
-            )
-            .setPositiveButton("Copy All (${fullFormatted.length} chars)") { _, _ ->
+        val msgView = TextView(context).apply {
+            text = "This error log is ${fullFormatted.length} characters long.\n" +
+                "Very long logs may lag or get truncated when pasted into chat.\n\n" +
+                "How would you like to copy it?"
+            textSize = 14f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+        }
+        AppleMusicSettingsUi.showPopup(
+            context = context,
+            title = "Log Text Is Very Long",
+            contentView = msgView,
+            positiveLabel = "Copy All (${fullFormatted.length})",
+            neutralLabel = "Short (${shortFormatted.length})",
+            negativeLabel = "Cancel",
+            onNeutral = { dlg ->
+                dlg.dismiss()
+                copyTextForGemini(
+                    context = context,
+                    label = "LunarBuildError",
+                    text = shortFormatted,
+                    toastMessage = "Copied shortened build error log (${shortFormatted.length} chars)"
+                )
+            },
+            onPositive = {
                 copyTextForGemini(
                     context = context,
                     label = "LunarBuildError",
@@ -792,16 +808,7 @@ internal object LunarTerminalUpdater {
                     toastMessage = "Copied full build error log (${fullFormatted.length} chars)"
                 )
             }
-            .setNeutralButton("Copy Shortened (${shortFormatted.length} chars)") { _, _ ->
-                copyTextForGemini(
-                    context = context,
-                    label = "LunarBuildError",
-                    text = shortFormatted,
-                    toastMessage = "Copied shortened build error log (${shortFormatted.length} chars)"
-                )
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        )
     }
 
     suspend fun downloadApk(

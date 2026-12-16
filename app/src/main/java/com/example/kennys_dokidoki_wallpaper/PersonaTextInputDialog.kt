@@ -23,7 +23,7 @@ object PersonaTextInputDialog {
         mode: Mode,
         onConfirm: (String) -> Unit
     ) {
-        val (_, view) = Md3PopupDialog.inflate(activity, R.layout.dialog_persona_text_input)
+        val (_, view) = AppleMusicSettingsUi.inflatePopupLayout(activity, R.layout.dialog_persona_text_input)
         view.findViewById<MaterialTextView>(R.id.tv_persona_input_title).text = title
         view.findViewById<MaterialTextView>(R.id.tv_persona_input_hint).text = hint
 
@@ -39,7 +39,7 @@ object PersonaTextInputDialog {
 
         input.doAfterTextChanged { layout.error = null }
 
-        val dialog = Md3PopupDialog.showCompact(activity, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(activity, view, compact = true)
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
         view.findViewById<MaterialButton>(R.id.btn_persona_input_cancel).setOnClickListener {

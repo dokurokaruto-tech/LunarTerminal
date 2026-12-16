@@ -113,7 +113,7 @@ internal class MusicTrackEditDialog(
             showDriveConfigDialog(context)
         }
 
-        val dlg = MaterialAlertDialogBuilder(context)
+        val dlg = ApplePopupAlertDialogBuilder(context)
             .setTitle("Edit Song Info & Artwork")
             .setView(view)
             .setNegativeButton("Close", null)

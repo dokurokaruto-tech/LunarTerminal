@@ -29,7 +29,7 @@ internal class PcTagRestoreDialog(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var dialog: AlertDialog? = null
+    private var dialog: android.app.Dialog? = null
 
     private lateinit var tvStatus: TextView
     private lateinit var tvUrl: TextView
@@ -62,11 +62,14 @@ internal class PcTagRestoreDialog(
         btnProbe.setOnClickListener { runProbe() }
         btnRun.setOnClickListener { runRestore() }
 
-        val dlg = MaterialAlertDialogBuilder(context)
-            .setTitle("PC から画像タグ・迷子タグを復元")
-            .setView(view)
-            .setNegativeButton("閉じる", null)
-            .create()
+        val scaffold = AppleMusicSettingsUi.createFullScreenScaffold(
+            context = context,
+            title = "PC から画像タグ・迷子タグを復元",
+            subtitle = "PCの生成履歴と端末内画像を照合してタグを復元"
+        )
+        AppleMusicSettingsUi.applyAppleThemeToViewTree(view)
+        scaffold.body.addView(view)
+        val dlg = scaffold.dialog
         dlg.setOnDismissListener { scope.cancel() }
         dialog = dlg
         dlg.show()

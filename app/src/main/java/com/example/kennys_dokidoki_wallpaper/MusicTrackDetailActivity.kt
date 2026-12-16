@@ -1120,7 +1120,7 @@ class MusicTrackDetailActivity : AppCompatActivity() {
             "Search Artwork (iTunes)",
             "Choose from Local Files"
         )
-        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+        com.google.android.material.dialog.ApplePopupAlertDialogBuilder(this)
             .setTitle("Artwork")
             .setItems(options) { _, which ->
                 when (which) {

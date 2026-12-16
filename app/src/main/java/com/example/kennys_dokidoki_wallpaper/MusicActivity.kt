@@ -902,7 +902,7 @@ class MusicActivity : AppCompatActivity() {
                 add("Reset to First Song Artwork")
             }
         }.toTypedArray()
-        AlertDialog.Builder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("List Cover Artwork")
             .setItems(options) { _, which ->
                 when (which) {
@@ -1158,31 +1158,36 @@ class MusicActivity : AppCompatActivity() {
     }
 
     private fun showAddMenu(anchor: View) {
-        val popup = PopupMenu(this, anchor)
         val lockStatus = if (MusicLockOverlayService.isEnabled(this)) "ON" else "OFF"
         val extStatus = when {
             !ExternalMediaHub.isNotificationAccessEnabled(this) -> "要権限"
             ExternalMediaHub.isEnabled(this) -> "ON"
             else -> "OFF"
         }
-        popup.menu.add(0, 5, 0, "Wallpaper Designer")
-        popup.menu.add(0, 6, 1, "Lock Screen Controls ($lockStatus)")
-        popup.menu.add(0, 9, 2, "外部メディア連携 ($extStatus)")
-        popup.menu.add(0, 8, 3, "Artwork Manager")
-        popup.menu.add(0, 3, 4, "Add Local Audio")
-        popup.menu.add(0, 4, 5, "App Cloud & Storage Settings")
-        popup.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                5 -> startActivity(MusicWallpaperDesignerActivity.createIntent(this))
-                6 -> MusicLockOverlayService.openAccessibilitySettings(this)
-                9 -> ExternalMediaHub.showSettingsDialog(this)
-                8 -> MusicCoverManagerSheet.show(this)
-                3 -> localAudioPicker.launch(arrayOf("audio/*"))
-                4 -> AppCloudSyncSettingsDialog.show(this)
-            }
-            true
-        }
-        popup.show()
+        AppleMusicSettingsUi.showMenuPopup(
+            context = this,
+            title = "LunarTune 設定・ツール",
+            items = listOf(
+                AppleMenuItem("Wallpaper Designer", "音楽壁紙のレイアウト・背景・波形設定") {
+                    startActivity(MusicWallpaperDesignerActivity.createIntent(this))
+                },
+                AppleMenuItem("Lock Screen Controls", "ロック画面上の透明操作オーバーレイ", badge = lockStatus) {
+                    MusicLockOverlayService.openAccessibilitySettings(this)
+                },
+                AppleMenuItem("外部メディア連携", "Brave / YouTube / Spotify 等の再生連携", badge = extStatus) {
+                    ExternalMediaHub.showSettingsDialog(this)
+                },
+                AppleMenuItem("Artwork Manager", "ジャケット画像の一括管理・検索") {
+                    MusicCoverManagerSheet.show(this)
+                },
+                AppleMenuItem("Add Local Audio", "端末内の音声ファイルを取り込み") {
+                    localAudioPicker.launch(arrayOf("audio/*"))
+                },
+                AppleMenuItem("App Cloud & Storage Settings", "Google Drive ルートフォルダ・保存先") {
+                    AppCloudSyncSettingsDialog.show(this)
+                }
+            )
+        )
     }
 
     private fun showCreateTagDialog() {
@@ -1190,7 +1195,7 @@ class MusicActivity : AppCompatActivity() {
             hint = "Tag name"
             setSingleLine(true)
         }
-        MaterialAlertDialogBuilder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("New Tag")
             .setView(input)
             .setPositiveButton("Create") { _, _ ->
@@ -1243,7 +1248,7 @@ class MusicActivity : AppCompatActivity() {
     }
 
     private fun confirmDeleteTrack(track: MusicTrack) {
-        MaterialAlertDialogBuilder(this)
+        ApplePopupAlertDialogBuilder(this)
             .setTitle("Delete Song")
             .setMessage("Delete downloaded file for \"${track.title}\"?")
             .setPositiveButton("Delete") { _, _ ->

@@ -456,7 +456,7 @@ internal object PersistentStorageResolver {
 
         val tvMigrationStatus = TextView(context).apply {
             textSize = 12f
-            setTextColor(Color.parseColor("#D0BCFF"))
+            setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
             setPadding(0, (6 * dp).toInt(), 0, (4 * dp).toInt())
             visibility = android.view.View.GONE
         }
@@ -535,10 +535,13 @@ internal object PersistentStorageResolver {
                     card.addView(MaterialButton(context).apply {
                         text = label
                         setOnClickListener {
-                            MaterialAlertDialogBuilder(context)
-                                .setTitle("Migrate ${category.label}")
-                                .setMessage("Run \"$label\"?\nFiles will be copied, verified by size, removed from the source, and the storage location will switch automatically.")
-                                .setPositiveButton("Start Migration") { _, _ ->
+                            AppleMusicSettingsUi.showConfirmPopup(
+                                context = context,
+                                title = "Migrate ${category.label}",
+                                message = "Run \"$label\"?\nFiles will be copied, verified by size, removed from the source, and the storage location will switch automatically.",
+                                positiveLabel = "Start Migration",
+                                negativeLabel = "Cancel"
+                            ) {
                                     isEnabled = false
                                     tvMigrationStatus.visibility = android.view.View.VISIBLE
                                     tvMigrationStatus.text = "Starting ${category.label} migration..."
@@ -563,10 +566,8 @@ internal object PersistentStorageResolver {
                                         onChanged()
                                     }
                                 }
-                                .setNegativeButton("Cancel", null)
-                                .show()
-                        }
-                    })
+                            }
+                        })
                 }
                 if (internalStats.fileCount > 0) {
                     addMigrateButton("📦 Migrate Internal → SD Card (${internalStats.fileCount} files)", StorageLocationMode.SD_CARD)
@@ -615,32 +616,32 @@ internal object PersistentStorageResolver {
             })
         }
 
-        val scroll = ScrollView(context).apply { addView(root) }
-        val dialog = MaterialAlertDialogBuilder(context)
-            .setTitle("Storage Location & Migration")
-            .setView(scroll)
-            .setPositiveButton("Save") { _, _ ->
-                val nextMusic = when (rgMusic.checkedRadioButtonId) {
-                    102 -> StorageLocationMode.INTERNAL
-                    103 -> StorageLocationMode.SD_CARD
-                    else -> StorageLocationMode.AUTO
-                }
-                val nextVisual = when (rgVisual.checkedRadioButtonId) {
-                    202 -> StorageLocationMode.INTERNAL
-                    203 -> StorageLocationMode.SD_CARD
-                    else -> StorageLocationMode.AUTO
-                }
-                setMode(context, StorageDataCategory.MUSIC, nextMusic, persistToExternal = false)
-                setMode(context, StorageDataCategory.VISUAL, nextVisual, persistToExternal = true)
-                MusicLibraryStore.reloadFromStorage(context)
-                DataManager.loadData(context, forceReload = true)
-                Toast.makeText(context, "Storage location updated (${buildShortSummary(context)})", Toast.LENGTH_LONG).show()
-                onChanged()
+        val dialog = AppleMusicSettingsUi.showFullScreen(
+            context = context,
+            title = "Storage Location & Migration",
+            subtitle = "音楽・画像データの保存先（内蔵ストレージ / SDカード）",
+            contentView = root,
+            positiveLabel = "Save",
+            negativeLabel = "Close"
+        ) {
+            val nextMusic = when (rgMusic.checkedRadioButtonId) {
+                102 -> StorageLocationMode.INTERNAL
+                103 -> StorageLocationMode.SD_CARD
+                else -> StorageLocationMode.AUTO
             }
-            .setNegativeButton("Close", null)
-            .create()
+            val nextVisual = when (rgVisual.checkedRadioButtonId) {
+                202 -> StorageLocationMode.INTERNAL
+                203 -> StorageLocationMode.SD_CARD
+                else -> StorageLocationMode.AUTO
+            }
+            setMode(context, StorageDataCategory.MUSIC, nextMusic, persistToExternal = false)
+            setMode(context, StorageDataCategory.VISUAL, nextVisual, persistToExternal = true)
+            MusicLibraryStore.reloadFromStorage(context)
+            DataManager.loadData(context, forceReload = true)
+            Toast.makeText(context, "Storage location updated (${buildShortSummary(context)})", Toast.LENGTH_LONG).show()
+            onChanged()
+        }
         dialog.setOnDismissListener { dialogScope.cancel() }
-        dialog.show()
     }
 
     private fun selectAutoBaseDirFor(

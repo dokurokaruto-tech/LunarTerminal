@@ -33,7 +33,7 @@ object ThumbnailQualityDialog {
         val sample = items.firstOrNull()?.request
 
         // Material3 の浮きポップアップ。チェックの排他は RadioGroup だけに任せる。
-        val (md3, view) = Md3PopupDialog.inflate(activity, R.layout.dialog_thumbnail_quality)
+        val (md3, view) = AppleMusicSettingsUi.inflatePopupLayout(activity, R.layout.dialog_thumbnail_quality)
         val example = view.findViewById<MaterialTextView>(R.id.tv_quality_example)
         val qualityGroup = view.findViewById<RadioGroup>(R.id.rg_quality)
         val stepsGroup = view.findViewById<RadioGroup>(R.id.rg_steps)
@@ -89,7 +89,7 @@ object ThumbnailQualityDialog {
             ?.let { stepsGroup.check(it.key) }
         syncExample()
 
-        val dialog = Md3PopupDialog.showCompact(activity, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(activity, view, compact = true)
         view.findViewById<MaterialButton>(R.id.btn_quality_cancel).setOnClickListener {
             dialog.dismiss()
         }

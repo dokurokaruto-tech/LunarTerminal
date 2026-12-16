@@ -29,7 +29,7 @@ internal object OpenRouterProviderPicker {
         onFavoritesChanged: (() -> Unit)? = null,
         onSelect: (OpenRouterEndpoint?) -> Unit
     ): AppCompatDialog {
-        val (_, view) = Md3PopupDialog.inflate(context, R.layout.dialog_openrouter_providers)
+        val (_, view) = AppleMusicSettingsUi.inflatePopupLayout(context, R.layout.dialog_openrouter_providers)
         val list = view.findViewById<RecyclerView>(R.id.rv_providers)
         val status = view.findViewById<TextView>(R.id.tv_provider_status)
         val progress = view.findViewById<LinearProgressIndicator>(R.id.progress_providers)
@@ -69,7 +69,7 @@ internal object OpenRouterProviderPicker {
         }
         refreshAutoLabel()
 
-        val dialog = Md3PopupDialog.show(context, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(context, view)
         var loadJob: Job? = null
         val lifecycle = (context as? LifecycleOwner)?.lifecycle
         val observer = LifecycleEventObserver { _, event ->

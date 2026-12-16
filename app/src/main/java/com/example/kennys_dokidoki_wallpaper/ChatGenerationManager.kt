@@ -170,17 +170,19 @@ object ChatGenerationManager {
 
         syncUi(selectedRetries)
 
-        MaterialAlertDialogBuilder(context)
-            .setTitle("エラー時の自動再試行回数")
-            .setView(root)
-            .setPositiveButton("保存") { _, _ ->
-                setMaxAutoRetries(context, selectedRetries)
-                val label = if (selectedRetries == 0) "OFF" else "${selectedRetries}回"
-                Toast.makeText(context, "エラー時の自動再試行を $label に設定しました", Toast.LENGTH_SHORT).show()
-                onSaved?.invoke(selectedRetries)
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        AppleMusicSettingsUi.showFullScreen(
+            context = context,
+            title = "エラー時の自動再試行回数",
+            subtitle = "AI応答の通信エラー・レート制限時の自動リトライ回数",
+            contentView = root,
+            positiveLabel = "保存",
+            negativeLabel = "キャンセル"
+        ) {
+            setMaxAutoRetries(context, selectedRetries)
+            val label = if (selectedRetries == 0) "OFF" else "${selectedRetries}回"
+            Toast.makeText(context, "エラー時の自動再試行を $label に設定しました", Toast.LENGTH_SHORT).show()
+            onSaved?.invoke(selectedRetries)
+        }
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())

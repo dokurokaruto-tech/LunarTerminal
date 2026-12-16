@@ -44,7 +44,7 @@ internal class DriveVaultDialog(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var dialog: AlertDialog? = null
+    private var dialog: android.app.Dialog? = null
 
     private lateinit var tvLinkStatus: TextView
     private lateinit var tvStats: TextView
@@ -85,11 +85,14 @@ internal class DriveVaultDialog(
             }
         }
 
-        val dlg = MaterialAlertDialogBuilder(context)
-            .setTitle("Google Drive クラウド Vault")
-            .setView(view)
-            .setNegativeButton("閉じる", null)
-            .create()
+        val scaffold = AppleMusicSettingsUi.createFullScreenScaffold(
+            context = context,
+            title = "Google Drive クラウド Vault",
+            subtitle = "全データのバックアップと完全復元"
+        )
+        AppleMusicSettingsUi.applyAppleThemeToViewTree(view)
+        scaffold.body.addView(view)
+        val dlg = scaffold.dialog
         dlg.setOnDismissListener { scope.cancel() }
         dialog = dlg
         dlg.show()
@@ -167,12 +170,13 @@ internal class DriveVaultDialog(
     }
 
     private fun confirmFullRestore() {
-        MaterialAlertDialogBuilder(context)
-            .setTitle("クラウドから完全復元")
-            .setMessage("My digital record/user data の最新データで全タグ・画像・プロンプト・プリセット・チャット・音楽を復元し、端末にない画像本体もクラウドから自動ダウンロードしますか？")
-            .setPositiveButton("復元する") { _, _ -> runFullRestore() }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        AppleMusicSettingsUi.showConfirmPopup(
+            context = context,
+            title = "クラウドから完全復元",
+            message = "My digital record/user data の最新データで全タグ・画像・プロンプト・プリセット・チャット・音楽を復元し、端末にない画像本体もクラウドから自動ダウンロードしますか？",
+            positiveLabel = "復元する",
+            negativeLabel = "キャンセル"
+        ) { runFullRestore() }
     }
 
     private fun runFullRestore() {
@@ -274,22 +278,31 @@ internal class DriveVaultDialog(
                     if (activity != null && (activity.isFinishing || activity.isDestroyed)) {
                         return@withContext
                     }
-                    MaterialAlertDialogBuilder(context)
-                        .setTitle("☁️ Google Drive 未同期データがあります")
-                        .setMessage(msg)
-                        .setPositiveButton("画面を見て開始") { _, _ ->
-                            DriveVaultDialog(context, VaultLaunchMode.AUTO_START_BACKUP, onRestored).show()
-                        }
-                        .setNeutralButton("裏で開始") { _, _ ->
+                    val msgView = TextView(context).apply {
+                        text = msg
+                        textSize = 14f
+                        setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+                    }
+                    AppleMusicSettingsUi.showPopup(
+                        context = context,
+                        title = "Google Drive 未同期データがあります",
+                        contentView = msgView,
+                        positiveLabel = "画面を見て開始",
+                        neutralLabel = "裏で開始",
+                        negativeLabel = "あとで",
+                        onNeutral = { dlg ->
+                            dlg.dismiss()
                             DriveBackupSync.startBackgroundMediaSyncNow(context)
                             Toast.makeText(
                                 context,
                                 "バックグラウンドで Google Drive へアップロードを開始しました",
                                 Toast.LENGTH_LONG
                             ).show()
+                        },
+                        onPositive = {
+                            DriveVaultDialog(context, VaultLaunchMode.AUTO_START_BACKUP, onRestored).show()
                         }
-                        .setNegativeButton("あとで", null)
-                        .show()
+                    )
                 }
             }
         }

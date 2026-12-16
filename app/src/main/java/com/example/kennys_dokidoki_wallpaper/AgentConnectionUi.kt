@@ -40,16 +40,31 @@ object AgentConnectionUi {
             return
         }
         val text = AgentConnectionLog.formatAll(context)
-        val dialog = AlertDialog.Builder(context, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("PC接続ログ")
-            .setMessage(text)
-            .setPositiveButton("閉じる", null)
-            .setNeutralButton("コピー") { _, _ -> copy(context, text) }
-            .create()
-        if (!safeShow(dialog)) return
-        dialog.findViewById<TextView>(android.R.id.message)?.apply {
-            setTextIsSelectable(true)
-            textSize = 12f
+        val logCard = AppleMusicSettingsUi.cardGroup(context).apply {
+            val pad = (14 * context.resources.displayMetrics.density).toInt()
+            setPadding(pad, pad, pad, pad)
+            addView(TextView(context).apply {
+                this.text = text
+                textSize = 12f
+                setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+                setTextIsSelectable(true)
+                typeface = android.graphics.Typeface.MONOSPACE
+            })
+        }
+        try {
+            AppleMusicSettingsUi.showFullScreen(
+                context = context,
+                title = "PC接続ログ",
+                subtitle = "原因コードと確認手順",
+                contentView = logCard,
+                positiveLabel = "コピー",
+                negativeLabel = "閉じる",
+                autoDismissPositive = false
+            ) {
+                copy(context, text)
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "Skip showLog due to dialog error", error)
         }
     }
 

@@ -791,19 +791,23 @@ class PromptBuilderAppleUi(
             setHintTextColor(Color.parseColor("#888894"))
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
-        androidx.appcompat.app.AlertDialog.Builder(activity, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("Seed を固定")
-            .setView(input)
-            .setPositiveButton("適用") { _, _ ->
+        input.background = AppleMusicSettingsUi.roundedBg(activity, AppleMusicSettingsUi.COLOR_CARD_ELEVATED, 12f, AppleMusicSettingsUi.COLOR_BORDER, 1f)
+        AppleMusicSettingsUi.showPopup(
+            context = activity,
+            title = "Seed を固定",
+            subtitle = "空欄でランダム（0〜4294967295）",
+            contentView = input,
+            positiveLabel = "適用",
+            neutralLabel = "ランダム値",
+            negativeLabel = "解除",
+            onNeutral = { dlg ->
+                dlg.dismiss()
+                onSave(kotlin.random.Random.nextLong(1L, 2_147_483_647L))
+            },
+            onPositive = {
                 onSave(BuilderGenSettingPolicy.parseSeedLock(input.text.toString()))
             }
-            .setNeutralButton("ランダム値を作成") { _, _ ->
-                onSave(kotlin.random.Random.nextLong(1L, 2_147_483_647L))
-            }
-            .setNegativeButton("解除") { _, _ ->
-                onSave(null)
-            }
-            .show()
+        )
     }
 
     private fun showBaseNegativeEditDialog(currentText: String, onSave: (String) -> Unit) {
@@ -840,15 +844,17 @@ class PromptBuilderAppleUi(
         container.addView(input)
         container.addView(quickRow)
 
-        androidx.appcompat.app.AlertDialog.Builder(activity, R.style.Theme_Kennys_dokidoki_wallpaper)
-            .setTitle("共通ネガティブプロンプト")
-            .setMessage("プロンプトビルダーの全生成に自動で付与されます。")
-            .setView(container)
-            .setPositiveButton("保存") { _, _ ->
-                onSave(input.text.toString().trim())
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        input.background = AppleMusicSettingsUi.roundedBg(activity, AppleMusicSettingsUi.COLOR_CARD_ELEVATED, 12f, AppleMusicSettingsUi.COLOR_BORDER, 1f)
+        AppleMusicSettingsUi.showPopup(
+            context = activity,
+            title = "共通ネガティブプロンプト",
+            subtitle = "プロンプトビルダーの全生成に自動で付与されます",
+            contentView = container,
+            positiveLabel = "保存",
+            negativeLabel = "キャンセル"
+        ) {
+            onSave(input.text.toString().trim())
+        }
     }
 }
 

@@ -22,6 +22,8 @@ class TapSettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.statusBarColor = AppleMusicSettingsUi.COLOR_BG_ALT
+        window.navigationBarColor = AppleMusicSettingsUi.COLOR_BG_ALT
         setContentView(R.layout.activity_tap_settings)
 
         val toolbar = findViewById<Toolbar>(R.id.toolbar)
@@ -76,7 +78,7 @@ class TapSettingsActivity : AppCompatActivity() {
             val currentAction = prefs.getString(prefKey, defaultAction) ?: defaultAction
             text = getActionDisplayName(currentAction)
             textSize = 14f
-            setTextColor(android.graphics.Color.parseColor("#D0BCFF"))
+            setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
             setPadding(0, 8, 0, 0)
         }
 
@@ -97,7 +99,7 @@ class TapSettingsActivity : AppCompatActivity() {
             ).apply {
                 setMargins(0, 16, 0, 16)
             }
-            setBackgroundColor(Color.parseColor("#1A2235"))
+            setBackgroundColor(AppleMusicSettingsUi.COLOR_DIVIDER)
         }
     }
 
@@ -134,14 +136,16 @@ class TapSettingsActivity : AppCompatActivity() {
         val supportsToolFinder = prefKey == DOUBLE_TAP_HOLD_KEY || prefKey == TRIPLE_TAP_HOLD_KEY
         val options = if (supportsToolFinder) baseOptions + "ツールファインダー" else baseOptions
         
-        AlertDialog.Builder(this, R.style.Theme_Kennys_dokidoki_wallpaper) // デフォルトテーマ適用
-            .setTitle(title + "の動作")
-            .setItems(options) { _, which ->
+        AppleMusicSettingsUi.showChoicePopup(
+            context = this,
+            title = title + "の動作",
+            items = options
+        ) { which ->
                 val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
                 if (supportsToolFinder && which == baseOptions.size) {
                     prefs.edit().putString(prefKey, TOOL_FINDER_ACTION).apply()
                     summaryView.text = getActionDisplayName(TOOL_FINDER_ACTION)
-                    return@setItems
+                    return@showChoicePopup
                 }
                 when (which) {
                     0 -> {
@@ -160,17 +164,18 @@ class TapSettingsActivity : AppCompatActivity() {
                         val sets = DataManager.imageSetList.map { it.name }.toTypedArray()
                         if (sets.isEmpty()) {
                             Toast.makeText(this, "イメージセットが存在しません。", Toast.LENGTH_SHORT).show()
-                            return@setItems
+                            return@showChoicePopup
                         }
-                        AlertDialog.Builder(this)
-                            .setTitle("どのセットにする？")
-                            .setItems(sets) { _, setIndex ->
-                                val selectedSet = sets[setIndex]
-                                val actionString = "SPECIFIC_SET:$selectedSet"
-                                prefs.edit().putString(prefKey, actionString).apply()
-                                summaryView.text = getActionDisplayName(actionString)
-                            }
-                            .show()
+                        AppleMusicSettingsUi.showChoicePopup(
+                            context = this,
+                            title = "どのセットにする？",
+                            items = sets
+                        ) { setIndex ->
+                            val selectedSet = sets[setIndex]
+                            val actionString = "SPECIFIC_SET:$selectedSet"
+                            prefs.edit().putString(prefKey, actionString).apply()
+                            summaryView.text = getActionDisplayName(actionString)
+                        }
                     }
                     4 -> {
                         prefs.edit().putString(prefKey, "TOGGLE_AI_CHAT").apply()
@@ -194,6 +199,5 @@ class TapSettingsActivity : AppCompatActivity() {
                     }
                 }
             }
-            .show()
     }
 }

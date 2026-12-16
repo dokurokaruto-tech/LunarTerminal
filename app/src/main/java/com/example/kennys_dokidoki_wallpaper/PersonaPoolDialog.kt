@@ -22,7 +22,7 @@ object PersonaPoolDialog {
     private const val ACTION_DELETE = "削除"
 
     fun show(activity: Activity, onChanged: () -> Unit) {
-        val (_, view) = Md3PopupDialog.inflate(activity, R.layout.dialog_persona_list)
+        val (_, view) = AppleMusicSettingsUi.inflatePopupLayout(activity, R.layout.dialog_persona_list)
         view.findViewById<MaterialTextView>(R.id.tv_persona_list_title).setText(R.string.persona_pool_title)
         view.findViewById<MaterialTextView>(R.id.tv_persona_list_hint).setText(R.string.persona_pool_manage_hint)
         view.findViewById<MaterialTextView>(R.id.tv_persona_list_empty).setText(R.string.persona_pool_empty)
@@ -101,7 +101,7 @@ object PersonaPoolDialog {
         }
         paint()
 
-        val dialog = Md3PopupDialog.show(activity, view)
+        val dialog = AppleMusicSettingsUi.showInflatedPopup(activity, view)
 
         view.findViewById<MaterialButton>(R.id.btn_persona_list_add).setOnClickListener {
             PersonaTextInputDialog.show(
