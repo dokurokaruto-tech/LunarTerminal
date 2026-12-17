@@ -96,6 +96,28 @@
     charList: document.getElementById("charList"),
     btnSyncCatalog: document.getElementById("btnSyncCatalog"),
     btnDownloadAll: document.getElementById("btnDownloadAll"),
+    btnOpenThumbStudio: document.getElementById("btnOpenThumbStudio"),
+    thumbStudio: document.getElementById("thumbStudio"),
+    studioCharTitle: document.getElementById("studioCharTitle"),
+    btnCloseStudio: document.getElementById("btnCloseStudio"),
+    studioFrame: document.getElementById("studioFrame"),
+    studioTimeBadge: document.getElementById("studioTimeBadge"),
+    studioMotionStatus: document.getElementById("studioMotionStatus"),
+    studioMotionChips: document.getElementById("studioMotionChips"),
+    studioTimeReadout: document.getElementById("studioTimeReadout"),
+    btnStudioPlayPause: document.getElementById("btnStudioPlayPause"),
+    btnStudioStepBackFast: document.getElementById("btnStudioStepBackFast"),
+    btnStudioStepBack: document.getElementById("btnStudioStepBack"),
+    btnStudioStepFwd: document.getElementById("btnStudioStepFwd"),
+    btnStudioStepFwdFast: document.getElementById("btnStudioStepFwdFast"),
+    studioTimeSlider: document.getElementById("studioTimeSlider"),
+    studioZoomSlider: document.getElementById("studioZoomSlider"),
+    studioPanXSlider: document.getElementById("studioPanXSlider"),
+    studioPanYSlider: document.getElementById("studioPanYSlider"),
+    studioZoomVal: document.getElementById("studioZoomVal"),
+    studioPanXVal: document.getElementById("studioPanXVal"),
+    studioPanYVal: document.getElementById("studioPanYVal"),
+    btnStudioCapture: document.getElementById("btnStudioCapture"),
     shutterCanvas: document.getElementById("shutterCanvas"),
     toast: document.getElementById("toast"),
   };
@@ -132,6 +154,24 @@
       perModelOffsetY: {},
       globalRules: {},
       perModelRules: {},
+    },
+    thumbnails: {},
+    rosterFilter: "all",
+    autoThumbAttempted: new Set(),
+    autoThumbTimer: null,
+    studio: {
+      active: false,
+      group: "",
+      durationSec: 4.0,
+      timeSec: 0,
+      frozen: false,
+      zoom: 135,
+      panX: 0,
+      panY: 14,
+      bgMode: "theme",
+      drag: null,
+      seekToken: 0,
+      pendingEntry: null,
     },
     toastTimer: null,
     swipeStartY: null,
@@ -368,7 +408,21 @@
   function parseLive2dStatus(status) {
     state.downloadedFolders = new Set(Array.isArray(status && status.downloadedFolders) ? status.downloadedFolders : []);
     state.localRawModels = Array.isArray(status && status.localModels) ? status.localModels : [];
+    if (status && status.thumbnails && typeof status.thumbnails === "object") {
+      state.thumbnails = status.thumbnails;
+    }
     rebuildModels();
+  }
+
+  function getThumbnailUrlForModel(entry) {
+    if (!entry || !state.thumbnails) return "";
+    const idKey = String(entry.id || "").toLowerCase();
+    const folderKey = String(entry.folder || "").toLowerCase();
+    const hit = (idKey && state.thumbnails[idKey]) || (folderKey && state.thumbnails[folderKey]);
+    if (!hit || !hit.path) return "";
+    const clean = String(hit.path).replace(/^\/+/, "");
+    const ver = hit.mtime ? `?v=${hit.mtime}` : "";
+    return `${LIVE2D_BASE}${clean}${ver}`;
   }
 
   async function tryFetchCatalog() {
@@ -510,6 +564,7 @@
         transparent: true,
         backgroundAlpha: 0,
         antialias: true,
+        preserveDrawingBuffer: true,
         resolution: Math.min(window.devicePixelRatio || 1, 2),
         resizeTo: window,
       });
@@ -819,6 +874,15 @@
   }
 
   function onPixiTick() {
+    if (state.studio.active && !state.studio.frozen && state.model) {
+      const dt = state.pixiApp && state.pixiApp.ticker ? Math.min(state.pixiApp.ticker.deltaMS / 1000, 0.25) : 0.016;
+      const dur = Math.max(0.2, state.studio.durationSec || 4.0);
+      state.studio.timeSec = (state.studio.timeSec + dt) % dur;
+      if (els.studioTimeSlider) els.studioTimeSlider.value = state.studio.timeSec.toFixed(2);
+      if (els.studioTimeReadout) els.studioTimeReadout.textContent = `${state.studio.timeSec.toFixed(2)}s / ${dur.toFixed(2)}s`;
+      if (els.studioTimeBadge) els.studioTimeBadge.textContent = `${state.studio.group || "IDLE"} · ${state.studio.timeSec.toFixed(2)}s`;
+      return;
+    }
     const pb = state.motionPlayback;
     if (!pb || pb.loop || !pb.started || !state.model) return;
     if (pb.token !== state.loadingToken) {
@@ -1150,6 +1214,13 @@
       renderMotionChips();
       if (els.rulesModal && !els.rulesModal.classList.contains("hidden")) renderRulesList();
       triggerEventAction("onAppOpen");
+      if (state.studio.pendingEntry && state.studio.pendingEntry.id === entry.id) {
+        const pending = state.studio.pendingEntry;
+        state.studio.pendingEntry = null;
+        setTimeout(() => openThumbStudio(pending), 350);
+      } else {
+        scheduleAutoThumbnailCapture(entry, token);
+      }
     } catch (err) {
       if (token === state.loadingToken) state.isLoadingModel = false;
       setFallbackVisible(true);
@@ -1159,41 +1230,377 @@
     }
   }
 
+  function getInitials(name) {
+    const clean = String(name || "?").replace(/[^A-Za-z0-9ぁ-んァ-ヶ一-龠 ]/g, " ").trim();
+    const parts = clean.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    return clean.slice(0, 2).toUpperCase() || "L2";
+  }
+
   function renderCharModalList() {
     const q = (els.charSearchInput.value || "").trim().toLowerCase();
-    els.charCountSub.textContent = `${state.models.length} モデル（ローカル ${state.downloadedFolders.size} 件）`;
+    const thumbCount = state.models.filter((m) => Boolean(getThumbnailUrlForModel(m))).length;
+    els.charCountSub.textContent = `${state.models.length} モデル（保存済 ${state.downloadedFolders.size} / サムネ ${thumbCount}）`;
     els.charList.innerHTML = "";
-    const filtered = state.models.filter((m) =>
-      !q || m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q)
-    );
+    const filtered = state.models.filter((m) => {
+      if (state.rosterFilter === "local" && (!m.downloaded || m.incomplete)) return false;
+      if (state.rosterFilter === "cloud" && (m.downloaded && !m.incomplete)) return false;
+      if (q && !m.name.toLowerCase().includes(q) && !m.id.toLowerCase().includes(q)) return false;
+      return true;
+    });
     if (filtered.length === 0) {
-      els.charList.innerHTML = `<div class="char-row-sub">モデルが見つかりません。「カタログ更新」から Drive の Live2D モデルを同期できます（未取得でも静止画フォールバックで動作します）。</div>`;
+      els.charList.innerHTML = `<div class="char-row-sub" style="grid-column:1/-1;padding:12px 4px;">該当するモデルが見つかりません。「カタログ更新」から Drive の Live2D モデル・サムネイルを同期できます。</div>`;
       return;
     }
     filtered.forEach((m) => {
-      const row = document.createElement("div");
-      row.className = `char-row ${state.activeModel && state.activeModel.id === m.id ? "active" : ""}`;
-      row.innerHTML = `
-        <div>
-          <div class="char-row-name">${m.name}</div>
-          <div class="char-row-sub">${m.id} ・ ${m.incomplete ? "INCOMPLETE" : m.downloaded ? "LOCAL READY" : "DRIVE"}</div>
-        </div>
-      `;
-      const actionBtn = document.createElement("button");
-      actionBtn.type = "button";
-      actionBtn.className = `chip-btn ${m.downloaded && !m.incomplete ? "cyan" : "pink"}`;
-      actionBtn.textContent = m.downloaded && !m.incomplete ? "召喚" : (m.incomplete ? "再DL" : "DL");
-      actionBtn.addEventListener("click", () => {
-        if (m.downloaded && !m.incomplete) {
+      const isActive = Boolean(state.activeModel && state.activeModel.id === m.id);
+      const isReady = Boolean(m.downloaded && !m.incomplete);
+      const thumbUrl = getThumbnailUrlForModel(m);
+
+      const card = document.createElement("div");
+      card.className = `char-card ${isActive ? "active" : ""}`;
+
+      const media = document.createElement("div");
+      media.className = "char-card-media";
+      if (thumbUrl) {
+        const img = document.createElement("img");
+        img.className = "char-card-img";
+        img.src = thumbUrl;
+        img.alt = m.name;
+        img.loading = "lazy";
+        img.onerror = () => {
+          img.remove();
+          const ph = document.createElement("div");
+          ph.className = "char-card-placeholder";
+          ph.innerHTML = `<div class="char-card-initials">${getInitials(m.name)}</div><div class="char-card-ph-hint">${isReady ? "召喚で自動撮影" : "未撮影"}</div>`;
+          media.prepend(ph);
+        };
+        media.appendChild(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "char-card-placeholder";
+        ph.innerHTML = `<div class="char-card-initials">${getInitials(m.name)}</div><div class="char-card-ph-hint">${isReady ? "召喚で自動撮影" : "未撮影"}</div>`;
+        media.appendChild(ph);
+      }
+
+      const badge = document.createElement("span");
+      badge.className = `char-card-badge ${isActive ? "active" : isReady ? "local" : "cloud"}`;
+      badge.textContent = isActive ? "使用中" : m.incomplete ? "不完全" : isReady ? "LOCAL" : "CLOUD";
+      media.appendChild(badge);
+
+      if (isReady) {
+        const camBtn = document.createElement("button");
+        camBtn.type = "button";
+        camBtn.className = "char-card-cam-btn";
+        camBtn.title = "サムネイル撮影スタジオを開く";
+        camBtn.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 7h4l2-2h4l2 2h4v12H4z"/><circle cx="12" cy="13" r="3.5"/></svg>`;
+        camBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          els.charModal.classList.add("hidden");
+          if (state.activeModel && state.activeModel.id === m.id && state.model) {
+            openThumbStudio(m);
+          } else {
+            state.studio.pendingEntry = m;
+            loadModel(m);
+          }
+        });
+        media.appendChild(camBtn);
+      }
+
+      const triggerMain = () => {
+        if (isReady) {
           els.charModal.classList.add("hidden");
           loadModel(m);
         } else if (bridge && typeof bridge.downloadLive2dFolder === "function") {
           bridge.downloadLive2dFolder(m.folder);
         }
-      });
-      row.appendChild(actionBtn);
-      els.charList.appendChild(row);
+      };
+      media.addEventListener("click", triggerMain);
+
+      const body = document.createElement("div");
+      body.className = "char-card-body";
+      const nameEl = document.createElement("div");
+      nameEl.className = "char-card-name";
+      nameEl.textContent = m.name;
+      const actions = document.createElement("div");
+      actions.className = "char-card-actions";
+      const actionBtn = document.createElement("button");
+      actionBtn.type = "button";
+      actionBtn.className = `chip-btn ${isReady ? "cyan" : "pink"}`;
+      actionBtn.textContent = isActive ? "表示中" : isReady ? "召喚" : (m.incomplete ? "再DL" : "DL");
+      actionBtn.addEventListener("click", triggerMain);
+      actions.appendChild(actionBtn);
+      body.appendChild(nameEl);
+      body.appendChild(actions);
+
+      card.appendChild(media);
+      card.appendChild(body);
+      els.charList.appendChild(card);
     });
+  }
+
+  // =========================================================
+  // Photographer / Designer Thumbnail Studio & Auto-Capture
+  // =========================================================
+  function getCatalogMotionDuration(entry, groupName) {
+    if (!entry || !groupName) return 4.0;
+    const raw = state.catalogRawModels.find((c) => String(c.id || "").toLowerCase() === String(entry.id || "").toLowerCase());
+    if (raw && Array.isArray(raw.motions)) {
+      const m = raw.motions.find((item) => String(item.group || "").toLowerCase() === String(groupName).toLowerCase());
+      if (m && typeof m.duration === "number" && m.duration > 0.2) return m.duration;
+    }
+    return 4.5;
+  }
+
+  function studioApplyFraming() {
+    const app = state.pixiApp;
+    const model = state.model;
+    if (!app || !model || !state.studio.active) return;
+    model.scale.set(1);
+    model.anchor.set(0.5, 0.5);
+    const sw = app.renderer.width / app.renderer.resolution;
+    const sh = app.renderer.height / app.renderer.resolution;
+    const baseW = model.width || (model.internalModel ? model.internalModel.width : 800) || 1;
+    const baseH = model.height || (model.internalModel ? model.internalModel.height : 1000) || 1;
+    const zoomMul = Math.max(0.6, Math.min(2.8, state.studio.zoom / 100));
+    const scale = Math.min((sw * 1.04) / baseW, (sh * 0.88) / baseH) * zoomMul;
+    model.scale.set(Math.max(0.02, scale));
+    model.position.set(
+      sw * (0.5 + state.studio.panX / 100),
+      sh * (0.36 + state.studio.panY / 100)
+    );
+    if (els.studioZoomSlider) els.studioZoomSlider.value = String(Math.round(state.studio.zoom));
+    if (els.studioPanXSlider) els.studioPanXSlider.value = String(Math.round(state.studio.panX));
+    if (els.studioPanYSlider) els.studioPanYSlider.value = String(Math.round(state.studio.panY));
+    if (els.studioZoomVal) els.studioZoomVal.textContent = `${Math.round(state.studio.zoom)}%`;
+    if (els.studioPanXVal) els.studioPanXVal.textContent = `${Math.round(state.studio.panX)}%`;
+    if (els.studioPanYVal) els.studioPanYVal.textContent = `${Math.round(state.studio.panY)}%`;
+    try {
+      app.renderer.render(app.stage);
+    } catch (_) {}
+  }
+
+  async function studioSeekTo(targetSec, freezeAfter = true) {
+    if (!state.studio.active || !state.model || !state.pixiApp) return;
+    const seekToken = ++state.studio.seekToken;
+    const dur = Math.max(0.2, state.studio.durationSec || 4.0);
+    const clamped = Math.max(0, Math.min(dur, Number(targetSec) || 0));
+    state.studio.timeSec = clamped;
+    state.studio.frozen = Boolean(freezeAfter);
+    if (els.studioTimeSlider) els.studioTimeSlider.value = clamped.toFixed(2);
+    if (els.studioTimeReadout) els.studioTimeReadout.textContent = `${clamped.toFixed(2)}s / ${dur.toFixed(2)}s`;
+    if (els.studioTimeBadge) els.studioTimeBadge.textContent = `${state.studio.group || "IDLE"} · ${freezeAfter ? "FREEZE" : "PLAY"} ${clamped.toFixed(2)}s`;
+    if (els.btnStudioPlayPause) els.btnStudioPlayPause.textContent = freezeAfter ? "再生" : "一時停止";
+
+    const internal = state.model.internalModel;
+    const manager = internal && internal.motionManager;
+    if (!manager) return;
+
+    state.model.autoUpdate = false;
+    try {
+      resetModelParametersToDefault();
+      const group = state.studio.group || resolveIdleGroup() || getModelMotionGroups()[0];
+      if (group) {
+        const motion = await manager.loadMotion(group, 0);
+        if (seekToken !== state.studio.seekToken || !state.studio.active || !state.model) return;
+        try { if (motion && typeof motion.setIsLoop === "function") motion.setIsLoop(true); } catch (_) {}
+        const priority = (window.PIXI && window.PIXI.live2d && window.PIXI.live2d.MotionPriority && window.PIXI.live2d.MotionPriority.FORCE) || 3;
+        await manager.startMotion(group, 0, priority);
+        if (seekToken !== state.studio.seekToken || !state.studio.active || !state.model) return;
+        const stepMs = 1000 / 60;
+        const steps = Math.min(720, Math.max(1, Math.round((clamped * 1000) / stepMs)));
+        let fakeNow = performance.now();
+        for (let i = 0; i < steps; i++) {
+          fakeNow += stepMs;
+          internal.update(stepMs, fakeNow);
+        }
+      }
+      state.model.visible = true;
+      state.model.alpha = 1;
+      studioApplyFraming();
+      if (!freezeAfter) {
+        state.model.autoUpdate = true;
+        resumeRendering();
+      }
+    } catch (_) {}
+  }
+
+  function studioSelectMotion(groupName) {
+    const actual = findMotionGroupCI(groupName) || groupName;
+    if (!actual || !state.model) return;
+    state.studio.group = actual;
+    state.studio.durationSec = getCatalogMotionDuration(state.activeModel, actual);
+    state.studio.timeSec = 0;
+    if (els.studioMotionStatus) els.studioMotionStatus.textContent = actual;
+    if (els.studioTimeSlider) {
+      els.studioTimeSlider.max = state.studio.durationSec.toFixed(2);
+      els.studioTimeSlider.value = "0";
+    }
+    if (els.studioMotionChips) {
+      Array.from(els.studioMotionChips.children).forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.group === actual);
+      });
+    }
+    studioSeekTo(0, state.studio.frozen);
+  }
+
+  function openThumbStudio(entry) {
+    if (!state.model || !state.activeModel) {
+      showToast("先にLive2Dキャラを読み込んでください");
+      return;
+    }
+    closeLayoutAdjust();
+    els.motionPanel.classList.add("hidden");
+    els.charModal.classList.add("hidden");
+    if (els.rulesModal) els.rulesModal.classList.add("hidden");
+
+    state.studio.active = true;
+    state.studio.frozen = false;
+    state.studio.zoom = 135;
+    state.studio.panX = 0;
+    state.studio.panY = 14;
+    state.studio.bgMode = "theme";
+    state.studio.group = resolveIdleGroup() || getModelMotionGroups()[0] || "";
+    state.studio.durationSec = getCatalogMotionDuration(state.activeModel, state.studio.group);
+    state.studio.timeSec = 0;
+
+    document.body.classList.add("thumb-studio-mode");
+    els.thumbStudio.classList.remove("hidden");
+    els.studioCharTitle.textContent = `${(entry && entry.name) || state.activeModel.name}`;
+
+    // Render motion chips
+    els.studioMotionChips.innerHTML = "";
+    getModelMotionGroups().forEach((g) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `chip-btn ${g === state.studio.group ? "active" : ""}`;
+      btn.dataset.group = g;
+      btn.textContent = g;
+      btn.addEventListener("click", () => studioSelectMotion(g));
+      els.studioMotionChips.appendChild(btn);
+    });
+
+    document.querySelectorAll("[data-studio-bg]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.studioBg === state.studio.bgMode);
+    });
+    if (els.studioTimeSlider) {
+      els.studioTimeSlider.max = state.studio.durationSec.toFixed(2);
+      els.studioTimeSlider.value = "0";
+    }
+    if (els.btnStudioPlayPause) els.btnStudioPlayPause.textContent = "一時停止";
+    studioApplyFraming();
+    if (state.studio.group) {
+      studioSeekTo(0.25, false);
+    }
+  }
+
+  function closeThumbStudio() {
+    if (!state.studio.active) return;
+    state.studio.active = false;
+    state.studio.frozen = false;
+    state.studio.drag = null;
+    document.body.classList.remove("thumb-studio-mode");
+    els.thumbStudio.classList.add("hidden");
+    if (state.model) {
+      state.model.autoUpdate = true;
+      state.model.visible = true;
+      state.model.alpha = 1;
+    }
+    fitModel();
+    resumeRendering();
+    const idle = resolveIdleGroup();
+    if (idle) playMotionGroup(idle, { loop: true, nextGroup: "" });
+  }
+
+  function captureThumbnailDataUrl(opts = {}) {
+    const app = state.pixiApp;
+    const model = state.model;
+    const canvas = els.live2dCanvas;
+    if (!app || !model || !canvas || isGlContextLost()) return "";
+    try {
+      app.renderer.render(app.stage);
+      const outW = 320;
+      const outH = 400;
+      const out = document.createElement("canvas");
+      out.width = outW;
+      out.height = outH;
+      const ctx = out.getContext("2d");
+      if (!ctx) return "";
+
+      const bgMode = opts.bgMode || "theme";
+      if (bgMode === "theme") {
+        const grad = ctx.createLinearGradient(0, 0, outW, outH);
+        grad.addColorStop(0, "#241132");
+        grad.addColorStop(0.52, "#12182b");
+        grad.addColorStop(1, "#0d2934");
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.fillStyle = "rgba(255, 46, 134, 0.16)";
+        ctx.beginPath();
+        ctx.arc(outW * 0.82, outH * 0.18, 120, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(16, 192, 192, 0.14)";
+        ctx.beginPath();
+        ctx.arc(outW * 0.18, outH * 0.86, 110, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (bgMode === "dark") {
+        ctx.fillStyle = "#11131e";
+        ctx.fillRect(0, 0, outW, outH);
+      } else if (bgMode === "light") {
+        ctx.fillStyle = "#f2f4fa";
+        ctx.fillRect(0, 0, outW, outH);
+      }
+
+      const canvasRect = canvas.getBoundingClientRect();
+      if (canvasRect.width <= 0 || canvasRect.height <= 0) return "";
+      const dprX = canvas.width / canvasRect.width;
+      const dprY = canvas.height / canvasRect.height;
+
+      let sx = 0, sy = 0, sw = canvas.width, sh = canvas.height;
+      if (opts.useStudioFrame && els.studioFrame) {
+        const frameRect = els.studioFrame.getBoundingClientRect();
+        sx = (frameRect.left - canvasRect.left) * dprX;
+        sy = (frameRect.top - canvasRect.top) * dprY;
+        sw = frameRect.width * dprX;
+        sh = frameRect.height * dprY;
+      } else {
+        // Auto bust-up crop centered on upper body of the Live2D model
+        const b = model.getBounds();
+        const cropW = Math.max(140, Math.min(canvasRect.width * 0.85, b.width * 0.62));
+        const cropH = cropW * (outH / outW);
+        const cx = b.x + b.width * 0.5;
+        const topY = Math.max(0, b.y + b.height * 0.04);
+        sx = (cx - cropW * 0.5) * dprX;
+        sy = topY * dprY;
+        sw = cropW * dprX;
+        sh = cropH * dprY;
+      }
+
+      ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, outW, outH);
+      let dataUrl = out.toDataURL("image/webp", 0.88);
+      if (!dataUrl || !dataUrl.startsWith("data:image/webp")) {
+        dataUrl = out.toDataURL("image/png");
+      }
+      return dataUrl && dataUrl.length > 800 ? dataUrl : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function scheduleAutoThumbnailCapture(entry, token) {
+    clearTimeout(state.autoThumbTimer);
+    if (!entry || !entry.id || !bridge || typeof bridge.saveLive2dThumbnail !== "function") return;
+    if (getThumbnailUrlForModel(entry)) return;
+    if (state.autoThumbAttempted.has(entry.id)) return;
+    state.autoThumbTimer = setTimeout(() => {
+      if (token !== state.loadingToken || !state.model || !state.activeModel || state.activeModel.id !== entry.id) return;
+      if (state.studio.active || document.hidden || getThumbnailUrlForModel(entry)) return;
+      state.autoThumbAttempted.add(entry.id);
+      const dataUrl = captureThumbnailDataUrl({ bgMode: "theme", useStudioFrame: false });
+      if (dataUrl) {
+        bridge.saveLive2dThumbnail(entry.id, entry.folder, dataUrl, false);
+      }
+    }, 1600);
   }
 
   function stepModel(delta) {
@@ -1334,6 +1741,141 @@
     els.btnNativeDefaultMenu.addEventListener("click", () => {
       if (bridge && typeof bridge.openDefaultMenu === "function") bridge.openDefaultMenu();
     });
+
+    document.querySelectorAll("[data-roster-filter]").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        state.rosterFilter = tab.dataset.rosterFilter || "all";
+        document.querySelectorAll("[data-roster-filter]").forEach((t) => {
+          t.classList.toggle("active", t === tab);
+        });
+        renderCharModalList();
+      });
+    });
+
+    if (els.btnOpenThumbStudio) {
+      els.btnOpenThumbStudio.addEventListener("click", () => {
+        if (!state.model || !state.activeModel) {
+          showToast("先にキャラを召喚してください");
+          return;
+        }
+        openThumbStudio(state.activeModel);
+      });
+    }
+    if (els.btnCloseStudio) {
+      els.btnCloseStudio.addEventListener("click", closeThumbStudio);
+    }
+    if (els.btnStudioPlayPause) {
+      els.btnStudioPlayPause.addEventListener("click", () => {
+        if (!state.studio.active) return;
+        if (state.studio.frozen) {
+          studioSeekTo(state.studio.timeSec, false);
+        } else {
+          state.studio.frozen = true;
+          if (state.model) state.model.autoUpdate = false;
+          els.btnStudioPlayPause.textContent = "再生";
+          if (els.studioTimeBadge) els.studioTimeBadge.textContent = `${state.studio.group || "IDLE"} · FREEZE ${state.studio.timeSec.toFixed(2)}s`;
+        }
+      });
+    }
+    const stepStudio = (delta) => {
+      if (!state.studio.active) return;
+      const dur = Math.max(0.2, state.studio.durationSec || 4.0);
+      const next = Math.max(0, Math.min(dur, state.studio.timeSec + delta));
+      studioSeekTo(next, true);
+    };
+    if (els.btnStudioStepBackFast) els.btnStudioStepBackFast.addEventListener("click", () => stepStudio(-0.10));
+    if (els.btnStudioStepBack) els.btnStudioStepBack.addEventListener("click", () => stepStudio(-0.03));
+    if (els.btnStudioStepFwd) els.btnStudioStepFwd.addEventListener("click", () => stepStudio(0.03));
+    if (els.btnStudioStepFwdFast) els.btnStudioStepFwdFast.addEventListener("click", () => stepStudio(0.10));
+    if (els.studioTimeSlider) {
+      els.studioTimeSlider.addEventListener("input", () => {
+        studioSeekTo(parseFloat(els.studioTimeSlider.value) || 0, true);
+      });
+    }
+    if (els.studioZoomSlider) {
+      els.studioZoomSlider.addEventListener("input", () => {
+        state.studio.zoom = Number(els.studioZoomSlider.value) || 135;
+        studioApplyFraming();
+      });
+    }
+    if (els.studioPanXSlider) {
+      els.studioPanXSlider.addEventListener("input", () => {
+        state.studio.panX = Number(els.studioPanXSlider.value) || 0;
+        studioApplyFraming();
+      });
+    }
+    if (els.studioPanYSlider) {
+      els.studioPanYSlider.addEventListener("input", () => {
+        state.studio.panY = Number(els.studioPanYSlider.value) || 0;
+        studioApplyFraming();
+      });
+    }
+    document.querySelectorAll("[data-studio-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = btn.dataset.studioPreset;
+        if (p === "face") {
+          state.studio.zoom = 205;
+          state.studio.panX = 0;
+          state.studio.panY = 34;
+        } else if (p === "bust") {
+          state.studio.zoom = 135;
+          state.studio.panX = 0;
+          state.studio.panY = 14;
+        } else {
+          state.studio.zoom = 82;
+          state.studio.panX = 0;
+          state.studio.panY = 0;
+        }
+        studioApplyFraming();
+      });
+    });
+    document.querySelectorAll("[data-studio-bg]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.studio.bgMode = btn.dataset.studioBg || "theme";
+        document.querySelectorAll("[data-studio-bg]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+      });
+    });
+    if (els.studioFrame) {
+      els.studioFrame.addEventListener("pointerdown", (ev) => {
+        if (!state.studio.active) return;
+        els.studioFrame.setPointerCapture(ev.pointerId);
+        state.studio.drag = {
+          x: ev.clientX,
+          y: ev.clientY,
+          panX: state.studio.panX,
+          panY: state.studio.panY,
+        };
+      });
+      els.studioFrame.addEventListener("pointermove", (ev) => {
+        if (!state.studio.drag || !state.studio.active) return;
+        const dx = ((ev.clientX - state.studio.drag.x) / Math.max(1, window.innerWidth)) * 100;
+        const dy = ((ev.clientY - state.studio.drag.y) / Math.max(1, window.innerHeight)) * 100;
+        state.studio.panX = Math.max(-50, Math.min(50, Math.round(state.studio.drag.panX + dx)));
+        state.studio.panY = Math.max(-60, Math.min(60, Math.round(state.studio.drag.panY + dy)));
+        studioApplyFraming();
+      });
+      const endStudioDrag = () => { state.studio.drag = null; };
+      els.studioFrame.addEventListener("pointerup", endStudioDrag);
+      els.studioFrame.addEventListener("pointercancel", endStudioDrag);
+    }
+    if (els.btnStudioCapture) {
+      els.btnStudioCapture.addEventListener("click", () => {
+        if (!state.activeModel || !state.model) return;
+        const dataUrl = captureThumbnailDataUrl({ bgMode: state.studio.bgMode, useStudioFrame: true });
+        if (!dataUrl) {
+          showToast("撮影に失敗しました（WebGL描画を確認してください）");
+          return;
+        }
+        if (bridge && typeof bridge.saveLive2dThumbnail === "function") {
+          showToast("サムネイルを保存＆Drive同期中...");
+          bridge.saveLive2dThumbnail(state.activeModel.id, state.activeModel.folder, dataUrl, true);
+        } else {
+          showToast("サムネイルを撮影しました（プレビュー環境）");
+        }
+      });
+    }
 
     els.btnSyncCatalog.addEventListener("click", () => {
       if (bridge && typeof bridge.syncLive2dCatalog === "function") bridge.syncLive2dCatalog();
@@ -1497,6 +2039,10 @@
     runTextureGcOnly();
   };
   window.handleLunarBack = function () {
+    if (state.studio.active) {
+      closeThumbStudio();
+      return true;
+    }
     if (state.layoutAdjustActive) {
       closeLayoutAdjust();
       return true;
@@ -1529,6 +2075,19 @@
         els.syncProgressWrap.classList.remove("hidden");
         els.syncProgressBar.style.width = `${Math.round((evt.done / evt.total) * 100)}%`;
       }
+    } else if (type === "thumbnail_saved") {
+      if (evt.status) {
+        parseLive2dStatus(evt.status);
+        renderCharModalList();
+      }
+      if (evt.isManual) {
+        showToast(evt.message || "サムネイルを保存しました");
+        closeThumbStudio();
+        els.charModal.classList.remove("hidden");
+        renderCharModalList();
+      }
+    } else if (type === "thumbnail_error") {
+      if (evt.isManual && evt.message) showToast(evt.message);
     } else if (type === "catalog_done" || type === "folder_done" || type === "bulk_done" || type === "cancelled" || type === "error") {
       els.syncOverlay.classList.add("hidden");
       els.syncProgressWrap.classList.add("hidden");

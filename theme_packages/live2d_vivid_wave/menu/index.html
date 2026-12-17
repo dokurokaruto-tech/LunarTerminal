@@ -185,23 +185,118 @@
     </div>
   </div>
 
-  <!-- Cast Selector Modal -->
+  <!-- Cast Selector Modal (Visual Thumbnail Grid) -->
   <div id="charModal" class="modal-backdrop hidden">
-    <div class="modal-sheet">
+    <div class="modal-sheet modal-sheet-roster">
       <div class="modal-header">
         <div>
           <div class="modal-kicker">CAST ROSTER // LIVE2D</div>
           <div class="modal-title">キャラクター選択</div>
           <div id="charCountSub" class="modal-sub">0 モデル</div>
         </div>
-        <button class="close-btn" data-close-modal="charModal" type="button" aria-label="閉じる">✕</button>
+        <div class="modal-header-actions">
+          <button id="btnOpenThumbStudio" class="chip-btn cyan" type="button" title="現在のキャラのサムネイルを撮影">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" style="vertical-align:-2px;margin-right:3px;"><path d="M4 7h4l2-2h4l2 2h4v12H4z"/><circle cx="12" cy="13" r="3.5"/></svg>撮影スタジオ
+          </button>
+          <button class="close-btn" data-close-modal="charModal" type="button" aria-label="閉じる">✕</button>
+        </div>
       </div>
       <div class="modal-toolbar">
         <button id="btnSyncCatalog" class="vw-btn pink small" type="button"><span class="unskew">カタログ更新</span></button>
         <button id="btnDownloadAll" class="vw-btn cyan small" type="button"><span class="unskew">全キャラ一括DL</span></button>
       </div>
+      <div class="roster-filter-row">
+        <div class="roster-tabs" role="tablist">
+          <button type="button" class="roster-tab active" data-roster-filter="all">すべて</button>
+          <button type="button" class="roster-tab" data-roster-filter="local">保存済</button>
+          <button type="button" class="roster-tab" data-roster-filter="cloud">未取得</button>
+        </div>
+      </div>
       <input id="charSearchInput" class="search-input" type="search" placeholder="キャラ名・IDで検索..." />
-      <div id="charList" class="char-list"></div>
+      <div id="charList" class="char-grid"></div>
+    </div>
+  </div>
+
+  <!-- Photographer / Designer Thumbnail Studio -->
+  <div id="thumbStudio" class="thumb-studio hidden" aria-label="サムネイル撮影スタジオ">
+    <div class="studio-topbar">
+      <div>
+        <div class="modal-kicker">PHOTOGRAPHER MODE // THUMBNAIL STUDIO</div>
+        <div id="studioCharTitle" class="studio-title">サムネイル撮影</div>
+      </div>
+      <button id="btnCloseStudio" class="close-btn" type="button" aria-label="閉じる">✕</button>
+    </div>
+
+    <div id="studioViewfinderArea" class="studio-viewfinder-area">
+      <div id="studioFrame" class="studio-frame">
+        <div class="studio-grid-lines" aria-hidden="true"></div>
+        <div class="studio-corner tl"></div>
+        <div class="studio-corner tr"></div>
+        <div class="studio-corner bl"></div>
+        <div class="studio-corner br"></div>
+        <div id="studioTimeBadge" class="studio-time-badge">IDLE · LIVE</div>
+      </div>
+      <div class="studio-drag-hint">枠内をドラッグして構図を調整</div>
+    </div>
+
+    <div class="studio-dock">
+      <div class="studio-section">
+        <div class="studio-label-row">
+          <span>モーション</span>
+          <span id="studioMotionStatus" class="studio-val">Idle</span>
+        </div>
+        <div id="studioMotionChips" class="studio-motion-chips"></div>
+      </div>
+
+      <div class="studio-section">
+        <div class="studio-label-row">
+          <span>タイムライン（コマ送り）</span>
+          <span id="studioTimeReadout" class="studio-val">0.00s / 0.00s</span>
+        </div>
+        <div class="studio-transport-row">
+          <button id="btnStudioPlayPause" class="chip-btn pink" type="button">一時停止</button>
+          <button id="btnStudioStepBackFast" class="chip-btn" type="button">-0.10s</button>
+          <button id="btnStudioStepBack" class="chip-btn" type="button">-0.03s</button>
+          <button id="btnStudioStepFwd" class="chip-btn" type="button">+0.03s</button>
+          <button id="btnStudioStepFwdFast" class="chip-btn" type="button">+0.10s</button>
+        </div>
+        <input id="studioTimeSlider" class="studio-range" type="range" min="0" max="5" step="0.01" value="0" />
+      </div>
+
+      <div class="studio-section">
+        <div class="studio-label-row">
+          <span>フレーミング・構図</span>
+          <div class="studio-preset-row">
+            <button type="button" class="chip-btn" data-studio-preset="face">顔アップ</button>
+            <button type="button" class="chip-btn" data-studio-preset="bust">バスト</button>
+            <button type="button" class="chip-btn" data-studio-preset="full">全身</button>
+          </div>
+        </div>
+        <div class="studio-slider-grid">
+          <label class="studio-slider-item">
+            <span>ズーム <b id="studioZoomVal">135%</b></span>
+            <input id="studioZoomSlider" class="studio-range" type="range" min="60" max="280" step="1" value="135" />
+          </label>
+          <label class="studio-slider-item">
+            <span>左右 <b id="studioPanXVal">0%</b></span>
+            <input id="studioPanXSlider" class="studio-range" type="range" min="-50" max="50" step="1" value="0" />
+          </label>
+          <label class="studio-slider-item">
+            <span>上下 <b id="studioPanYVal">14%</b></span>
+            <input id="studioPanYSlider" class="studio-range" type="range" min="-60" max="60" step="1" value="14" />
+          </label>
+        </div>
+      </div>
+
+      <div class="studio-section studio-bottom-row">
+        <div class="studio-bg-pills">
+          <button type="button" class="studio-bg-pill active" data-studio-bg="theme">テーマ</button>
+          <button type="button" class="studio-bg-pill" data-studio-bg="dark">ダーク</button>
+          <button type="button" class="studio-bg-pill" data-studio-bg="light">ライト</button>
+          <button type="button" class="studio-bg-pill" data-studio-bg="transparent">透過</button>
+        </div>
+        <button id="btnStudioCapture" class="vw-btn pink studio-capture-btn" type="button"><span class="unskew">この瞬間を保存</span></button>
+      </div>
     </div>
   </div>
 

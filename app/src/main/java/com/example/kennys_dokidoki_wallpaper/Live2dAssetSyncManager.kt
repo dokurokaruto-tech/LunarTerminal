@@ -13,7 +13,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import android.util.Base64
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
@@ -62,14 +64,28 @@ data class Live2dDeleteResult(
     val message: String
 )
 
+data class Live2dThumbnailSaveResult(
+    val modelId: String,
+    val folder: String,
+    val saved: Boolean,
+    val uploaded: Boolean,
+    val keptExistingRemote: Boolean,
+    val relativePath: String,
+    val mtimeMs: Long,
+    val message: String
+)
+
 internal object Live2dAssetSyncManager {
 
     private const val DIR_UI_ASSETS = "ui_assets"
     private const val DIR_LIVE2D_STAGE = "live2d_stage"
     private const val DIR_CATALOG = "catalog"
+    private const val DIR_THUMBS = "thumbs"
     private const val FILE_CATALOG = "live2d_catalog.json"
     private const val DIR_ASSETS = "assets"
     private const val DIR_LIVE2D = "live2d"
+    private const val MIN_THUMB_BYTES = 512
+    private const val MAX_THUMB_BYTES = 2 * 1024 * 1024
 
     // Google Drive API の安全圏で最大スループットを出す並列度設定
     private const val MAX_CONCURRENT_FILE_DOWNLOADS = 6
@@ -141,6 +157,126 @@ internal object Live2dAssetSyncManager {
 
     fun getModelsRootDir(context: Context): File =
         File(File(resolveLocalRoot(context), DIR_ASSETS), DIR_LIVE2D)
+
+    fun getCatalogThumbsDir(context: Context): File =
+        File(File(resolveLocalRoot(context), DIR_CATALOG), DIR_THUMBS)
+
+    private fun safeThumbToken(raw: String): String {
+        return raw.trim()
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .replace(Regex("_+"), "_")
+            .trim('_')
+            .take(96)
+    }
+
+    private fun extractModelStem(folder: String, modelId: String): String {
+        val cleanId = modelId.trim()
+        val afterSlash = if (cleanId.contains('/')) cleanId.substringAfterLast('/') else cleanId
+        val stem = safeThumbToken(afterSlash)
+        return if (stem.isNotEmpty() && stem != "_incomplete") stem else safeThumbToken(folder).ifEmpty { "model" }
+    }
+
+    private fun catalogThumbFileName(folder: String, modelId: String): String {
+        val f = safeThumbToken(folder).ifEmpty { "model" }
+        val s = extractModelStem(folder, modelId)
+        return "${f}__${s}.webp"
+    }
+
+    private fun folderThumbFileName(folder: String, modelId: String): String {
+        val s = extractModelStem(folder, modelId)
+        return "thumb_${s}.webp"
+    }
+
+    private fun isValidImageBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < MIN_THUMB_BYTES || bytes.size > MAX_THUMB_BYTES) return false
+        // WebP: RIFF....WEBP
+        if (bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
+        ) return true
+        // PNG: 89 50 4E 47
+        if (bytes.size >= 8 &&
+            bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
+        ) return true
+        // JPEG: FF D8 FF
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+        ) return true
+        return false
+    }
+
+    private fun writeBytesAtomically(destFile: File, bytes: ByteArray) {
+        destFile.parentFile?.mkdirs()
+        val part = File(destFile.parentFile, "${destFile.name}.part")
+        FileOutputStream(part).use { out ->
+            out.write(bytes)
+            out.flush()
+        }
+        if (destFile.exists()) destFile.delete()
+        if (!part.renameTo(destFile)) {
+            part.copyTo(destFile, overwrite = true)
+            part.delete()
+        }
+    }
+
+    fun scanLocalThumbnails(context: Context): JSONObject {
+        val map = JSONObject()
+        fun putIfNewer(key: String, relPath: String, mtime: Long) {
+            if (key.isBlank()) return
+            val prev = map.optJSONObject(key)
+            val prevMtime = prev?.optLong("mtime", 0L) ?: 0L
+            if (prev == null || mtime >= prevMtime) {
+                map.put(key, JSONObject().apply {
+                    put("path", relPath)
+                    put("mtime", mtime)
+                })
+            }
+        }
+
+        // 1. catalog/thumbs/<folder>__<stem>.webp
+        val thumbsDir = getCatalogThumbsDir(context)
+        if (thumbsDir.isDirectory) {
+            thumbsDir.listFiles { f ->
+                f.isFile && f.length() >= MIN_THUMB_BYTES &&
+                    (f.name.endsWith(".webp", true) || f.name.endsWith(".png", true) || f.name.endsWith(".jpg", true))
+            }.orEmpty().forEach { f ->
+                val base = f.name.substringBeforeLast('.')
+                val rel = "$DIR_CATALOG/$DIR_THUMBS/${f.name}"
+                val mtime = f.lastModified()
+                if (base.contains("__")) {
+                    val folder = base.substringBefore("__")
+                    val stem = base.substringAfter("__")
+                    putIfNewer("$folder/$stem".lowercase(Locale.ROOT), rel, mtime)
+                    putIfNewer(folder.lowercase(Locale.ROOT), rel, mtime)
+                } else {
+                    putIfNewer(base.lowercase(Locale.ROOT), rel, mtime)
+                }
+            }
+        }
+
+        // 2. assets/live2d/<folder>/thumb_<stem>.webp
+        val modelsRoot = getModelsRootDir(context)
+        if (modelsRoot.isDirectory) {
+            modelsRoot.listFiles { d -> d.isDirectory }.orEmpty().forEach { dir ->
+                val folderLower = dir.name.lowercase(Locale.ROOT)
+                dir.listFiles { f ->
+                    f.isFile && f.length() >= MIN_THUMB_BYTES &&
+                        f.name.startsWith("thumb_", true) &&
+                        (f.name.endsWith(".webp", true) || f.name.endsWith(".png", true) || f.name.endsWith(".jpg", true))
+                }.orEmpty().forEach { f ->
+                    val stem = f.name.substring(6).substringBeforeLast('.')
+                    val rel = "$DIR_ASSETS/$DIR_LIVE2D/${dir.name}/${f.name}"
+                    val mtime = f.lastModified()
+                    putIfNewer("${folderLower}/${stem.lowercase(Locale.ROOT)}", rel, mtime)
+                    putIfNewer(folderLower, rel, mtime)
+                }
+            }
+        }
+        return map
+    }
 
     fun resolveLocalAssetFile(context: Context, relativePath: String): File? {
         val clean = relativePath.trim().trimStart('/').replace("\\", "/")
@@ -303,6 +439,7 @@ internal object Live2dAssetSyncManager {
             put("downloadedCount", downloaded.size)
             put("localModels", localModels)
             put("localModelCount", localModels.length())
+            put("thumbnails", scanLocalThumbnails(context))
             put("localRoot", resolveLocalRoot(context).absolutePath)
         }
     }
@@ -343,6 +480,26 @@ internal object Live2dAssetSyncManager {
                     meta = catalogMeta,
                     destFile = localCatalog
                 )
+            }
+
+            // catalog/thumbs サブフォルダが存在すればサムネイルも軽量差分同期する（未作成時はスキップ）
+            runCatching {
+                val catalogSubFolders = GoogleDriveClient.listSubfoldersDirect(session.accessToken, catalogFolderId)
+                val thumbsFolderId = catalogSubFolders.firstOrNull {
+                    it.second.equals(DIR_THUMBS, ignoreCase = true)
+                }?.first
+                if (thumbsFolderId != null) {
+                    onStatus?.invoke("キャラクターサムネイルを同期中...")
+                    syncRemoteFolderParallel(
+                        accessToken = session.accessToken,
+                        remoteFolderId = thumbsFolderId,
+                        localDir = getCatalogThumbsDir(app),
+                        labelPrefix = "thumbs",
+                        downloadSemaphore = Semaphore(MAX_CONCURRENT_FILE_DOWNLOADS),
+                        metaSemaphore = Semaphore(MAX_CONCURRENT_META_REQUESTS),
+                        onProgress = null
+                    )
+                }
             }
 
             val parsed = runCatching { JSONObject(localCatalog.readText(Charsets.UTF_8)) }.getOrNull()
@@ -492,6 +649,232 @@ internal object Live2dAssetSyncManager {
                 message = "全${synced}キャラフォルダを同期完了（新規${dlCount}件 / スキップ${skipCount}件）"
             )
         }
+    }
+
+    /**
+     * WebView で撮影した Live2D サムネイル画像を検証してローカル保存し、
+     * Google Drive の `catalog/thumbs/` およびキャラフォルダ (`assets/live2d/<folder>/`) へ同期する。
+     *
+     * - 空データ・破損データ・null は即拒否し、既存ファイルを絶対に上書きしない。
+     * - `isManual == false`（自動撮影）の場合、ローカルまたは Drive に既に有効なサムネイルがあれば
+     *   上書きせず、Drive 側の既存サムネイルをローカルへ取り込んで保護する。
+     */
+    suspend fun saveAndSyncThumbnail(
+        context: Context,
+        modelId: String,
+        folderName: String,
+        dataUrl: String,
+        isManual: Boolean
+    ): Live2dThumbnailSaveResult = withContext(Dispatchers.IO) {
+        val safeFolder = sanitizeSegment(folderName)
+        if (safeFolder.isEmpty() || modelId.isBlank()) {
+            return@withContext Live2dThumbnailSaveResult(
+                modelId = modelId,
+                folder = safeFolder,
+                saved = false,
+                uploaded = false,
+                keptExistingRemote = false,
+                relativePath = "",
+                mtimeMs = 0L,
+                message = "サムネイル保存対象が不正です"
+            )
+        }
+
+        val cleanBase64 = dataUrl.substringAfter("base64,", "").trim()
+        if (cleanBase64.isEmpty()) {
+            return@withContext Live2dThumbnailSaveResult(
+                modelId = modelId,
+                folder = safeFolder,
+                saved = false,
+                uploaded = false,
+                keptExistingRemote = false,
+                relativePath = "",
+                mtimeMs = 0L,
+                message = "画像データが空のため保存を中止しました"
+            )
+        }
+        val bytes = runCatching { Base64.decode(cleanBase64, Base64.DEFAULT) }.getOrNull()
+        if (bytes == null || !isValidImageBytes(bytes)) {
+            return@withContext Live2dThumbnailSaveResult(
+                modelId = modelId,
+                folder = safeFolder,
+                saved = false,
+                uploaded = false,
+                keptExistingRemote = false,
+                relativePath = "",
+                mtimeMs = 0L,
+                message = "有効な画像形式ではないため既存データを保護しました"
+            )
+        }
+
+        val app = context.applicationContext
+        val catalogName = catalogThumbFileName(safeFolder, modelId)
+        val folderNameThumb = folderThumbFileName(safeFolder, modelId)
+        val localCatalogThumb = File(getCatalogThumbsDir(app), catalogName)
+        val localModelDir = File(getModelsRootDir(app), safeFolder)
+        val localFolderThumb = File(localModelDir, folderNameThumb)
+        val relCatalogPath = "$DIR_CATALOG/$DIR_THUMBS/$catalogName"
+
+        // 自動撮影時、すでにローカルに有効なサムネイルがあるなら上書きしない
+        if (!isManual) {
+            if (localCatalogThumb.isFile && localCatalogThumb.length() >= MIN_THUMB_BYTES) {
+                return@withContext Live2dThumbnailSaveResult(
+                    modelId = modelId,
+                    folder = safeFolder,
+                    saved = true,
+                    uploaded = false,
+                    keptExistingRemote = true,
+                    relativePath = relCatalogPath,
+                    mtimeMs = localCatalogThumb.lastModified(),
+                    message = "既存サムネイルを保持しました"
+                )
+            }
+            if (localFolderThumb.isFile && localFolderThumb.length() >= MIN_THUMB_BYTES) {
+                runCatching { localFolderThumb.copyTo(localCatalogThumb, overwrite = true) }
+                return@withContext Live2dThumbnailSaveResult(
+                    modelId = modelId,
+                    folder = safeFolder,
+                    saved = true,
+                    uploaded = false,
+                    keptExistingRemote = true,
+                    relativePath = relCatalogPath,
+                    mtimeMs = localFolderThumb.lastModified(),
+                    message = "既存サムネイルを保持しました"
+                )
+            }
+        }
+
+        // Google Drive 連携が有効な場合は Drive 上の既存確認と同期を行う
+        val (webAppUrl, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+        val rootFolderId = DriveRootResolver.getRootFolderId(app)
+        val canSyncDrive = webAppUrl.isNotBlank() && token.isNotBlank() && !rootFolderId.isNullOrBlank()
+
+        if (canSyncDrive) {
+            val remoteOutcome = runCatching {
+                DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
+                    val stageFolderId = resolveRemoteStageFolderId(session.accessToken, rootFolderId!!)
+                    val catalogFolderId = GoogleDriveClient.ensureSubfolderDirect(
+                        accessToken = session.accessToken,
+                        parentFolderId = stageFolderId,
+                        defaultName = DIR_CATALOG
+                    )
+                    val thumbsFolderId = GoogleDriveClient.ensureSubfolderDirect(
+                        accessToken = session.accessToken,
+                        parentFolderId = catalogFolderId,
+                        defaultName = DIR_THUMBS
+                    )
+                    val remoteThumbs = GoogleDriveClient.listFolderFileMetaDirect(session.accessToken, thumbsFolderId)
+                    val existingCatalogMeta = remoteThumbs.firstOrNull {
+                        it.name.equals(catalogName, ignoreCase = true) && it.sizeBytes >= MIN_THUMB_BYTES
+                    }
+
+                    val remoteModelFolderId = runCatching {
+                        resolveRemoteModelFolderId(session.accessToken, rootFolderId, safeFolder)
+                    }.getOrNull()
+                    val existingFolderMeta = if (remoteModelFolderId != null) {
+                        runCatching {
+                            GoogleDriveClient.listFolderFileMetaDirect(session.accessToken, remoteModelFolderId)
+                                .firstOrNull {
+                                    it.name.equals(folderNameThumb, ignoreCase = true) && it.sizeBytes >= MIN_THUMB_BYTES
+                                }
+                        }.getOrNull()
+                    } else null
+
+                    // 自動撮影時、Drive に既に有効なサムネイルがあるなら絶対に上書きせず、Drive から取り込む
+                    if (!isManual && (existingCatalogMeta != null || existingFolderMeta != null)) {
+                        val metaToPull = existingCatalogMeta ?: existingFolderMeta!!
+                        downloadFileWithRetry(
+                            accessToken = session.accessToken,
+                            meta = metaToPull,
+                            destFile = localCatalogThumb
+                        )
+                        if (localModelDir.isDirectory) {
+                            runCatching { localCatalogThumb.copyTo(localFolderThumb, overwrite = true) }
+                        }
+                        return@withValidSession Pair(true, true) // (keptExistingRemote, synced)
+                    }
+
+                    // ローカルへ保存してから Drive へアップロード
+                    writeBytesAtomically(localCatalogThumb, bytes)
+                    if (localModelDir.isDirectory) {
+                        runCatching { writeBytesAtomically(localFolderThumb, bytes) }
+                    }
+
+                    val mime = if (bytes[0] == 0x89.toByte()) "image/png" else "image/webp"
+                    if (existingCatalogMeta != null) {
+                        GoogleDriveClient.overwriteFileDirect(
+                            accessToken = session.accessToken,
+                            fileId = existingCatalogMeta.id,
+                            fileName = catalogName,
+                            mimeType = mime,
+                            bytes = bytes
+                        )
+                    } else {
+                        GoogleDriveClient.uploadFileDirect(
+                            accessToken = session.accessToken,
+                            folderId = thumbsFolderId,
+                            fileName = catalogName,
+                            mimeType = mime,
+                            bytes = bytes
+                        )
+                    }
+
+                    // キャラクターフォルダ内にも一体保存して他端末DL時に自動反映させる
+                    if (remoteModelFolderId != null) {
+                        runCatching {
+                            if (existingFolderMeta != null) {
+                                GoogleDriveClient.overwriteFileDirect(
+                                    accessToken = session.accessToken,
+                                    fileId = existingFolderMeta.id,
+                                    fileName = folderNameThumb,
+                                    mimeType = mime,
+                                    bytes = bytes
+                                )
+                            } else {
+                                GoogleDriveClient.uploadFileDirect(
+                                    accessToken = session.accessToken,
+                                    folderId = remoteModelFolderId,
+                                    fileName = folderNameThumb,
+                                    mimeType = mime,
+                                    bytes = bytes
+                                )
+                            }
+                        }
+                    }
+                    Pair(false, true) // (keptExistingRemote=false, uploaded=true)
+                }
+            }.getOrNull()
+
+            if (remoteOutcome != null) {
+                val (keptExisting, uploaded) = remoteOutcome
+                return@withContext Live2dThumbnailSaveResult(
+                    modelId = modelId,
+                    folder = safeFolder,
+                    saved = true,
+                    uploaded = uploaded && !keptExisting,
+                    keptExistingRemote = keptExisting,
+                    relativePath = relCatalogPath,
+                    mtimeMs = localCatalogThumb.lastModified(),
+                    message = if (keptExisting) "Drive の既存サムネイルを同期しました" else "サムネイルを保存して Drive へ同期しました"
+                )
+            }
+        }
+
+        // オフライン／Drive 未接続時はローカルに確実に保存
+        writeBytesAtomically(localCatalogThumb, bytes)
+        if (localModelDir.isDirectory) {
+            runCatching { writeBytesAtomically(localFolderThumb, bytes) }
+        }
+        Live2dThumbnailSaveResult(
+            modelId = modelId,
+            folder = safeFolder,
+            saved = true,
+            uploaded = false,
+            keptExistingRemote = false,
+            relativePath = relCatalogPath,
+            mtimeMs = localCatalogThumb.lastModified(),
+            message = "サムネイルを端末に保存しました（Drive未接続）"
+        )
     }
 
     private suspend fun resolveRemoteStageFolderId(

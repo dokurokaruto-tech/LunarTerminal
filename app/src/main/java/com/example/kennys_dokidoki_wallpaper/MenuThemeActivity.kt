@@ -815,6 +815,44 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun saveLive2dThumbnail(modelId: String, folderName: String, dataUrl: String, isManual: Boolean) {
+            if (modelId.isBlank() || folderName.isBlank() || dataUrl.isBlank()) return
+            runOnUiThread {
+                lifecycleScope.launch {
+                    try {
+                        val res = Live2dAssetSyncManager.saveAndSyncThumbnail(
+                            context = this@MenuThemeActivity,
+                            modelId = modelId,
+                            folderName = folderName,
+                            dataUrl = dataUrl,
+                            isManual = isManual
+                        )
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "thumbnail_saved")
+                            put("modelId", res.modelId)
+                            put("folder", res.folder)
+                            put("saved", res.saved)
+                            put("uploaded", res.uploaded)
+                            put("keptExistingRemote", res.keptExistingRemote)
+                            put("isManual", isManual)
+                            put("relativePath", res.relativePath)
+                            put("mtime", res.mtimeMs)
+                            put("message", res.message)
+                            put("status", Live2dAssetSyncManager.buildStatusJson(this@MenuThemeActivity))
+                        })
+                    } catch (e: Exception) {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "thumbnail_error")
+                            put("modelId", modelId)
+                            put("isManual", isManual)
+                            put("message", e.message ?: "サムネイルの保存に失敗しました")
+                        })
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun cancelLive2dDownload() {
             runOnUiThread {
                 activeDownloadJob?.cancel()
