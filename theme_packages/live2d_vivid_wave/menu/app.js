@@ -10,7 +10,35 @@
   "use strict";
 
   const LIVE2D_BASE = "https://lunar.local/live2d/";
+  const MANUAL_IDLE = "__manual__";
   const bridge = window.LunarMenu || null;
+
+  const EVENT_SLOTS = [
+    {
+      id: "onAppOpen",
+      label: "キャラ表示時（起動時）",
+      desc: "キャラを最初に表示した直後（標準: In → 終了後 Idle）",
+      defaultAction: "auto",
+    },
+    {
+      id: "onCharTap",
+      label: "キャラをタップしたとき",
+      desc: "画面上のキャラクターをタップしたときの反応",
+      defaultAction: "auto",
+    },
+    {
+      id: "onConfirm",
+      label: "メニュー決定時",
+      desc: "下部の機能ボタンをタップして画面を開くとき",
+      defaultAction: "auto",
+    },
+    {
+      id: "onResume",
+      label: "他画面から戻ったとき",
+      desc: "各機能からメニュー画面へ復帰したとき",
+      defaultAction: "auto",
+    },
+  ];
 
   const els = {
     vividBg: document.getElementById("vividBg"),
@@ -50,8 +78,14 @@
     syncProgressBar: document.getElementById("syncProgressBar"),
     btnCancelSync: document.getElementById("btnCancelSync"),
     motionPanel: document.getElementById("motionPanel"),
+    btnOpenRules: document.getElementById("btnOpenRules"),
     btnCloseMotions: document.getElementById("btnCloseMotions"),
     motionChips: document.getElementById("motionChips"),
+    rulesModal: document.getElementById("rulesModal"),
+    rulesSubtitle: document.getElementById("rulesSubtitle"),
+    rulesScopeCharBtn: document.getElementById("rulesScopeCharBtn"),
+    rulesScopeGlobalBtn: document.getElementById("rulesScopeGlobalBtn"),
+    eventRulesList: document.getElementById("eventRulesList"),
     carouselTrack: document.getElementById("carouselTrack"),
     btnNativeHomeOrder: document.getElementById("btnNativeHomeOrder"),
     btnNativeCloudSync: document.getElementById("btnNativeCloudSync"),
@@ -79,8 +113,12 @@
     activeModel: null,
     loadingToken: 0,
     layoutScope: "char",
+    rulesScope: "char",
     layoutAdjustActive: false,
     dragState: null,
+    motionQueue: Promise.resolve(),
+    motionPlayback: null,
+    tickerBound: false,
     config: {
       selectedModelId: "",
       tone: "dark",
@@ -90,6 +128,8 @@
       perModelScale: {},
       perModelOffsetX: {},
       perModelOffsetY: {},
+      globalRules: {},
+      perModelRules: {},
     },
     toastTimer: null,
     swipeStartY: null,
@@ -139,32 +179,94 @@
     els.fallbackStage.classList.toggle("is-hidden", !visible);
   }
 
+  const SECTION_CARD_META = {
+    VISUAL: {
+      title: "VISUAL",
+      sub: "GALLERY",
+      svg: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2.5 11l3.2-3.2 2.4 2.4 2.2-2.2 3.2 3"/></svg>`,
+    },
+    MUSIC: {
+      title: "MUSIC",
+      sub: "TUNES",
+      svg: `<svg viewBox="0 0 16 16" fill="currentColor"><path d="M6 3v7.2a2.2 2.2 0 1 1-1.4-2V4.4L13 3v6.2a2.2 2.2 0 1 1-1.4-2V4.7L6 5.6V3z"/></svg>`,
+    },
+    DIARY: {
+      title: "DIARY",
+      sub: "LOG",
+      svg: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><rect x="2.5" y="3" width="11" height="10.5" rx="1.5"/><path d="M5.5 1.8v2.4M10.5 1.8v2.4M2.5 6.5h11"/></svg>`,
+    },
+    SCRIPTS: {
+      title: "SCRIPTS",
+      sub: "TERMINAL",
+      svg: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="M3 4.5L7 8l-4 3.5M8.5 11.5H13"/></svg>`,
+    },
+    SETTINGS: {
+      title: "SETTINGS",
+      sub: "CONFIG",
+      svg: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="8,1.8 13.4,4.9 13.4,11.1 8,14.2 2.6,11.1 2.6,4.9"/><circle cx="8" cy="8" r="2.2"/></svg>`,
+    },
+  };
+
   function renderSections() {
     els.carouselTrack.innerHTML = "";
     const list = state.sections.length > 0 ? state.sections : [
-      { key: "VISUAL", label: "ビジュアル", icon: "◆" },
-      { key: "MUSIC", label: "音楽", icon: "♪" },
-      { key: "DIARY", label: "日記", icon: "✦" },
-      { key: "SCRIPTS", label: "スクリプト", icon: "⌘" },
-      { key: "SETTINGS", label: "設定", icon: "⚙" },
+      { key: "VISUAL" },
+      { key: "MUSIC" },
+      { key: "DIARY" },
+      { key: "SCRIPTS" },
+      { key: "SETTINGS" },
     ];
     list.forEach((sec) => {
+      const key = String(sec.key || "VISUAL").toUpperCase();
+      const meta = SECTION_CARD_META[key] || {
+        title: key,
+        sub: "MENU",
+        svg: `<svg viewBox="0 0 16 16" fill="currentColor"><polygon points="8,2 14,8 8,14 2,8"/></svg>`,
+      };
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "sec-btn";
+      btn.dataset.sec = key;
+      btn.setAttribute("aria-label", meta.title);
       btn.innerHTML = `
-        <span class="unskew sec-btn-inner">
-          <span class="sec-icon">${sec.icon || "◆"}</span>
-          <span class="sec-label">${sec.label || sec.key}</span>
-          <span class="sec-en">${sec.key}</span>
+        <span class="sec-card-body">
+          <span class="sec-card-notch" aria-hidden="true">${meta.svg}</span>
+          <span class="sec-title">${meta.title}</span>
+        </span>
+        <span class="sec-card-foot">
+          <span class="sec-foot-dot" aria-hidden="true"></span>
+          <span class="sec-sub">${meta.sub}</span>
         </span>
       `;
       btn.addEventListener("click", () => {
-        if (bridge && typeof bridge.openSection === "function") {
-          bridge.openSection(sec.key);
-        } else if (state.shutter) {
-          state.shutter.play("shutter0", { durationMs: 700 });
-          showToast(`${sec.label || sec.key} を起動`);
+        if (state.sectionLaunching) return;
+        state.sectionLaunching = true;
+        let launched = false;
+        let safetyTimer = null;
+        const proceed = () => {
+          if (launched) return;
+          launched = true;
+          if (safetyTimer) {
+            clearTimeout(safetyTimer);
+            safetyTimer = null;
+          }
+          if (bridge && typeof bridge.openSection === "function") {
+            bridge.openSection(sec.key);
+          } else if (state.shutter) {
+            state.shutter.play("shutter0", { durationMs: 700 });
+            showToast(`${meta.title} LAUNCH`);
+          }
+          setTimeout(() => { state.sectionLaunching = false; }, 600);
+        };
+        const played = triggerEventAction("onConfirm", undefined, {
+          nextGroup: "",
+          forceOneShot: true,
+          onComplete: proceed,
+        });
+        if (played) {
+          safetyTimer = setTimeout(proceed, 1800);
+        } else {
+          proceed();
         }
       });
       els.carouselTrack.appendChild(btn);
@@ -212,6 +314,7 @@
         modelRelPath: modelRel,
         downloaded: state.downloadedFolders.has(folder) && Boolean(modelRel),
         incomplete: false,
+        triggers: Array.isArray(item.triggers) ? item.triggers : [],
       };
       list.push(entryObj);
       if (modelRel) byEntry.set(modelRel.toLowerCase(), entryObj);
@@ -241,6 +344,7 @@
         modelRelPath: modelRel,
         downloaded: !incomplete,
         incomplete: incomplete,
+        triggers: Array.isArray(m.triggers) ? m.triggers : [],
       };
       list.push(entryObj);
       if (modelRel) byEntry.set(modelRel.toLowerCase(), entryObj);
@@ -284,6 +388,14 @@
     rebuildModels();
   }
 
+  function runTextureGcOnly() {
+    try {
+      if (state.pixiApp && state.pixiApp.renderer && state.pixiApp.renderer.textureGC) {
+        state.pixiApp.renderer.textureGC.run();
+      }
+    } catch (_) {}
+  }
+
   function purgePixiTextureCaches() {
     try {
       if (window.PIXI && window.PIXI.utils) {
@@ -294,13 +406,65 @@
           window.PIXI.utils.clearTextureCache();
         }
       }
-      if (state.pixiApp && state.pixiApp.renderer && state.pixiApp.renderer.textureGC) {
-        state.pixiApp.renderer.textureGC.run();
-      }
+      runTextureGcOnly();
     } catch (_) {}
   }
 
+  function isGlContextLost() {
+    try {
+      const gl = state.pixiApp && state.pixiApp.renderer && state.pixiApp.renderer.gl;
+      return Boolean(gl && typeof gl.isContextLost === "function" && gl.isContextLost());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isModelRenderable() {
+    if (!state.model || state.model.destroyed) return false;
+    if (!state.pixiApp || !state.pixiApp.renderer || isGlContextLost()) return false;
+    const candidates = [];
+    if (Array.isArray(state.model.textures)) candidates.push(...state.model.textures);
+    if (state.model.internalModel && Array.isArray(state.model.internalModel.textures)) {
+      candidates.push(...state.model.internalModel.textures);
+    }
+    for (const tex of candidates) {
+      if (!tex) continue;
+      if (tex.destroyed === true) return false;
+      if (tex.baseTexture && tex.baseTexture.destroyed === true) return false;
+    }
+    return true;
+  }
+
+  function pauseRendering() {
+    if (state.bg) state.bg.stop();
+    if (state.pixiApp && state.pixiApp.ticker && state.pixiApp.ticker.started) {
+      state.pixiApp.ticker.stop();
+    }
+  }
+
+  function resumeRendering() {
+    if (state.bg) state.bg.start();
+    if (state.pixiApp && state.pixiApp.ticker && !state.pixiApp.ticker.started) {
+      state.pixiApp.ticker.start();
+    }
+  }
+
+  function ensureActiveModelVisible() {
+    if (!state.activeModel || state.isLoadingModel) return false;
+    if (isGlContextLost()) {
+      state.needsModelReload = true;
+      return false;
+    }
+    if (state.needsModelReload || !isModelRenderable()) {
+      state.needsModelReload = false;
+      loadModel(state.activeModel);
+      return true;
+    }
+    return false;
+  }
+
   function disposeModel() {
+    state.motionPlayback = null;
     if (!state.model) return;
     const model = state.model;
     state.model = null;
@@ -331,13 +495,24 @@
         resolution: Math.min(window.devicePixelRatio || 1, 2),
         resizeTo: window,
       });
+      if (!state.tickerBound && state.pixiApp && state.pixiApp.ticker) {
+        state.tickerBound = true;
+        state.pixiApp.ticker.add(onPixiTick);
+      }
       if (els.live2dCanvas && !els.live2dCanvas.__vwContextBound) {
         els.live2dCanvas.__vwContextBound = true;
         els.live2dCanvas.addEventListener("webglcontextlost", (ev) => {
           ev.preventDefault();
+          state.needsModelReload = Boolean(state.activeModel);
           disposeModel();
           setFallbackVisible(true);
           els.motionBadge.textContent = "WEBGL RECOVERING";
+        });
+        els.live2dCanvas.addEventListener("webglcontextrestored", () => {
+          if (state.needsModelReload && state.activeModel && !state.isLoadingModel) {
+            state.needsModelReload = false;
+            loadModel(state.activeModel);
+          }
         });
       }
     } catch (_) {
@@ -492,6 +667,329 @@
     );
   }
 
+  function ensureRuleConfigMaps() {
+    if (!state.config.globalRules || typeof state.config.globalRules !== "object") state.config.globalRules = {};
+    if (!state.config.perModelRules || typeof state.config.perModelRules !== "object") state.config.perModelRules = {};
+  }
+
+  function getModelMotionGroups() {
+    const model = state.model;
+    if (!model || !model.internalModel || !model.internalModel.motionManager) return [];
+    const defs = model.internalModel.motionManager.definitions || {};
+    return Object.keys(defs);
+  }
+
+  function findMotionGroupCI(targetName) {
+    if (!targetName) return "";
+    const groups = getModelMotionGroups();
+    if (groups.includes(targetName)) return targetName;
+    const lower = String(targetName).toLowerCase();
+    return groups.find((g) => g.toLowerCase() === lower) || "";
+  }
+
+  function isIdleGroupName(groupName) {
+    const lower = String(groupName || "").toLowerCase();
+    return lower === "idle" || lower.includes("idle");
+  }
+
+  function resolveIdleGroup() {
+    const groups = getModelMotionGroups();
+    return findMotionGroupCI("Idle") || groups.find((g) => isIdleGroupName(g)) || "";
+  }
+
+  function playMotionGroup(groupName, opts = {}) {
+    const actualGroup = findMotionGroupCI(groupName);
+    if (!actualGroup || !state.model) return false;
+    const token = state.loadingToken;
+    const loop = opts.loop !== undefined ? Boolean(opts.loop) : isIdleGroupName(actualGroup);
+    const nextGroup = opts.nextGroup !== undefined ? opts.nextGroup : (loop ? "" : resolveIdleGroup());
+    const pendingSteps = Array.isArray(opts.pendingSteps) ? opts.pendingSteps.slice() : [];
+    const onComplete = typeof opts.onComplete === "function" ? opts.onComplete : null;
+
+    els.motionBadge.textContent = `MOTION: ${actualGroup}${loop ? " · LOOP" : ""}`;
+    state.motionPlayback = {
+      token,
+      group: actualGroup,
+      loop,
+      nextGroup,
+      pendingSteps,
+      onComplete,
+      started: false,
+      elapsedSec: 0,
+      minHoldSec: 0.22,
+    };
+
+    state.motionQueue = state.motionQueue
+      .then(async () => {
+        if (token !== state.loadingToken || !state.model) return;
+        const manager = state.model.internalModel && state.model.internalModel.motionManager;
+        if (!manager) return;
+        const motion = await manager.loadMotion(actualGroup, 0);
+        if (token !== state.loadingToken || !state.model || !motion) return;
+        try {
+          if (typeof motion.setIsLoop === "function") motion.setIsLoop(loop);
+        } catch (_) {}
+        manager.stopAllMotions();
+        const priority = (window.PIXI && window.PIXI.live2d && window.PIXI.live2d.MotionPriority && window.PIXI.live2d.MotionPriority.FORCE) || 3;
+        await manager.startMotion(actualGroup, 0, priority);
+        if (state.motionPlayback && state.motionPlayback.token === token && state.motionPlayback.group === actualGroup) {
+          state.motionPlayback.started = true;
+          state.motionPlayback.elapsedSec = 0;
+        }
+      })
+      .catch(() => {});
+    return true;
+  }
+
+  function onPixiTick() {
+    const pb = state.motionPlayback;
+    if (!pb || pb.loop || !pb.started || !state.model) return;
+    if (pb.token !== state.loadingToken) {
+      state.motionPlayback = null;
+      return;
+    }
+    const dt = state.pixiApp && state.pixiApp.ticker ? Math.min(state.pixiApp.ticker.deltaMS / 1000, 0.25) : 0.016;
+    pb.elapsedSec += dt;
+    if (pb.elapsedSec < pb.minHoldSec) return;
+    const manager = state.model.internalModel && state.model.internalModel.motionManager;
+    if (!manager || typeof manager.isFinished !== "function") return;
+    if (manager.isFinished()) {
+      const steps = pb.pendingSteps;
+      const next = pb.nextGroup;
+      const onComplete = pb.onComplete;
+      state.motionPlayback = null;
+      if (steps && steps.length > 0) {
+        const first = steps[0];
+        playMotionGroup(first.group, {
+          loop: Boolean(first.loop),
+          pendingSteps: steps.slice(1),
+          nextGroup: next,
+          onComplete,
+        });
+      } else {
+        if (onComplete) {
+          try { onComplete(); } catch (_) {}
+        }
+        if (next) {
+          playMotionGroup(next, { loop: true, nextGroup: "" });
+        }
+      }
+    }
+  }
+
+  function playTriggerAction(trigKey, extraOpts = {}) {
+    const entry = state.activeModel;
+    if (!entry || !Array.isArray(entry.triggers)) return false;
+    const trig = entry.triggers.find(
+      (t) => String(t.param1) === String(trigKey) || t.name === trigKey
+    );
+    if (!trig || !Array.isArray(trig.steps) || trig.steps.length === 0) return false;
+    const first = trig.steps[0];
+    return playMotionGroup(first.group, {
+      loop: Boolean(first.loop),
+      pendingSteps: trig.steps.slice(1),
+      nextGroup: extraOpts.nextGroup !== undefined ? extraOpts.nextGroup : resolveIdleGroup(),
+      onComplete: extraOpts.onComplete,
+    });
+  }
+
+  function resolveRuleValue(eventId) {
+    ensureRuleConfigMaps();
+    const modelId = getActiveModelId();
+    const perModel = (modelId && state.config.perModelRules[modelId]) || {};
+    if (perModel[eventId] && perModel[eventId] !== "inherit") {
+      return perModel[eventId];
+    }
+    const globalVal = state.config.globalRules[eventId];
+    if (globalVal) return globalVal;
+    const slot = EVENT_SLOTS.find((s) => s.id === eventId);
+    return slot ? slot.defaultAction : "auto";
+  }
+
+  function playRandomMotion() {
+    const groups = getModelMotionGroups();
+    if (groups.length === 0) return false;
+    const nonIdle = groups.filter((g) => !isIdleGroupName(g));
+    const pool = nonIdle.length > 0 ? nonIdle : groups;
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    return playMotionGroup(pick, { loop: isIdleGroupName(pick), nextGroup: resolveIdleGroup() });
+  }
+
+  function triggerEventAction(eventId, forcedValue, extraOpts = {}) {
+    if (!state.model || !state.activeModel) return false;
+    const action = forcedValue || resolveRuleValue(eventId);
+    if (!action || action === "none") return false;
+
+    const nextFallback = extraOpts.nextGroup !== undefined ? extraOpts.nextGroup : resolveIdleGroup();
+    const onComplete = extraOpts.onComplete;
+
+    if (action === "random") {
+      const groups = getModelMotionGroups().filter((g) => !isIdleGroupName(g));
+      if (groups.length > 0) {
+        const pick = groups[Math.floor(Math.random() * groups.length)];
+        return playMotionGroup(pick, { loop: false, nextGroup: nextFallback, onComplete });
+      }
+      return playRandomMotion();
+    }
+    if (action.startsWith("group:")) {
+      const grp = action.slice(6);
+      return playMotionGroup(grp, {
+        loop: extraOpts.forceOneShot ? false : isIdleGroupName(grp),
+        nextGroup: nextFallback,
+        onComplete,
+      });
+    }
+    if (action.startsWith("trigger:")) {
+      return playTriggerAction(action.slice(8), extraOpts);
+    }
+
+    // action === "auto"
+    const inGroup = findMotionGroupCI("In");
+    const idleGroup = resolveIdleGroup();
+    if (eventId === "onAppOpen") {
+      if (inGroup) {
+        return playMotionGroup(inGroup, { loop: false, nextGroup: idleGroup, onComplete });
+      }
+      if (idleGroup) {
+        return playMotionGroup(idleGroup, { loop: true, nextGroup: "" });
+      }
+      return playRandomMotion();
+    }
+    if (eventId === "onResume") {
+      if (idleGroup) {
+        return playMotionGroup(idleGroup, { loop: true, nextGroup: "" });
+      }
+      return inGroup ? playMotionGroup(inGroup, { loop: false, nextGroup: "" }) : false;
+    }
+    if (eventId === "onConfirm") {
+      const outGroup = findMotionGroupCI("Out")
+        || findMotionGroupCI("Exit")
+        || findMotionGroupCI("Ok")
+        || findMotionGroupCI("Confirm");
+      if (outGroup) {
+        return playMotionGroup(outGroup, {
+          loop: false,
+          nextGroup: extraOpts.nextGroup !== undefined ? extraOpts.nextGroup : idleGroup,
+          onComplete,
+        });
+      }
+      return false;
+    }
+    if (eventId === "onCharTap") {
+      const preferred = ["Ok", "TapBody", "R_Verygood", "R_Good", "In"]
+        .map((g) => findMotionGroupCI(g))
+        .filter(Boolean);
+      if (preferred.length > 0) {
+        const pick = preferred[Math.floor(Math.random() * preferred.length)];
+        return playMotionGroup(pick, { loop: false, nextGroup: idleGroup });
+      }
+      return playRandomMotion();
+    }
+    return false;
+  }
+
+  function renderRulesList() {
+    if (!els.eventRulesList) return;
+    ensureRuleConfigMaps();
+    els.eventRulesList.innerHTML = "";
+    const active = state.activeModel;
+    const isCharScope = state.rulesScope === "char" && Boolean(active);
+    els.rulesScopeCharBtn.classList.toggle("active", isCharScope);
+    els.rulesScopeGlobalBtn.classList.toggle("active", !isCharScope);
+    els.rulesScopeCharBtn.disabled = !active;
+    els.rulesSubtitle.textContent = isCharScope
+      ? `対象: ${active.name}（個別設定）`
+      : "対象: 全キャラ共通のデフォルト設定";
+
+    const currentMap = isCharScope
+      ? (state.config.perModelRules[active.id] || {})
+      : state.config.globalRules;
+
+    EVENT_SLOTS.forEach((slot) => {
+      const card = document.createElement("div");
+      card.className = "rule-card";
+
+      const head = document.createElement("div");
+      head.className = "rule-head";
+      const left = document.createElement("div");
+      left.innerHTML = `<div class="rule-label"></div><div class="rule-desc"></div>`;
+      left.querySelector(".rule-label").textContent = slot.label;
+      left.querySelector(".rule-desc").textContent = slot.desc;
+
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "chip-btn pink";
+      testBtn.textContent = "TEST";
+      testBtn.addEventListener("click", () => {
+        if (!state.model) {
+          showToast("先にLive2Dキャラを読み込んでください");
+          return;
+        }
+        const ok = triggerEventAction(slot.id);
+        if (!ok) showToast("「再生しない」または該当モーションがありません");
+      });
+      head.appendChild(left);
+      head.appendChild(testBtn);
+
+      const select = document.createElement("select");
+      select.className = "rule-select";
+      const options = [];
+      if (isCharScope) {
+        options.push({ value: "inherit", label: "共通デフォルトに従う" });
+      }
+      options.push(
+        { value: "auto", label: "自動（標準モーション）" },
+        { value: "none", label: "再生しない" },
+        { value: "random", label: "ランダム再生" }
+      );
+
+      if (isCharScope && state.model) {
+        getModelMotionGroups().forEach((g) => {
+          options.push({ value: `group:${g}`, label: `モーション: ${g}` });
+        });
+        if (active && Array.isArray(active.triggers)) {
+          active.triggers.forEach((t) => {
+            options.push({
+              value: `trigger:${t.param1}`,
+              label: `特殊演出: ${String(t.name || t.param1).replace(/^LIVE2D_/, "")}`,
+            });
+          });
+        }
+      } else {
+        ["In", "Idle", "Ok", "Out", "R_Verygood", "R_Good", "R_Bad"].forEach((g) => {
+          options.push({ value: `group:${g}`, label: `標準モーション: ${g}` });
+        });
+      }
+
+      options.forEach((opt) => {
+        const el = document.createElement("option");
+        el.value = opt.value;
+        el.textContent = opt.label;
+        select.appendChild(el);
+      });
+
+      const savedVal = currentMap[slot.id] || (isCharScope ? "inherit" : slot.defaultAction);
+      select.value = options.some((o) => o.value === savedVal) ? savedVal : options[0].value;
+
+      select.addEventListener("change", () => {
+        ensureRuleConfigMaps();
+        if (isCharScope && active) {
+          if (!state.config.perModelRules[active.id]) {
+            state.config.perModelRules[active.id] = {};
+          }
+          state.config.perModelRules[active.id][slot.id] = select.value;
+        } else {
+          state.config.globalRules[slot.id] = select.value;
+        }
+        saveConfig();
+      });
+
+      card.appendChild(head);
+      card.appendChild(select);
+      els.eventRulesList.appendChild(card);
+    });
+  }
+
   function renderMotionChips() {
     els.motionChips.innerHTML = "";
     const model = state.model;
@@ -511,10 +1009,7 @@
       btn.className = "chip-btn";
       btn.textContent = group;
       btn.addEventListener("click", () => {
-        try {
-          model.motion(group);
-          els.motionBadge.textContent = `MOTION: ${group}`;
-        } catch (_) {}
+        playMotionGroup(group, { loop: isIdleGroupName(group), nextGroup: resolveIdleGroup() });
       });
       els.motionChips.appendChild(btn);
     });
@@ -537,6 +1032,8 @@
     }
 
     els.motionBadge.textContent = "LOADING MODEL...";
+    state.isLoadingModel = true;
+    state.needsModelReload = false;
     disposeModel();
     try {
       const rel = entry.modelRelPath.replace(/^\/+/, "");
@@ -544,15 +1041,18 @@
       const loaded = await window.PIXI.live2d.Live2DModel.from(url, {
         autoInteract: false,
         autoUpdate: true,
+        idleMotionGroup: MANUAL_IDLE,
         motionPreload: "NONE",
       });
       if (token !== state.loadingToken) {
         try {
           loaded.destroy({ children: true, texture: true, baseTexture: true });
         } catch (_) {}
-        purgePixiTextureCaches();
+        if (!state.model) purgePixiTextureCaches();
+        else runTextureGcOnly();
         return;
       }
+      state.isLoadingModel = false;
       state.model = loaded;
       state.activeModel = entry;
       state.config.selectedModelId = entry.id;
@@ -564,7 +1064,10 @@
       els.charNameLabel.textContent = entry.name;
       els.motionBadge.textContent = "LIVE2D ACTIVE";
       renderMotionChips();
+      if (els.rulesModal && !els.rulesModal.classList.contains("hidden")) renderRulesList();
+      triggerEventAction("onAppOpen");
     } catch (err) {
+      if (token === state.loadingToken) state.isLoadingModel = false;
       setFallbackVisible(true);
       els.charNameLabel.textContent = "STANDBY ART";
       els.motionBadge.textContent = "FALLBACK MODE";
@@ -699,6 +1202,27 @@
     els.btnCloseMotions.addEventListener("click", () => {
       els.motionPanel.classList.add("hidden");
     });
+    if (els.btnOpenRules) {
+      els.btnOpenRules.addEventListener("click", () => {
+        els.motionPanel.classList.add("hidden");
+        if (!state.activeModel) state.rulesScope = "global";
+        renderRulesList();
+        els.rulesModal.classList.remove("hidden");
+      });
+    }
+    if (els.rulesScopeCharBtn) {
+      els.rulesScopeCharBtn.addEventListener("click", () => {
+        if (!state.activeModel) return;
+        state.rulesScope = "char";
+        renderRulesList();
+      });
+    }
+    if (els.rulesScopeGlobalBtn) {
+      els.rulesScopeGlobalBtn.addEventListener("click", () => {
+        state.rulesScope = "global";
+        renderRulesList();
+      });
+    }
     els.btnOpenOverlay.addEventListener("click", () => {
       if (bridge && typeof bridge.openOverlaySettings === "function") {
         bridge.openOverlaySettings();
@@ -816,20 +1340,7 @@
         }
       }
       if (state.model) {
-        try {
-          const defs = (state.model.internalModel && state.model.internalModel.motionManager && state.model.internalModel.motionManager.definitions) || {};
-          const groups = Object.keys(defs);
-          let targetGroup = groups.includes("TapBody") ? "TapBody" : "";
-          if (!targetGroup && groups.length > 0) {
-            const nonIdle = groups.filter((g) => !g.toLowerCase().includes("idle"));
-            const pool = nonIdle.length > 0 ? nonIdle : groups;
-            targetGroup = pool[Math.floor(Math.random() * pool.length)];
-          }
-          if (targetGroup) {
-            state.model.motion(targetGroup);
-            els.motionBadge.textContent = `MOTION: ${targetGroup}`;
-          }
-        } catch (_) {}
+        triggerEventAction("onCharTap");
       }
     });
 
@@ -846,22 +1357,40 @@
       renderSections();
     }
   };
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      pauseRendering();
+    } else {
+      resumeRendering();
+      ensureActiveModelVisible();
+    }
+  });
   window.onLunarMenuResume = function (payload) {
-    if (state.bg) state.bg.start();
+    state.sectionLaunching = false;
+    resumeRendering();
     if (payload && Array.isArray(payload.sections)) {
       state.sections = payload.sections;
       renderSections();
     }
+    if (ensureActiveModelVisible()) return;
+    if (state.model) {
+      fitModel();
+      triggerEventAction("onResume");
+    }
   };
   window.onLunarMenuPause = function () {
-    if (state.bg) state.bg.stop();
+    pauseRendering();
   };
   window.onLunarMenuTrimMemory = function () {
-    purgePixiTextureCaches();
+    runTextureGcOnly();
   };
   window.handleLunarBack = function () {
     if (state.layoutAdjustActive) {
       closeLayoutAdjust();
+      return true;
+    }
+    if (els.rulesModal && !els.rulesModal.classList.contains("hidden")) {
+      els.rulesModal.classList.add("hidden");
       return true;
     }
     if (!els.charModal.classList.contains("hidden")) {
@@ -944,6 +1473,8 @@
           perModelScale: rawCfg.perModelScale && typeof rawCfg.perModelScale === "object" ? { ...rawCfg.perModelScale } : {},
           perModelOffsetX: rawCfg.perModelOffsetX && typeof rawCfg.perModelOffsetX === "object" ? { ...rawCfg.perModelOffsetX } : {},
           perModelOffsetY: rawCfg.perModelOffsetY && typeof rawCfg.perModelOffsetY === "object" ? { ...rawCfg.perModelOffsetY } : {},
+          globalRules: rawCfg.globalRules && typeof rawCfg.globalRules === "object" ? { ...rawCfg.globalRules } : {},
+          perModelRules: rawCfg.perModelRules && typeof rawCfg.perModelRules === "object" ? { ...rawCfg.perModelRules } : {},
         };
       }
       if (initData.live2d) parseLive2dStatus(initData.live2d);

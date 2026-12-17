@@ -265,7 +265,7 @@ html, body {
   right: 0;
   bottom: 0;
   z-index: 14;
-  padding: 8px 12px calc(var(--inset-bottom) + 10px);
+  padding: 8px 8px calc(var(--inset-bottom) + 10px);
   background: linear-gradient(180deg, transparent 0%, var(--vw-surface) 22%);
 }
 
@@ -288,54 +288,198 @@ html, body {
 
 .section-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(62px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
 }
 
 .sec-btn {
-  border: 1.5px solid var(--vw-border);
-  border-bottom: 3px solid var(--vw-pink);
-  background: var(--vw-surface);
-  color: var(--vw-text);
-  padding: 10px 4px;
-  transform: skewX(-12deg);
+  --card-top: #18c5ea;
+  --card-bot: #0092c6;
+  --card-stroke: #003e57;
+  --card-accent: #44e6ff;
+  --card-glow: rgba(24, 197, 234, 0.42);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 76px;
+  padding: 0;
+  border: 2px solid rgba(255, 255, 255, 0.94);
+  border-radius: 7px 7px 17px 7px;
+  background: linear-gradient(180deg, var(--card-top) 0%, var(--card-bot) 74%, #12141c 74%);
+  color: #fff;
+  overflow: hidden;
   cursor: pointer;
-  transition: transform 0.14s ease, background 0.14s ease;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.48), 0 0 10px var(--card-glow);
+  transition: transform 0.12s ease, filter 0.12s ease, box-shadow 0.12s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.sec-btn[data-sec="VISUAL"] {
+  --card-top: #1cc7ea;
+  --card-bot: #0093c4;
+  --card-stroke: #003f5c;
+  --card-accent: #52ecff;
+  --card-glow: rgba(28, 199, 234, 0.45);
+}
+
+.sec-btn[data-sec="MUSIC"] {
+  --card-top: #f2b149;
+  --card-bot: #d4821c;
+  --card-stroke: #633400;
+  --card-accent: #ffd369;
+  --card-glow: rgba(242, 177, 73, 0.45);
+}
+
+.sec-btn[data-sec="DIARY"] {
+  --card-top: #79c959;
+  --card-bot: #479c3a;
+  --card-stroke: #184d18;
+  --card-accent: #a6f279;
+  --card-glow: rgba(121, 201, 89, 0.45);
+}
+
+.sec-btn[data-sec="SCRIPTS"] {
+  --card-top: #ec5b80;
+  --card-bot: #c72856;
+  --card-stroke: #5c0c27;
+  --card-accent: #ff8aad;
+  --card-glow: rgba(236, 91, 128, 0.48);
+}
+
+.sec-btn[data-sec="SETTINGS"] {
+  --card-top: #a77bd9;
+  --card-bot: #7346b2;
+  --card-stroke: #32165c;
+  --card-accent: #d2b3ff;
+  --card-glow: rgba(167, 123, 217, 0.45);
 }
 
 .sec-btn:active {
-  transform: skewX(-12deg) scale(0.94);
-  background: var(--vw-pink);
-  color: #fff;
+  transform: scale(0.94);
+  filter: brightness(1.16);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55), 0 0 16px var(--card-accent);
 }
 
-.sec-btn-inner {
+/* Signature SDVX VIVID WAVE upper colored zone with subtle geometric watermark */
+.sec-card-body {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 3px;
+  justify-content: center;
+  padding: 15px 3px 6px;
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      rgba(255, 255, 255, 0.09) 0px,
+      rgba(255, 255, 255, 0.09) 6px,
+      transparent 6px,
+      transparent 14px
+    ),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0) 42%),
+    linear-gradient(180deg, var(--card-top) 0%, var(--card-bot) 100%);
 }
 
-.sec-icon {
-  font-size: 16px;
+/* Dotted arcade divider line inside colored zone */
+.sec-card-body::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 4px;
+  height: 1.5px;
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.65) 1px, transparent 1.2px);
+  background-size: 4px 2px;
+  background-repeat: repeat-x;
+}
+
+/* Top-left white notched corner emblem tab with custom SVG icon */
+.sec-card-notch {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 22px;
+  height: 15px;
+  background: rgba(255, 255, 255, 0.94);
+  clip-path: polygon(0 0, 100% 0, 74% 100%, 0 100%);
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-left: 3px;
+  padding-bottom: 1px;
+  color: var(--card-bot);
+}
+
+.sec-card-notch svg {
+  width: 10px;
+  height: 10px;
+  display: block;
+}
+
+/* Heavy italic white arcade title with thick dark colored outline */
+.sec-title {
+  position: relative;
+  z-index: 1;
+  font-family: "Rubik", "Exo 2", "Arial Black", "Impact", sans-serif;
+  font-style: italic;
   font-weight: 900;
-  color: var(--vw-pink);
+  font-size: clamp(8.5px, 2.55vw, 12px);
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #ffffff;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 2.4px var(--card-stroke);
+  text-shadow:
+    -1px -1px 0 var(--card-stroke),
+     1px -1px 0 var(--card-stroke),
+    -1px  1px 0 var(--card-stroke),
+     1px  1px 0 var(--card-stroke),
+     0px  2px 0 rgba(0, 0, 0, 0.42);
 }
 
-.sec-btn:active .sec-icon {
-  color: #fff;
+
+.sec-btn[data-sec="SCRIPTS"] .sec-title,
+.sec-btn[data-sec="SETTINGS"] .sec-title {
+  transform: scaleX(0.9);
 }
 
-.sec-label {
-  font-size: 11px;
+/* Dark bottom footer strip (replaces credit bar with clean English sub-tag) */
+.sec-card-foot {
+  width: 100%;
+  height: 20px;
+  padding: 0 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  background: linear-gradient(180deg, #222531 0%, #101118 100%);
+  border-top: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.sec-foot-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--card-accent);
+  box-shadow: 0 0 5px var(--card-accent);
+  flex: 0 0 auto;
+}
+
+.sec-sub {
+  font-family: "Exo 2", "Rubik", "Segoe UI", sans-serif;
+  font-size: 7.5px;
   font-weight: 800;
-}
-
-.sec-en {
-  font-size: 8px;
-  letter-spacing: 0.08em;
-  color: var(--vw-cyan);
-  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.88);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dock-footer-bar {
@@ -707,4 +851,61 @@ body.layout-adjust-mode .stage-tap-layer {
 .layout-dock-actions {
   display: flex;
   gap: 8px;
+}
+
+/* Event Action Rules Modal */
+.deck-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rules-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 54vh;
+}
+
+.rule-card {
+  border: 1px solid var(--vw-border);
+  background: rgba(255, 255, 255, 0.04);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rule-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rule-label {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--vw-text);
+}
+
+.rule-desc {
+  font-size: 10px;
+  color: var(--vw-subtext);
+  margin-top: 2px;
+}
+
+.rule-select {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--vw-border);
+  background: rgba(0, 0, 0, 0.35);
+  color: var(--vw-text);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+body.tone-light .rule-select {
+  background: rgba(255, 255, 255, 0.92);
 }

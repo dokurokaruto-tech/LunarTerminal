@@ -21,12 +21,21 @@ internal object TransitionOverlayManager {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ruleEngine = TransitionOverlayRuleEngine()
 
+    private data class PendingHandoff(
+        val sourceActivity: WeakReference<Activity>,
+        val rule: TransitionOverlayRule,
+        val assetThemeId: String,
+        val initialFrame: Float,
+        val createdAtMs: Long
+    )
+
     private var installed = false
     private var resumedActivityRef: WeakReference<Activity>? = null
     private var activeOverlayView: ShutterOverlayView? = null
     private var activeOverlayHost: WeakReference<ViewGroup>? = null
     private var activePriority: Int = Int.MIN_VALUE
     private var activeToken: String? = null
+    private var pendingHandoff: PendingHandoff? = null
 
     fun install(application: Application) {
         if (installed) return
@@ -38,15 +47,43 @@ internal object TransitionOverlayManager {
 
             override fun onActivityResumed(activity: Activity) {
                 resumedActivityRef = WeakReference(activity)
+                val handoff = pendingHandoff
+                if (handoff != null) {
+                    val isDifferentActivity = handoff.sourceActivity.get() !== activity
+                    val isFresh = (SystemClock.uptimeMillis() - handoff.createdAtMs) < 2500L
+                    if (isDifferentActivity) {
+                        pendingHandoff = null
+                        if (isFresh) {
+                            attachHandoffFadeOut(activity, handoff)
+                        } else {
+                            dismissImmediate()
+                        }
+                    } else if (!isFresh) {
+                        pendingHandoff = null
+                    }
+                }
             }
 
             override fun onActivityPaused(activity: Activity) {
+                val handoff = pendingHandoff
+                val waitingHandoffFromThis = handoff != null &&
+                    handoff.sourceActivity.get() === activity &&
+                    (SystemClock.uptimeMillis() - handoff.createdAtMs) < 2500L
+                if (waitingHandoffFromThis) {
+                    // 遷移先 Activity の onResume でシームレスに引き継ぐためここでは消さない
+                    return
+                }
                 if (resumedActivityRef?.get() === activity) {
                     dismissImmediate()
                 }
             }
 
-            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) {
+                val host = activeOverlayHost?.get()
+                if (host != null && host === activity.window?.decorView) {
+                    dismissImmediate()
+                }
+            }
 
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
@@ -235,19 +272,93 @@ internal object TransitionOverlayManager {
             overlayView.startPlayback()
 
             if (onActionReady != null) {
-                // シャッターが画面を覆ったタイミング（約180ms）で遷移処理を実行
+                // フェードインで画面が覆われたタイミング（約220ms）で遷移処理を実行し、
+                // 遷移先 Activity 側へシームレスにフェードアウトを引き継ぐ
                 val launchDelay = if (rule.dismissPolicy == TransitionDismissPolicy.ANIMATION_END) {
-                    minOf(rule.minDurationMs, 260L).coerceAtLeast(120L)
+                    minOf(rule.minDurationMs, 260L).coerceAtLeast(180L)
                 } else {
-                    160L
+                    220L
                 }
                 mainHandler.postDelayed({
+                    if (activeToken == token && !activity.isFinishing && !activity.isDestroyed) {
+                        pendingHandoff = PendingHandoff(
+                            sourceActivity = WeakReference(activity),
+                            rule = rule,
+                            assetThemeId = assetThemeId,
+                            initialFrame = activeOverlayView?.currentFramePosition() ?: 18f,
+                            createdAtMs = SystemClock.uptimeMillis()
+                        )
+                    }
                     onActionReady.invoke()
                 }, launchDelay)
             }
         }
 
         return token
+    }
+
+    private fun attachHandoffFadeOut(activity: Activity, handoff: PendingHandoff) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            dismissImmediate()
+            return
+        }
+        val resolved = ShutterAssetResolver.resolve(
+            context = activity,
+            preferredThemeId = handoff.assetThemeId,
+            animationId = handoff.rule.animation,
+            fallback = handoff.rule.fallback
+        )
+        if (resolved == null) {
+            dismissImmediate()
+            return
+        }
+        val decor = activity.window?.decorView as? ViewGroup
+        if (decor == null) {
+            resolved.charaBitmap?.let { if (!it.isRecycled) it.recycle() }
+            dismissImmediate()
+            return
+        }
+
+        // 遷移元 Activity のオーバーレイを撤去して遷移先へ引き継ぐ
+        activeOverlayView?.let { prev ->
+            prev.stopAndRelease()
+            activeOverlayHost?.get()?.removeView(prev)
+        }
+
+        val handoffRule = handoff.rule.copy(
+            dismissPolicy = TransitionDismissPolicy.MIN_DURATION,
+            minDurationMs = 220L,
+            timeoutMs = 900L
+        )
+        val token = "handoff_${handoff.rule.id}_${SystemClock.uptimeMillis()}"
+        val overlayView = ShutterOverlayView(
+            context = activity,
+            resolved = resolved,
+            rule = handoffRule,
+            startFullyOpaque = true,
+            initialFrame = handoff.initialFrame,
+            onFinished = {
+                if (activeToken == token) {
+                    decor.removeView(activeOverlayView)
+                    activeOverlayView = null
+                    activeOverlayHost = null
+                    activePriority = Int.MIN_VALUE
+                    activeToken = null
+                }
+            }
+        )
+        decor.addView(
+            overlayView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        activeOverlayView = overlayView
+        activeOverlayHost = WeakReference(decor)
+        activePriority = handoffRule.priority
+        activeToken = token
+        overlayView.startPlayback()
     }
 
     private fun resolveHostActivity(explicit: Activity?): Activity? {

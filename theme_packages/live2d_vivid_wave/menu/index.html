@@ -4,13 +4,16 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
   <title>VIVID WAVE Stage</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Exo+2:ital,wght@1,800;1,900&family=Rubik:ital,wght@1,800;1,900&display=swap" />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body class="tone-dark">
   <canvas id="vividBg" aria-hidden="true"></canvas>
 
   <!-- Fallback static illustration + VIVID WAVE emblem (visible when Live2D model is not loaded) -->
-  <div id="fallbackStage" class="fallback-stage" aria-hidden="true">
+  <div id="fallbackStage" class="fallback-stage is-hidden" aria-hidden="true">
     <div class="fallback-hex-ring"></div>
     <img id="fallbackArt" class="fallback-art" src="./assets/shutter/chara_dark.webp" alt="" />
     <div class="fallback-badge">VIVID WAVE // STANDBY MODE</div>
@@ -91,7 +94,10 @@
         <div class="deck-kicker">MOTION &amp; SHUTTER DECK</div>
         <div class="deck-title">即席モーション / シャッター演出</div>
       </div>
-      <button id="btnCloseMotions" class="close-btn" type="button" aria-label="閉じる">✕</button>
+      <div class="deck-header-actions">
+        <button id="btnOpenRules" class="chip-btn cyan" type="button">挙動設定</button>
+        <button id="btnCloseMotions" class="close-btn" type="button" aria-label="閉じる">✕</button>
+      </div>
     </div>
     <div class="deck-subhead">SHUTTER PREVIEW (VER.05)</div>
     <div class="chip-grid shutter-grid">
@@ -159,6 +165,25 @@
       <button id="btnResetLayout" class="vw-btn cyan small" type="button"><span class="unskew">初期位置へ</span></button>
     </div>
   </section>
+
+  <!-- Event Action Rules Modal -->
+  <div id="rulesModal" class="modal-backdrop hidden">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <div>
+          <div class="modal-kicker">EVENT ACTION // LIVE2D</div>
+          <div class="modal-title">タップ・起動時の挙動設定</div>
+          <div id="rulesSubtitle" class="modal-sub">対象: 全キャラ共通のデフォルト設定</div>
+        </div>
+        <button class="close-btn" data-close-modal="rulesModal" type="button" aria-label="閉じる">✕</button>
+      </div>
+      <div class="layout-scope-tabs" role="tablist" aria-label="挙動設定の適用範囲">
+        <button id="rulesScopeCharBtn" class="scope-tab active" type="button">このキャラ個別</button>
+        <button id="rulesScopeGlobalBtn" class="scope-tab" type="button">全キャラ共通</button>
+      </div>
+      <div id="eventRulesList" class="rules-list"></div>
+    </div>
+  </div>
 
   <!-- Cast Selector Modal -->
   <div id="charModal" class="modal-backdrop hidden">

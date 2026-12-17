@@ -213,6 +213,8 @@ internal class ShutterOverlayView(
     context: Context,
     private val resolved: ResolvedShutterAssets,
     private val rule: TransitionOverlayRule,
+    private val startFullyOpaque: Boolean = false,
+    initialFrame: Float = 0f,
     private val onFinished: () -> Unit
 ) : View(context), Choreographer.FrameCallback {
 
@@ -225,7 +227,7 @@ internal class ShutterOverlayView(
 
     private val startedAtMs = SystemClock.uptimeMillis()
     private var lastFrameNanos = 0L
-    private var currentFrame = 0f
+    private var currentFrame = initialFrame
     private var targetReady = false
     private var exiting = false
     private var exitProgress = 0f
@@ -250,6 +252,8 @@ internal class ShutterOverlayView(
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         elevation = 96f * resources.displayMetrics.density
     }
+
+    fun currentFramePosition(): Float = currentFrame
 
     fun startPlayback() {
         if (running || finished) return
@@ -310,7 +314,7 @@ internal class ShutterOverlayView(
                 currentFrame = loopStart.toFloat() + ((currentFrame - loopEnd.toFloat()) % (loopEnd - loopStart).coerceAtLeast(1))
             }
         } else {
-            exitProgress += dtSec / 0.24f // 240ms でキレのある斜めアウト遷移
+            exitProgress += dtSec / 0.26f // 260ms で滑らかにフェードアウト
             if (exitProgress >= 1f) {
                 finished = true
                 running = false
@@ -333,16 +337,12 @@ internal class ShutterOverlayView(
 
         val inDurationFrames = max(12f, resolved.spec.inEndFrame.toFloat().coerceAtMost(28f))
         val inT = (currentFrame / inDurationFrames).coerceIn(0f, 1f)
-        val easedIn = easeOutExpo(inT)
+        val easedIn = if (startFullyOpaque) 1f else easeOutExpo(inT)
         val easedOut = easeInCubic(exitProgress.coerceIn(0f, 1f))
         val alphaFactor = ((if (exiting) 1f - easedOut else easedIn)).coerceIn(0f, 1f)
         val phase = currentFrame / 60f
 
         canvas.save()
-        // アウト時は 45° 方向へキレよくスライドアウト
-        if (exiting) {
-            canvas.translate(w * 0.24f * easedOut, -h * 0.16f * easedOut)
-        }
 
         when (resolved.spec.style) {
             "light_chara" -> drawCharaShutter(canvas, w, h, dark = false, easedIn = easedIn, alphaFactor = alphaFactor, phase = phase)

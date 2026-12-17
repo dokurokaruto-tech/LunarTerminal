@@ -561,6 +561,8 @@ class MenuThemeActivity : AppCompatActivity() {
                 ) {
                     if (!isFinishing && !isDestroyed) {
                         startActivity(targetIntent)
+                        @Suppress("DEPRECATION")
+                        overridePendingTransition(0, 0)
                     }
                 }
             }
@@ -577,6 +579,8 @@ class MenuThemeActivity : AppCompatActivity() {
                 ) {
                     if (!isFinishing && !isDestroyed) {
                         startActivity(chatIntent)
+                        @Suppress("DEPRECATION")
+                        overridePendingTransition(0, 0)
                     }
                 }
                 if (token != null) {
