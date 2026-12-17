@@ -48,6 +48,80 @@ internal data class ResolvedShutterAssets(
 internal object ShutterAssetResolver {
 
     private const val MANIFEST_REL = "assets/shutter/shutter_manifest.json"
+    private const val VARIANTS_REL = "assets/shutter/shutter_variants.json"
+    const val ANIM_RANDOM_CHARA = "random_chara"
+    const val ANIM_RANDOM_ALL = "random_all"
+
+    private fun themeSearchOrder(context: Context, preferredThemeId: String = ""): List<String> = buildList {
+        if (preferredThemeId.isNotBlank() && preferredThemeId != LunarThemeManager.THEME_ID_DEFAULT) {
+            add(preferredThemeId)
+        }
+        val activeMenu = LunarThemeManager.getActiveMenuThemeId(context)
+        if (activeMenu != LunarThemeManager.THEME_ID_DEFAULT && activeMenu !in this) {
+            add(activeMenu)
+        }
+        if (TransitionOverlayConfig.DEFAULT_ASSET_THEME_ID !in this) {
+            add(TransitionOverlayConfig.DEFAULT_ASSET_THEME_ID)
+        }
+    }
+
+    private fun loadVariantEntries(menuDir: File): List<Pair<ShutterAnimationSpec, String>> {
+        val file = File(menuDir, VARIANTS_REL)
+        if (!file.isFile || file.length() <= 0L) return emptyList()
+        return runCatching {
+            val root = JSONObject(file.readText(Charsets.UTF_8))
+            val arr = root.optJSONArray("variants") ?: return@runCatching emptyList()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "").trim().lowercase(Locale.US)
+                    if (id.isEmpty()) continue
+                    val label = obj.optString("label", "").trim().ifEmpty {
+                        val chara = obj.optString("character", "").trim()
+                        val costume = obj.optString("costume", "").trim()
+                        listOf(chara, costume).filter { it.isNotEmpty() }.joinToString(" / ").ifEmpty { id }
+                    }
+                    val spec = ShutterAnimationSpec(
+                        id = id,
+                        style = obj.optString("style", "dark_chara").trim().ifEmpty { "dark_chara" },
+                        fps = obj.optInt("fps", 60).coerceIn(24, 120),
+                        totalFrames = obj.optInt("totalFrames", 270).coerceAtLeast(30),
+                        inEndFrame = obj.optInt("inEndFrame", 89),
+                        defaultLoopStart = obj.optInt("loopStart", 90),
+                        defaultLoopEnd = obj.optInt("loopEnd", 210),
+                        outStartFrame = obj.optInt("outStartFrame", 211),
+                        imageRelativePath = obj.optString("image", "").trim().takeIf { it.isNotEmpty() },
+                        titleText = obj.optString("title", "VIVID WAVE").trim().ifEmpty { "VIVID WAVE" },
+                        subText = obj.optString("subtitle", "VIVID WAVE // CUSTOM VARIANT").trim()
+                    )
+                    add(spec to label)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun listAvailableAnimations(context: Context): List<Pair<String, String>> {
+        val out = LinkedHashMap<String, String>()
+        TransitionOverlayConfig.KNOWN_ANIMATIONS.forEach { (id, label) ->
+            out[id] = label
+        }
+        for (themeId in themeSearchOrder(context)) {
+            val menuDir = LunarThemeManager.getMenuThemeDir(context, themeId)
+            loadVariantEntries(menuDir).forEach { (spec, label) ->
+                if (!out.containsKey(spec.id)) {
+                    out[spec.id] = label
+                }
+            }
+        }
+        out[ANIM_RANDOM_CHARA] = "ランダム（キャラ・別衣装）"
+        out[ANIM_RANDOM_ALL] = "ランダム（全シャッター）"
+        return out.entries.map { it.key to it.value }
+    }
+
+    fun resolveLabel(context: Context, animationId: String): String {
+        val clean = animationId.trim().lowercase(Locale.US)
+        return listAvailableAnimations(context).firstOrNull { it.first == clean }?.second ?: animationId
+    }
 
     fun resolve(
         context: Context,
@@ -55,33 +129,45 @@ internal object ShutterAssetResolver {
         animationId: String,
         fallback: TransitionFallbackPolicy
     ): ResolvedShutterAssets? {
-        val cleanAnim = animationId.trim().lowercase(Locale.US)
-        val searchOrder = buildList {
-            if (preferredThemeId.isNotBlank() && preferredThemeId != LunarThemeManager.THEME_ID_DEFAULT) {
-                add(preferredThemeId)
+        var cleanAnim = animationId.trim().lowercase(Locale.US)
+        val searchOrder = themeSearchOrder(context, preferredThemeId)
+
+        if (cleanAnim == ANIM_RANDOM_CHARA || cleanAnim == ANIM_RANDOM_ALL) {
+            val pool = buildList {
+                add(TransitionOverlayConfig.ANIM_SHUTTER_1)
+                add(TransitionOverlayConfig.ANIM_SHUTTER_2)
+                if (cleanAnim == ANIM_RANDOM_ALL) {
+                    add(TransitionOverlayConfig.ANIM_SHUTTER_0)
+                    add(TransitionOverlayConfig.ANIM_SHUTTER_3)
+                }
+                for (themeId in searchOrder) {
+                    val menuDir = LunarThemeManager.getMenuThemeDir(context, themeId)
+                    loadVariantEntries(menuDir).forEach { (spec, _) ->
+                        if (spec.id !in this) add(spec.id)
+                    }
+                }
             }
-            val activeMenu = LunarThemeManager.getActiveMenuThemeId(context)
-            if (activeMenu != LunarThemeManager.THEME_ID_DEFAULT && activeMenu !in this) {
-                add(activeMenu)
-            }
-            if (TransitionOverlayConfig.DEFAULT_ASSET_THEME_ID !in this) {
-                add(TransitionOverlayConfig.DEFAULT_ASSET_THEME_ID)
+            if (pool.isNotEmpty()) {
+                cleanAnim = pool[(SystemClock.uptimeMillis().toInt() and Int.MAX_VALUE) % pool.size]
             }
         }
 
         for (themeId in searchOrder) {
             val menuDir = LunarThemeManager.getMenuThemeDir(context, themeId)
-            val manifestFile = File(menuDir, MANIFEST_REL)
-            if (!manifestFile.isFile || manifestFile.length() <= 0L) continue
+            val variantSpec = loadVariantEntries(menuDir).firstOrNull { it.first.id == cleanAnim }?.first
+            val spec = variantSpec ?: run {
+                val manifestFile = File(menuDir, MANIFEST_REL)
+                if (!manifestFile.isFile || manifestFile.length() <= 0L) null
+                else parseManifestForAnimation(manifestFile, cleanAnim)
+            } ?: continue
 
-            val spec = parseManifestForAnimation(manifestFile, cleanAnim) ?: continue
             val bitmap = if (!spec.imageRelativePath.isNullOrBlank()) {
                 val imgFile = File(menuDir, spec.imageRelativePath)
                 if (!imgFile.isFile || imgFile.length() <= 0L) {
                     if (fallback == TransitionFallbackPolicy.SKIP) return null
                     null
                 } else {
-                    decodeSampledBitmap(imgFile, 960, 1440)
+                    decodeSampledBitmap(imgFile, 2048, 3072)
                 }
             } else {
                 null
@@ -218,7 +304,7 @@ internal class ShutterOverlayView(
     private val onFinished: () -> Unit
 ) : View(context), Choreographer.FrameCallback {
 
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { isFilterBitmap = true }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val path = Path()

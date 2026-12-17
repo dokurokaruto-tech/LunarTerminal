@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "description": "シャッター演出の追加バリエーション（別衣装・高画質リマスター・追加キャラ）定義。既存ファイルを上書きせず非破壊で追加可能。",
+  "variants": [
+    {
+      "id": "shutter1_hd",
+      "label": "Shutter 1 高画質リマスター（ダーク）",
+      "character": "グレイス（VIVID WAVE）",
+      "costume": "高画質リマスター（ダーク）",
+      "style": "dark_chara",
+      "image": "assets/shutter/variant_chara_dark_hd.webp",
+      "title": "VIVID WAVE",
+      "subtitle": "DARK SHUTTER // HD REMASTER",
+      "fps": 60,
+      "totalFrames": 270,
+      "inEndFrame": 89,
+      "loopStart": 90,
+      "loopEnd": 210,
+      "outStartFrame": 211
+    },
+    {
+      "id": "shutter2_hd",
+      "label": "Shutter 2 高画質リマスター（白）",
+      "character": "グレイス（VIVID WAVE）",
+      "costume": "高画質リマスター（白）",
+      "style": "light_chara",
+      "image": "assets/shutter/variant_chara_light_hd.webp",
+      "title": "VIVID WAVE",
+      "subtitle": "WHITE SHUTTER // HD REMASTER",
+      "fps": 60,
+      "totalFrames": 270,
+      "inEndFrame": 89,
+      "loopStart": 90,
+      "loopEnd": 210,
+      "outStartFrame": 211
+    }
+  ]
+}

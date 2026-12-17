@@ -123,39 +123,46 @@ internal object TransitionOverlaySettingsDialog {
                 setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
                 setPadding(0, 0, 0, (10 * dp).toInt())
             })
-            val previewRow1 = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            val previewRow2 = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, (8 * dp).toInt(), 0, 0)
-            }
-            TransitionOverlayConfig.KNOWN_ANIMATIONS.forEachIndexed { index, (animId, label) ->
-                val shortLabel = label.substringBefore("（")
-                val btn = makeChipButton(context, dp, "▶ $shortLabel", colorPink, Color.WHITE) {
-                    if (activity != null) {
-                        dialog.dismiss()
-                        activity.window.decorView.postDelayed({
-                            TransitionOverlayManager.playPreview(
-                                activity = activity,
-                                animationId = animId,
-                                minDurationMs = 1100L,
-                                blockInput = true,
-                                fallback = TransitionFallbackPolicy.PROCEDURAL
-                            )
-                        }, 120L)
-                    } else {
-                        Toast.makeText(context, "プレビュー再生には画面コンテキストが必要です", Toast.LENGTH_SHORT).show()
-                    }
-                }.apply {
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (index % 2 == 1) marginStart = (8 * dp).toInt()
-                    }
+            val availableAnimations = ShutterAssetResolver.listAvailableAnimations(context)
+            availableAnimations.chunked(2).forEachIndexed { rowIdx, pair ->
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    if (rowIdx > 0) setPadding(0, (8 * dp).toInt(), 0, 0)
                 }
-                if (index < 2) previewRow1.addView(btn) else previewRow2.addView(btn)
+                pair.forEachIndexed { colIdx, (animId, label) ->
+                    val shortLabel = if (label.length > 16) label.take(15) + "…" else label.substringBefore("（")
+                    val btnColor = if (animId.startsWith("random_")) Color.parseColor("#2A2234") else colorPink
+                    val btn = makeChipButton(context, dp, "▶ $shortLabel", btnColor, Color.WHITE) {
+                        if (activity != null) {
+                            dialog.dismiss()
+                            activity.window.decorView.postDelayed({
+                                TransitionOverlayManager.playPreview(
+                                    activity = activity,
+                                    animationId = animId,
+                                    minDurationMs = 1100L,
+                                    blockInput = true,
+                                    fallback = TransitionFallbackPolicy.PROCEDURAL
+                                )
+                            }, 120L)
+                        } else {
+                            Toast.makeText(context, "プレビュー再生には画面コンテキストが必要です", Toast.LENGTH_SHORT).show()
+                        }
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            if (colIdx == 1) marginStart = (8 * dp).toInt()
+                        }
+                    }
+                    row.addView(btn)
+                }
+                if (pair.size == 1) {
+                    row.addView(View(context).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply {
+                            marginStart = (8 * dp).toInt()
+                        }
+                    })
+                }
+                previewCard.addView(row)
             }
-            previewCard.addView(previewRow1)
-            previewCard.addView(previewRow2)
             scrollBody.addView(previewCard)
 
             // 3. トリガールール一覧
@@ -184,7 +191,7 @@ internal object TransitionOverlaySettingsDialog {
                 })
                 infoCol.addView(TextView(context).apply {
                     val loopTxt = rule.loopRange?.let { "loop ${it.startFrame}..${it.endFrame}" } ?: "no loop"
-                    text = "${rule.trigger.type.label}: ${rule.trigger.target}  →  ${rule.animation} ($loopTxt)"
+                    text = "${rule.trigger.type.label}: ${rule.trigger.target}  →  ${ShutterAssetResolver.resolveLabel(context, rule.animation)} ($loopTxt)"
                     textSize = 12f
                     setTextColor(colorPink)
                     setPadding(0, (2 * dp).toInt(), 0, 0)
@@ -340,12 +347,13 @@ internal object TransitionOverlaySettingsDialog {
     }
 
     private fun showAnimationPicker(context: Context, currentAnim: String, onPicked: (String) -> Unit) {
-        val labels = TransitionOverlayConfig.KNOWN_ANIMATIONS.map { it.second }.toTypedArray()
-        val selected = TransitionOverlayConfig.KNOWN_ANIMATIONS.indexOfFirst { it.first == currentAnim }.coerceAtLeast(0)
+        val available = ShutterAssetResolver.listAvailableAnimations(context)
+        val labels = available.map { it.second }.toTypedArray()
+        val selected = available.indexOfFirst { it.first == currentAnim }.coerceAtLeast(0)
         MaterialAlertDialogBuilder(context)
-            .setTitle("アニメーションを選択")
+            .setTitle("シャッター演出・別衣装を選択")
             .setSingleChoiceItems(labels, selected) { d, which ->
-                onPicked(TransitionOverlayConfig.KNOWN_ANIMATIONS[which].first)
+                onPicked(available[which].first)
                 d.dismiss()
             }
             .setNegativeButton("キャンセル", null)
