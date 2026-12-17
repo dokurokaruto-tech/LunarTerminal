@@ -1,7 +1,9 @@
 package com.example.kennys_dokidoki_wallpaper
 
+import android.app.Activity
 import android.app.Dialog
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -73,6 +75,12 @@ internal class MusicNowPlayingDialog(
         val dlg = Dialog(context, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         dlg.setContentView(wrapper)
         dlg.setOnDismissListener { scope.cancel() }
+        wrapper.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                scope.cancel()
+            }
+        })
 
         val view = contentView
         val root = view.findViewById<View>(R.id.now_playing_root)
@@ -151,9 +159,13 @@ internal class MusicNowPlayingDialog(
 
         scope.launch {
             MusicPlayerController.state.collect { st ->
+                if (isHostActivityGone()) {
+                    scope.cancel()
+                    return@collect
+                }
                 val track = st.currentTrack
                 if (track == null) {
-                    dlg.dismiss()
+                    safeDismiss(dlg)
                     return@collect
                 }
                 tvTitle.text = track.title
@@ -250,7 +262,34 @@ internal class MusicNowPlayingDialog(
             }
         }
 
-        dlg.show()
+        if (isHostActivityGone()) {
+            scope.cancel()
+            return
+        }
+        runCatching { dlg.show() }.onFailure { scope.cancel() }
+    }
+
+    private fun isHostActivityGone(): Boolean {
+        var cur: Context? = context
+        while (cur is ContextWrapper) {
+            if (cur is Activity) {
+                return cur.isFinishing || cur.isDestroyed
+            }
+            cur = cur.baseContext
+        }
+        return (cur as? Activity)?.let { it.isFinishing || it.isDestroyed } ?: false
+    }
+
+    private fun safeDismiss(dlg: Dialog) {
+        scope.cancel()
+        if (isHostActivityGone() || !dlg.isShowing) {
+            return
+        }
+        val decor = dlg.window?.decorView
+        if (decor != null && !decor.isAttachedToWindow) {
+            return
+        }
+        runCatching { dlg.dismiss() }
     }
 
     private fun renderTagPills(container: LinearLayout, track: MusicTrack) {
