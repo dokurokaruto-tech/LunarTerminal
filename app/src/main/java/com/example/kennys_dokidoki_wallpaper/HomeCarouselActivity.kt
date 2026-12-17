@@ -39,6 +39,16 @@ class HomeCarouselActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!intent.getBooleanExtra(EXTRA_FORCE_DEFAULT_MENU, false) && LunarThemeManager.hasActiveMenuTheme(this)) {
+            val target = Intent(this, MenuThemeActivity::class.java).apply {
+                intent.extras?.let { putExtras(it) }
+            }
+            startActivity(target)
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+            finish()
+            return
+        }
         enableEdgeToEdge()
         setContentView(R.layout.activity_home_carousel)
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.home_carousel_root)) { v, insets ->
@@ -276,6 +286,15 @@ class HomeCarouselActivity : AppCompatActivity() {
         adapter.attachDrag(recycler)
 
         val dialog = AppleMusicSettingsUi.showInflatedPopup(this, view)
+        view.findViewById<MaterialButton>(R.id.btn_home_theme_presets)?.setOnClickListener {
+            dialog.dismiss()
+            LunarThemeManager.showThemePickerDialog(this, ThemeTargetSection.MENU) {
+                if (LunarThemeManager.hasActiveMenuTheme(this)) {
+                    startActivity(Intent(this, MenuThemeActivity::class.java))
+                    finish()
+                }
+            }
+        }
         view.findViewById<MaterialButton>(R.id.btn_home_cloud_storage_settings).setOnClickListener {
             dialog.dismiss()
             AppCloudSyncSettingsDialog.show(this)
@@ -309,12 +328,13 @@ class HomeCarouselActivity : AppCompatActivity() {
         super.onPause()
     }
 
-    private companion object {
-        const val PRESS_SCALE = 0.92f
-        const val PRESS_ANIM_MS = 90L
-        const val DOT_ANIM_MS = 160L
+    companion object {
+        const val EXTRA_FORCE_DEFAULT_MENU = "extra_force_default_menu"
+        private const val PRESS_SCALE = 0.92f
+        private const val PRESS_ANIM_MS = 90L
+        private const val DOT_ANIM_MS = 160L
 
         @Volatile
-        var lockHelpAskedThisSession = false
+        private var lockHelpAskedThisSession = false
     }
 }

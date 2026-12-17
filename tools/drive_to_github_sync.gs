@@ -1,9 +1,12 @@
 /**
- * Google Drive (LunarTerminal) -> GitHub 自動プッシュ & ステータス取得プロキシ用 Google Apps Script（超高速検索版）
+ * Google Drive (LunarTerminal) -> GitHub 自動プッシュ & ステータス取得プロキシ用 Google Apps Script（リポジトリ限定高速検索版）
  *
  * 【仕組み】
- * - フォルダ全件走査をやめ、DriveApp.searchFiles(modifiedDate > ...) の1回検索で
- *   「直近に変更されたファイルだけ」を数秒で抽出し、親フォルダを辿って LunarTerminal 配下を特定します。
+ * - ドライブ全体検索をやめ、DRIVE_ROOT_FOLDER_ID (LunarTerminal) 配下のフォルダだけを再帰走査
+ *   （.git / build 等の除外フォルダをスキップ）し、各フォルダで folder.searchFiles(modifiedDate > ...) を
+ *   実行することで、別フォルダ（Live2Dアセット等）の大量ファイル追加の影響を完全に遮断します。
+ * - 時間制限（TIME_BUDGET_MS）に達して途中打ち切りになった場合は LAST_SYNC_MS を進めず、
+ *   次回の再実行で残りの変更を取りこぼさないようにします。
  * - テキストファイルは改行コード (CRLF/LF) を正規化したうえで Git blob SHA-1 を完全比較し、
  *   本当に変わったファイルだけを GitHub Git Data API で「1つのコミット」にまとめて push します。
  * - push された瞬間に GitHub Actions (.github/workflows/build-apk.yml) が自動起動し、
@@ -32,7 +35,10 @@ const IGNORED_DIRS = new Set([
   "captures",
   "node_modules",
   "downloads",
-  "backups"
+  "backups",
+  "__pycache__",
+  ".venv",
+  "venv"
 ]);
 
 const IGNORED_FILES = new Set([
@@ -286,13 +292,27 @@ function runSyncInternal_(lookback7Days) {
           ? Math.max(nowMs - 7 * 24 * 60 * 60 * 1000, lastSyncMs - 120000)
           : (nowMs - INITIAL_LOOKBACK_MS));
 
-    // 1. DriveApp.searchFiles で更新されたファイルだけを一発検索（フォルダ全走査を回避）
-    const candidates = searchRecentRepoFiles_(rootFolderId, cutoffMs, startedMs);
+    // 1. LunarTerminal ルートフォルダ配下のみを走査し、各フォルダで modifiedDate > cutoff を直接検索
+    const searchResult = searchRecentRepoFiles_(rootFolderId, cutoffMs, startedMs);
+    const candidates = searchResult.candidates;
+    let timedOut = searchResult.timedOut;
 
     if (candidates.length === 0) {
-      props.setProperty("LAST_SYNC_MS", String(nowMs));
       const elapsed = ((Date.now() - startedMs) / 1000).toFixed(1);
-      return { ok: true, message: "変更候補はありません（最新状態です / " + elapsed + "秒）。", changedFiles: [] };
+      if (timedOut) {
+        return {
+          ok: false,
+          timedOut: true,
+          message: "検索が制限時間（" + Math.round(TIME_BUDGET_MS / 1000) + "秒）に達して途中終了しました。LAST_SYNC_MS は更新していないため、そのまま再実行してください（" + elapsed + "秒 / " + searchResult.scannedFolders + "フォルダ走査）。",
+          changedFiles: []
+        };
+      }
+      props.setProperty("LAST_SYNC_MS", String(nowMs));
+      return {
+        ok: true,
+        message: "変更候補はありません（最新状態です / " + elapsed + "秒 / " + searchResult.scannedFolders + "フォルダ走査）。",
+        changedFiles: []
+      };
     }
 
     // 2. 変更候補が見つかったときだけ GitHub の最新ツリーを取得
@@ -321,6 +341,7 @@ function runSyncInternal_(lookback7Days) {
 
     for (let i = 0; i < candidates.length; i++) {
       if (Date.now() - startedMs > TIME_BUDGET_MS) {
+        timedOut = true;
         Logger.log("Time budget reached; committing " + treeEntries.length + " files so far.");
         break;
       }
@@ -350,8 +371,16 @@ function runSyncInternal_(lookback7Days) {
     }
 
     if (treeEntries.length === 0) {
-      props.setProperty("LAST_SYNC_MS", String(nowMs));
       const elapsed = ((Date.now() - startedMs) / 1000).toFixed(1);
+      if (timedOut) {
+        return {
+          ok: false,
+          timedOut: true,
+          message: "変更チェックが制限時間に達して途中終了しました。LAST_SYNC_MS は更新していないため、そのまま再実行してください（" + elapsed + "秒）。",
+          changedFiles: []
+        };
+      }
+      props.setProperty("LAST_SYNC_MS", String(nowMs));
       return { ok: true, message: "GitHub 側と内容が完全一致しているためコミット不要でした（" + elapsed + "秒）。", changedFiles: [] };
     }
 
@@ -378,11 +407,14 @@ function runSyncInternal_(lookback7Days) {
       force: false
     });
 
-    props.setProperty("LAST_SYNC_MS", String(nowMs));
+    if (!timedOut) {
+      props.setProperty("LAST_SYNC_MS", String(nowMs));
+    }
     const elapsed = ((Date.now() - startedMs) / 1000).toFixed(1);
-    const msg = changedFiles.length + "件のファイルを GitHub (" + branch + ") にプッシュしました（commit: " + newCommit.sha.slice(0, 7) + " / " + elapsed + "秒）。GitHub Actions が自動でビルドを開始します。";
+    const partialNote = timedOut ? " ※制限時間により途中まで反映しました（LAST_SYNC_MS は維持しているため再実行で残りを同期できます）。" : "";
+    const msg = changedFiles.length + "件のファイルを GitHub (" + branch + ") にプッシュしました（commit: " + newCommit.sha.slice(0, 7) + " / " + elapsed + "秒）。GitHub Actions が自動でビルドを開始します。" + partialNote;
     Logger.log(msg);
-    return { ok: true, message: msg, commitSha: newCommit.sha, changedFiles: changedFiles };
+    return { ok: true, timedOut: timedOut, message: msg, commitSha: newCommit.sha, changedFiles: changedFiles };
   } catch (err) {
     const errMsg = "同期エラー: " + (err && err.message ? err.message : String(err));
     Logger.log(errMsg);
@@ -393,97 +425,94 @@ function runSyncInternal_(lookback7Days) {
 }
 
 /**
- * DriveApp.searchFiles で cutoffMs 以降に更新されたファイルだけを1回検索し、
- * 親フォルダをキャッシュ付きで辿って rootFolderId 配下のファイルだけを返す。
+ * rootFolderId (LunarTerminal) 配下のフォルダのみを再帰走査（IGNORED_DIRS 除外）し、
+ * 各フォルダで folder.searchFiles(modifiedDate > cutoffIso and trashed = false) を実行する。
+ * ドライブ全体検索を使わないため、別フォルダの大量アセット追加によるタイムアウトを完全に防ぐ。
  */
 function searchRecentRepoFiles_(rootFolderId, cutoffMs, startedMs) {
   const cutoffIso = new Date(cutoffMs).toISOString();
   const query = "modifiedDate > '" + cutoffIso + "' and trashed = false";
-  const files = DriveApp.searchFiles(query);
-
-  const folderCache = {};
-  folderCache[rootFolderId] = { inside: true, relPath: "" };
+  const rootFolder = DriveApp.getFolderById(rootFolderId);
 
   const outList = [];
   const seenPaths = {};
+  const visitedFolderIds = {};
+  const queue = [{ folder: rootFolder, relPath: "", depth: 0 }];
+  let timedOut = false;
+  let scannedFolders = 0;
 
-  while (files.hasNext()) {
+  while (queue.length > 0) {
     if (Date.now() - startedMs > TIME_BUDGET_MS) {
-      Logger.log("Search time budget reached; collected " + outList.length + " files.");
+      timedOut = true;
+      Logger.log("Search time budget reached; collected " + outList.length + " files across " + scannedFolders + " folders.");
       break;
     }
-    const file = files.next();
-    const name = file.getName();
-    if (shouldIgnoreFile_(name)) {
+
+    const current = queue.shift();
+    const folder = current.folder;
+    const folderId = folder.getId();
+    if (visitedFolderIds[folderId] || current.depth > 20) {
       continue;
     }
-    const mime = file.getMimeType();
-    if (mime && mime.indexOf("application/vnd.google-apps.") === 0) {
-      continue;
+    visitedFolderIds[folderId] = true;
+    scannedFolders++;
+
+    // このフォルダ直下で cutoffMs 以降に更新されたファイルのみを検索
+    const files = folder.searchFiles(query);
+    while (files.hasNext()) {
+      if (Date.now() - startedMs > TIME_BUDGET_MS) {
+        timedOut = true;
+        Logger.log("File scan time budget reached; collected " + outList.length + " files across " + scannedFolders + " folders.");
+        break;
+      }
+      const file = files.next();
+      const name = file.getName();
+      if (shouldIgnoreFile_(name)) {
+        continue;
+      }
+      const mime = file.getMimeType();
+      if (mime && mime.indexOf("application/vnd.google-apps.") === 0) {
+        continue;
+      }
+      if (file.getSize() > MAX_FILE_BYTES) {
+        continue;
+      }
+
+      const relPath = current.relPath ? (current.relPath + "/" + name) : name;
+      if (seenPaths[relPath]) {
+        continue;
+      }
+      seenPaths[relPath] = true;
+
+      outList.push({
+        path: relPath,
+        file: file,
+        updatedMs: file.getLastUpdated().getTime()
+      });
     }
 
-    const relPath = resolveFileRepoPath_(file, name, rootFolderId, folderCache);
-    if (!relPath) {
-      continue;
+    if (timedOut) {
+      break;
     }
-    if (file.getSize() > MAX_FILE_BYTES) {
-      continue;
-    }
-    if (seenPaths[relPath]) {
-      continue;
-    }
-    seenPaths[relPath] = true;
 
-    outList.push({
-      path: relPath,
-      file: file,
-      updatedMs: file.getLastUpdated().getTime()
-    });
-  }
-
-  return outList;
-}
-
-function resolveFileRepoPath_(file, fileName, rootFolderId, folderCache) {
-  const parents = file.getParents();
-  while (parents.hasNext()) {
-    const parent = parents.next();
-    const info = resolveFolderInfo_(parent, rootFolderId, folderCache, 0);
-    if (info.inside) {
-      return info.relPath ? (info.relPath + "/" + fileName) : fileName;
-    }
-  }
-  return null;
-}
-
-function resolveFolderInfo_(folder, rootFolderId, folderCache, depth) {
-  const id = folder.getId();
-  if (folderCache[id] !== undefined) {
-    return folderCache[id];
-  }
-  if (depth > 20 || folder.isTrashed()) {
-    folderCache[id] = { inside: false, relPath: "" };
-    return folderCache[id];
-  }
-  const dirName = folder.getName();
-  if (IGNORED_DIRS.has(dirName)) {
-    folderCache[id] = { inside: false, relPath: "" };
-    return folderCache[id];
-  }
-
-  const parents = folder.getParents();
-  while (parents.hasNext()) {
-    const p = parents.next();
-    const pInfo = resolveFolderInfo_(p, rootFolderId, folderCache, depth + 1);
-    if (pInfo.inside) {
-      const relPath = pInfo.relPath ? (pInfo.relPath + "/" + dirName) : dirName;
-      folderCache[id] = { inside: true, relPath: relPath };
-      return folderCache[id];
+    // 除外対象でないサブフォルダを走査キューに追加
+    const subFolders = folder.getFolders();
+    while (subFolders.hasNext()) {
+      const sub = subFolders.next();
+      const subName = sub.getName();
+      if (IGNORED_DIRS.has(subName) || sub.isTrashed()) {
+        continue;
+      }
+      const subRelPath = current.relPath ? (current.relPath + "/" + subName) : subName;
+      queue.push({ folder: sub, relPath: subRelPath, depth: current.depth + 1 });
     }
   }
 
-  folderCache[id] = { inside: false, relPath: "" };
-  return folderCache[id];
+  return {
+    candidates: outList,
+    timedOut: timedOut,
+    scannedFolders: scannedFolders
+  };
 }
 
 function shouldIgnoreFile_(name) {

@@ -31,11 +31,19 @@
         android:overScrollMode="never" />
 
     <com.google.android.material.button.MaterialButton
-        android:id="@+id/btn_home_cloud_storage_settings"
+        android:id="@+id/btn_home_theme_presets"
         style="@style/Widget.Material3.Button.TonalButton"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="14dp"
+        android:text="🎨 テーマ・UIプリセット" />
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btn_home_cloud_storage_settings"
+        style="@style/Widget.Material3.Button.TonalButton"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
         android:text="☁️ Google Drive &amp; ストレージ総合設定" />
 
     <com.google.android.material.button.MaterialButton

@@ -41,6 +41,13 @@ enum class ThemeTargetSection(
     val defaultDesc: String,
     val accentHex: String
 ) {
+    MENU(
+        key = "menu",
+        label = "メニュー",
+        defaultTitle = "標準カルーセルメニュー",
+        defaultDesc = "アプリ内蔵のカルーセル＆標準キャラステージ",
+        accentHex = "#A855F7"
+    ),
     VISUAL(
         key = "visual",
         label = "ビジュアル",
@@ -117,6 +124,9 @@ internal object LunarThemeManager {
     fun getVisualThemeDir(context: Context, themeId: String): File =
         getSectionThemeDir(context, themeId, ThemeTargetSection.VISUAL)
 
+    fun getMenuThemeDir(context: Context, themeId: String): File =
+        getSectionThemeDir(context, themeId, ThemeTargetSection.MENU)
+
     fun getActiveThemeId(context: Context, section: ThemeTargetSection): String {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val key = KEY_ACTIVE_PREFIX + section.key
@@ -150,6 +160,12 @@ internal object LunarThemeManager {
     fun setActiveVisualThemeId(context: Context, themeId: String) =
         setActiveThemeId(context, ThemeTargetSection.VISUAL, themeId)
 
+    fun getActiveMenuThemeId(context: Context): String =
+        getActiveThemeId(context, ThemeTargetSection.MENU)
+
+    fun setActiveMenuThemeId(context: Context, themeId: String) =
+        setActiveThemeId(context, ThemeTargetSection.MENU, themeId)
+
     /**
      * 有効なカスタムビジュアルテーマ（index.html が端末内に存在）が選択されているか判定する。
      */
@@ -157,6 +173,16 @@ internal object LunarThemeManager {
         val activeId = getActiveThemeId(context, ThemeTargetSection.VISUAL)
         if (activeId == THEME_ID_DEFAULT) return false
         val indexFile = File(getVisualThemeDir(context, activeId), "index.html")
+        return indexFile.isFile && indexFile.length() > 0L
+    }
+
+    /**
+     * 有効なカスタムメニューテーマ（menu/index.html が端末内に存在）が選択されているか判定する。
+     */
+    fun hasActiveMenuTheme(context: Context): Boolean {
+        val activeId = getActiveThemeId(context, ThemeTargetSection.MENU)
+        if (activeId == THEME_ID_DEFAULT) return false
+        val indexFile = File(getMenuThemeDir(context, activeId), "index.html")
         return indexFile.isFile && indexFile.length() > 0L
     }
 
@@ -174,7 +200,7 @@ internal object LunarThemeManager {
             val meta = installed[id]
             return if (meta != null && meta.supportsSection(section)) meta.name else "標準"
         }
-        return "ビジュアル: ${shortLabel(ThemeTargetSection.VISUAL)} / 音楽: ${shortLabel(ThemeTargetSection.MUSIC)} / 日記: ${shortLabel(ThemeTargetSection.DIARY)}"
+        return "メニュー: ${shortLabel(ThemeTargetSection.MENU)} / ビジュアル: ${shortLabel(ThemeTargetSection.VISUAL)} / 音楽: ${shortLabel(ThemeTargetSection.MUSIC)} / 日記: ${shortLabel(ThemeTargetSection.DIARY)}"
     }
 
     fun listInstalledThemes(context: Context): List<LunarThemeMeta> {
@@ -318,39 +344,18 @@ internal object LunarThemeManager {
                     }
                 }
 
-                // visual / music / diary サブフォルダを取得
+                // menu / visual / music / diary サブフォルダを再帰的に取得（vendor/ 等も対応）
                 val subFolders = GoogleDriveClient.listSubfoldersDirect(session.accessToken, folderId)
                 subFolders.forEach { (subId, subRawName) ->
                     val subKey = subRawName.trim().lowercase(Locale.US)
                     if (subKey !in supportedSubNames) return@forEach
                     val localSubDir = File(localThemeDir, subKey)
-                    if (!localSubDir.exists()) localSubDir.mkdirs()
-
-                    val subFiles = GoogleDriveClient.listFolderFilesDirect(session.accessToken, subId)
-                    val remoteNames = mutableSetOf<String>()
-                    subFiles.forEach { (fileName, fileId) ->
-                        val safeName = sanitizeSegment(fileName)
-                        when {
-                            isSupportedTextAsset(fileName) -> {
-                                remoteNames.add(safeName)
-                                val text = GoogleDriveClient.downloadFileTextDirect(session.accessToken, fileId)
-                                File(localSubDir, safeName).writeText(text, Charsets.UTF_8)
-                            }
-                            isSupportedImageAsset(fileName) -> {
-                                remoteNames.add(safeName)
-                                GoogleDriveClient.downloadFileDirect(
-                                    accessToken = session.accessToken,
-                                    fileId = fileId,
-                                    destFile = File(localSubDir, safeName)
-                                )
-                            }
-                        }
-                    }
-                    localSubDir.listFiles()?.forEach { f ->
-                        if (f.isFile && f.name !in remoteNames) {
-                            f.delete()
-                        }
-                    }
+                    syncSectionDirectoryRecursive(
+                        accessToken = session.accessToken,
+                        remoteFolderId = subId,
+                        localDir = localSubDir,
+                        depth = 0
+                    )
                 }
 
                 syncedIds.add(themeId)
@@ -795,6 +800,85 @@ internal object LunarThemeManager {
         dialog.show()
     }
 
+    private suspend fun syncSectionDirectoryRecursive(
+        accessToken: String,
+        remoteFolderId: String,
+        localDir: File,
+        depth: Int
+    ) {
+        if (depth > 5) return
+        if (!localDir.exists()) localDir.mkdirs()
+
+        val childFolders = GoogleDriveClient.listSubfoldersDirect(accessToken, remoteFolderId)
+        val childFolderIds = childFolders.map { it.first }.toSet()
+        val childFolderNames = mutableSetOf<String>()
+
+        val fileMetas = GoogleDriveClient.listFolderFileMetaDirect(accessToken, remoteFolderId)
+            .filter { it.id !in childFolderIds }
+        val remoteFileNames = mutableSetOf<String>()
+
+        fileMetas.forEach { meta ->
+            val fileName = meta.name
+            val safeName = sanitizeSegment(fileName)
+            if (safeName.isEmpty()) return@forEach
+            val destFile = File(localDir, safeName)
+            val supported = isSupportedTextAsset(fileName) || isSupportedImageAsset(fileName) || isSupportedBinaryThemeAsset(fileName)
+            if (!supported) return@forEach
+            remoteFileNames.add(safeName)
+
+            if (destFile.isFile && meta.md5Checksum.isNotBlank() && md5OfFile(destFile) == meta.md5Checksum) {
+                return@forEach
+            }
+            if (isSupportedTextAsset(fileName) && meta.sizeBytes < 128 * 1024L) {
+                val text = GoogleDriveClient.downloadFileTextDirect(accessToken, meta.id)
+                destFile.writeText(text, Charsets.UTF_8)
+            } else {
+                GoogleDriveClient.downloadFileDirect(
+                    accessToken = accessToken,
+                    fileId = meta.id,
+                    destFile = destFile,
+                    expectedMd5 = meta.md5Checksum.takeIf { it.isNotBlank() },
+                    expectedSizeBytes = meta.sizeBytes.takeIf { it > 0L }
+                )
+            }
+        }
+
+        childFolders.forEach { (childId, childRawName) ->
+            val safeDirName = sanitizeSegment(childRawName)
+            if (safeDirName.isEmpty() || safeDirName.startsWith(".")) return@forEach
+            childFolderNames.add(safeDirName)
+            syncSectionDirectoryRecursive(
+                accessToken = accessToken,
+                remoteFolderId = childId,
+                localDir = File(localDir, safeDirName),
+                depth = depth + 1
+            )
+        }
+
+        localDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name !in remoteFileNames) {
+                f.delete()
+            } else if (f.isDirectory && f.name !in childFolderNames) {
+                f.deleteRecursively()
+            }
+        }
+    }
+
+    private fun md5OfFile(file: File): String {
+        return runCatching {
+            val digest = java.security.MessageDigest.getInstance("MD5")
+            file.inputStream().use { input ->
+                val buf = ByteArray(65536)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                }
+            }
+            digest.digest().joinToString("") { String.format(Locale.US, "%02x", it) }
+        }.getOrDefault("")
+    }
+
     private fun sanitizeSegment(name: String): String {
         return name.trim()
             .replace("/", "_")
@@ -820,6 +904,14 @@ internal object LunarThemeManager {
             lower.endsWith(".jpeg") ||
             lower.endsWith(".webp")
     }
+
+    private fun isSupportedBinaryThemeAsset(fileName: String): Boolean {
+        val lower = fileName.lowercase(Locale.US)
+        return lower.endsWith(".wasm") ||
+            lower.endsWith(".woff2") ||
+            lower.endsWith(".ttf") ||
+            lower.endsWith(".otf")
+    }
 }
 
 /**
@@ -843,7 +935,9 @@ private class ThemePreviewCanvasView(
         if (w <= 0f || h <= 0f) return
 
         when {
+            themeId == "live2d_disco" -> drawLive2dDiscoPreview(canvas, w, h)
             themeId == "night_desk" -> drawNightDeskPreview(canvas, w, h)
+            section == ThemeTargetSection.MENU -> drawDefaultMenuPreview(canvas, w, h)
             section == ThemeTargetSection.VISUAL -> drawDefaultVisualPreview(canvas, w, h)
             section == ThemeTargetSection.MUSIC -> drawDefaultMusicPreview(canvas, w, h)
             section == ThemeTargetSection.DIARY -> drawDefaultDiaryPreview(canvas, w, h)
@@ -1003,5 +1097,73 @@ private class ThemePreviewCanvasView(
             rect.set(pad, y, w - pad * (1f + i * 0.25f), y + h * 0.022f)
             canvas.drawRoundRect(rect, w * 0.015f, w * 0.015f, paint)
         }
+    }
+
+    private fun drawDefaultMenuPreview(canvas: Canvas, w: Float, h: Float) {
+        paint.shader = LinearGradient(
+            0f, 0f, 0f, h,
+            intArrayOf(0xFF191726.toInt(), 0xFF0E0E14.toInt()),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, w, h, paint)
+        paint.shader = null
+
+        paint.color = 0x26A855F7
+        canvas.drawCircle(w * 0.50f, h * 0.38f, w * 0.26f, paint)
+
+        paint.color = 0x44FFFFFF
+        canvas.drawCircle(w * 0.20f, h * 0.72f, w * 0.085f, paint)
+        canvas.drawCircle(w * 0.80f, h * 0.72f, w * 0.085f, paint)
+        paint.color = accentColor
+        canvas.drawCircle(w * 0.50f, h * 0.72f, w * 0.125f, paint)
+    }
+
+    private fun drawLive2dDiscoPreview(canvas: Canvas, w: Float, h: Float) {
+        paint.shader = LinearGradient(
+            0f, 0f, 0f, h,
+            intArrayOf(0xFF16171E.toInt(), 0xFF111218.toInt(), 0xFF1A1B24.toInt()),
+            floatArrayOf(0f, 0.58f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, w, h, paint)
+        paint.shader = null
+
+        val beamColors = intArrayOf(0x554CC9F0, 0x55F72585, 0x559D4EDD, 0x4438BDF8)
+        val beamXs = floatArrayOf(0.24f, 0.46f, 0.64f, 0.78f)
+        for (i in beamColors.indices) {
+            val bx = w * beamXs[i]
+            paint.shader = LinearGradient(
+                bx, h, bx, h * 0.22f,
+                intArrayOf(beamColors[i], 0x00000000),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            rect.set(bx - w * 0.14f, h * 0.22f, bx + w * 0.14f, h)
+            canvas.drawRect(rect, paint)
+        }
+        paint.shader = null
+
+        val orbs = arrayOf(
+            floatArrayOf(0.32f, 0.34f, 0.045f),
+            floatArrayOf(0.66f, 0.26f, 0.055f),
+            floatArrayOf(0.52f, 0.48f, 0.040f),
+            floatArrayOf(0.22f, 0.58f, 0.036f),
+            floatArrayOf(0.76f, 0.52f, 0.042f)
+        )
+        val orbColors = intArrayOf(0xCCF72585.toInt(), 0xCC60A5FA.toInt(), 0xCCC084FC.toInt(), 0xCC38BDF8.toInt(), 0xCCF472B6.toInt())
+        orbs.forEachIndexed { i, o ->
+            paint.color = (orbColors[i] and 0x00FFFFFF) or 0x44000000
+            canvas.drawCircle(w * o[0], h * o[1], w * o[2] * 2.2f, paint)
+            paint.color = 0xE6FFFFFF.toInt()
+            canvas.drawCircle(w * o[0], h * o[1], w * o[2] * 0.65f, paint)
+        }
+
+        paint.color = 0xAA1C1D28.toInt()
+        rect.set(w * 0.10f, h * 0.80f, w * 0.90f, h * 0.91f)
+        canvas.drawRoundRect(rect, w * 0.055f, w * 0.055f, paint)
+        paint.color = 0xFFF72585.toInt()
+        rect.set(w * 0.64f, h * 0.82f, w * 0.86f, h * 0.89f)
+        canvas.drawRoundRect(rect, w * 0.035f, w * 0.035f, paint)
     }
 }
