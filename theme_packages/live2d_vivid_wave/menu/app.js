@@ -284,20 +284,65 @@
     rebuildModels();
   }
 
+  function purgePixiTextureCaches() {
+    try {
+      if (window.PIXI && window.PIXI.utils) {
+        if (typeof window.PIXI.utils.destroyTextureCache === "function") {
+          window.PIXI.utils.destroyTextureCache();
+        }
+        if (typeof window.PIXI.utils.clearTextureCache === "function") {
+          window.PIXI.utils.clearTextureCache();
+        }
+      }
+      if (state.pixiApp && state.pixiApp.renderer && state.pixiApp.renderer.textureGC) {
+        state.pixiApp.renderer.textureGC.run();
+      }
+    } catch (_) {}
+  }
+
+  function disposeModel() {
+    if (!state.model) return;
+    const model = state.model;
+    state.model = null;
+    try {
+      if (model.internalModel && model.internalModel.motionManager) {
+        model.internalModel.motionManager.stopAllMotions();
+      }
+      if (state.pixiApp && state.pixiApp.stage) {
+        state.pixiApp.stage.removeChild(model);
+      }
+      model.destroy({ children: true, texture: true, baseTexture: true });
+    } catch (_) {}
+    purgePixiTextureCaches();
+  }
+
   function ensurePixiApp() {
     if (state.pixiApp) return state.pixiApp;
     if (!window.PIXI || !window.PIXI.live2d || !window.PIXI.live2d.Live2DModel) {
       return null;
     }
-    state.pixiApp = new window.PIXI.Application({
-      view: els.live2dCanvas,
-      autoStart: true,
-      transparent: true,
-      backgroundAlpha: 0,
-      antialias: true,
-      resolution: Math.min(window.devicePixelRatio || 1, 2),
-      resizeTo: window,
-    });
+    try {
+      state.pixiApp = new window.PIXI.Application({
+        view: els.live2dCanvas,
+        autoStart: true,
+        transparent: true,
+        backgroundAlpha: 0,
+        antialias: true,
+        resolution: Math.min(window.devicePixelRatio || 1, 2),
+        resizeTo: window,
+      });
+      if (els.live2dCanvas && !els.live2dCanvas.__vwContextBound) {
+        els.live2dCanvas.__vwContextBound = true;
+        els.live2dCanvas.addEventListener("webglcontextlost", (ev) => {
+          ev.preventDefault();
+          disposeModel();
+          setFallbackVisible(true);
+          els.motionBadge.textContent = "WEBGL RECOVERING";
+        });
+      }
+    } catch (_) {
+      state.pixiApp = null;
+    }
     return state.pixiApp;
   }
 
@@ -492,6 +537,7 @@
     }
 
     els.motionBadge.textContent = "LOADING MODEL...";
+    disposeModel();
     try {
       const rel = entry.modelRelPath.replace(/^\/+/, "");
       const url = `${LIVE2D_BASE}${rel}`;
@@ -501,12 +547,11 @@
         motionPreload: "NONE",
       });
       if (token !== state.loadingToken) {
-        loaded.destroy();
+        try {
+          loaded.destroy({ children: true, texture: true, baseTexture: true });
+        } catch (_) {}
+        purgePixiTextureCaches();
         return;
-      }
-      if (state.model) {
-        app.stage.removeChild(state.model);
-        state.model.destroy();
       }
       state.model = loaded;
       state.activeModel = entry;
@@ -811,6 +856,9 @@
   window.onLunarMenuPause = function () {
     if (state.bg) state.bg.stop();
   };
+  window.onLunarMenuTrimMemory = function () {
+    purgePixiTextureCaches();
+  };
   window.handleLunarBack = function () {
     if (state.layoutAdjustActive) {
       closeLayoutAdjust();
@@ -857,10 +905,23 @@
   };
 
   async function init() {
-    state.bg = new window.VividWaveBackground(els.vividBg);
-    state.shutter = new window.VividShutterPlayer(els.shutterCanvas);
-    state.bg.start();
-    bindEvents();
+    try {
+      renderSections();
+    } catch (_) {}
+    try {
+      bindEvents();
+    } catch (_) {}
+    try {
+      if (window.VividWaveBackground && els.vividBg) {
+        state.bg = new window.VividWaveBackground(els.vividBg);
+        state.bg.start();
+      }
+    } catch (_) {}
+    try {
+      if (window.VividShutterPlayer && els.shutterCanvas) {
+        state.shutter = new window.VividShutterPlayer(els.shutterCanvas);
+      }
+    } catch (_) {}
 
     let initData = null;
     if (bridge && typeof bridge.getInitStateJson === "function") {

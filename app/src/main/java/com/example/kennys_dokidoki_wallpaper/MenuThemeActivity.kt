@@ -12,6 +12,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -93,7 +94,7 @@ class MenuThemeActivity : AppCompatActivity() {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
-                cacheMode = WebSettings.LOAD_DEFAULT
+                cacheMode = WebSettings.LOAD_NO_CACHE
                 mediaPlaybackRequiresUserGesture = false
                 allowFileAccess = false
                 allowContentAccess = false
@@ -281,7 +282,8 @@ class MenuThemeActivity : AppCompatActivity() {
             target = TransitionOverlayConfig.TARGET_SCREEN_LOAD_START,
             activity = this
         )
-        webView.loadUrl("https://lunar.local/theme/index.html")
+        webView.clearCache(true)
+        webView.loadUrl("https://lunar.local/theme/index.html?v=${System.currentTimeMillis()}")
     }
 
     private fun openDefaultMenuAndFinish(forceDefault: Boolean) {
@@ -344,6 +346,20 @@ class MenuThemeActivity : AppCompatActivity() {
                     TransitionOverlayManager.markTargetReady(token)
                     pendingLoadOverlayToken = null
                 }
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(
+                            this@MenuThemeActivity,
+                            "メニュー描画プロセスを再起動します...",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        recreate()
+                    }
+                }
+                return true
             }
         }
     }
