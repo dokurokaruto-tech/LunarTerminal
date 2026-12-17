@@ -161,7 +161,9 @@
       perModelOffsetY: {},
       globalRules: {},
       perModelRules: {},
+      perModelOutTimings: {},
     },
+    outTimings: {},
     thumbnails: {},
     rosterFilter: "all",
     autoThumbAttempted: new Set(),
@@ -325,14 +327,17 @@
           }
           setTimeout(() => { state.sectionLaunching = false; }, 600);
         };
+        const outEndSec = getEffectiveOutEndSec(state.activeModel);
         const played = triggerEventAction("onConfirm", undefined, {
           nextGroup: "",
           forceOneShot: true,
+          maxDurationSec: outEndSec || 0,
           onComplete: proceed,
         });
         if (played) {
           state.playedOutMotion = true;
-          safetyTimer = setTimeout(proceed, 1800);
+          const safetyMs = outEndSec ? Math.max(400, Math.round(outEndSec * 1000) + 350) : 1800;
+          safetyTimer = setTimeout(proceed, safetyMs);
         } else {
           proceed();
         }
@@ -435,6 +440,12 @@
     state.localRawModels = Array.isArray(status && status.localModels) ? status.localModels : [];
     if (status && status.thumbnails && typeof status.thumbnails === "object") {
       state.thumbnails = status.thumbnails;
+    }
+    if (status && status.outTimings && typeof status.outTimings === "object") {
+      state.outTimings = mergeOutTimingMaps(state.outTimings, status.outTimings);
+      if (state.config && typeof state.config === "object") {
+        state.config.perModelOutTimings = mergeOutTimingMaps(state.config.perModelOutTimings, state.outTimings);
+      }
     }
     rebuildModels();
   }
@@ -809,7 +820,7 @@
   }
 
   function clampScale(v) {
-    return Math.max(50, Math.min(180, Math.round(Number(v) || 100)));
+    return Math.max(50, Math.min(300, Math.round(Number(v) || 100)));
   }
 
   function clampOffset(v) {
@@ -925,6 +936,8 @@
   function closeLayoutAdjust() {
     state.layoutAdjustActive = false;
     state.dragState = null;
+    state.pinchState = null;
+    if (state.layoutPointers) state.layoutPointers.clear();
     document.body.classList.remove("layout-adjust-mode");
     els.layoutGuide.classList.add("hidden");
     els.layoutDock.classList.add("hidden");
@@ -1045,6 +1058,79 @@
     }
   }
 
+  function sanitizeOutEndSec(raw) {
+    if (raw === null || raw === undefined || raw === "") return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    const clamped = Math.max(0.15, Math.min(10.0, n));
+    return Math.round(clamped * 100) / 100;
+  }
+
+  function mergeOutTimingMaps(baseMap, incomingMap) {
+    const out = {};
+    const srcA = baseMap && typeof baseMap === "object" ? baseMap : {};
+    const srcB = incomingMap && typeof incomingMap === "object" ? incomingMap : {};
+    const keys = new Set([...Object.keys(srcA), ...Object.keys(srcB)]);
+    keys.forEach((k) => {
+      if (!k) return;
+      const a = srcA[k] && typeof srcA[k] === "object" ? srcA[k] : null;
+      const b = srcB[k] && typeof srcB[k] === "object" ? srcB[k] : null;
+      let winner = null;
+      if (!a) winner = b;
+      else if (!b) winner = a;
+      else {
+        const tsA = Number(a.updatedAt) || 0;
+        const tsB = Number(b.updatedAt) || 0;
+        if (tsA > tsB) winner = a;
+        else if (tsB > tsA) winner = b;
+        else winner = sanitizeOutEndSec(a.outEndSec) !== null ? a : b;
+      }
+      if (winner) {
+        const sec = sanitizeOutEndSec(winner.outEndSec);
+        const ts = Math.max(0, Math.round(Number(winner.updatedAt) || 0));
+        if (ts > 0 || sec !== null) {
+          out[k] = { outEndSec: sec, updatedAt: ts };
+        }
+      }
+    });
+    return out;
+  }
+
+  function getEffectiveOutEndSec(entry) {
+    if (!entry || !entry.id) return null;
+    const rec = state.outTimings && state.outTimings[entry.id];
+    if (!rec || typeof rec !== "object") return null;
+    return sanitizeOutEndSec(rec.outEndSec);
+  }
+
+  function getOutMotionDurationSec(entry) {
+    const outGrp = findMotionGroupCI("Out") || findMotionGroupCI("Exit") || findMotionGroupCI("Ok");
+    if (entry && outGrp) {
+      const dur = getCatalogMotionDuration(entry, outGrp);
+      if (Number.isFinite(dur) && dur > 0.25) return Math.round(dur * 100) / 100;
+    }
+    return 2.0;
+  }
+
+  function commitOutTiming(modelId, outEndSec) {
+    if (!modelId) return;
+    const safeSec = sanitizeOutEndSec(outEndSec);
+    const ts = Date.now();
+    const patch = { [modelId]: { outEndSec: safeSec, updatedAt: ts } };
+    state.outTimings = mergeOutTimingMaps(state.outTimings, patch);
+    if (!state.config.perModelOutTimings || typeof state.config.perModelOutTimings !== "object") {
+      state.config.perModelOutTimings = {};
+    }
+    state.config.perModelOutTimings = mergeOutTimingMaps(state.config.perModelOutTimings, patch);
+    saveConfig();
+    if (bridge && typeof bridge.saveLive2dOutTiming === "function") {
+      bridge.saveLive2dOutTiming(modelId, safeSec !== null ? safeSec : -1, ts);
+    } else {
+      const label = safeSec !== null ? `${safeSec.toFixed(2)}秒` : "標準（最後まで再生）";
+      showToast(`Out終了タイミング(${label})を端末に保存しました`);
+    }
+  }
+
   function playMotionGroup(groupName, opts = {}) {
     const actualGroup = findMotionGroupCI(groupName);
     if (!actualGroup || !state.model) return false;
@@ -1068,7 +1154,10 @@
       onComplete,
       started: false,
       elapsedSec: 0,
-      minHoldSec: 0.22,
+      minHoldSec: 0.12,
+      maxDurationSec: (typeof opts.maxDurationSec === "number" && Number.isFinite(opts.maxDurationSec) && opts.maxDurationSec > 0)
+        ? opts.maxDurationSec
+        : 0,
     };
 
     state.motionQueue = state.motionQueue
@@ -1114,10 +1203,14 @@
     }
     const dt = state.pixiApp && state.pixiApp.ticker ? Math.min(state.pixiApp.ticker.deltaMS / 1000, 0.25) : 0.016;
     pb.elapsedSec += dt;
-    if (pb.elapsedSec < pb.minHoldSec) return;
+    const hitCutoff = pb.maxDurationSec > 0 && pb.elapsedSec >= pb.maxDurationSec;
+    if (!hitCutoff && pb.elapsedSec < pb.minHoldSec) return;
     const manager = state.model.internalModel && state.model.internalModel.motionManager;
     if (!manager || typeof manager.isFinished !== "function") return;
-    if (manager.isFinished()) {
+    if (hitCutoff || manager.isFinished()) {
+      if (hitCutoff) {
+        try { manager.stopAllMotions(); } catch (_) {}
+      }
       const steps = pb.pendingSteps;
       const next = pb.nextGroup;
       const onComplete = pb.onComplete;
@@ -1198,12 +1291,15 @@
 
     const nextFallback = extraOpts.nextGroup !== undefined ? extraOpts.nextGroup : resolveIdleGroup();
     const onComplete = extraOpts.onComplete;
+    const maxDurationSec = (eventId === "onConfirm" && typeof extraOpts.maxDurationSec === "number" && extraOpts.maxDurationSec > 0)
+      ? extraOpts.maxDurationSec
+      : 0;
 
     if (action === "random") {
       const groups = getModelMotionGroups().filter((g) => !isIdleGroupName(g));
       if (groups.length > 0) {
         const pick = groups[Math.floor(Math.random() * groups.length)];
-        return playMotionGroup(pick, { loop: false, nextGroup: nextFallback, onComplete });
+        return playMotionGroup(pick, { loop: false, nextGroup: nextFallback, onComplete, maxDurationSec });
       }
       return playRandomMotion();
     }
@@ -1213,6 +1309,7 @@
         loop: extraOpts.forceOneShot ? false : isIdleGroupName(grp),
         nextGroup: nextFallback,
         onComplete,
+        maxDurationSec,
       });
     }
     if (action.startsWith("trigger:")) {
@@ -1247,6 +1344,7 @@
           loop: false,
           nextGroup: extraOpts.nextGroup !== undefined ? extraOpts.nextGroup : idleGroup,
           onComplete,
+          maxDurationSec,
         });
       }
       return false;
@@ -1376,6 +1474,118 @@
       card.appendChild(select);
       els.eventRulesList.appendChild(card);
     });
+
+    if (isCharScope && active) {
+      const rawOutDur = getOutMotionDurationSec(active);
+      const maxSliderSec = Math.max(0.5, Math.min(6.0, Math.ceil(rawOutDur * 20) / 20));
+      const savedOutSec = getEffectiveOutEndSec(active);
+      const initialVal = savedOutSec !== null ? Math.min(maxSliderSec, savedOutSec) : maxSliderSec;
+
+      const outCard = document.createElement("div");
+      outCard.className = "rule-card out-timing-card";
+
+      const outHead = document.createElement("div");
+      outHead.className = "rule-head";
+      const outLeft = document.createElement("div");
+      outLeft.innerHTML = `<div class="rule-label">Out 演出の終了タイミング（早切り）</div><div class="rule-desc"></div>`;
+      const descEl = outLeft.querySelector(".rule-desc");
+      const updateDesc = (secVal, isCustom) => {
+        descEl.textContent = isCustom
+          ? `元の長さ: 約${rawOutDur.toFixed(2)}秒 ／ ${secVal.toFixed(2)}秒で即画面切替（Drive同期対象）`
+          : `元の長さ: 約${rawOutDur.toFixed(2)}秒 ／ 現在: 標準（最後まで再生）`;
+      };
+      updateDesc(initialVal, savedOutSec !== null);
+
+      const testOutBtn = document.createElement("button");
+      testOutBtn.type = "button";
+      testOutBtn.className = "chip-btn pink";
+      testOutBtn.textContent = "テスト再生";
+
+      outHead.appendChild(outLeft);
+      outHead.appendChild(testOutBtn);
+
+      const sliderRow = document.createElement("div");
+      sliderRow.className = "out-timing-row";
+      const slider = document.createElement("input");
+      slider.type = "range";
+      slider.className = "out-timing-slider";
+      slider.min = "0.15";
+      slider.max = maxSliderSec.toFixed(2);
+      slider.step = "0.05";
+      slider.value = initialVal.toFixed(2);
+
+      const valBadge = document.createElement("span");
+      valBadge.className = "slider-val";
+      valBadge.textContent = savedOutSec !== null ? `${savedOutSec.toFixed(2)}s` : "標準";
+
+      sliderRow.appendChild(slider);
+      sliderRow.appendChild(valBadge);
+
+      const actionsRow = document.createElement("div");
+      actionsRow.className = "out-timing-actions";
+      const resetOutBtn = document.createElement("button");
+      resetOutBtn.type = "button";
+      resetOutBtn.className = "chip-btn";
+      resetOutBtn.textContent = "標準に戻す";
+      resetOutBtn.disabled = savedOutSec === null;
+      resetOutBtn.style.opacity = savedOutSec === null ? "0.45" : "1";
+      actionsRow.appendChild(resetOutBtn);
+
+      slider.addEventListener("input", () => {
+        const v = Number(slider.value);
+        valBadge.textContent = `${v.toFixed(2)}s`;
+        updateDesc(v, true);
+      });
+      slider.addEventListener("change", () => {
+        const v = Number(slider.value);
+        commitOutTiming(active.id, v);
+        resetOutBtn.disabled = false;
+        resetOutBtn.style.opacity = "1";
+      });
+
+      resetOutBtn.addEventListener("click", () => {
+        commitOutTiming(active.id, null);
+        slider.value = maxSliderSec.toFixed(2);
+        valBadge.textContent = "標準";
+        updateDesc(maxSliderSec, false);
+        resetOutBtn.disabled = true;
+        resetOutBtn.style.opacity = "0.45";
+      });
+
+      testOutBtn.addEventListener("click", () => {
+        if (!state.model) {
+          showToast("先にLive2Dキャラを読み込んでください");
+          return;
+        }
+        const isCustom = valBadge.textContent !== "標準";
+        const previewSec = isCustom ? Number(slider.value) : 0;
+        if (els.rulesModal) els.rulesModal.classList.add("hidden");
+        const played = triggerEventAction("onConfirm", undefined, {
+          nextGroup: "",
+          forceOneShot: true,
+          maxDurationSec: previewSec,
+          onComplete: () => {
+            showToast(previewSec > 0 ? `ここでロード画面へ移行 (${previewSec.toFixed(2)}秒)` : "Out 終了（標準）");
+            setTimeout(() => {
+              resetModelParametersToDefault();
+              fitModel();
+              const idle = resolveIdleGroup();
+              if (idle) playMotionGroup(idle, { loop: true, nextGroup: "" });
+              if (els.rulesModal) els.rulesModal.classList.remove("hidden");
+            }, 450);
+          },
+        });
+        if (!played) {
+          if (els.rulesModal) els.rulesModal.classList.remove("hidden");
+          showToast("このキャラには再生可能な Out モーションがありません");
+        }
+      });
+
+      outCard.appendChild(outHead);
+      outCard.appendChild(sliderRow);
+      outCard.appendChild(actionsRow);
+      els.eventRulesList.appendChild(outCard);
+    }
   }
 
   function renderMotionChips() {
@@ -1573,7 +1783,7 @@
       state.isLoadingModel = false;
       setFallbackVisible(true);
       els.charNameLabel.textContent = "STANDBY ART";
-      els.motionBadge.textContent = "LOAD FAILED (タップでログ)";
+      els.motionBadge.textContent = "LOAD FAILED";
       showToast(`Live2D読込失敗: ${msg}`);
       notifyMenuContentReady("load_failed");
     }
@@ -1679,6 +1889,33 @@
       actionBtn.textContent = isActive ? "表示中" : isReady ? "召喚" : (m.incomplete ? "再DL" : "DL");
       actionBtn.addEventListener("click", triggerMain);
       actions.appendChild(actionBtn);
+
+      if ((isReady || m.incomplete) && bridge && typeof bridge.deleteLocalLive2dFolder === "function") {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "chip-btn char-card-del-btn";
+        delBtn.title = "端末ローカルのデータを削除";
+        delBtn.setAttribute("aria-label", `${m.name} のローカルデータを削除`);
+        delBtn.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`;
+        delBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const sameFolderCount = state.models.filter((x) => x.folder === m.folder && (x.downloaded || x.incomplete)).length;
+          const extraNote = sameFolderCount > 1
+            ? `
+（※同じフォルダ内の関連モデル ${sameFolderCount} 件もまとめて端末から削除されます）`
+            : "";
+          const ok = window.confirm(`「${m.name}」のローカルデータを端末から削除しますか？${extraNote}
+（Googleドライブのデータは消えません）`);
+          if (!ok) return;
+          if (state.activeModel && state.activeModel.folder === m.folder) {
+            disposeModel();
+            state.activeModel = null;
+            try { window.localStorage.removeItem("vw_fast_boot_model_v1"); } catch (_) {}
+          }
+          bridge.deleteLocalLive2dFolder(m.folder);
+        });
+        actions.appendChild(delBtn);
+      }
       body.appendChild(nameEl);
       body.appendChild(actions);
 
@@ -2257,32 +2494,89 @@
       });
     });
 
-    // Stage tap (random Live2D motion), swipe-up (AI Chat), or drag-to-position in layout mode
+    // Stage tap (random Live2D motion), swipe-up (AI Chat), or drag/pinch in layout mode
+    if (!state.layoutPointers) state.layoutPointers = new Map();
+    const beginPinchFromPointers = () => {
+      const entries = Array.from(state.layoutPointers.entries());
+      if (entries.length < 2) return;
+      const [id1, p1] = entries[0];
+      const [id2, p2] = entries[1];
+      state.pinchState = {
+        id1,
+        id2,
+        startDist: Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y)),
+        startMidX: (p1.x + p2.x) * 0.5,
+        startMidY: (p1.y + p2.y) * 0.5,
+        baseScale: getEffectiveScalePercent(),
+        baseX: getEffectiveOffsetX(),
+        baseY: getEffectiveOffsetY(),
+      };
+      state.dragState = null;
+    };
     els.stageTapLayer.addEventListener("pointerdown", (e) => {
       if (state.layoutAdjustActive) {
-        state.dragState = {
-          pointerId: e.pointerId,
-          startX: e.clientX,
-          startY: e.clientY,
-          baseX: getEffectiveOffsetX(),
-          baseY: getEffectiveOffsetY(),
-        };
+        state.layoutPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         try { els.stageTapLayer.setPointerCapture(e.pointerId); } catch (_) {}
+        if (state.layoutPointers.size >= 2) {
+          beginPinchFromPointers();
+        } else {
+          state.pinchState = null;
+          state.dragState = {
+            pointerId: e.pointerId,
+            startX: e.clientX,
+            startY: e.clientY,
+            baseX: getEffectiveOffsetX(),
+            baseY: getEffectiveOffsetY(),
+          };
+        }
         return;
       }
       state.swipeStartX = e.clientX;
       state.swipeStartY = e.clientY;
     });
     els.stageTapLayer.addEventListener("pointermove", (e) => {
-      if (!state.layoutAdjustActive || !state.dragState || e.pointerId !== state.dragState.pointerId) return;
-      ensureLayoutConfigMaps();
+      if (!state.layoutAdjustActive) return;
+      if (state.layoutPointers.has(e.pointerId)) {
+        state.layoutPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
       const sw = Math.max(1, window.innerWidth || 360);
       const sh = Math.max(1, window.innerHeight || 720);
+      const isCharScope = state.layoutScope === "char" && Boolean(state.activeModel);
+
+      if (state.pinchState) {
+        const p1 = state.layoutPointers.get(state.pinchState.id1);
+        const p2 = state.layoutPointers.get(state.pinchState.id2);
+        if (!p1 || !p2) return;
+        ensureLayoutConfigMaps();
+        const curDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        const ratio = curDist / state.pinchState.startDist;
+        const nextScale = clampScale(state.pinchState.baseScale * ratio);
+        const curMidX = (p1.x + p2.x) * 0.5;
+        const curMidY = (p1.y + p2.y) * 0.5;
+        const dxPct = Math.round(((curMidX - state.pinchState.startMidX) / sw) * 100);
+        const dyPct = Math.round(((curMidY - state.pinchState.startMidY) / sh) * 100);
+        const nextX = clampOffset(state.pinchState.baseX + dxPct);
+        const nextY = clampOffset(state.pinchState.baseY + dyPct);
+        if (isCharScope) {
+          state.config.perModelScale[state.activeModel.id] = nextScale;
+          state.config.perModelOffsetX[state.activeModel.id] = nextX;
+          state.config.perModelOffsetY[state.activeModel.id] = nextY;
+        } else {
+          state.config.globalScale = nextScale;
+          state.config.globalOffsetX = nextX;
+          state.config.globalOffsetY = nextY;
+        }
+        renderLayoutControls();
+        fitModel();
+        return;
+      }
+
+      if (!state.dragState || e.pointerId !== state.dragState.pointerId) return;
+      ensureLayoutConfigMaps();
       const dxPct = Math.round(((e.clientX - state.dragState.startX) / sw) * 100);
       const dyPct = Math.round(((e.clientY - state.dragState.startY) / sh) * 100);
       const nextX = clampOffset(state.dragState.baseX + dxPct);
       const nextY = clampOffset(state.dragState.baseY + dyPct);
-      const isCharScope = state.layoutScope === "char" && Boolean(state.activeModel);
       if (isCharScope) {
         state.config.perModelOffsetX[state.activeModel.id] = nextX;
         state.config.perModelOffsetY[state.activeModel.id] = nextY;
@@ -2293,15 +2587,35 @@
       renderLayoutControls();
       fitModel();
     });
-    const endLayoutDrag = (e) => {
-      if (!state.dragState || e.pointerId !== state.dragState.pointerId) return;
+    const endLayoutPointer = (e) => {
+      const hadPointer = state.layoutPointers.delete(e.pointerId);
+      if (!hadPointer && !state.dragState && !state.pinchState) return;
+      if (state.layoutPointers.size >= 2) {
+        beginPinchFromPointers();
+        saveConfig();
+        return;
+      }
+      if (state.layoutPointers.size === 1) {
+        const [[remId, remPos]] = Array.from(state.layoutPointers.entries());
+        state.pinchState = null;
+        state.dragState = {
+          pointerId: remId,
+          startX: remPos.x,
+          startY: remPos.y,
+          baseX: getEffectiveOffsetX(),
+          baseY: getEffectiveOffsetY(),
+        };
+        saveConfig();
+        return;
+      }
+      state.pinchState = null;
       state.dragState = null;
       saveConfig();
     };
-    els.stageTapLayer.addEventListener("pointercancel", endLayoutDrag);
+    els.stageTapLayer.addEventListener("pointercancel", endLayoutPointer);
     els.stageTapLayer.addEventListener("pointerup", (e) => {
       if (state.layoutAdjustActive) {
-        endLayoutDrag(e);
+        endLayoutPointer(e);
         return;
       }
       if (state.swipeStartY !== null) {
@@ -2321,11 +2635,6 @@
 
     if (els.btnOpenDiag) {
       els.btnOpenDiag.addEventListener("click", () => {
-        openDiagModal();
-      });
-    }
-    if (els.motionBadge) {
-      els.motionBadge.addEventListener("click", () => {
         openDiagModal();
       });
     }
@@ -2522,6 +2831,32 @@
       }
     } else if (type === "thumbnail_error") {
       if (evt.isManual && evt.message) showToast(evt.message);
+    } else if (type === "out_timing_saved") {
+      if (evt.status) {
+        parseLive2dStatus(evt.status);
+      }
+      if (els.rulesModal && !els.rulesModal.classList.contains("hidden")) {
+        renderRulesList();
+      }
+      if (evt.message) showToast(evt.message);
+    } else if (type === "out_timing_error") {
+      if (evt.message) showToast(evt.message);
+    } else if (type === "folder_deleted") {
+      if (evt.status) {
+        parseLive2dStatus(evt.status);
+        renderCharModalList();
+      }
+      if (!state.activeModel && !state.model) {
+        const nextReady = state.models.find((m) => m.downloaded && !m.incomplete && m.modelRelPath);
+        if (nextReady) {
+          loadModel(nextReady);
+        } else {
+          setFallbackVisible(true);
+          els.charNameLabel.textContent = "STANDBY ART";
+          els.motionBadge.textContent = "FALLBACK MODE";
+        }
+      }
+      showToast(evt.message || "ローカルデータを削除しました");
     } else if (type === "catalog_done" || type === "folder_done" || type === "bulk_done" || type === "cancelled" || type === "error") {
       els.syncOverlay.classList.add("hidden");
       els.syncProgressWrap.classList.add("hidden");
@@ -2580,7 +2915,9 @@
           perModelOffsetY: rawCfg.perModelOffsetY && typeof rawCfg.perModelOffsetY === "object" ? { ...rawCfg.perModelOffsetY } : {},
           globalRules: rawCfg.globalRules && typeof rawCfg.globalRules === "object" ? { ...rawCfg.globalRules } : {},
           perModelRules: rawCfg.perModelRules && typeof rawCfg.perModelRules === "object" ? { ...rawCfg.perModelRules } : {},
+          perModelOutTimings: rawCfg.perModelOutTimings && typeof rawCfg.perModelOutTimings === "object" ? { ...rawCfg.perModelOutTimings } : {},
         };
+        state.outTimings = mergeOutTimingMaps(state.outTimings, state.config.perModelOutTimings);
       }
       if (initData.live2d) parseLive2dStatus(initData.live2d);
     }

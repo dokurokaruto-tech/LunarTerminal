@@ -602,6 +602,14 @@ html, body {
   padding: 16px;
 }
 
+#diagModal {
+  z-index: 34;
+}
+
+.sync-overlay {
+  z-index: 45;
+}
+
 .modal-sheet, .sync-card {
   width: 100%;
   max-width: 440px;
@@ -1162,7 +1170,7 @@ body.tone-light .rule-select {
 /* Photographer Thumbnail Studio Overlay */
 body.thumb-studio-mode .top-hud,
 body.thumb-studio-mode .side-rail,
-body.thumb-studio-mode .bottom-dock {
+body.thumb-studio-mode .carousel-dock {
   opacity: 0 !important;
   pointer-events: none !important;
 }
@@ -1178,6 +1186,8 @@ body.thumb-studio-mode .bottom-dock {
 }
 
 .studio-topbar {
+  position: relative;
+  z-index: 2;
   pointer-events: auto;
   display: flex;
   align-items: center;
@@ -1199,6 +1209,7 @@ body.thumb-studio-mode .bottom-dock {
   align-items: center;
   justify-content: center;
   position: relative;
+  z-index: 1;
   pointer-events: none;
 }
 
@@ -1261,6 +1272,8 @@ body.thumb-studio-mode .bottom-dock {
 }
 
 .studio-dock {
+  position: relative;
+  z-index: 2;
   pointer-events: auto;
   background: rgba(10, 12, 22, 0.95);
   border-top: 2px solid var(--vw-pink);
@@ -1657,4 +1670,59 @@ body.tone-light .diag-log-box {
   background: #f4f6fa;
   border-color: rgba(16, 192, 192, 0.45);
   color: #182234;
+}
+
+/* Local Delete Button on Roster Card */
+.char-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.char-card-actions .chip-btn {
+  flex: 1 1 auto;
+}
+.char-card-actions .char-card-del-btn {
+  flex: 0 0 auto;
+  width: 32px;
+  min-width: 32px;
+  padding: 5px 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-color: rgba(255, 72, 108, 0.55);
+  color: #ff6b8a;
+  background: rgba(255, 46, 92, 0.14);
+}
+.char-card-actions .char-card-del-btn:active {
+  background: #ff2e5c;
+  color: #ffffff;
+}
+body.tone-light .char-card-actions .char-card-del-btn {
+  border-color: rgba(217, 30, 72, 0.45);
+  color: #c81442;
+  background: rgba(217, 30, 72, 0.09);
+}
+body.tone-light .char-card-actions .char-card-del-btn:active {
+  background: #d91e48;
+  color: #ffffff;
+}
+
+/* Out Animation Cutoff Timing Card (inside rulesModal) */
+.out-timing-card {
+  border-left: 3px solid var(--vw-cyan);
+}
+.out-timing-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+.out-timing-slider {
+  flex: 1;
+  accent-color: var(--vw-cyan);
+}
+.out-timing-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
 }

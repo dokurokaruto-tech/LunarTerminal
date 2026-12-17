@@ -999,6 +999,40 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun saveLive2dOutTiming(modelId: String, outEndSec: Double, updatedAtMs: Long) {
+            if (modelId.isBlank()) return
+            val nullableSec = if (outEndSec.isFinite() && outEndSec > 0.0) outEndSec else null
+            val safeTs = if (updatedAtMs > 0L) updatedAtMs else System.currentTimeMillis()
+            runOnUiThread {
+                lifecycleScope.launch {
+                    try {
+                        val res = Live2dAssetSyncManager.saveAndSyncOutTiming(
+                            context = this@MenuThemeActivity,
+                            modelId = modelId,
+                            outEndSec = nullableSec,
+                            updatedAtMs = safeTs
+                        )
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "out_timing_saved")
+                            put("modelId", res.modelId)
+                            put("outEndSec", res.outEndSec ?: JSONObject.NULL)
+                            put("updatedAt", res.updatedAt)
+                            put("uploaded", res.uploaded)
+                            put("message", res.message)
+                            put("status", Live2dAssetSyncManager.buildStatusJson(this@MenuThemeActivity))
+                        })
+                    } catch (e: Throwable) {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "out_timing_error")
+                            put("modelId", modelId)
+                            put("message", "Outタイミング同期エラー: ${e.message ?: e.javaClass.simpleName}")
+                        })
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun cancelLive2dDownload() {
             runOnUiThread {
                 activeDownloadJob?.cancel()

@@ -75,6 +75,15 @@ data class Live2dThumbnailSaveResult(
     val message: String
 )
 
+data class Live2dOutTimingSyncResult(
+    val modelId: String,
+    val outEndSec: Double?,
+    val updatedAt: Long,
+    val uploaded: Boolean,
+    val timings: JSONObject,
+    val message: String
+)
+
 internal object Live2dAssetSyncManager {
 
     private const val DIR_UI_ASSETS = "ui_assets"
@@ -82,6 +91,7 @@ internal object Live2dAssetSyncManager {
     private const val DIR_CATALOG = "catalog"
     private const val DIR_THUMBS = "thumbs"
     private const val FILE_CATALOG = "live2d_catalog.json"
+    private const val FILE_OUT_TIMINGS = "live2d_out_timings.json"
     private const val DIR_ASSETS = "assets"
     private const val DIR_LIVE2D = "live2d"
     private const val MIN_THUMB_BYTES = 512
@@ -160,6 +170,102 @@ internal object Live2dAssetSyncManager {
 
     fun getCatalogThumbsDir(context: Context): File =
         File(File(resolveLocalRoot(context), DIR_CATALOG), DIR_THUMBS)
+
+    fun getOutTimingsFile(context: Context): File =
+        File(File(resolveLocalRoot(context), DIR_CATALOG), FILE_OUT_TIMINGS)
+
+    private fun sanitizeOutEndSec(raw: Any?): Double? {
+        if (raw == null || raw === JSONObject.NULL) return null
+        val d = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.trim().toDoubleOrNull()
+            else -> null
+        } ?: return null
+        if (!d.isFinite() || d <= 0.0) return null
+        val clamped = d.coerceIn(0.15, 10.0)
+        return kotlin.math.round(clamped * 100.0) / 100.0
+    }
+
+    private fun parseOutTimingsMapFromFile(file: File): JSONObject {
+        if (!file.isFile || file.length() <= 0L) return JSONObject()
+        val parsed = runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull() ?: return JSONObject()
+        val rawMap = parsed.optJSONObject("timings") ?: parsed
+        val out = JSONObject()
+        val keys = rawMap.keys()
+        while (keys.hasNext()) {
+            val id = keys.next().trim()
+            if (id.isEmpty()) continue
+            val entry = rawMap.optJSONObject(id) ?: continue
+            val updatedAt = entry.optLong("updatedAt", 0L).coerceAtLeast(0L)
+            val sec = sanitizeOutEndSec(entry.opt("outEndSec"))
+            if (updatedAt <= 0L && sec == null) continue
+            out.put(id, JSONObject().apply {
+                put("outEndSec", sec ?: JSONObject.NULL)
+                put("updatedAt", updatedAt)
+            })
+        }
+        return out
+    }
+
+    fun loadLocalOutTimings(context: Context): JSONObject =
+        parseOutTimingsMapFromFile(getOutTimingsFile(context))
+
+    private fun mergeOutTimingsMaps(localMap: JSONObject, remoteMap: JSONObject): JSONObject {
+        val merged = JSONObject()
+        val allKeys = LinkedHashSet<String>()
+        localMap.keys().forEachRemaining { k -> if (k.isNotBlank()) allKeys.add(k) }
+        remoteMap.keys().forEachRemaining { k -> if (k.isNotBlank()) allKeys.add(k) }
+        for (key in allKeys.sorted()) {
+            val lObj = localMap.optJSONObject(key)
+            val rObj = remoteMap.optJSONObject(key)
+            val winner = when {
+                lObj == null -> rObj
+                rObj == null -> lObj
+                else -> {
+                    val lTs = lObj.optLong("updatedAt", 0L)
+                    val rTs = rObj.optLong("updatedAt", 0L)
+                    when {
+                        lTs > rTs -> lObj
+                        rTs > lTs -> rObj
+                        sanitizeOutEndSec(lObj.opt("outEndSec")) != null -> lObj
+                        else -> rObj
+                    }
+                }
+            }
+            if (winner != null) {
+                val sec = sanitizeOutEndSec(winner.opt("outEndSec"))
+                val ts = winner.optLong("updatedAt", 0L).coerceAtLeast(0L)
+                merged.put(key, JSONObject().apply {
+                    put("outEndSec", sec ?: JSONObject.NULL)
+                    put("updatedAt", ts)
+                })
+            }
+        }
+        return merged
+    }
+
+    private fun outTimingsMapsEqual(a: JSONObject, b: JSONObject): Boolean {
+        if (a.length() != b.length()) return false
+        val keys = a.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val ao = a.optJSONObject(k) ?: return false
+            val bo = b.optJSONObject(k) ?: return false
+            if (ao.optLong("updatedAt", -1L) != bo.optLong("updatedAt", -1L)) return false
+            val asVal = sanitizeOutEndSec(ao.opt("outEndSec"))
+            val bsVal = sanitizeOutEndSec(bo.opt("outEndSec"))
+            if (asVal != bsVal) return false
+        }
+        return true
+    }
+
+    private fun buildOutTimingsDocumentBytes(timingsMap: JSONObject): ByteArray {
+        val doc = JSONObject().apply {
+            put("schemaVersion", 1)
+            put("timings", timingsMap)
+        }
+        return doc.toString(2).toByteArray(Charsets.UTF_8)
+    }
 
     private fun safeThumbToken(raw: String): String {
         return raw.trim()
@@ -440,6 +546,7 @@ internal object Live2dAssetSyncManager {
             put("localModels", localModels)
             put("localModelCount", localModels.length())
             put("thumbnails", scanLocalThumbnails(context))
+            put("outTimings", loadLocalOutTimings(context))
             put("localRoot", resolveLocalRoot(context).absolutePath)
         }
     }
@@ -480,6 +587,50 @@ internal object Live2dAssetSyncManager {
                     meta = catalogMeta,
                     destFile = localCatalog
                 )
+            }
+
+            // catalog/live2d_out_timings.json をキャラ単位の更新時刻マージで安全に同期する
+            runCatching {
+                val outMeta = files.firstOrNull { it.name.equals(FILE_OUT_TIMINGS, ignoreCase = true) }
+                val localMap = loadLocalOutTimings(app)
+                val remoteMap = if (outMeta != null) {
+                    val tmpFile = File(getOutTimingsFile(app).parentFile, "${FILE_OUT_TIMINGS}.remote.tmp")
+                    tmpFile.parentFile?.mkdirs()
+                    downloadFileWithRetry(
+                        accessToken = session.accessToken,
+                        meta = outMeta,
+                        destFile = tmpFile
+                    )
+                    val parsedRemote = parseOutTimingsMapFromFile(tmpFile)
+                    runCatching { tmpFile.delete() }
+                    parsedRemote
+                } else {
+                    JSONObject()
+                }
+                val mergedMap = mergeOutTimingsMaps(localMap, remoteMap)
+                if (mergedMap.length() > 0) {
+                    val mergedBytes = buildOutTimingsDocumentBytes(mergedMap)
+                    writeBytesAtomically(getOutTimingsFile(app), mergedBytes)
+                    if (!outTimingsMapsEqual(mergedMap, remoteMap)) {
+                        if (outMeta != null) {
+                            GoogleDriveClient.overwriteFileDirect(
+                                accessToken = session.accessToken,
+                                fileId = outMeta.id,
+                                fileName = FILE_OUT_TIMINGS,
+                                mimeType = "application/json",
+                                bytes = mergedBytes
+                            )
+                        } else {
+                            GoogleDriveClient.uploadFileDirect(
+                                accessToken = session.accessToken,
+                                folderId = catalogFolderId,
+                                fileName = FILE_OUT_TIMINGS,
+                                mimeType = "application/json",
+                                bytes = mergedBytes
+                            )
+                        }
+                    }
+                }
             }
 
             // catalog/thumbs サブフォルダが存在すればサムネイルも軽量差分同期する（未作成時はスキップ）
@@ -874,6 +1025,106 @@ internal object Live2dAssetSyncManager {
             relativePath = relCatalogPath,
             mtimeMs = localCatalogThumb.lastModified(),
             message = "サムネイルを端末に保存しました（Drive未接続）"
+        )
+    }
+
+    /**
+     * キャラ個別の Out アニメーション終了タイミングをローカル保存し、
+     * Drive 上の live2d_out_timings.json とキャラ単位の updatedAt マージで安全に同期する。
+     * 未同期端末が持つ空データ（キーなし）で他キャラの設定を消すことは絶対に起きない。
+     */
+    suspend fun saveAndSyncOutTiming(
+        context: Context,
+        modelId: String,
+        outEndSec: Double?,
+        updatedAtMs: Long = System.currentTimeMillis()
+    ): Live2dOutTimingSyncResult = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        val cleanId = modelId.trim()
+        if (cleanId.isEmpty()) {
+            throw IOException("モデルIDが空です")
+        }
+        val safeSec = sanitizeOutEndSec(outEndSec)
+        val ts = updatedAtMs.coerceAtLeast(System.currentTimeMillis())
+
+        // 1. ローカルへ即反映（オフラインでも設定が消えない）
+        val localEdit = JSONObject().apply {
+            put(cleanId, JSONObject().apply {
+                put("outEndSec", safeSec ?: JSONObject.NULL)
+                put("updatedAt", ts)
+            })
+        }
+        val localBefore = loadLocalOutTimings(app)
+        var currentMerged = mergeOutTimingsMaps(localEdit, localBefore)
+        writeBytesAtomically(getOutTimingsFile(app), buildOutTimingsDocumentBytes(currentMerged))
+
+        // 2. Drive が接続済みなら「最新取得 → キャラ単位マージ → 上書き保存」
+        val (webAppUrl, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+        val rootFolderId = DriveRootResolver.getRootFolderId(app)
+        var uploaded = false
+        if (webAppUrl.isNotBlank() && token.isNotBlank() && !rootFolderId.isNullOrBlank()) {
+            val syncedMap = runCatching {
+                DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
+                    val stageFolderId = resolveRemoteStageFolderId(session.accessToken, rootFolderId)
+                    val subFolders = GoogleDriveClient.listSubfoldersDirect(session.accessToken, stageFolderId)
+                    val catalogFolderId = subFolders.firstOrNull {
+                        it.second.equals(DIR_CATALOG, ignoreCase = true)
+                    }?.first ?: return@withValidSession null
+
+                    val files = GoogleDriveClient.listFolderFileMetaDirect(session.accessToken, catalogFolderId)
+                    val outMeta = files.firstOrNull { it.name.equals(FILE_OUT_TIMINGS, ignoreCase = true) }
+                    val remoteMap = if (outMeta != null) {
+                        val tmpFile = File(getOutTimingsFile(app).parentFile, "${FILE_OUT_TIMINGS}.merge.tmp")
+                        tmpFile.parentFile?.mkdirs()
+                        downloadFileWithRetry(
+                            accessToken = session.accessToken,
+                            meta = outMeta,
+                            destFile = tmpFile
+                        )
+                        val parsedRemote = parseOutTimingsMapFromFile(tmpFile)
+                        runCatching { tmpFile.delete() }
+                        parsedRemote
+                    } else {
+                        JSONObject()
+                    }
+
+                    val merged = mergeOutTimingsMaps(currentMerged, remoteMap)
+                    val bytes = buildOutTimingsDocumentBytes(merged)
+                    writeBytesAtomically(getOutTimingsFile(app), bytes)
+                    if (outMeta != null) {
+                        GoogleDriveClient.overwriteFileDirect(
+                            accessToken = session.accessToken,
+                            fileId = outMeta.id,
+                            fileName = FILE_OUT_TIMINGS,
+                            mimeType = "application/json",
+                            bytes = bytes
+                        )
+                    } else {
+                        GoogleDriveClient.uploadFileDirect(
+                            accessToken = session.accessToken,
+                            folderId = catalogFolderId,
+                            fileName = FILE_OUT_TIMINGS,
+                            mimeType = "application/json",
+                            bytes = bytes
+                        )
+                    }
+                    merged
+                }
+            }.getOrNull()
+            if (syncedMap != null) {
+                currentMerged = syncedMap
+                uploaded = true
+            }
+        }
+
+        val label = if (safeSec != null) String.format(Locale.US, "%.2f秒", safeSec) else "標準（最後まで再生）"
+        Live2dOutTimingSyncResult(
+            modelId = cleanId,
+            outEndSec = safeSec,
+            updatedAt = ts,
+            uploaded = uploaded,
+            timings = currentMerged,
+            message = if (uploaded) "Out終了タイミング(${label})を保存し Drive とマージ同期しました" else "Out終了タイミング(${label})を端末に保存しました"
         )
     }
 
