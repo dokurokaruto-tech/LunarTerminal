@@ -214,13 +214,95 @@ internal object Live2dAssetSyncManager {
         )
     }
 
+    fun scanLocalModels(context: Context): JSONArray {
+        val modelsRoot = getModelsRootDir(context)
+        val arr = JSONArray()
+        if (!modelsRoot.isDirectory) return arr
+        val dirs = modelsRoot.listFiles { f -> f.isDirectory }.orEmpty()
+            .sortedBy { it.name.lowercase(Locale.ROOT) }
+        for (dir in dirs) {
+            val topFiles = dir.listFiles().orEmpty()
+            val folderBytes = runCatching {
+                dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+            }.getOrDefault(0L)
+            val modelFiles = topFiles
+                .filter { it.isFile && it.name.endsWith(".model3.json", ignoreCase = true) && it.length() > 0L }
+                .sortedBy { it.name.lowercase(Locale.ROOT) }
+            val hasMoc = topFiles.any { it.isFile && it.name.endsWith(".moc3", ignoreCase = true) && it.length() > 0L }
+
+            if (modelFiles.isEmpty()) {
+                if (folderBytes > 0L || topFiles.isNotEmpty()) {
+                    arr.put(JSONObject().apply {
+                        put("id", "${dir.name}/_incomplete")
+                        put("folder", dir.name)
+                        put("entry", "")
+                        put("motions", JSONArray())
+                        put("triggers", JSONArray())
+                        put("sizeBytes", folderBytes)
+                        put("incomplete", true)
+                    })
+                }
+                continue
+            }
+
+            for (mf in modelFiles) {
+                val stem = mf.name.substring(0, mf.name.length - ".model3.json".length)
+                val motionsArr = JSONArray()
+                runCatching {
+                    val rootJson = JSONObject(mf.readText(Charsets.UTF_8))
+                    val motionsObj = rootJson.optJSONObject("FileReferences")?.optJSONObject("Motions")
+                    if (motionsObj != null) {
+                        val keys = motionsObj.keys()
+                        while (keys.hasNext()) {
+                            val groupName = keys.next()
+                            val groupList = motionsObj.optJSONArray(groupName) ?: continue
+                            val firstItem = groupList.optJSONObject(0) ?: continue
+                            val motionFile = firstItem.optString("File", "")
+                            val lowerGroup = groupName.lowercase(Locale.ROOT)
+                            val role = when {
+                                lowerGroup == "idle" || lowerGroup.contains("idle") -> "menu.idle"
+                                lowerGroup == "in" || lowerGroup.contains("enter") -> "menu.enter"
+                                lowerGroup == "out" -> "menu.out"
+                                lowerGroup == "ok" || lowerGroup.contains("confirm") -> "menu.confirm"
+                                else -> "menu.action"
+                            }
+                            motionsArr.put(JSONObject().apply {
+                                put("group", groupName)
+                                put("file", motionFile)
+                                put("duration", 0.0)
+                                put("fadeIn", firstItem.optDouble("FadeInTime", 0.0))
+                                put("fadeOut", firstItem.optDouble("FadeOutTime", 0.0))
+                                put("loop", role == "menu.idle")
+                                put("role", role)
+                                if (role != "menu.idle") put("nextGroup", "Idle")
+                            })
+                        }
+                    }
+                }
+                arr.put(JSONObject().apply {
+                    put("id", "${dir.name}/$stem")
+                    put("folder", dir.name)
+                    put("entry", "$DIR_ASSETS/$DIR_LIVE2D/${dir.name}/${mf.name}")
+                    put("motions", motionsArr)
+                    put("triggers", JSONArray())
+                    put("sizeBytes", folderBytes)
+                    put("incomplete", !hasMoc)
+                })
+            }
+        }
+        return arr
+    }
+
     fun buildStatusJson(context: Context): JSONObject {
         val catalogFile = getCatalogFile(context)
         val downloaded = getDownloadedFolders(context).sorted()
+        val localModels = scanLocalModels(context)
         return JSONObject().apply {
             put("hasCatalog", catalogFile.isFile && catalogFile.length() > 0L)
             put("downloadedFolders", JSONArray(downloaded))
             put("downloadedCount", downloaded.size)
+            put("localModels", localModels)
+            put("localModelCount", localModels.length())
             put("localRoot", resolveLocalRoot(context).absolutePath)
         }
     }
