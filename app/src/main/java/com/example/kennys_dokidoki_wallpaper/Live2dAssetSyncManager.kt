@@ -1,8 +1,15 @@
 package com.example.kennys_dokidoki_wallpaper
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -10,6 +17,9 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
 data class Live2dCatalogSyncResult(
@@ -37,10 +47,11 @@ data class Live2dBulkSyncResult(
 
 /**
  * Google Drive の `My digital record/ui_assets/live2d_stage/` から
- * Live2D カタログとキャラクター別アセットを端末ローカルへ同期・管理するマネージャー。
+ * Live2D カタログとキャラクター別アセットを端末ローカルへ高速同期・管理するマネージャー。
  *
- * - カタログ (`catalog/live2d_catalog.json`) を軽量同期し、全85モデルのメタデータを即利用可能にする
- * - キャラクターフォルダ (`assets/live2d/<folder>/`) は選択時のオンデマンドDLと全キャラ一括DLの両方に対応
+ * - カタログ (`catalog/live2d_catalog.json`) を軽量同期し、全モデルのメタデータを即利用可能にする
+ * - フォルダ ID キャッシュ + 並列ディレクトリ走査 + 上限付き並列ダウンロード (Semaphore) +
+ *   指数バックオフリトライにより、Drive レート制限やファイル破損などの副作用を防ぎつつ高速化する
  * - 端末保存先は永続ストレージ (`MyDigitalRecord/ui_assets/live2d_stage/`) を優先し、`.nomedia` を配置して
  *   テクスチャ画像が端末ギャラリーへ混入するのを防ぐ
  */
@@ -53,8 +64,40 @@ internal object Live2dAssetSyncManager {
     private const val DIR_ASSETS = "assets"
     private const val DIR_LIVE2D = "live2d"
 
+    // Google Drive API の安全圏で最大スループットを出す並列度設定
+    private const val MAX_CONCURRENT_FILE_DOWNLOADS = 6
+    private const val MAX_CONCURRENT_META_REQUESTS = 6
+    private const val MAX_CONCURRENT_BULK_FOLDERS = 3
+    private const val MAX_DOWNLOAD_RETRIES = 3
+    private const val PROGRESS_THROTTLE_MS = 120L
+
     @Volatile
     private var cachedRootDir: File? = null
+
+    // リモートフォルダ ID キャッシュ（毎回の 4〜5 段階 API 辿りを省略）
+    @Volatile
+    private var cachedDriveRootKey: String? = null
+    @Volatile
+    private var cachedStageFolderId: String? = null
+    @Volatile
+    private var cachedLive2dFolderId: String? = null
+    private val cachedModelFolderIds = ConcurrentHashMap<String, String>()
+
+    fun invalidateRemoteFolderCache() {
+        cachedDriveRootKey = null
+        cachedStageFolderId = null
+        cachedLive2dFolderId = null
+        cachedModelFolderIds.clear()
+    }
+
+    private fun ensureCacheRoot(rootFolderId: String) {
+        if (cachedDriveRootKey != rootFolderId) {
+            cachedDriveRootKey = rootFolderId
+            cachedStageFolderId = null
+            cachedLive2dFolderId = null
+            cachedModelFolderIds.clear()
+        }
+    }
 
     fun resolveLocalRoot(context: Context): File {
         cachedRootDir?.let { if (it.isDirectory && it.canWrite()) return it }
@@ -158,18 +201,14 @@ internal object Live2dAssetSyncManager {
 
             val localCatalog = getCatalogFile(app)
             localCatalog.parentFile?.mkdirs()
-            val unchanged = localCatalog.isFile &&
-                catalogMeta.md5Checksum.isNotBlank() &&
-                md5OfFile(localCatalog) == catalogMeta.md5Checksum
+            val unchanged = isLocalFileUpToDate(localCatalog, catalogMeta)
 
             if (!unchanged) {
                 onStatus?.invoke("Live2D カタログをダウンロード中...")
-                GoogleDriveClient.downloadFileDirect(
+                downloadFileWithRetry(
                     accessToken = session.accessToken,
-                    fileId = catalogMeta.id,
-                    destFile = localCatalog,
-                    expectedMd5 = catalogMeta.md5Checksum.takeIf { it.isNotBlank() },
-                    expectedSizeBytes = catalogMeta.sizeBytes.takeIf { it > 0L }
+                    meta = catalogMeta,
+                    destFile = localCatalog
                 )
             }
 
@@ -206,21 +245,20 @@ internal object Live2dAssetSyncManager {
         val rootFolderId = DriveRootResolver.getRootFolderId(app)
             ?: throw IOException("My digital record フォルダが未設定です。")
 
-        onProgress?.invoke("$safeFolder の準備中...")
+        onProgress?.invoke("$safeFolder のファイル構成を取得中...")
         DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
-            val live2dFolderId = resolveRemoteAssetsLive2dFolderId(session.accessToken, rootFolderId)
-            val modelFolders = GoogleDriveClient.listSubfoldersDirect(session.accessToken, live2dFolderId)
-            val targetRemoteId = modelFolders.firstOrNull {
-                it.second.equals(safeFolder, ignoreCase = true)
-            }?.first ?: throw IOException("Drive にキャラクターフォルダ「$safeFolder」が見つかりません。")
-
+            val targetRemoteId = resolveRemoteModelFolderId(session.accessToken, rootFolderId, safeFolder)
             val localFolder = File(getModelsRootDir(app), safeFolder)
-            val stats = syncRemoteFolderRecursive(
+            val downloadSemaphore = Semaphore(MAX_CONCURRENT_FILE_DOWNLOADS)
+            val metaSemaphore = Semaphore(MAX_CONCURRENT_META_REQUESTS)
+
+            val stats = syncRemoteFolderParallel(
                 accessToken = session.accessToken,
                 remoteFolderId = targetRemoteId,
                 localDir = localFolder,
                 labelPrefix = safeFolder,
-                depth = 0,
+                downloadSemaphore = downloadSemaphore,
+                metaSemaphore = metaSemaphore,
                 onProgress = onProgress
             )
             Live2dFolderSyncResult(
@@ -254,37 +292,71 @@ internal object Live2dAssetSyncManager {
             val modelFolders = GoogleDriveClient.listSubfoldersDirect(session.accessToken, live2dFolderId)
                 .sortedBy { it.second.lowercase(Locale.US) }
 
-            val total = modelFolders.size
-            var synced = 0
-            var totalDownloaded = 0
-            var totalSkipped = 0
-
-            modelFolders.forEachIndexed { idx, (remoteId, rawName) ->
-                coroutineContext.ensureActive()
-                val safeFolder = sanitizeSegment(rawName)
-                if (safeFolder.isEmpty()) return@forEachIndexed
-                onProgress?.invoke(idx, total, safeFolder, "同期中 (${idx + 1}/$total): $safeFolder")
-                val localFolder = File(getModelsRootDir(app), safeFolder)
-                val stats = syncRemoteFolderRecursive(
-                    accessToken = session.accessToken,
-                    remoteFolderId = remoteId,
-                    localDir = localFolder,
-                    labelPrefix = "$safeFolder (${idx + 1}/$total)",
-                    depth = 0
-                ) { detail ->
-                    onProgress?.invoke(idx, total, safeFolder, detail)
-                }
-                totalDownloaded += stats.downloaded
-                totalSkipped += stats.skipped
-                synced++
+            // フォルダ一覧をキャッシュにも反映
+            ensureCacheRoot(rootFolderId)
+            modelFolders.forEach { (id, name) ->
+                val clean = sanitizeSegment(name).lowercase(Locale.US)
+                if (clean.isNotEmpty()) cachedModelFolderIds[clean] = id
             }
+
+            val total = modelFolders.size
+            val completedFolders = AtomicInteger(0)
+            val totalDownloaded = AtomicInteger(0)
+            val totalSkipped = AtomicInteger(0)
+            val lastEmitMs = AtomicLong(0L)
+
+            // フォルダ単位で最大3並列、ファイル全体で最大6並列に制限してパイプラインを常時稼働させる
+            val folderSemaphore = Semaphore(MAX_CONCURRENT_BULK_FOLDERS)
+            val downloadSemaphore = Semaphore(MAX_CONCURRENT_FILE_DOWNLOADS)
+            val metaSemaphore = Semaphore(MAX_CONCURRENT_META_REQUESTS)
+
+            coroutineScope {
+                val jobs = modelFolders.map { (remoteId, rawName) ->
+                    async(Dispatchers.IO) {
+                        val safeFolder = sanitizeSegment(rawName)
+                        if (safeFolder.isEmpty()) return@async
+                        folderSemaphore.withPermit {
+                            coroutineContext.ensureActive()
+                            val localFolder = File(getModelsRootDir(app), safeFolder)
+                            val stats = syncRemoteFolderParallel(
+                                accessToken = session.accessToken,
+                                remoteFolderId = remoteId,
+                                localDir = localFolder,
+                                labelPrefix = safeFolder,
+                                downloadSemaphore = downloadSemaphore,
+                                metaSemaphore = metaSemaphore
+                            ) { detail ->
+                                val now = System.currentTimeMillis()
+                                val prev = lastEmitMs.get()
+                                if (now - prev >= PROGRESS_THROTTLE_MS && lastEmitMs.compareAndSet(prev, now)) {
+                                    onProgress?.invoke(completedFolders.get(), total, safeFolder, detail)
+                                }
+                            }
+                            totalDownloaded.addAndGet(stats.downloaded)
+                            totalSkipped.addAndGet(stats.skipped)
+                            val done = completedFolders.incrementAndGet()
+                            onProgress?.invoke(
+                                done,
+                                total,
+                                safeFolder,
+                                "完了 ($done/$total): $safeFolder（新規${stats.downloaded} / 既存${stats.skipped}）"
+                            )
+                        }
+                    }
+                }
+                jobs.awaitAll()
+            }
+
+            val synced = completedFolders.get()
+            val dlCount = totalDownloaded.get()
+            val skipCount = totalSkipped.get()
             onProgress?.invoke(total, total, "", "全${synced}フォルダの同期が完了しました")
             Live2dBulkSyncResult(
                 totalFolders = total,
                 syncedFolders = synced,
-                downloadedFiles = totalDownloaded,
-                skippedFiles = totalSkipped,
-                message = "全${synced}キャラフォルダを同期完了（新規${totalDownloaded}件 / スキップ${totalSkipped}件）"
+                downloadedFiles = dlCount,
+                skippedFiles = skipCount,
+                message = "全${synced}キャラフォルダを同期完了（新規${dlCount}件 / スキップ${skipCount}件）"
             )
         }
     }
@@ -293,6 +365,9 @@ internal object Live2dAssetSyncManager {
         accessToken: String,
         rootFolderId: String
     ): String {
+        ensureCacheRoot(rootFolderId)
+        cachedStageFolderId?.let { return it }
+
         val topSubfolders = GoogleDriveClient.listSubfoldersDirect(accessToken, rootFolderId)
         val uiAssetsFolder = topSubfolders.firstOrNull {
             it.second.equals(DIR_UI_ASSETS, ignoreCase = true) ||
@@ -305,14 +380,20 @@ internal object Live2dAssetSyncManager {
                     it.second.equals("live2d_assets", ignoreCase = true) ||
                     it.second.equals("live2d assets", ignoreCase = true)
             }
-            if (stage != null) return stage.first
+            if (stage != null) {
+                cachedStageFolderId = stage.first
+                return stage.first
+            }
         }
         // フォールバック: 旧パス `My digital record/live2d assets`
         val legacy = topSubfolders.firstOrNull {
             it.second.equals("live2d assets", ignoreCase = true) ||
                 it.second.equals(DIR_LIVE2D_STAGE, ignoreCase = true)
         }
-        if (legacy != null) return legacy.first
+        if (legacy != null) {
+            cachedStageFolderId = legacy.first
+            return legacy.first
+        }
 
         throw IOException("Drive に ui_assets/live2d_stage フォルダが見つかりません。PC側 Drive の同期完了を確認してください。")
     }
@@ -321,6 +402,9 @@ internal object Live2dAssetSyncManager {
         accessToken: String,
         rootFolderId: String
     ): String {
+        ensureCacheRoot(rootFolderId)
+        cachedLive2dFolderId?.let { return it }
+
         val stageFolderId = resolveRemoteStageFolderId(accessToken, rootFolderId)
         val stageChildren = GoogleDriveClient.listSubfoldersDirect(accessToken, stageFolderId)
         val assetsFolder = stageChildren.firstOrNull { it.second.equals(DIR_ASSETS, ignoreCase = true) }
@@ -328,68 +412,215 @@ internal object Live2dAssetSyncManager {
         val assetsChildren = GoogleDriveClient.listSubfoldersDirect(accessToken, assetsFolder.first)
         val live2dFolder = assetsChildren.firstOrNull { it.second.equals(DIR_LIVE2D, ignoreCase = true) }
             ?: throw IOException("Drive に ui_assets/live2d_stage/assets/live2d が見つかりません。")
+        cachedLive2dFolderId = live2dFolder.first
         return live2dFolder.first
     }
 
-    private data class SyncStats(var downloaded: Int = 0, var skipped: Int = 0)
+    private suspend fun resolveRemoteModelFolderId(
+        accessToken: String,
+        rootFolderId: String,
+        safeFolder: String
+    ): String {
+        ensureCacheRoot(rootFolderId)
+        val key = safeFolder.lowercase(Locale.US)
+        cachedModelFolderIds[key]?.let { return it }
 
-    private suspend fun syncRemoteFolderRecursive(
+        val live2dFolderId = resolveRemoteAssetsLive2dFolderId(accessToken, rootFolderId)
+        val modelFolders = GoogleDriveClient.listSubfoldersDirect(accessToken, live2dFolderId)
+        modelFolders.forEach { (id, name) ->
+            val clean = sanitizeSegment(name).lowercase(Locale.US)
+            if (clean.isNotEmpty()) cachedModelFolderIds[clean] = id
+        }
+        return cachedModelFolderIds[key]
+            ?: throw IOException("Drive にキャラクターフォルダ「$safeFolder」が見つかりません。")
+    }
+
+    private data class SyncStats(val downloaded: Int, val skipped: Int)
+
+    private data class RemoteFileTask(
+        val meta: DriveFileMeta,
+        val destFile: File,
+        val displayName: String
+    )
+
+    /**
+     * サブフォルダ構造を並列に走査して全ファイル一覧を集め、
+     * 既存ファイルの高速スキップ判定のうえ、上限付き並列ダウンロードを実行する。
+     */
+    private suspend fun syncRemoteFolderParallel(
         accessToken: String,
         remoteFolderId: String,
         localDir: File,
         labelPrefix: String,
-        depth: Int,
+        downloadSemaphore: Semaphore,
+        metaSemaphore: Semaphore,
         onProgress: ((String) -> Unit)? = null
-    ): SyncStats {
-        val stats = SyncStats()
-        if (depth > 4) return stats
+    ): SyncStats = coroutineScope {
+        val tasks = collectRemoteFileTasksRecursive(
+            accessToken = accessToken,
+            remoteFolderId = remoteFolderId,
+            localDir = localDir,
+            depth = 0,
+            metaSemaphore = metaSemaphore
+        )
+        if (tasks.isEmpty()) return@coroutineScope SyncStats(0, 0)
+
+        val totalFiles = tasks.size
+        val downloaded = AtomicInteger(0)
+        val skipped = AtomicInteger(0)
+        val finished = AtomicInteger(0)
+        val lastEmitMs = AtomicLong(0L)
+
+        fun emitProgress(fileName: String, force: Boolean = false) {
+            val cb = onProgress ?: return
+            val now = System.currentTimeMillis()
+            val prev = lastEmitMs.get()
+            if (force || (now - prev >= PROGRESS_THROTTLE_MS && lastEmitMs.compareAndSet(prev, now))) {
+                val done = finished.get()
+                cb("$labelPrefix: $done/$totalFiles ($fileName)")
+            }
+        }
+
+        val jobs = tasks.map { task ->
+            async(Dispatchers.IO) {
+                coroutineContext.ensureActive()
+                if (isLocalFileUpToDate(task.destFile, task.meta)) {
+                    skipped.incrementAndGet()
+                    finished.incrementAndGet()
+                    emitProgress(task.displayName)
+                    return@async
+                }
+                downloadSemaphore.withPermit {
+                    coroutineContext.ensureActive()
+                    emitProgress(task.displayName)
+                    downloadFileWithRetry(
+                        accessToken = accessToken,
+                        meta = task.meta,
+                        destFile = task.destFile
+                    )
+                    downloaded.incrementAndGet()
+                    finished.incrementAndGet()
+                    emitProgress(task.displayName)
+                }
+            }
+        }
+        jobs.awaitAll()
+        emitProgress("完了", force = true)
+        SyncStats(downloaded = downloaded.get(), skipped = skipped.get())
+    }
+
+    private suspend fun collectRemoteFileTasksRecursive(
+        accessToken: String,
+        remoteFolderId: String,
+        localDir: File,
+        depth: Int,
+        metaSemaphore: Semaphore
+    ): List<RemoteFileTask> = coroutineScope {
+        if (depth > 4) return@coroutineScope emptyList()
         if (!localDir.exists()) localDir.mkdirs()
 
-        val childFolders = GoogleDriveClient.listSubfoldersDirect(accessToken, remoteFolderId)
-        val childFolderIds = childFolders.map { it.first }.toSet()
-        val files = GoogleDriveClient.listFolderFileMetaDirect(accessToken, remoteFolderId)
-            .filter { it.id !in childFolderIds }
-
-        files.forEachIndexed { idx, meta ->
-            coroutineContext.ensureActive()
-            val safeName = sanitizeSegment(meta.name)
-            if (safeName.isEmpty()) return@forEachIndexed
-            val destFile = File(localDir, safeName)
-            val alreadyValid = destFile.isFile && (
-                (meta.md5Checksum.isNotBlank() && md5OfFile(destFile) == meta.md5Checksum) ||
-                    (meta.md5Checksum.isBlank() && meta.sizeBytes > 0L && destFile.length() == meta.sizeBytes)
-                )
-            if (alreadyValid) {
-                stats.skipped++
-                return@forEachIndexed
+        // フォルダ一覧とファイル一覧を同時に取得して往復レイテンシを半減
+        val childFoldersDeferred = async(Dispatchers.IO) {
+            metaSemaphore.withPermit {
+                GoogleDriveClient.listSubfoldersDirect(accessToken, remoteFolderId)
             }
-            onProgress?.invoke("$labelPrefix: $safeName (${idx + 1}/${files.size})")
-            GoogleDriveClient.downloadFileDirect(
-                accessToken = accessToken,
-                fileId = meta.id,
-                destFile = destFile,
-                expectedMd5 = meta.md5Checksum.takeIf { it.isNotBlank() },
-                expectedSizeBytes = meta.sizeBytes.takeIf { it > 0L }
-            )
-            stats.downloaded++
+        }
+        val filesDeferred = async(Dispatchers.IO) {
+            metaSemaphore.withPermit {
+                GoogleDriveClient.listFolderFileMetaDirect(accessToken, remoteFolderId)
+            }
         }
 
-        childFolders.forEach { (childId, childName) ->
-            coroutineContext.ensureActive()
-            val safeChild = sanitizeSegment(childName)
-            if (safeChild.isEmpty() || safeChild.startsWith(".")) return@forEach
-            val childStats = syncRemoteFolderRecursive(
-                accessToken = accessToken,
-                remoteFolderId = childId,
-                localDir = File(localDir, safeChild),
-                labelPrefix = "$labelPrefix/$safeChild",
-                depth = depth + 1,
-                onProgress = onProgress
-            )
-            stats.downloaded += childStats.downloaded
-            stats.skipped += childStats.skipped
+        val childFolders = childFoldersDeferred.await()
+        val childFolderIds = childFolders.map { it.first }.toSet()
+        val files = filesDeferred.await().filter { it.id !in childFolderIds }
+
+        val localTasks = ArrayList<RemoteFileTask>(files.size)
+        files.forEach { meta ->
+            val safeName = sanitizeSegment(meta.name)
+            if (safeName.isNotEmpty()) {
+                localTasks.add(
+                    RemoteFileTask(
+                        meta = meta,
+                        destFile = File(localDir, safeName),
+                        displayName = safeName
+                    )
+                )
+            }
         }
-        return stats
+
+        if (childFolders.isEmpty()) return@coroutineScope localTasks
+
+        val nestedLists = childFolders.mapNotNull { (childId, childName) ->
+            val safeChild = sanitizeSegment(childName)
+            if (safeChild.isEmpty() || safeChild.startsWith(".")) return@mapNotNull null
+            async(Dispatchers.IO) {
+                coroutineContext.ensureActive()
+                collectRemoteFileTasksRecursive(
+                    accessToken = accessToken,
+                    remoteFolderId = childId,
+                    localDir = File(localDir, safeChild),
+                    depth = depth + 1,
+                    metaSemaphore = metaSemaphore
+                )
+            }
+        }.awaitAll()
+
+        nestedLists.forEach { localTasks.addAll(it) }
+        localTasks
+    }
+
+    private fun isLocalFileUpToDate(destFile: File, meta: DriveFileMeta): Boolean {
+        if (!destFile.isFile) return false
+        // サイズ不一致なら MD5 計算を飛ばして即座にダウンロード対象とする
+        if (meta.sizeBytes > 0L && destFile.length() != meta.sizeBytes) return false
+        if (meta.md5Checksum.isNotBlank()) {
+            return md5OfFile(destFile) == meta.md5Checksum
+        }
+        return meta.sizeBytes > 0L && destFile.length() == meta.sizeBytes
+    }
+
+    private suspend fun downloadFileWithRetry(
+        accessToken: String,
+        meta: DriveFileMeta,
+        destFile: File
+    ) {
+        var attempt = 0
+        var lastError: Throwable? = null
+        while (attempt < MAX_DOWNLOAD_RETRIES) {
+            coroutineContext.ensureActive()
+            try {
+                GoogleDriveClient.downloadFileDirect(
+                    accessToken = accessToken,
+                    fileId = meta.id,
+                    destFile = destFile,
+                    expectedMd5 = meta.md5Checksum.takeIf { it.isNotBlank() },
+                    expectedSizeBytes = meta.sizeBytes.takeIf { it > 0L }
+                )
+                return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                lastError = e
+                attempt++
+                if (attempt >= MAX_DOWNLOAD_RETRIES || !isRetryableDownloadError(e)) {
+                    throw e
+                }
+                // 429 / 一時的な通信エラー時に段階的に待機して安全にリトライ
+                val backoffMs = (450L * (1 shl (attempt - 1))) + (attempt * 120L)
+                delay(backoffMs)
+            }
+        }
+        throw lastError ?: IOException("ダウンロードに失敗しました: ${meta.name}")
+    }
+
+    private fun isRetryableDownloadError(e: Throwable): Boolean {
+        val msg = e.message.orEmpty()
+        if (msg.contains("401") || msg.contains("403") || msg.contains("404")) {
+            // 403 でも userRateLimitExceeded / rateLimitExceeded の場合はリトライ可
+            return msg.contains("rateLimit", ignoreCase = true) || msg.contains("429")
+        }
+        return true
     }
 
     private fun md5OfFile(file: File): String {
