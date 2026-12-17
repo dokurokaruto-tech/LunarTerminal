@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "packId": "vivid_wave_ver05_shutter",
+  "source": "kfc2020_ver05/shutter",
+  "animations": {
+    "shutter0": {
+      "style": "pink_stripe",
+      "fps": 60,
+      "totalFrames": 226,
+      "labels": {
+        "in": 0,
+        "end_in": 65,
+        "loop": 66,
+        "loop_end": 201,
+        "out": 202,
+        "out_end": 226
+      },
+      "image": "",
+      "title": "VIVID WAVE",
+      "subtitle": "PINK STRIPE TRANSITION // VER.05"
+    },
+    "shutter1": {
+      "style": "dark_chara",
+      "fps": 60,
+      "totalFrames": 270,
+      "labels": {
+        "in": 0,
+        "end_in": 89,
+        "loop": 90,
+        "loop_end": 210,
+        "out": 211,
+        "out_end": 270
+      },
+      "image": "assets/shutter/chara_dark.webp",
+      "title": "VIVID WAVE",
+      "subtitle": "DARK SHUTTER // SYSTEM LINK"
+    },
+    "shutter2": {
+      "style": "light_chara",
+      "fps": 60,
+      "totalFrames": 270,
+      "labels": {
+        "in": 0,
+        "end_in": 89,
+        "loop": 90,
+        "loop_end": 210,
+        "out": 211,
+        "out_end": 270
+      },
+      "image": "assets/shutter/chara_light.webp",
+      "title": "VIVID WAVE",
+      "subtitle": "WHITE SHUTTER // NOW LOADING"
+    },
+    "shutter3": {
+      "style": "pink_wipe",
+      "fps": 60,
+      "totalFrames": 180,
+      "labels": {
+        "in": 0,
+        "end_in": 50,
+        "loop": 66,
+        "loop_end": 140,
+        "out": 141,
+        "out_end": 180
+      },
+      "image": "",
+      "title": "VIVID WAVE",
+      "subtitle": "STAGE WIPE // FAST TRANSITION"
+    }
+  }
+}

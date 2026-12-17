@@ -36,6 +36,8 @@ class KennysApplication : Application() {
         runCatching { DeviceProfileStore.syncRegistryIfAppVersionChangedAsync(this) }
         // 開いていない間は心拍・監視・RAM画像を全て捨てる省電力思想の入り口。
         AppPowerGovernor.install(this)
+        // アプリ内全画面の演出オーバーレイ機構（システムオーバーレイ権限不要）を登録
+        TransitionOverlayManager.install(this)
     }
 
     override fun onTrimMemory(level: Int) {

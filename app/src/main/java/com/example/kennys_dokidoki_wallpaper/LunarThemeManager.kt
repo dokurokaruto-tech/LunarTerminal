@@ -914,7 +914,8 @@ internal object LunarThemeManager {
         return lower.endsWith(".wasm") ||
             lower.endsWith(".woff2") ||
             lower.endsWith(".ttf") ||
-            lower.endsWith(".otf")
+            lower.endsWith(".otf") ||
+            lower.endsWith(".webm")
     }
 }
 
@@ -939,6 +940,7 @@ private class ThemePreviewCanvasView(
         if (w <= 0f || h <= 0f) return
 
         when {
+            themeId == "live2d_vivid_wave" -> drawVividWavePreview(canvas, w, h)
             themeId == "live2d_disco" -> drawLive2dDiscoPreview(canvas, w, h)
             themeId == "night_desk" -> drawNightDeskPreview(canvas, w, h)
             section == ThemeTargetSection.MENU -> drawDefaultMenuPreview(canvas, w, h)
@@ -1169,5 +1171,75 @@ private class ThemePreviewCanvasView(
         paint.color = 0xFFF72585.toInt()
         rect.set(w * 0.64f, h * 0.82f, w * 0.86f, h * 0.89f)
         canvas.drawRoundRect(rect, w * 0.035f, w * 0.035f, paint)
+    }
+
+    private fun drawVividWavePreview(canvas: Canvas, w: Float, h: Float) {
+        // ダークベース (#0b0b0b)
+        paint.shader = null
+        paint.color = 0xFF0B0B0B.toInt()
+        canvas.drawRect(0f, 0f, w, h, paint)
+
+        // 45° ピンク斜めストライプ
+        canvas.save()
+        canvas.rotate(-45f, w * 0.5f, h * 0.5f)
+        val sw = w * 0.12f
+        var x = -h
+        var idx = 0
+        while (x < w + h) {
+            paint.color = if (idx % 2 == 0) 0xFF280D1C.toInt() else 0xFF42112B.toInt()
+            canvas.drawRect(x, -h, x + sw, h * 2f, paint)
+            x += sw * 2f
+            idx++
+        }
+        canvas.restore()
+
+        // 斜めプライマリピンク帯 (#ff2e86) + シアン技術線 (#10c0c0)
+        canvas.save()
+        canvas.translate(w * 0.5f, h * 0.60f)
+        canvas.rotate(-22f)
+        paint.color = 0xFFFF2E86.toInt()
+        canvas.drawRect(-w, -h * 0.075f, w, h * 0.075f, paint)
+        paint.color = 0xFFFFFFFF.toInt()
+        canvas.drawRect(-w, -h * 0.082f, w, -h * 0.075f, paint)
+        paint.color = 0xFF10C0C0.toInt()
+        canvas.drawRect(-w, h * 0.075f, w, h * 0.088f, paint)
+        canvas.restore()
+
+        // 中央の六角形エンブレム
+        val hexPath = android.graphics.Path()
+        val cx = w * 0.50f
+        val cy = h * 0.34f
+        val r = w * 0.22f
+        for (i in 0 until 6) {
+            val rad = Math.toRadians(i * 60.0 - 30.0)
+            val px = cx + (kotlin.math.cos(rad) * r).toFloat()
+            val py = cy + (kotlin.math.sin(rad) * r).toFloat()
+            if (i == 0) hexPath.moveTo(px, py) else hexPath.lineTo(px, py)
+        }
+        hexPath.close()
+        paint.color = 0x55FF2E86
+        canvas.drawPath(hexPath, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = w * 0.022f
+        paint.color = 0xFF10C0C0.toInt()
+        canvas.drawPath(hexPath, paint)
+        paint.style = Paint.Style.FILL
+
+        // 下部斜めカットメニューパネル
+        val dockPath = android.graphics.Path().apply {
+            moveTo(w * 0.08f, h * 0.80f)
+            lineTo(w * 0.96f, h * 0.77f)
+            lineTo(w * 0.92f, h * 0.91f)
+            lineTo(w * 0.04f, h * 0.94f)
+            close()
+        }
+        paint.color = 0xE614141A.toInt()
+        canvas.drawPath(dockPath, paint)
+        paint.color = 0xFFFF2E86.toInt()
+        canvas.drawCircle(w * 0.50f, h * 0.855f, w * 0.068f, paint)
+        paint.color = 0xFF10C0C0.toInt()
+        canvas.drawCircle(w * 0.24f, h * 0.865f, w * 0.045f, paint)
+        paint.color = 0xFFFF7AB8.toInt()
+        canvas.drawCircle(w * 0.76f, h * 0.845f, w * 0.045f, paint)
     }
 }

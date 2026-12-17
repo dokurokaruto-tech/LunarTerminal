@@ -1,0 +1,11 @@
+{
+  "id": "live2d_vivid_wave",
+  "name": "VIVID WAVE Stage",
+  "description": "ビビッドピンク×白黒×シアンの斜め45°幾何学UI・シャッター演出(shutter0..3)・Drive同期Live2Dを備えたカスタムメニュー",
+  "version": "1.0",
+  "author": "LunarTerminal",
+  "orientation": "portrait",
+  "supports": [
+    "menu"
+  ]
+}

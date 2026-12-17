@@ -62,6 +62,7 @@ class MenuThemeActivity : AppCompatActivity() {
     private var bottomInsetDp: Int = 18
     private var activeDownloadJob: Job? = null
     private var hasPausedOnce = false
+    private var pendingLoadOverlayToken: String? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -275,6 +276,11 @@ class MenuThemeActivity : AppCompatActivity() {
             openDefaultMenuAndFinish(forceDefault = false)
             return
         }
+        pendingLoadOverlayToken = TransitionOverlayManager.trigger(
+            type = TransitionTriggerType.LIFECYCLE,
+            target = TransitionOverlayConfig.TARGET_SCREEN_LOAD_START,
+            activity = this
+        )
         webView.loadUrl("https://lunar.local/theme/index.html")
     }
 
@@ -331,6 +337,14 @@ class MenuThemeActivity : AppCompatActivity() {
                     else -> emptyNotFound()
                 }
             }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                pendingLoadOverlayToken?.let { token ->
+                    TransitionOverlayManager.markTargetReady(token)
+                    pendingLoadOverlayToken = null
+                }
+            }
         }
     }
 
@@ -359,6 +373,7 @@ class MenuThemeActivity : AppCompatActivity() {
             lower.endsWith(".png") -> "image/png"
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
             lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".webm") -> "video/webm"
             lower.endsWith(".wasm") -> "application/wasm"
             lower.endsWith(".woff2") -> "font/woff2"
             else -> "application/octet-stream"
@@ -464,7 +479,13 @@ class MenuThemeActivity : AppCompatActivity() {
                 if (!LunarThemeManager.hasActiveMenuTheme(this)) {
                     openDefaultMenuAndFinish(forceDefault = false)
                 } else if (nextId != activeThemeId) {
-                    loadActiveTheme()
+                    TransitionOverlayManager.trigger(
+                        type = TransitionTriggerType.FEATURE_LAUNCH,
+                        target = TransitionOverlayConfig.TARGET_FEATURE_THEME_SWITCH,
+                        activity = this
+                    ) {
+                        loadActiveTheme()
+                    }
                 }
             }
         )
@@ -516,8 +537,76 @@ class MenuThemeActivity : AppCompatActivity() {
         fun openSection(sectionKey: String) {
             runOnUiThread {
                 val section = HomeSection.of(sectionKey)
-                startActivity(intentFor(section))
+                val targetIntent = intentFor(section)
+                TransitionOverlayManager.trigger(
+                    type = TransitionTriggerType.UI_ACTION,
+                    target = TransitionOverlayConfig.TARGET_MENU_ICON_TAP,
+                    activity = this@MenuThemeActivity
+                ) {
+                    if (!isFinishing && !isDestroyed) {
+                        startActivity(targetIntent)
+                    }
+                }
             }
+        }
+
+        @JavascriptInterface
+        fun openAiChat() {
+            runOnUiThread {
+                val chatIntent = Intent(this@MenuThemeActivity, ChatOverlayActivity::class.java)
+                val token = TransitionOverlayManager.trigger(
+                    type = TransitionTriggerType.UI_ACTION,
+                    target = TransitionOverlayConfig.TARGET_HOME_AI_CHAT_GESTURE,
+                    activity = this@MenuThemeActivity
+                ) {
+                    if (!isFinishing && !isDestroyed) {
+                        startActivity(chatIntent)
+                    }
+                }
+                if (token != null) {
+                    window.decorView.postDelayed({
+                        TransitionOverlayManager.markTargetReady(token)
+                    }, 320L)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun openOverlaySettings() {
+            runOnUiThread {
+                TransitionOverlaySettingsDialog.show(this@MenuThemeActivity)
+            }
+        }
+
+        @JavascriptInterface
+        fun triggerOverlay(triggerType: String, triggerTarget: String): String {
+            var token = ""
+            runOnUiThread {
+                token = TransitionOverlayManager.trigger(
+                    type = TransitionTriggerType.fromWire(triggerType),
+                    target = triggerTarget,
+                    activity = this@MenuThemeActivity
+                ).orEmpty()
+            }
+            return token
+        }
+
+        @JavascriptInterface
+        fun previewOverlayAnimation(animationId: String) {
+            runOnUiThread {
+                TransitionOverlayManager.playPreview(
+                    activity = this@MenuThemeActivity,
+                    animationId = animationId,
+                    minDurationMs = 950L,
+                    blockInput = true,
+                    fallback = TransitionFallbackPolicy.PROCEDURAL
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun markOverlayTargetReady(token: String) {
+            TransitionOverlayManager.markTargetReady(token.takeIf { it.isNotBlank() })
         }
 
         @JavascriptInterface

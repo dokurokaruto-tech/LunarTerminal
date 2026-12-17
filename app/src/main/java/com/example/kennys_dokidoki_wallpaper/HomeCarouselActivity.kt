@@ -245,10 +245,19 @@ class HomeCarouselActivity : AppCompatActivity() {
     }
 
     private fun launchSection(section: HomeSection, source: View) {
+        val targetIntent = intentFor(section)
         val options = ActivityOptionsCompat.makeScaleUpAnimation(
             source, 0, 0, source.width, source.height
         )
-        startActivity(intentFor(section), options.toBundle())
+        TransitionOverlayManager.trigger(
+            type = TransitionTriggerType.UI_ACTION,
+            target = TransitionOverlayConfig.TARGET_MENU_ICON_TAP,
+            activity = this
+        ) {
+            if (!isFinishing && !isDestroyed) {
+                startActivity(targetIntent, options.toBundle())
+            }
+        }
     }
 
     /** 専用画面を持つ機能はその Activity へ、それ以外は MainActivity の該当画面へ */

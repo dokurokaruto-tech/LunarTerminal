@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+  <title>VIVID WAVE Stage</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body class="tone-dark">
+  <canvas id="vividBg" aria-hidden="true"></canvas>
+
+  <!-- Fallback static illustration + VIVID WAVE emblem (visible when Live2D model is not loaded) -->
+  <div id="fallbackStage" class="fallback-stage" aria-hidden="true">
+    <div class="fallback-hex-ring"></div>
+    <img id="fallbackArt" class="fallback-art" src="./assets/shutter/chara_dark.webp" alt="" />
+    <div class="fallback-badge">VIVID WAVE // STANDBY MODE</div>
+  </div>
+
+  <!-- Live2D Stage -->
+  <div id="stageWrap" class="stage-wrap">
+    <canvas id="live2dCanvas"></canvas>
+    <div id="stageTapLayer" class="stage-tap-layer" aria-label="キャラクターをタップ・上スワイプでAIチャット"></div>
+  </div>
+
+  <!-- Top-Left Skewed VIVID WAVE Navigator Plaque -->
+  <header class="top-hud">
+    <div class="vw-plaque">
+      <button id="btnPrevChar" class="plaque-nav-btn" type="button" aria-label="前のキャラ">
+        <span class="unskew">◀</span>
+      </button>
+      <button id="btnCharPicker" class="plaque-main" type="button">
+        <div class="unskew">
+          <div class="plaque-kicker">
+            <span id="charStatusDot" class="status-hex"></span>
+            <span>VIVID WAVE // NAVIGATOR</span>
+          </div>
+          <div id="charNameLabel" class="plaque-name">STANDBY ART</div>
+          <div class="plaque-sub">
+            <span id="motionBadge">LIVE2D READY</span>
+          </div>
+        </div>
+      </button>
+      <button id="btnNextChar" class="plaque-nav-btn" type="button" aria-label="次のキャラ">
+        <span class="unskew">▶</span>
+      </button>
+    </div>
+    <button id="btnQuickAiChat" class="vw-chat-pill" type="button" aria-label="AIチャットを起動">
+      <span class="unskew">▲ AI CHAT</span>
+    </button>
+  </header>
+
+  <!-- Right-Edge Skewed Action Rail -->
+  <aside class="side-rail" aria-label="ステージ操作">
+    <button id="btnRailCast" class="rail-btn" type="button">
+      <span class="unskew rail-inner"><strong>CAST</strong><small>キャラ</small></span>
+    </button>
+    <button id="btnToggleMotions" class="rail-btn" type="button">
+      <span class="unskew rail-inner"><strong>ACT</strong><small>動作</small></span>
+    </button>
+    <button id="btnOpenOverlay" class="rail-btn accent-cyan" type="button">
+      <span class="unskew rail-inner"><strong>FX</strong><small>演出</small></span>
+    </button>
+    <button id="btnToggleTone" class="rail-btn" type="button">
+      <span class="unskew rail-inner"><strong>TONE</strong><small>明暗</small></span>
+    </button>
+    <button id="btnOpenTheme" class="rail-btn accent-pink" type="button">
+      <span class="unskew rail-inner"><strong>SKIN</strong><small>テーマ</small></span>
+    </button>
+  </aside>
+
+  <!-- Sync Overlay -->
+  <div id="syncOverlay" class="sync-overlay hidden">
+    <div class="sync-card">
+      <div class="sync-kicker">DRIVE SYNC // LIVE2D</div>
+      <div id="syncTitle" class="sync-title">SYNCHRONIZING...</div>
+      <div id="syncSub" class="sync-sub"></div>
+      <div id="syncProgressWrap" class="sync-progress-wrap hidden">
+        <div id="syncProgressBar" class="sync-progress-bar"></div>
+      </div>
+      <button id="btnCancelSync" class="vw-btn subtle hidden" type="button"><span class="unskew">CANCEL</span></button>
+    </div>
+  </div>
+
+  <!-- Instant Motion & Shutter Deck -->
+  <section id="motionPanel" class="motion-deck hidden" aria-label="モーション・シャッター再生">
+    <div class="deck-header">
+      <div>
+        <div class="deck-kicker">MOTION &amp; SHUTTER DECK</div>
+        <div class="deck-title">即席モーション / シャッター演出</div>
+      </div>
+      <button id="btnCloseMotions" class="close-btn" type="button" aria-label="閉じる">✕</button>
+    </div>
+    <div class="deck-subhead">SHUTTER PREVIEW (VER.05)</div>
+    <div class="chip-grid shutter-grid">
+      <button class="chip-btn pink" data-shutter="shutter1" type="button">SHUTTER 1 (DARK)</button>
+      <button class="chip-btn cyan" data-shutter="shutter2" type="button">SHUTTER 2 (LIGHT)</button>
+      <button class="chip-btn pink" data-shutter="shutter0" type="button">SHUTTER 0 (STRIPE)</button>
+      <button class="chip-btn" data-shutter="shutter3" type="button">SHUTTER 3 (WIPE)</button>
+    </div>
+    <div class="deck-subhead">LIVE2D MOTIONS</div>
+    <div id="motionChips" class="chip-grid"></div>
+  </section>
+
+  <!-- Bottom Skewed VIVID WAVE Section Dock -->
+  <footer class="carousel-dock" aria-label="メインメニュー">
+    <div class="dock-stripe-bar" aria-hidden="true">
+      <span class="bar-pink"></span>
+      <span class="bar-cyan"></span>
+    </div>
+    <div id="carouselTrack" class="section-grid"></div>
+    <div class="dock-footer-bar">
+      <span class="dock-hint">↑ 上スワイプで AI CHAT ・ タップで起動</span>
+      <div class="dock-links">
+        <button id="btnNativeHomeOrder" class="mini-link" type="button">並び順</button>
+        <button id="btnNativeCloudSync" class="mini-link" type="button">同期</button>
+        <button id="btnNativeDefaultMenu" class="mini-link" type="button">標準UI</button>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Cast Selector Modal -->
+  <div id="charModal" class="modal-backdrop hidden">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <div>
+          <div class="modal-kicker">CAST ROSTER // LIVE2D</div>
+          <div class="modal-title">キャラクター選択</div>
+          <div id="charCountSub" class="modal-sub">0 モデル</div>
+        </div>
+        <button class="close-btn" data-close-modal="charModal" type="button" aria-label="閉じる">✕</button>
+      </div>
+      <div class="modal-toolbar">
+        <button id="btnSyncCatalog" class="vw-btn pink small" type="button"><span class="unskew">カタログ更新</span></button>
+        <button id="btnDownloadAll" class="vw-btn cyan small" type="button"><span class="unskew">全キャラ一括DL</span></button>
+      </div>
+      <input id="charSearchInput" class="search-input" type="search" placeholder="キャラ名・IDで検索..." />
+      <div id="charList" class="char-list"></div>
+    </div>
+  </div>
+
+  <!-- WebView-side Shutter Canvas -->
+  <canvas id="shutterCanvas" class="shutter-canvas hidden" aria-hidden="true"></canvas>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="./vendor/pixi.min.js"></script>
+  <script src="./vendor/live2dcubismcore.min.js"></script>
+  <script src="./vendor/cubism4.min.js"></script>
+  <script src="./vivid_bg.js"></script>
+  <script src="./shutter_player.js"></script>
+  <script src="./controller.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

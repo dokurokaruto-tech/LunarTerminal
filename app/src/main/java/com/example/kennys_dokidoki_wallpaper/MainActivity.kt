@@ -1218,7 +1218,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 val intent = Intent(this, ChatOverlayActivity::class.java).apply {
                     putExtra("IMAGE_URI", entry.uri.toString())
                 }
-                startActivity(intent)
+                val token = TransitionOverlayManager.trigger(
+                    type = TransitionTriggerType.FEATURE_LAUNCH,
+                    target = TransitionOverlayConfig.TARGET_FEATURE_AI_CHAT,
+                    activity = this
+                ) {
+                    if (!isFinishing && !isDestroyed) {
+                        startActivity(intent)
+                    }
+                }
+                if (token != null) {
+                    window.decorView.postDelayed({
+                        TransitionOverlayManager.markTargetReady(token)
+                    }, 300L)
+                }
             },
             onDeleteClick = { entry, position ->
                 AlertDialog.Builder(this)
@@ -2642,6 +2655,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                             LunarThemeManager.buildActiveThemeSummary(this)
                         ) {
                             LunarThemeManager.showThemePickerDialog(this) {
+                                SettingsHubBuilder.refreshRootView(settingsLayout)
+                            }
+                        },
+                        SettingsRowSpec(
+                            "演出オーバーレイ設定",
+                            TransitionOverlayStore.buildSummaryText(this)
+                        ) {
+                            TransitionOverlaySettingsDialog.show(this) {
                                 SettingsHubBuilder.refreshRootView(settingsLayout)
                             }
                         },
