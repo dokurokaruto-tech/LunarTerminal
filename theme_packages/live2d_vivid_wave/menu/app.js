@@ -771,7 +771,7 @@
         transparent: true,
         backgroundAlpha: 0,
         antialias: true,
-        preserveDrawingBuffer: true,
+        preserveDrawingBuffer: false,
         resolution: Math.min(window.devicePixelRatio || 1, 2),
         resizeTo: window,
       });
@@ -1534,6 +1534,7 @@
       state.defaultPartOpacities = snapshotDefaultPartOpacities(loaded);
       state.config.selectedModelId = entry.id;
       saveConfig();
+      saveFastBootModel(entry);
       loaded.visible = true;
       loaded.alpha = 1;
       app.stage.addChild(loaded);
@@ -2452,6 +2453,18 @@
     diagLog("TRIM_MEMORY", `loading=${state.isLoadingModel} cache=${c.tex}/${c.base}(bad:${c.invalidBase})`);
     runTextureGcOnly();
   };
+  window.onLunarMenuIdlePurge = function (reason) {
+    diagLog("IDLE_PURGE", `reason=${reason || "idle"} active=${state.activeModel ? state.activeModel.id : "none"}`);
+    state.loadingToken++;
+    state.isLoadingModel = false;
+    pauseRendering();
+    disposeModel();
+    purgeStalePixiCaches();
+    if (state.activeModel) {
+      state.needsModelReload = true;
+    }
+    initialContentReadySent = false;
+  };
   window.handleLunarBack = function () {
     if (state.studio.active) {
       closeThumbStudio();
@@ -2571,14 +2584,79 @@
 
     applyTone(state.config.tone);
     renderSections();
-    await tryFetchCatalog();
 
-    const preferred = state.models.find((m) => m.id === state.config.selectedModelId && m.downloaded)
-      || state.models.find((m) => m.downloaded && m.modelRelPath);
-    if (preferred) {
-      loadModel(preferred);
+    const fastEntry = loadFastBootModel();
+    const canFastBoot = Boolean(
+      fastEntry &&
+      fastEntry.id &&
+      fastEntry.folder &&
+      fastEntry.modelRelPath &&
+      (!state.config.selectedModelId || fastEntry.id === state.config.selectedModelId) &&
+      (state.downloadedFolders.size === 0 || state.downloadedFolders.has(fastEntry.folder))
+    );
+
+    if (canFastBoot) {
+      diagLog("FAST_BOOT", `id=${fastEntry.id}`);
+      loadModel(fastEntry);
+      tryFetchCatalog().then(() => {
+        const fullMatch = state.models.find((m) => m.id === fastEntry.id);
+        if (fullMatch && state.activeModel && state.activeModel.id === fullMatch.id) {
+          state.activeModel = fullMatch;
+          saveFastBootModel(fullMatch);
+          renderMotionChips();
+          if (els.rulesModal && !els.rulesModal.classList.contains("hidden")) renderRulesList();
+        } else if (!state.model && !state.isLoadingModel) {
+          const preferred = state.models.find((m) => m.id === state.config.selectedModelId && m.downloaded)
+            || state.models.find((m) => m.downloaded && m.modelRelPath);
+          if (preferred) {
+            loadModel(preferred);
+          } else {
+            setFallbackVisible(true);
+            notifyMenuContentReady("fallback_no_model");
+          }
+        }
+      }).catch(() => {});
     } else {
-      setFallbackVisible(true);
+      await tryFetchCatalog();
+      const preferred = state.models.find((m) => m.id === state.config.selectedModelId && m.downloaded)
+        || state.models.find((m) => m.downloaded && m.modelRelPath);
+      if (preferred) {
+        loadModel(preferred);
+      } else {
+        setFallbackVisible(true);
+        notifyMenuContentReady("fallback_no_model");
+      }
+    }
+  }
+
+  function saveFastBootModel(entry) {
+    if (!entry || !entry.id || !entry.folder || !entry.modelRelPath) return;
+    try {
+      const payload = {
+        id: entry.id,
+        name: entry.name || entry.id,
+        folder: entry.folder,
+        modelRelPath: entry.modelRelPath,
+        downloaded: true,
+        incomplete: false,
+        motions: Array.isArray(entry.motions) ? entry.motions : [],
+        triggers: Array.isArray(entry.triggers) ? entry.triggers : [],
+      };
+      window.localStorage.setItem("vw_fast_boot_model_v1", JSON.stringify(payload));
+    } catch (_) {}
+  }
+
+  function loadFastBootModel() {
+    try {
+      const raw = window.localStorage.getItem("vw_fast_boot_model_v1");
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object" || !obj.id || !obj.folder || !obj.modelRelPath) return null;
+      obj.downloaded = true;
+      obj.incomplete = false;
+      return obj;
+    } catch (_) {
+      return null;
     }
   }
 

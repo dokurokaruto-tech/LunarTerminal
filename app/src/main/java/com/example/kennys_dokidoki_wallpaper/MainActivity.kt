@@ -2666,6 +2666,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                                 SettingsHubBuilder.refreshRootView(settingsLayout)
                             }
                         },
+                        SettingsRowSpec(
+                            "メニューの高速復帰（メモリ保持時間）",
+                            MenuThemeActivity.buildWarmCacheSummary(this)
+                        ) {
+                            MenuThemeActivity.showWarmCacheSettingsDialog(this) {
+                                SettingsHubBuilder.refreshRootView(settingsLayout)
+                            }
+                        },
                         SettingsRowSpec("タップ操作のカスタム設定", "壁紙タップ時のアクションを割り当て") {
                             startActivity(Intent(this, TapSettingsActivity::class.java))
                         },

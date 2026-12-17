@@ -65,6 +65,8 @@ class MenuThemeActivity : AppCompatActivity() {
     private var hasPausedOnce = false
     private var pendingLoadOverlayToken: String? = null
     private var contentReadyFallbackRunnable: Runnable? = null
+    private var idleCachePurgeRunnable: Runnable? = null
+    private var idleCachePurged = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -95,7 +97,7 @@ class MenuThemeActivity : AppCompatActivity() {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
-                cacheMode = WebSettings.LOAD_NO_CACHE
+                cacheMode = WebSettings.LOAD_DEFAULT
                 mediaPlaybackRequiresUserGesture = false
                 allowFileAccess = false
                 allowContentAccess = false
@@ -185,8 +187,12 @@ class MenuThemeActivity : AppCompatActivity() {
                 ) { result ->
                     val handled = result != null && result.contains("1")
                     if (!handled) {
-                        isEnabled = false
-                        finish()
+                        if (getWarmCacheMinutes(this@MenuThemeActivity) != 0) {
+                            moveTaskToBack(true)
+                        } else {
+                            isEnabled = false
+                            finish()
+                        }
                     }
                 }
             }
@@ -222,11 +228,21 @@ class MenuThemeActivity : AppCompatActivity() {
         openUpdateCenterIfRequested(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        cancelIdleCachePurgeTimer()
+    }
+
     override fun onResume() {
         super.onResume()
+        cancelIdleCachePurgeTimer()
         if (::webView.isInitialized) {
             webView.onResume()
             webView.resumeTimers()
+            if (idleCachePurged) {
+                idleCachePurged = false
+                beginReloadOverlayHold()
+            }
             if (hasPausedOnce) {
                 hasPausedOnce = false
                 pushJsCallback("onLunarMenuResume", buildSectionsPayload())
@@ -246,9 +262,24 @@ class MenuThemeActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isFinishing && !isDestroyed && !isChangingConfigurations) {
+            scheduleIdleCachePurgeIfNeeded()
+        }
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (!::webView.isInitialized || isFinishing || isDestroyed) return
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE && !hasWindowFocus()) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    purgeIdleLive2dCache("trim_memory_$level")
+                }
+            }
+            return
+        }
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         ) {
@@ -265,6 +296,9 @@ class MenuThemeActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelIdleCachePurgeTimer()
+        contentReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
+        contentReadyFallbackRunnable = null
         activeDownloadJob?.cancel()
         if (::webView.isInitialized) {
             webView.destroy()
@@ -272,8 +306,71 @@ class MenuThemeActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun loadActiveTheme() {
+    private fun cancelIdleCachePurgeTimer() {
+        idleCachePurgeRunnable?.let { window.decorView.removeCallbacks(it) }
+        idleCachePurgeRunnable = null
+    }
+
+    private fun scheduleIdleCachePurgeIfNeeded() {
+        cancelIdleCachePurgeTimer()
+        val minutes = getWarmCacheMinutes(this)
+        if (minutes < 0) return
+        if (minutes == 0) {
+            purgeIdleLive2dCache("warm_cache_off")
+            return
+        }
+        val delayMs = minutes.toLong() * 60_000L
+        val r = Runnable {
+            idleCachePurgeRunnable = null
+            if (!isFinishing && !isDestroyed && !hasWindowFocus()) {
+                purgeIdleLive2dCache("idle_timeout_${minutes}m")
+            }
+        }
+        idleCachePurgeRunnable = r
+        window.decorView.postDelayed(r, delayMs)
+    }
+
+    private fun purgeIdleLive2dCache(reason: String) {
+        if (!::webView.isInitialized || isFinishing || isDestroyed || idleCachePurged) return
+        idleCachePurged = true
+        val reasonLiteral = JSONObject.quote(reason)
+        webView.evaluateJavascript(
+            "try { if (typeof window.onLunarMenuIdlePurge === 'function') window.onLunarMenuIdlePurge($reasonLiteral); } catch(e) {}",
+            null
+        )
+        webView.clearCache(false)
+    }
+
+    private fun beginReloadOverlayHold() {
+        contentReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
+        contentReadyFallbackRunnable = null
+        TransitionOverlayManager.holdTransitionUntilReady(this)
+        pendingLoadOverlayToken = TransitionOverlayManager.trigger(
+            type = TransitionTriggerType.LIFECYCLE,
+            target = TransitionOverlayConfig.TARGET_SCREEN_LOAD_START,
+            activity = this
+        )
+        val fallback = Runnable { releaseLoadOverlayNow() }
+        contentReadyFallbackRunnable = fallback
+        window.decorView.postDelayed(fallback, 4500L)
+    }
+
+    private fun computeThemeVersionStamp(themeDir: File): Long {
+        var latest = themeDir.lastModified()
+        val keyFiles = arrayOf("index.html", "app.js", "style.css", "background.js")
+        for (name in keyFiles) {
+            val f = File(themeDir, name)
+            if (f.isFile && f.lastModified() > latest) {
+                latest = f.lastModified()
+            }
+        }
+        return if (latest > 0L) latest else 1L
+    }
+
+    private fun loadActiveTheme(forceClearCache: Boolean = false) {
         errorBanner.visibility = View.GONE
+        idleCachePurged = false
+        cancelIdleCachePurgeTimer()
         activeThemeId = LunarThemeManager.getActiveMenuThemeId(this)
         if (!LunarThemeManager.hasActiveMenuTheme(this)) {
             openDefaultMenuAndFinish(forceDefault = false)
@@ -287,8 +384,12 @@ class MenuThemeActivity : AppCompatActivity() {
             target = TransitionOverlayConfig.TARGET_SCREEN_LOAD_START,
             activity = this
         )
-        webView.clearCache(true)
-        webView.loadUrl("https://lunar.local/theme/index.html?v=${System.currentTimeMillis()}")
+        if (forceClearCache) {
+            webView.clearCache(true)
+        }
+        val themeDir = LunarThemeManager.getMenuThemeDir(this, activeThemeId)
+        val stamp = computeThemeVersionStamp(themeDir)
+        webView.loadUrl("https://lunar.local/theme/index.html?t=${activeThemeId}&v=${stamp}")
     }
 
     private fun releaseLoadOverlayNow() {
@@ -386,15 +487,27 @@ class MenuThemeActivity : AppCompatActivity() {
         val themeDir = LunarThemeManager.getMenuThemeDir(this, activeThemeId)
         val file = File(themeDir, cleanRel)
         if (!file.isFile) return emptyNotFound()
-        return streamFileResponse(file)
+        val cacheControl = if (cleanRel.startsWith("vendor/")) {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        }
+        return streamFileResponse(file, cacheControl)
     }
 
     private fun serveLive2dFile(relativePath: String): WebResourceResponse {
         val file = Live2dAssetSyncManager.resolveLocalAssetFile(this, relativePath) ?: return emptyNotFound()
-        return streamFileResponse(file)
+        val lower = relativePath.lowercase(Locale.US)
+        val cacheControl = when {
+            lower.endsWith("live2d_catalog.json") -> "no-cache"
+            lower.endsWith(".moc3") || lower.endsWith(".png") || lower.endsWith(".jpg") ||
+                lower.endsWith(".jpeg") || lower.endsWith(".webp") -> "public, max-age=604800"
+            else -> "no-cache"
+        }
+        return streamFileResponse(file, cacheControl)
     }
 
-    private fun streamFileResponse(file: File): WebResourceResponse {
+    private fun streamFileResponse(file: File, cacheControl: String = "no-cache"): WebResourceResponse {
         val lower = file.name.lowercase(Locale.US)
         val mime = when {
             lower.endsWith(".html") || lower.endsWith(".htm") -> "text/html"
@@ -413,7 +526,7 @@ class MenuThemeActivity : AppCompatActivity() {
         val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime == "application/json") "UTF-8" else null
         val headers = mapOf(
             "Access-Control-Allow-Origin" to "*",
-            "Cache-Control" to "no-cache"
+            "Cache-Control" to cacheControl
         )
         return WebResourceResponse(mime, encoding, 200, "OK", headers, FileInputStream(file))
     }
@@ -516,7 +629,7 @@ class MenuThemeActivity : AppCompatActivity() {
                         target = TransitionOverlayConfig.TARGET_FEATURE_THEME_SWITCH,
                         activity = this
                     ) {
-                        loadActiveTheme()
+                        loadActiveTheme(forceClearCache = true)
                     }
                 }
             }
@@ -902,11 +1015,64 @@ class MenuThemeActivity : AppCompatActivity() {
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
-    private companion object {
-        const val PREFS_MENU_CONFIG = "lunar_menu_live2d_prefs"
-        const val KEY_CONFIG_JSON = "menu_theme_config_json"
+    companion object {
+        private const val PREFS_MENU_CONFIG = "lunar_menu_live2d_prefs"
+        private const val KEY_CONFIG_JSON = "menu_theme_config_json"
+        private const val KEY_WARM_CACHE_MINUTES = "menu_warm_cache_minutes"
+        const val DEFAULT_WARM_CACHE_MINUTES = 5
 
         @Volatile
-        var lockHelpAskedThisSession = false
+        private var lockHelpAskedThisSession = false
+
+        fun getWarmCacheMinutes(context: Context): Int {
+            return context.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
+                .getInt(KEY_WARM_CACHE_MINUTES, DEFAULT_WARM_CACHE_MINUTES)
+        }
+
+        fun setWarmCacheMinutes(context: Context, minutes: Int) {
+            context.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_WARM_CACHE_MINUTES, minutes)
+                .apply()
+        }
+
+        fun buildWarmCacheSummary(context: Context): String {
+            val minutes = getWarmCacheMinutes(context)
+            return when {
+                minutes == 0 -> "OFF（閉じると毎回解放・メモリ最小）"
+                minutes < 0 -> "ずっと保持（OSが回収するまで即復帰）"
+                else -> "${minutes}分間保持（放置で自動解放・高速復帰）"
+            }
+        }
+
+        fun showWarmCacheSettingsDialog(context: Context, onUpdated: (() -> Unit)? = null) {
+            val values = intArrayOf(0, 1, 3, 5, 10, 30, -1)
+            val labels = arrayOf(
+                "OFF（保持しない・メモリ最優先）",
+                "1分間保持",
+                "3分間保持",
+                "5分間保持（標準・おすすめ）",
+                "10分間保持",
+                "30分間保持",
+                "ずっと保持（時間制限なし）"
+            )
+            val current = getWarmCacheMinutes(context)
+            val checkedIndex = values.indexOf(current).let { if (it >= 0) it else 3 }
+            MaterialAlertDialogBuilder(context)
+                .setTitle("メニューの高速復帰（メモリ保持時間）")
+                .setSingleChoiceItems(labels, checkedIndex) { dialog, which ->
+                    val chosen = values[which]
+                    setWarmCacheMinutes(context, chosen)
+                    Toast.makeText(
+                        context,
+                        "メニュー保持時間を変更しました: ${labels[which]}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    dialog.dismiss()
+                    onUpdated?.invoke()
+                }
+                .setNegativeButton("キャンセル", null)
+                .show()
+        }
     }
 }
