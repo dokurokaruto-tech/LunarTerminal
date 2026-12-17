@@ -57,6 +57,9 @@
     <button id="btnToggleMotions" class="rail-btn" type="button">
       <span class="unskew rail-inner"><strong>ACT</strong><small>動作</small></span>
     </button>
+    <button id="btnLayoutAdjust" class="rail-btn" type="button">
+      <span class="unskew rail-inner"><strong>POS</strong><small>位置</small></span>
+    </button>
     <button id="btnOpenOverlay" class="rail-btn accent-cyan" type="button">
       <span class="unskew rail-inner"><strong>FX</strong><small>演出</small></span>
     </button>
@@ -117,6 +120,45 @@
       </div>
     </div>
   </footer>
+
+  <!-- Live Layout Adjust Guide & Dock -->
+  <div id="layoutGuide" class="layout-guide hidden" aria-hidden="true">
+    <span class="unskew">ドラッグで位置移動 ・ スライダーで大きさ・位置を調整</span>
+  </div>
+  <section id="layoutDock" class="layout-dock hidden" aria-label="表示位置・サイズ調整">
+    <div class="layout-dock-header">
+      <div>
+        <div class="deck-kicker">STAGE LAYOUT // LIVE2D</div>
+        <div class="deck-title">表示位置・サイズ調整</div>
+        <div id="layoutDockSub" class="layout-dock-sub">対象: 全キャラ共通</div>
+      </div>
+      <button id="btnCloseLayout" class="vw-btn pink compact" type="button"><span class="unskew">完了</span></button>
+    </div>
+    <div class="layout-scope-tabs" role="tablist" aria-label="適用範囲">
+      <button id="layoutScopeCharBtn" class="scope-tab active" type="button">このキャラ個別</button>
+      <button id="layoutScopeGlobalBtn" class="scope-tab" type="button">全キャラ共通</button>
+    </div>
+    <div class="layout-sliders">
+      <label class="slider-row">
+        <span class="slider-label">サイズ</span>
+        <input id="rangeScale" type="range" min="50" max="180" step="1" value="100" />
+        <span id="valScale" class="slider-val">100%</span>
+      </label>
+      <label class="slider-row">
+        <span class="slider-label">左右</span>
+        <input id="rangeOffsetX" type="range" min="-50" max="50" step="1" value="0" />
+        <span id="valOffsetX" class="slider-val">中央</span>
+      </label>
+      <label class="slider-row">
+        <span class="slider-label">上下</span>
+        <input id="rangeOffsetY" type="range" min="-50" max="50" step="1" value="0" />
+        <span id="valOffsetY" class="slider-val">中央</span>
+      </label>
+    </div>
+    <div class="layout-dock-actions">
+      <button id="btnResetLayout" class="vw-btn cyan small" type="button"><span class="unskew">初期位置へ</span></button>
+    </div>
+  </section>
 
   <!-- Cast Selector Modal -->
   <div id="charModal" class="modal-backdrop hidden">

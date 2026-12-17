@@ -24,7 +24,21 @@
     btnQuickAiChat: document.getElementById("btnQuickAiChat"),
     btnRailCast: document.getElementById("btnRailCast"),
     btnToggleMotions: document.getElementById("btnToggleMotions"),
+    btnLayoutAdjust: document.getElementById("btnLayoutAdjust"),
     btnOpenOverlay: document.getElementById("btnOpenOverlay"),
+    layoutGuide: document.getElementById("layoutGuide"),
+    layoutDock: document.getElementById("layoutDock"),
+    layoutDockSub: document.getElementById("layoutDockSub"),
+    btnCloseLayout: document.getElementById("btnCloseLayout"),
+    layoutScopeCharBtn: document.getElementById("layoutScopeCharBtn"),
+    layoutScopeGlobalBtn: document.getElementById("layoutScopeGlobalBtn"),
+    rangeScale: document.getElementById("rangeScale"),
+    rangeOffsetX: document.getElementById("rangeOffsetX"),
+    rangeOffsetY: document.getElementById("rangeOffsetY"),
+    valScale: document.getElementById("valScale"),
+    valOffsetX: document.getElementById("valOffsetX"),
+    valOffsetY: document.getElementById("valOffsetY"),
+    btnResetLayout: document.getElementById("btnResetLayout"),
     btnToggleTone: document.getElementById("btnToggleTone"),
     btnOpenTheme: document.getElementById("btnOpenTheme"),
     charNameLabel: document.getElementById("charNameLabel"),
@@ -64,9 +78,18 @@
     downloadedFolders: new Set(),
     activeModel: null,
     loadingToken: 0,
+    layoutScope: "char",
+    layoutAdjustActive: false,
+    dragState: null,
     config: {
       selectedModelId: "",
       tone: "dark",
+      globalScale: 100,
+      globalOffsetX: 0,
+      globalOffsetY: 0,
+      perModelScale: {},
+      perModelOffsetX: {},
+      perModelOffsetY: {},
     },
     toastTimer: null,
     swipeStartY: null,
@@ -278,18 +301,150 @@
     return state.pixiApp;
   }
 
+  function clampScale(v) {
+    return Math.max(50, Math.min(180, Math.round(Number(v) || 100)));
+  }
+
+  function clampOffset(v) {
+    return Math.max(-50, Math.min(50, Math.round(Number(v) || 0)));
+  }
+
+  function ensureLayoutConfigMaps() {
+    if (!state.config.perModelScale || typeof state.config.perModelScale !== "object") state.config.perModelScale = {};
+    if (!state.config.perModelOffsetX || typeof state.config.perModelOffsetX !== "object") state.config.perModelOffsetX = {};
+    if (!state.config.perModelOffsetY || typeof state.config.perModelOffsetY !== "object") state.config.perModelOffsetY = {};
+  }
+
+  function getActiveModelId() {
+    return state.activeModel ? state.activeModel.id : "";
+  }
+
+  function getEffectiveScalePercent() {
+    ensureLayoutConfigMaps();
+    const id = getActiveModelId();
+    if (id && typeof state.config.perModelScale[id] === "number") {
+      return clampScale(state.config.perModelScale[id]);
+    }
+    return clampScale(state.config.globalScale);
+  }
+
+  function getEffectiveOffsetX() {
+    ensureLayoutConfigMaps();
+    const id = getActiveModelId();
+    if (id && typeof state.config.perModelOffsetX[id] === "number") {
+      return clampOffset(state.config.perModelOffsetX[id]);
+    }
+    return clampOffset(state.config.globalOffsetX);
+  }
+
+  function getEffectiveOffsetY() {
+    ensureLayoutConfigMaps();
+    const id = getActiveModelId();
+    if (id && typeof state.config.perModelOffsetY[id] === "number") {
+      return clampOffset(state.config.perModelOffsetY[id]);
+    }
+    return clampOffset(state.config.globalOffsetY);
+  }
+
+  function formatOffsetX(v) {
+    if (v === 0) return "中央";
+    return v < 0 ? `左 ${Math.abs(v)}%` : `右 ${v}%`;
+  }
+
+  function formatOffsetY(v) {
+    if (v === 0) return "中央";
+    return v < 0 ? `上 ${Math.abs(v)}%` : `下 ${v}%`;
+  }
+
+  function renderLayoutControls() {
+    if (!els.layoutDock) return;
+    ensureLayoutConfigMaps();
+    const active = state.activeModel;
+    const isCharScope = state.layoutScope === "char" && Boolean(active);
+    const gScale = clampScale(state.config.globalScale);
+    const gX = clampOffset(state.config.globalOffsetX);
+    const gY = clampOffset(state.config.globalOffsetY);
+
+    let scaleVal = gScale;
+    let xVal = gX;
+    let yVal = gY;
+
+    if (isCharScope) {
+      const id = active.id;
+      const hasS = typeof state.config.perModelScale[id] === "number";
+      const hasX = typeof state.config.perModelOffsetX[id] === "number";
+      const hasY = typeof state.config.perModelOffsetY[id] === "number";
+      const hasCustom = hasS || hasX || hasY;
+      scaleVal = hasS ? clampScale(state.config.perModelScale[id]) : gScale;
+      xVal = hasX ? clampOffset(state.config.perModelOffsetX[id]) : gX;
+      yVal = hasY ? clampOffset(state.config.perModelOffsetY[id]) : gY;
+      els.layoutDockSub.textContent = hasCustom
+        ? `対象: ${active.name}（個別設定中）`
+        : `対象: ${active.name}（共通設定を継承中）`;
+      els.btnResetLayout.innerHTML = `<span class="unskew">共通に戻す</span>`;
+      els.btnResetLayout.disabled = !hasCustom;
+      els.btnResetLayout.style.opacity = hasCustom ? "1" : "0.45";
+    } else {
+      els.layoutDockSub.textContent = "対象: 全キャラ共通（個別未設定のキャラに適用）";
+      const isDefault = scaleVal === 100 && xVal === 0 && yVal === 0;
+      els.btnResetLayout.innerHTML = `<span class="unskew">初期位置へ</span>`;
+      els.btnResetLayout.disabled = isDefault;
+      els.btnResetLayout.style.opacity = isDefault ? "0.45" : "1";
+    }
+
+    els.layoutScopeCharBtn.classList.toggle("active", isCharScope);
+    els.layoutScopeGlobalBtn.classList.toggle("active", !isCharScope);
+    els.layoutScopeCharBtn.disabled = !active;
+
+    els.rangeScale.value = String(scaleVal);
+    els.rangeOffsetX.value = String(xVal);
+    els.rangeOffsetY.value = String(yVal);
+    els.valScale.textContent = `${scaleVal}%`;
+    els.valOffsetX.textContent = formatOffsetX(xVal);
+    els.valOffsetY.textContent = formatOffsetY(yVal);
+  }
+
+  function openLayoutAdjust() {
+    els.motionPanel.classList.add("hidden");
+    els.charModal.classList.add("hidden");
+    state.layoutAdjustActive = true;
+    if (!state.activeModel) state.layoutScope = "global";
+    document.body.classList.add("layout-adjust-mode");
+    els.layoutGuide.classList.remove("hidden");
+    els.layoutDock.classList.remove("hidden");
+    renderLayoutControls();
+  }
+
+  function closeLayoutAdjust() {
+    state.layoutAdjustActive = false;
+    state.dragState = null;
+    document.body.classList.remove("layout-adjust-mode");
+    els.layoutGuide.classList.add("hidden");
+    els.layoutDock.classList.add("hidden");
+  }
+
   function fitModel() {
     const app = state.pixiApp;
     const model = state.model;
     if (!app || !model) return;
-    const w = app.renderer.width / app.renderer.resolution;
-    const h = app.renderer.height / app.renderer.resolution;
-    const baseW = model.internalModel ? model.internalModel.width : model.width || 800;
-    const baseH = model.internalModel ? model.internalModel.height : model.height || 1000;
-    const scale = Math.min((w * 0.92) / Math.max(1, baseW), (h * 0.78) / Math.max(1, baseH));
+    model.scale.set(1);
     model.anchor.set(0.5, 0.5);
-    model.scale.set(scale);
-    model.position.set(w * 0.5, h * 0.46);
+    const sw = app.renderer.width / app.renderer.resolution;
+    const sh = app.renderer.height / app.renderer.resolution;
+    const baseW = model.width || (model.internalModel ? model.internalModel.width : 800) || 1;
+    const baseH = model.height || (model.internalModel ? model.internalModel.height : 1000) || 1;
+    const topSafe = 74;
+    const bottomSafe = 170;
+    const availH = Math.max(220, sh - topSafe - bottomSafe);
+    const userScaleMul = getEffectiveScalePercent() / 100;
+    const offsetXNorm = getEffectiveOffsetX() / 100;
+    const offsetYNorm = getEffectiveOffsetY() / 100;
+    const scale = Math.min((sw * 1.06) / baseW, (availH * 1.12) / baseH) * userScaleMul;
+    model.scale.set(Math.max(0.02, scale));
+    model.position.set(
+      sw * (0.5 + offsetXNorm),
+      topSafe + availH * 0.52 + sh * offsetYNorm
+    );
   }
 
   function renderMotionChips() {
@@ -359,6 +514,7 @@
       saveConfig();
       app.stage.addChild(loaded);
       fitModel();
+      if (state.layoutAdjustActive) renderLayoutControls();
       setFallbackVisible(false);
       els.charNameLabel.textContent = entry.name;
       els.motionBadge.textContent = "LIVE2D ACTIVE";
@@ -433,6 +589,68 @@
     els.btnToggleMotions.addEventListener("click", () => {
       els.motionPanel.classList.toggle("hidden");
     });
+    if (els.btnLayoutAdjust) {
+      els.btnLayoutAdjust.addEventListener("click", openLayoutAdjust);
+    }
+    if (els.btnCloseLayout) {
+      els.btnCloseLayout.addEventListener("click", closeLayoutAdjust);
+    }
+    if (els.layoutScopeCharBtn) {
+      els.layoutScopeCharBtn.addEventListener("click", () => {
+        if (!state.activeModel) return;
+        state.layoutScope = "char";
+        renderLayoutControls();
+      });
+    }
+    if (els.layoutScopeGlobalBtn) {
+      els.layoutScopeGlobalBtn.addEventListener("click", () => {
+        state.layoutScope = "global";
+        renderLayoutControls();
+      });
+    }
+
+    const applyLayoutSlider = (kind, rawVal) => {
+      ensureLayoutConfigMaps();
+      const isCharScope = state.layoutScope === "char" && Boolean(state.activeModel);
+      if (kind === "scale") {
+        const v = clampScale(rawVal);
+        if (isCharScope) state.config.perModelScale[state.activeModel.id] = v;
+        else state.config.globalScale = v;
+      } else if (kind === "x") {
+        const v = clampOffset(rawVal);
+        if (isCharScope) state.config.perModelOffsetX[state.activeModel.id] = v;
+        else state.config.globalOffsetX = v;
+      } else if (kind === "y") {
+        const v = clampOffset(rawVal);
+        if (isCharScope) state.config.perModelOffsetY[state.activeModel.id] = v;
+        else state.config.globalOffsetY = v;
+      }
+      renderLayoutControls();
+      fitModel();
+      saveConfig();
+    };
+
+    if (els.rangeScale) els.rangeScale.addEventListener("input", () => applyLayoutSlider("scale", els.rangeScale.value));
+    if (els.rangeOffsetX) els.rangeOffsetX.addEventListener("input", () => applyLayoutSlider("x", els.rangeOffsetX.value));
+    if (els.rangeOffsetY) els.rangeOffsetY.addEventListener("input", () => applyLayoutSlider("y", els.rangeOffsetY.value));
+    if (els.btnResetLayout) {
+      els.btnResetLayout.addEventListener("click", () => {
+        ensureLayoutConfigMaps();
+        const isCharScope = state.layoutScope === "char" && Boolean(state.activeModel);
+        if (isCharScope) {
+          delete state.config.perModelScale[state.activeModel.id];
+          delete state.config.perModelOffsetX[state.activeModel.id];
+          delete state.config.perModelOffsetY[state.activeModel.id];
+        } else {
+          state.config.globalScale = 100;
+          state.config.globalOffsetX = 0;
+          state.config.globalOffsetY = 0;
+        }
+        renderLayoutControls();
+        fitModel();
+        saveConfig();
+      });
+    }
     els.btnCloseMotions.addEventListener("click", () => {
       els.motionPanel.classList.add("hidden");
     });
@@ -495,12 +713,53 @@
       });
     });
 
-    // Stage tap (random Live2D motion) & swipe-up gesture (AI Chat launch with shutter)
+    // Stage tap (random Live2D motion), swipe-up (AI Chat), or drag-to-position in layout mode
     els.stageTapLayer.addEventListener("pointerdown", (e) => {
+      if (state.layoutAdjustActive) {
+        state.dragState = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          baseX: getEffectiveOffsetX(),
+          baseY: getEffectiveOffsetY(),
+        };
+        try { els.stageTapLayer.setPointerCapture(e.pointerId); } catch (_) {}
+        return;
+      }
       state.swipeStartX = e.clientX;
       state.swipeStartY = e.clientY;
     });
+    els.stageTapLayer.addEventListener("pointermove", (e) => {
+      if (!state.layoutAdjustActive || !state.dragState || e.pointerId !== state.dragState.pointerId) return;
+      ensureLayoutConfigMaps();
+      const sw = Math.max(1, window.innerWidth || 360);
+      const sh = Math.max(1, window.innerHeight || 720);
+      const dxPct = Math.round(((e.clientX - state.dragState.startX) / sw) * 100);
+      const dyPct = Math.round(((e.clientY - state.dragState.startY) / sh) * 100);
+      const nextX = clampOffset(state.dragState.baseX + dxPct);
+      const nextY = clampOffset(state.dragState.baseY + dyPct);
+      const isCharScope = state.layoutScope === "char" && Boolean(state.activeModel);
+      if (isCharScope) {
+        state.config.perModelOffsetX[state.activeModel.id] = nextX;
+        state.config.perModelOffsetY[state.activeModel.id] = nextY;
+      } else {
+        state.config.globalOffsetX = nextX;
+        state.config.globalOffsetY = nextY;
+      }
+      renderLayoutControls();
+      fitModel();
+    });
+    const endLayoutDrag = (e) => {
+      if (!state.dragState || e.pointerId !== state.dragState.pointerId) return;
+      state.dragState = null;
+      saveConfig();
+    };
+    els.stageTapLayer.addEventListener("pointercancel", endLayoutDrag);
     els.stageTapLayer.addEventListener("pointerup", (e) => {
+      if (state.layoutAdjustActive) {
+        endLayoutDrag(e);
+        return;
+      }
       if (state.swipeStartY !== null) {
         const dy = state.swipeStartY - e.clientY;
         const dx = Math.abs((state.swipeStartX || 0) - e.clientX);
@@ -553,6 +812,10 @@
     if (state.bg) state.bg.stop();
   };
   window.handleLunarBack = function () {
+    if (state.layoutAdjustActive) {
+      closeLayoutAdjust();
+      return true;
+    }
     if (!els.charModal.classList.contains("hidden")) {
       els.charModal.classList.add("hidden");
       return true;
@@ -610,7 +873,17 @@
       applyInsets(initData.insets);
       if (Array.isArray(initData.sections)) state.sections = initData.sections;
       if (initData.config && typeof initData.config === "object") {
-        state.config = { ...state.config, ...initData.config };
+        const rawCfg = initData.config;
+        state.config = {
+          ...state.config,
+          ...rawCfg,
+          globalScale: typeof rawCfg.globalScale === "number" ? clampScale(rawCfg.globalScale) : state.config.globalScale,
+          globalOffsetX: typeof rawCfg.globalOffsetX === "number" ? clampOffset(rawCfg.globalOffsetX) : state.config.globalOffsetX,
+          globalOffsetY: typeof rawCfg.globalOffsetY === "number" ? clampOffset(rawCfg.globalOffsetY) : state.config.globalOffsetY,
+          perModelScale: rawCfg.perModelScale && typeof rawCfg.perModelScale === "object" ? { ...rawCfg.perModelScale } : {},
+          perModelOffsetX: rawCfg.perModelOffsetX && typeof rawCfg.perModelOffsetX === "object" ? { ...rawCfg.perModelOffsetX } : {},
+          perModelOffsetY: rawCfg.perModelOffsetY && typeof rawCfg.perModelOffsetY === "object" ? { ...rawCfg.perModelOffsetY } : {},
+        };
       }
       if (initData.live2d) parseLive2dStatus(initData.live2d);
     }
