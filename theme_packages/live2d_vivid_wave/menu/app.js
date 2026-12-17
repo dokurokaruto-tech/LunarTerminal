@@ -118,6 +118,8 @@
     dragState: null,
     motionQueue: Promise.resolve(),
     motionPlayback: null,
+    skipResumeActionUntilMs: 0,
+    defaultPartOpacities: null,
     tickerBound: false,
     config: {
       selectedModelId: "",
@@ -466,6 +468,8 @@
 
   function disposeModel() {
     state.motionPlayback = null;
+    state.motionQueue = Promise.resolve();
+    state.defaultPartOpacities = null;
     if (!state.model) return;
     const model = state.model;
     state.model = null;
@@ -478,11 +482,24 @@
       }
       model.destroy({ children: true, texture: true, baseTexture: true });
     } catch (_) {}
-    purgePixiTextureCaches();
+    runTextureGcOnly();
   }
 
   function ensurePixiApp() {
-    if (state.pixiApp) return state.pixiApp;
+    if (state.pixiApp) {
+      if (!state.pixiApp.renderer || !state.pixiApp.stage || isGlContextLost()) {
+        try {
+          if (state.pixiApp.ticker && state.tickerBound) {
+            state.pixiApp.ticker.remove(onPixiTick);
+          }
+          state.pixiApp.destroy(false, { children: true, texture: false, baseTexture: false });
+        } catch (_) {}
+        state.pixiApp = null;
+        state.tickerBound = false;
+      } else {
+        return state.pixiApp;
+      }
+    }
     if (!window.PIXI || !window.PIXI.live2d || !window.PIXI.live2d.Live2DModel) {
       return null;
     }
@@ -698,6 +715,23 @@
     return findMotionGroupCI("Idle") || groups.find((g) => isIdleGroupName(g)) || "";
   }
 
+  function snapshotDefaultPartOpacities(model) {
+    try {
+      const core = model && model.internalModel && model.internalModel.coreModel;
+      if (!core) return null;
+      if (typeof core.getPartCount === "function" && typeof core.getPartOpacityByIndex === "function") {
+        const count = core.getPartCount();
+        const arr = new Array(count);
+        for (let i = 0; i < count; i++) arr[i] = core.getPartOpacityByIndex(i);
+        return arr;
+      }
+      if (core._partOpacities && core._partOpacities.length) {
+        return Array.from(core._partOpacities);
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function resetModelParametersToDefault() {
     try {
       const internal = state.model && state.model.internalModel;
@@ -717,14 +751,16 @@
             core._parameterValues[i] = core._parameterDefaultValues[i];
           }
         }
+        const savedParts = Array.isArray(state.defaultPartOpacities) ? state.defaultPartOpacities : null;
         if (typeof core.getPartCount === "function" && typeof core.setPartOpacityByIndex === "function") {
           const partCount = core.getPartCount();
           for (let i = 0; i < partCount; i++) {
-            core.setPartOpacityByIndex(i, 1);
+            const val = savedParts && typeof savedParts[i] === "number" ? savedParts[i] : 1;
+            core.setPartOpacityByIndex(i, val);
           }
         } else if (core._partOpacities) {
           for (let i = 0; i < core._partOpacities.length; i++) {
-            core._partOpacities[i] = 1;
+            core._partOpacities[i] = savedParts && typeof savedParts[i] === "number" ? savedParts[i] : 1;
           }
         }
         if (typeof core.update === "function") {
@@ -1075,6 +1111,10 @@
     els.motionBadge.textContent = "LOADING MODEL...";
     state.isLoadingModel = true;
     state.needsModelReload = false;
+    state.playedOutMotion = false;
+    state.skipResumeActionUntilMs = 0;
+    state.motionQueue = Promise.resolve();
+    resumeRendering();
     disposeModel();
     try {
       const rel = entry.modelRelPath.replace(/^\/+/, "");
@@ -1089,17 +1129,20 @@
         try {
           loaded.destroy({ children: true, texture: true, baseTexture: true });
         } catch (_) {}
-        if (!state.model) purgePixiTextureCaches();
-        else runTextureGcOnly();
+        runTextureGcOnly();
         return;
       }
       state.isLoadingModel = false;
       state.model = loaded;
       state.activeModel = entry;
+      state.defaultPartOpacities = snapshotDefaultPartOpacities(loaded);
       state.config.selectedModelId = entry.id;
       saveConfig();
+      loaded.visible = true;
+      loaded.alpha = 1;
       app.stage.addChild(loaded);
       fitModel();
+      resumeRendering();
       if (state.layoutAdjustActive) renderLayoutControls();
       setFallbackVisible(false);
       els.charNameLabel.textContent = entry.name;
@@ -1412,7 +1455,9 @@
   function recoverFromOutIfNeeded() {
     if (!state.playedOutMotion || !state.model) return false;
     state.playedOutMotion = false;
+    state.skipResumeActionUntilMs = Date.now() + 2500;
     state.motionPlayback = null;
+    state.motionQueue = Promise.resolve();
     resetModelParametersToDefault();
     fitModel();
     const inGroup = findMotionGroupCI("In");
@@ -1436,7 +1481,13 @@
     if (recoverFromOutIfNeeded()) return;
     if (state.model) {
       fitModel();
-      triggerEventAction("onResume");
+      const inCooldown = Date.now() < (state.skipResumeActionUntilMs || 0);
+      const playingOneShot = Boolean(state.motionPlayback && !state.motionPlayback.loop);
+      if (!inCooldown && !playingOneShot) {
+        state.model.visible = true;
+        state.model.alpha = 1;
+        triggerEventAction("onResume");
+      }
     }
   };
   window.onLunarMenuPause = function () {

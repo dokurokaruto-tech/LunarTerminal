@@ -270,7 +270,7 @@ internal class DriveVaultDialog(
                     if (pendingDiary > 0) {
                         appendLine("・未アップロードの日記写真: $pendingDiary 枚")
                     }
-                    append("\nアップロードを開始しますか？")
+                    append("\nビジュアル同期画面で内容を確認しますか？")
                 }
 
                 kotlinx.coroutines.withContext(Dispatchers.Main) {
@@ -288,19 +288,9 @@ internal class DriveVaultDialog(
                         title = "Google Drive 未同期データがあります",
                         contentView = msgView,
                         positiveLabel = "画面を見て開始",
-                        neutralLabel = "裏で開始",
                         negativeLabel = "あとで",
-                        onNeutral = { dlg ->
-                            dlg.dismiss()
-                            DriveBackupSync.startBackgroundMediaSyncNow(context)
-                            Toast.makeText(
-                                context,
-                                "バックグラウンドで Google Drive へアップロードを開始しました",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        },
                         onPositive = {
-                            DriveVaultDialog(context, VaultLaunchMode.AUTO_START_BACKUP, onRestored).show()
+                            VisualCloudSyncDialog.show(context = context, onSyncCompleted = onRestored)
                         }
                     )
                 }
