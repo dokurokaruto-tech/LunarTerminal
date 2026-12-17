@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSession
@@ -125,6 +127,10 @@ object ExternalMediaHub {
 
     private const val PREFS_NAME = "external_media_prefs"
     private const val KEY_ENABLED = "enabled"
+    private const val MIC_PRE_PAUSE_WINDOW_MS = 2_500L
+    private const val MANUAL_PAUSE_SUPPRESS_MS = 2_000L
+    private const val MIC_RESUME_DELAY_MS = 650L
+    private const val MIC_RESUME_TTL_MS = 180_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -137,7 +143,16 @@ object ExternalMediaHub {
 
     private var appContext: Context? = null
     private var sessionManager: MediaSessionManager? = null
+    private var audioManager: AudioManager? = null
     private var sessionsListenerRegistered: Boolean = false
+    private var recordingCallbackRegistered: Boolean = false
+    private var isMicRecordingActive: Boolean = false
+    private var pendingMicResumePkg: String? = null
+    private var pendingMicResumeArmedAtMs: Long = 0L
+    private var recentAutoPausedPkg: String? = null
+    private var recentAutoPausedAtMs: Long = 0L
+    private var lastManualPausePkg: String? = null
+    private var lastManualPauseAtMs: Long = 0L
     private var selectedPackage: String? = null
     private var lastKnownPlayingPackages: Set<String> = emptySet()
 
@@ -185,6 +200,131 @@ object ExternalMediaHub {
                 syncControllers(ctx, controllers.orEmpty())
             }
         }
+
+    private fun hasActiveMicRecording(configs: List<AudioRecordingConfiguration>?): Boolean {
+        if (configs.isNullOrEmpty()) return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            configs.any { !it.isClientSilenced }
+        } else {
+            true
+        }
+    }
+
+    private val pendingMicResumeRunnable = Runnable {
+        val pkg = pendingMicResumePkg ?: return@Runnable
+        val armedAt = pendingMicResumeArmedAtMs
+        pendingMicResumePkg = null
+        pendingMicResumeArmedAtMs = 0L
+
+        val now = SystemClock.elapsedRealtime()
+        if (now - armedAt > MIC_RESUME_TTL_MS) {
+            return@Runnable
+        }
+        val ctx = appContext ?: return@Runnable
+        val am = audioManager ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager).also {
+            audioManager = it
+        }
+        val stillRecording = isMicRecordingActive || runCatching {
+            hasActiveMicRecording(am?.activeRecordingConfigurations)
+        }.getOrDefault(false)
+        if (stillRecording) {
+            pendingMicResumePkg = pkg
+            pendingMicResumeArmedAtMs = armedAt
+            return@Runnable
+        }
+        val audioMode = am?.mode ?: AudioManager.MODE_NORMAL
+        if (audioMode == AudioManager.MODE_IN_CALL ||
+            audioMode == AudioManager.MODE_IN_COMMUNICATION ||
+            audioMode == AudioManager.MODE_RINGTONE
+        ) {
+            return@Runnable
+        }
+        if (MusicPlayerController.state.value.isPlaying) {
+            return@Runnable
+        }
+        val st = _state.value
+        if (!st.enabled || !st.hasPermission || st.preferLocalMode || st.activeSession?.packageName != pkg) {
+            return@Runnable
+        }
+        val controller = trackedControllers[pkg] ?: return@Runnable
+        if (isControllerPlaying(controller)) {
+            return@Runnable
+        }
+        if (am?.isMusicActive == true) {
+            return@Runnable
+        }
+        MusicPlayerController.cancelPendingFocusResume(abandonStaleFocus = true)
+        runCatching {
+            controller.transportControls.play()
+        }
+        scheduleRefresh(ctx)
+    }
+
+    private val audioRecordingCallback = object : AudioManager.AudioRecordingCallback() {
+        override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+            val nowActive = hasActiveMicRecording(configs)
+            val wasActive = isMicRecordingActive
+            isMicRecordingActive = nowActive
+            if (nowActive) {
+                mainHandler.removeCallbacks(pendingMicResumeRunnable)
+                if (!wasActive) {
+                    armMicResumeIfNeeded()
+                }
+            } else if (wasActive && pendingMicResumePkg != null) {
+                mainHandler.removeCallbacks(pendingMicResumeRunnable)
+                mainHandler.postDelayed(pendingMicResumeRunnable, MIC_RESUME_DELAY_MS)
+            }
+        }
+    }
+
+    private fun armMicResumeIfNeeded() {
+        val st = _state.value
+        if (!st.enabled || !st.hasPermission || st.preferLocalMode) return
+        if (MusicPlayerController.state.value.isPlaying) return
+        val active = st.activeSession ?: return
+        val pkg = active.packageName
+        val now = SystemClock.elapsedRealtime()
+        val manualPausedRecently = lastManualPausePkg == pkg &&
+            (now - lastManualPauseAtMs) <= MANUAL_PAUSE_SUPPRESS_MS
+        if (manualPausedRecently) return
+
+        val controllerPlaying = trackedControllers[pkg]?.let { isControllerPlaying(it) } == true
+        val pausedJustBeforeMic = recentAutoPausedPkg == pkg &&
+            (now - recentAutoPausedAtMs) <= MIC_PRE_PAUSE_WINDOW_MS
+        if (active.isPlaying || controllerPlaying || pausedJustBeforeMic) {
+            pendingMicResumePkg = pkg
+            pendingMicResumeArmedAtMs = now
+        }
+    }
+
+    private fun clearPendingMicResume() {
+        pendingMicResumePkg = null
+        pendingMicResumeArmedAtMs = 0L
+        mainHandler.removeCallbacks(pendingMicResumeRunnable)
+    }
+
+    private fun ensureRecordingCallbackRegistered(app: Context) {
+        if (recordingCallbackRegistered) return
+        val am = audioManager ?: (app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager).also {
+            audioManager = it
+        } ?: return
+        runCatching {
+            am.registerAudioRecordingCallback(audioRecordingCallback, mainHandler)
+            recordingCallbackRegistered = true
+            isMicRecordingActive = hasActiveMicRecording(am.activeRecordingConfigurations)
+        }
+    }
+
+    private fun unregisterRecordingCallback() {
+        clearPendingMicResume()
+        isMicRecordingActive = false
+        if (recordingCallbackRegistered) {
+            runCatching {
+                audioManager?.unregisterAudioRecordingCallback(audioRecordingCallback)
+            }
+            recordingCallbackRegistered = false
+        }
+    }
 
     fun isNotificationAccessEnabled(context: Context): Boolean {
         val flat = Settings.Secure.getString(
@@ -244,6 +384,7 @@ object ExternalMediaHub {
             ensureStarted(app)
             refresh(app)
         } else {
+            unregisterRecordingCallback()
             stopTicker()
         }
     }
@@ -286,6 +427,11 @@ object ExternalMediaHub {
                 mgr.addOnActiveSessionsChangedListener(activeSessionsChangedListener, component, mainHandler)
                 sessionsListenerRegistered = true
             }
+        }
+        if (enabled) {
+            ensureRecordingCallbackRegistered(app)
+        } else {
+            unregisterRecordingCallback()
         }
         refresh(app)
     }
@@ -347,6 +493,11 @@ object ExternalMediaHub {
                 sessionsListenerRegistered = true
             }
         }
+        if (enabled) {
+            ensureRecordingCallbackRegistered(app)
+        } else {
+            unregisterRecordingCallback()
+        }
         val controllers = runCatching {
             mgr.getActiveSessions(component)
         }.getOrNull() ?: return
@@ -377,11 +528,20 @@ object ExternalMediaHub {
 
     fun togglePlayPause(): Boolean {
         val controller = resolveActiveController() ?: return false
+        val activePkg = _state.value.activeSession?.packageName
         val st = controller.playbackState?.state ?: PlaybackState.STATE_NONE
         return runCatching {
             if (isPlayingPlaybackState(st)) {
+                lastManualPausePkg = activePkg
+                lastManualPauseAtMs = SystemClock.elapsedRealtime()
+                recentAutoPausedPkg = null
+                recentAutoPausedAtMs = 0L
+                clearPendingMicResume()
                 controller.transportControls.pause()
             } else {
+                lastManualPausePkg = null
+                lastManualPauseAtMs = 0L
+                clearPendingMicResume()
                 controller.transportControls.play()
             }
             true
@@ -418,6 +578,7 @@ object ExternalMediaHub {
      * 複数の外部アプリがあれば順に切り替え、最後に LunarTune（ローカル）へ戻る。
      */
     fun cycleSource(localState: MusicPlaybackState): String {
+        clearPendingMicResume()
         val st = _state.value
         val sessions = st.availableSessions
         if (sessions.isEmpty()) {
@@ -473,6 +634,7 @@ object ExternalMediaHub {
 
     /** ドロップダウンから LunarTune（内蔵プレーヤー）を明示選択する */
     fun selectLocalSource() {
+        clearPendingMicResume()
         selectedPackage = null
         val st = _state.value
         _state.value = st.copy(
@@ -485,6 +647,7 @@ object ExternalMediaHub {
 
     /** ドロップダウンから指定パッケージの外部メディアを明示選択する */
     fun selectExternalPackage(packageName: String): Boolean {
+        clearPendingMicResume()
         val st = _state.value
         val target = st.availableSessions.firstOrNull { it.packageName == packageName } ?: return false
         selectedPackage = target.packageName
@@ -591,6 +754,7 @@ object ExternalMediaHub {
     }
 
     private fun unregisterSessionListener() {
+        unregisterRecordingCallback()
         if (sessionsListenerRegistered) {
             runCatching {
                 sessionManager?.removeOnActiveSessionsChangedListener(activeSessionsChangedListener)
@@ -790,6 +954,35 @@ object ExternalMediaHub {
         }
         if (sessions.isEmpty()) {
             closeMediaSwitcher()
+        }
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val prevActive = prevState.activeSession
+        if (active != null && !preferLocal &&
+            prevActive != null && prevActive.packageName == active.packageName
+        ) {
+            if (prevActive.isPlaying && !active.isPlaying) {
+                val isManualPause = lastManualPausePkg == active.packageName &&
+                    (nowElapsed - lastManualPauseAtMs) <= MANUAL_PAUSE_SUPPRESS_MS
+                if (!isManualPause) {
+                    recentAutoPausedPkg = active.packageName
+                    recentAutoPausedAtMs = nowElapsed
+                    if (isMicRecordingActive && !MusicPlayerController.state.value.isPlaying) {
+                        pendingMicResumePkg = active.packageName
+                        pendingMicResumeArmedAtMs = nowElapsed
+                    }
+                }
+            } else if (active.isPlaying) {
+                if (recentAutoPausedPkg == active.packageName) {
+                    recentAutoPausedPkg = null
+                    recentAutoPausedAtMs = 0L
+                }
+                if (!isMicRecordingActive && pendingMicResumePkg == active.packageName) {
+                    clearPendingMicResume()
+                }
+            }
+        } else if (active == null || preferLocal) {
+            clearPendingMicResume()
         }
 
         val enabled = isEnabled(context)
