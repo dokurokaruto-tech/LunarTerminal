@@ -233,9 +233,31 @@ class MenuThemeActivity : AppCompatActivity() {
     override fun onPause() {
         hasPausedOnce = true
         if (::webView.isInitialized) {
+            webView.evaluateJavascript(
+                "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}",
+                null
+            )
             webView.onPause()
         }
         super.onPause()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!::webView.isInitialized || isFinishing || isDestroyed) return
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    webView.evaluateJavascript(
+                        "try { if (typeof window.onLunarMenuTrimMemory === 'function') window.onLunarMenuTrimMemory(); } catch(e) {}",
+                        null
+                    )
+                    webView.clearCache(false)
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
