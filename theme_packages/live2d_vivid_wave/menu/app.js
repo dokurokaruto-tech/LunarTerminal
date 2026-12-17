@@ -235,6 +235,9 @@
         ? "./assets/shutter/chara_light.webp"
         : "./assets/shutter/chara_dark.webp";
     }
+    if (bridge && typeof bridge.setSystemBarTone === "function") {
+      try { bridge.setSystemBarTone(clean); } catch (_) {}
+    }
   }
 
   function setFallbackVisible(visible) {

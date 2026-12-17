@@ -29,6 +29,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -1001,6 +1002,18 @@ class MenuThemeActivity : AppCompatActivity() {
         fun cancelLive2dDownload() {
             runOnUiThread {
                 activeDownloadJob?.cancel()
+            }
+        }
+
+        @JavascriptInterface
+        fun setSystemBarTone(tone: String) {
+            val isLight = tone.equals("light", ignoreCase = true)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    val controller = WindowInsetsControllerCompat(window, window.decorView)
+                    controller.isAppearanceLightStatusBars = isLight
+                    controller.isAppearanceLightNavigationBars = isLight
+                }
             }
         }
 
