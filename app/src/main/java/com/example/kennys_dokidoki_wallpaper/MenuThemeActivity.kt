@@ -682,6 +682,30 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun deleteLocalLive2dFolder(folderName: String) {
+            runOnUiThread {
+                lifecycleScope.launch {
+                    try {
+                        val res = Live2dAssetSyncManager.deleteLocalModelFolder(this@MenuThemeActivity, folderName)
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "folder_deleted")
+                            put("folder", res.folder)
+                            put("deleted", res.deleted)
+                            put("message", res.message)
+                            put("status", Live2dAssetSyncManager.buildStatusJson(this@MenuThemeActivity))
+                        })
+                    } catch (e: Exception) {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "error")
+                            put("folder", folderName)
+                            put("message", e.message ?: "$folderName の削除に失敗しました")
+                        })
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun cancelLive2dDownload() {
             runOnUiThread {
                 activeDownloadJob?.cancel()

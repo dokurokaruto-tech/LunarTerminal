@@ -55,6 +55,13 @@ data class Live2dBulkSyncResult(
  * - 端末保存先は永続ストレージ (`MyDigitalRecord/ui_assets/live2d_stage/`) を優先し、`.nomedia` を配置して
  *   テクスチャ画像が端末ギャラリーへ混入するのを防ぐ
  */
+data class Live2dDeleteResult(
+    val folder: String,
+    val deleted: Boolean,
+    val freedBytes: Long,
+    val message: String
+)
+
 internal object Live2dAssetSyncManager {
 
     private const val DIR_UI_ASSETS = "ui_assets"
@@ -161,6 +168,50 @@ internal object Live2dAssetSyncManager {
             }
         }
         return result
+    }
+
+    suspend fun deleteLocalModelFolder(
+        context: Context,
+        folderName: String
+    ): Live2dDeleteResult = withContext(Dispatchers.IO) {
+        val safeFolder = sanitizeSegment(folderName)
+        if (safeFolder.isEmpty()) {
+            return@withContext Live2dDeleteResult(
+                folder = folderName,
+                deleted = false,
+                freedBytes = 0L,
+                message = "無効なキャラクターフォルダ名です"
+            )
+        }
+        val modelsRoot = getModelsRootDir(context.applicationContext)
+        val target = File(modelsRoot, safeFolder)
+        val rootCanon = runCatching { modelsRoot.canonicalPath }.getOrNull()
+        val targetCanon = runCatching { target.canonicalPath }.getOrNull()
+        if (rootCanon == null || targetCanon == null || !targetCanon.startsWith(rootCanon + File.separator)) {
+            return@withContext Live2dDeleteResult(
+                folder = safeFolder,
+                deleted = false,
+                freedBytes = 0L,
+                message = "安全な削除対象パスではありません"
+            )
+        }
+        if (!target.exists()) {
+            return@withContext Live2dDeleteResult(
+                folder = safeFolder,
+                deleted = false,
+                freedBytes = 0L,
+                message = "$safeFolder は端末に保存されていません"
+            )
+        }
+        val freed = target.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+        val ok = target.deleteRecursively()
+        val mbText = String.format(Locale.US, "%.1fMB", freed / (1024.0 * 1024.0))
+        Live2dDeleteResult(
+            folder = safeFolder,
+            deleted = ok,
+            freedBytes = if (ok) freed else 0L,
+            message = if (ok) "$safeFolder の端末データを削除しました（$mbText 解放）" else "$safeFolder の削除に失敗しました"
+        )
     }
 
     fun buildStatusJson(context: Context): JSONObject {
