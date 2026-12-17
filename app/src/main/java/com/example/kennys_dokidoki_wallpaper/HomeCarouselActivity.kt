@@ -39,14 +39,7 @@ class HomeCarouselActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!intent.getBooleanExtra(EXTRA_FORCE_DEFAULT_MENU, false) && LunarThemeManager.hasActiveMenuTheme(this)) {
-            val target = Intent(this, MenuThemeActivity::class.java).apply {
-                intent.extras?.let { putExtras(it) }
-            }
-            startActivity(target)
-            @Suppress("DEPRECATION")
-            overridePendingTransition(0, 0)
-            finish()
+        if (redirectToMenuThemeIfActive()) {
             return
         }
         enableEdgeToEdge()
@@ -288,12 +281,14 @@ class HomeCarouselActivity : AppCompatActivity() {
         val dialog = AppleMusicSettingsUi.showInflatedPopup(this, view)
         view.findViewById<MaterialButton>(R.id.btn_home_theme_presets)?.setOnClickListener {
             dialog.dismiss()
-            LunarThemeManager.showThemePickerDialog(this, ThemeTargetSection.MENU) {
-                if (LunarThemeManager.hasActiveMenuTheme(this)) {
-                    startActivity(Intent(this, MenuThemeActivity::class.java))
-                    finish()
+            LunarThemeManager.showThemePickerDialog(
+                context = this,
+                initialSection = ThemeTargetSection.MENU,
+                onClosed = {
+                    intent.removeExtra(EXTRA_FORCE_DEFAULT_MENU)
+                    redirectToMenuThemeIfActive()
                 }
-            }
+            )
         }
         view.findViewById<MaterialButton>(R.id.btn_home_cloud_storage_settings).setOnClickListener {
             dialog.dismiss()
@@ -319,8 +314,28 @@ class HomeCarouselActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (redirectToMenuThemeIfActive()) {
+            return
+        }
         live2dStage.startStage()
         carousel.post { applyCarouselTransform() }
+    }
+
+    private fun redirectToMenuThemeIfActive(): Boolean {
+        if (intent.getBooleanExtra(EXTRA_FORCE_DEFAULT_MENU, false)) {
+            return false
+        }
+        if (!LunarThemeManager.hasActiveMenuTheme(this)) {
+            return false
+        }
+        val target = Intent(this, MenuThemeActivity::class.java).apply {
+            intent.extras?.let { putExtras(it) }
+        }
+        startActivity(target)
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
+        finish()
+        return true
     }
 
     override fun onPause() {

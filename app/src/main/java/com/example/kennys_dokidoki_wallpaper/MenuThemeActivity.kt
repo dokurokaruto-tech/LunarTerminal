@@ -436,15 +436,16 @@ class MenuThemeActivity : AppCompatActivity() {
     private fun openThemePickerDialog() {
         LunarThemeManager.showThemePickerDialog(
             context = this,
-            initialSection = ThemeTargetSection.MENU
-        ) {
-            val nextId = LunarThemeManager.getActiveMenuThemeId(this)
-            if (!LunarThemeManager.hasActiveMenuTheme(this)) {
-                openDefaultMenuAndFinish(forceDefault = false)
-            } else if (nextId != activeThemeId) {
-                loadActiveTheme()
+            initialSection = ThemeTargetSection.MENU,
+            onClosed = {
+                val nextId = LunarThemeManager.getActiveMenuThemeId(this)
+                if (!LunarThemeManager.hasActiveMenuTheme(this)) {
+                    openDefaultMenuAndFinish(forceDefault = false)
+                } else if (nextId != activeThemeId) {
+                    loadActiveTheme()
+                }
             }
-        }
+        )
     }
 
     private inner class MenuJsBridge {

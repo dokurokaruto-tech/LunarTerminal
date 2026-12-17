@@ -391,6 +391,7 @@ internal object LunarThemeManager {
     fun showThemePickerDialog(
         context: Context,
         initialSection: ThemeTargetSection = ThemeTargetSection.VISUAL,
+        onClosed: (() -> Unit)? = null,
         onThemeChanged: (() -> Unit)? = null
     ) {
         val bgMain = Color.parseColor("#0B0B0D")
@@ -797,6 +798,9 @@ internal object LunarThemeManager {
         }
         root.addView(scroll)
         dialog.setContentView(root)
+        if (onClosed != null) {
+            dialog.setOnDismissListener { onClosed.invoke() }
+        }
         dialog.show()
     }
 
