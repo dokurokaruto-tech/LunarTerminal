@@ -59,6 +59,8 @@
     model: null,
     sections: [],
     models: [],
+    catalogRawModels: [],
+    localRawModels: [],
     downloadedFolders: new Set(),
     activeModel: null,
     loadingToken: 0,
@@ -155,49 +157,108 @@
     }
   }
 
-  function parseLive2dStatus(status) {
-    state.downloadedFolders = new Set(Array.isArray(status && status.downloadedFolders) ? status.downloadedFolders : []);
-    const localModels = Array.isArray(status && status.localModels) ? status.localModels : [];
-    const merged = new Map();
-    localModels.forEach((m) => {
-      const folder = String(m.folder || m.id || "").trim();
-      const modelRel = String(m.modelRelPath || m.modelJson || "").trim();
-      if (!folder || !modelRel) return;
-      merged.set(folder, {
-        id: folder,
-        name: String(m.name || folder),
+  function formatModelDisplayName(raw, id, folder) {
+    const explicit = String((raw && (raw.displayName || raw.name)) || "").trim();
+    if (explicit) return explicit;
+    const cleanFolder = folder.replace(/[_-]+/g, " ").trim();
+    if (id.includes("/")) {
+      const stem = id.split("/").slice(1).join("/").trim();
+      if (stem && stem !== "_incomplete" && stem.toLowerCase() !== folder.toLowerCase()) {
+        return `${cleanFolder} (${stem})`;
+      }
+    }
+    return cleanFolder || id;
+  }
+
+  function rebuildModels() {
+    const list = [];
+    const byEntry = new Map();
+    const byIdLower = new Map();
+
+    state.catalogRawModels.forEach((item) => {
+      if (!item || typeof item !== "object") return;
+      const rawId = String(item.id || item.folder || "").trim();
+      const folder = String(item.folder || (rawId.includes("/") ? rawId.split("/")[0] : rawId)).trim();
+      const id = rawId || folder;
+      const modelRel = String(item.entry || item.modelRelPath || item.modelJson || item.path || "").trim();
+      if (!id || !folder) return;
+      const entryObj = {
+        id: id,
+        name: formatModelDisplayName(item, id, folder),
         folder: folder,
         modelRelPath: modelRel,
-        downloaded: true,
-      });
+        downloaded: state.downloadedFolders.has(folder) && Boolean(modelRel),
+        incomplete: false,
+      };
+      list.push(entryObj);
+      if (modelRel) byEntry.set(modelRel.toLowerCase(), entryObj);
+      byIdLower.set(id.toLowerCase(), entryObj);
     });
-    state.models = Array.from(merged.values());
+
+    state.localRawModels.forEach((m) => {
+      if (!m || typeof m !== "object") return;
+      const rawId = String(m.id || m.folder || "").trim();
+      const folder = String(m.folder || (rawId.includes("/") ? rawId.split("/")[0] : rawId)).trim();
+      const id = rawId || folder;
+      const modelRel = String(m.entry || m.modelRelPath || m.modelJson || m.path || "").trim();
+      if (!id || !folder) return;
+      const incomplete = Boolean(m.incomplete) || !modelRel;
+      const existing = (modelRel && byEntry.get(modelRel.toLowerCase())) || byIdLower.get(id.toLowerCase());
+      if (existing) {
+        if (modelRel && !existing.modelRelPath) existing.modelRelPath = modelRel;
+        existing.incomplete = incomplete;
+        existing.downloaded = !incomplete;
+        if (!incomplete) state.downloadedFolders.add(folder);
+        return;
+      }
+      const entryObj = {
+        id: id,
+        name: formatModelDisplayName(m, id, folder),
+        folder: folder,
+        modelRelPath: modelRel,
+        downloaded: !incomplete,
+        incomplete: incomplete,
+      };
+      list.push(entryObj);
+      if (modelRel) byEntry.set(modelRel.toLowerCase(), entryObj);
+      byIdLower.set(id.toLowerCase(), entryObj);
+      if (!incomplete) state.downloadedFolders.add(folder);
+    });
+
+    list.sort((a, b) => {
+      const rankA = a.downloaded && !a.incomplete ? 0 : 1;
+      const rankB = b.downloaded && !b.incomplete ? 0 : 1;
+      if (rankA !== rankB) return rankA - rankB;
+      return a.name.localeCompare(b.name, "ja");
+    });
+
+    state.models = list;
+  }
+
+  function parseLive2dStatus(status) {
+    state.downloadedFolders = new Set(Array.isArray(status && status.downloadedFolders) ? status.downloadedFolders : []);
+    state.localRawModels = Array.isArray(status && status.localModels) ? status.localModels : [];
+    rebuildModels();
   }
 
   async function tryFetchCatalog() {
-    try {
-      const res = await fetch(`${LIVE2D_BASE}catalog.json`, { cache: "no-cache" });
-      if (!res.ok) return;
-      const json = await res.json();
-      const arr = Array.isArray(json && json.models) ? json.models : Array.isArray(json) ? json : [];
-      const byId = new Map(state.models.map((m) => [m.id, m]));
-      arr.forEach((item) => {
-        const folder = String(item.folder || item.id || "").trim();
-        const modelRel = String(item.modelJson || item.modelRelPath || item.path || "").trim();
-        if (!folder) return;
-        const downloaded = state.downloadedFolders.has(folder) || byId.has(folder);
-        byId.set(folder, {
-          id: folder,
-          name: String(item.name || folder),
-          folder: folder,
-          modelRelPath: modelRel || (byId.get(folder) && byId.get(folder).modelRelPath) || "",
-          downloaded: downloaded,
-        });
-      });
-      state.models = Array.from(byId.values());
-    } catch (_) {
-      // カタログ未取得でもフォールバック表示で継続
+    const urls = [`${LIVE2D_BASE}catalog/live2d_catalog.json`, `${LIVE2D_BASE}catalog.json`];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) continue;
+        const json = await res.json();
+        const arr = Array.isArray(json && json.models) ? json.models : Array.isArray(json) ? json : [];
+        if (arr.length > 0) {
+          state.catalogRawModels = arr;
+          rebuildModels();
+          return;
+        }
+      } catch (_) {
+        // 次の候補URLを試す
+      }
     }
+    rebuildModels();
   }
 
   function ensurePixiApp() {
@@ -279,7 +340,11 @@
     try {
       const rel = entry.modelRelPath.replace(/^\/+/, "");
       const url = `${LIVE2D_BASE}${rel}`;
-      const loaded = await window.PIXI.live2d.Live2DModel.from(url, { autoInteract: false });
+      const loaded = await window.PIXI.live2d.Live2DModel.from(url, {
+        autoInteract: false,
+        autoUpdate: true,
+        motionPreload: "NONE",
+      });
       if (token !== state.loadingToken) {
         loaded.destroy();
         return;
@@ -298,10 +363,11 @@
       els.charNameLabel.textContent = entry.name;
       els.motionBadge.textContent = "LIVE2D ACTIVE";
       renderMotionChips();
-    } catch (_) {
+    } catch (err) {
       setFallbackVisible(true);
       els.charNameLabel.textContent = "STANDBY ART";
       els.motionBadge.textContent = "FALLBACK MODE";
+      showToast(`Live2D読込失敗: ${err && err.message ? err.message : "FALLBACK"}`);
     }
   }
 
@@ -322,15 +388,15 @@
       row.innerHTML = `
         <div>
           <div class="char-row-name">${m.name}</div>
-          <div class="char-row-sub">${m.id} ・ ${m.downloaded ? "LOCAL READY" : "DRIVE"}</div>
+          <div class="char-row-sub">${m.id} ・ ${m.incomplete ? "INCOMPLETE" : m.downloaded ? "LOCAL READY" : "DRIVE"}</div>
         </div>
       `;
       const actionBtn = document.createElement("button");
       actionBtn.type = "button";
-      actionBtn.className = `chip-btn ${m.downloaded ? "cyan" : "pink"}`;
-      actionBtn.textContent = m.downloaded ? "召喚" : "DL";
+      actionBtn.className = `chip-btn ${m.downloaded && !m.incomplete ? "cyan" : "pink"}`;
+      actionBtn.textContent = m.downloaded && !m.incomplete ? "召喚" : (m.incomplete ? "再DL" : "DL");
       actionBtn.addEventListener("click", () => {
-        if (m.downloaded) {
+        if (m.downloaded && !m.incomplete) {
           els.charModal.classList.add("hidden");
           loadModel(m);
         } else if (bridge && typeof bridge.downloadLive2dFolder === "function") {
@@ -447,8 +513,18 @@
       }
       if (state.model) {
         try {
-          state.model.motion("TapBody");
-          els.motionBadge.textContent = "MOTION: TAP";
+          const defs = (state.model.internalModel && state.model.internalModel.motionManager && state.model.internalModel.motionManager.definitions) || {};
+          const groups = Object.keys(defs);
+          let targetGroup = groups.includes("TapBody") ? "TapBody" : "";
+          if (!targetGroup && groups.length > 0) {
+            const nonIdle = groups.filter((g) => !g.toLowerCase().includes("idle"));
+            const pool = nonIdle.length > 0 ? nonIdle : groups;
+            targetGroup = pool[Math.floor(Math.random() * pool.length)];
+          }
+          if (targetGroup) {
+            state.model.motion(targetGroup);
+            els.motionBadge.textContent = `MOTION: ${targetGroup}`;
+          }
         } catch (_) {}
       }
     });
