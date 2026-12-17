@@ -64,6 +64,7 @@ class MenuThemeActivity : AppCompatActivity() {
     private var activeDownloadJob: Job? = null
     private var hasPausedOnce = false
     private var pendingLoadOverlayToken: String? = null
+    private var contentReadyFallbackRunnable: Runnable? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -278,6 +279,9 @@ class MenuThemeActivity : AppCompatActivity() {
             openDefaultMenuAndFinish(forceDefault = false)
             return
         }
+        contentReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
+        contentReadyFallbackRunnable = null
+        TransitionOverlayManager.holdTransitionUntilReady(this)
         pendingLoadOverlayToken = TransitionOverlayManager.trigger(
             type = TransitionTriggerType.LIFECYCLE,
             target = TransitionOverlayConfig.TARGET_SCREEN_LOAD_START,
@@ -285,6 +289,16 @@ class MenuThemeActivity : AppCompatActivity() {
         )
         webView.clearCache(true)
         webView.loadUrl("https://lunar.local/theme/index.html?v=${System.currentTimeMillis()}")
+    }
+
+    private fun releaseLoadOverlayNow() {
+        contentReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
+        contentReadyFallbackRunnable = null
+        pendingLoadOverlayToken?.let { token ->
+            TransitionOverlayManager.markTargetReady(token)
+            pendingLoadOverlayToken = null
+        }
+        TransitionOverlayManager.notifyActivityReady(this)
     }
 
     private fun openDefaultMenuAndFinish(forceDefault: Boolean) {
@@ -343,10 +357,11 @@ class MenuThemeActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                pendingLoadOverlayToken?.let { token ->
-                    TransitionOverlayManager.markTargetReady(token)
-                    pendingLoadOverlayToken = null
-                }
+                // Live2Dモデル読込完了の notifyContentReady() を待つ。未対応テーマ向け安全フォールバックを4.5秒後に設定。
+                contentReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
+                val fallback = Runnable { releaseLoadOverlayNow() }
+                contentReadyFallbackRunnable = fallback
+                window.decorView.postDelayed(fallback, 4500L)
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
@@ -585,7 +600,7 @@ class MenuThemeActivity : AppCompatActivity() {
         fun openAiChat() {
             runOnUiThread {
                 val chatIntent = Intent(this@MenuThemeActivity, ChatOverlayActivity::class.java)
-                val token = TransitionOverlayManager.trigger(
+                TransitionOverlayManager.trigger(
                     type = TransitionTriggerType.UI_ACTION,
                     target = TransitionOverlayConfig.TARGET_HOME_AI_CHAT_GESTURE,
                     activity = this@MenuThemeActivity
@@ -595,11 +610,6 @@ class MenuThemeActivity : AppCompatActivity() {
                         @Suppress("DEPRECATION")
                         overridePendingTransition(0, 0)
                     }
-                }
-                if (token != null) {
-                    window.decorView.postDelayed({
-                        TransitionOverlayManager.markTargetReady(token)
-                    }, 320L)
                 }
             }
         }
@@ -634,6 +644,15 @@ class MenuThemeActivity : AppCompatActivity() {
                     blockInput = true,
                     fallback = TransitionFallbackPolicy.PROCEDURAL
                 )
+            }
+        }
+
+        @JavascriptInterface
+        fun notifyContentReady() {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    releaseLoadOverlayNow()
+                }
             }
         }
 

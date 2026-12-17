@@ -176,6 +176,7 @@ class MusicActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        TransitionOverlayManager.holdTransitionUntilReady(this)
         setContentView(R.layout.activity_music)
         MusicLibraryStore.ensureLoaded(this)
         MusicWallpaperLayoutStore.ensureLoaded(this)
@@ -503,6 +504,7 @@ class MusicActivity : AppCompatActivity() {
     private fun observeFlows() {
         lifecycleScope.launch {
             var isInitialSnapshot = true
+            var initialReadyNotified = false
             MusicLibraryStore.snapshot.collect { snap ->
                 if (isInitialSnapshot) {
                     isInitialSnapshot = false
@@ -514,6 +516,12 @@ class MusicActivity : AppCompatActivity() {
                 renderHome(snap)
                 renderSearch(snap)
                 renderDetail(snap)
+                if (!initialReadyNotified) {
+                    initialReadyNotified = true
+                    window.decorView.post {
+                        TransitionOverlayManager.notifyActivityReady(this@MusicActivity)
+                    }
+                }
             }
         }
         lifecycleScope.launch {

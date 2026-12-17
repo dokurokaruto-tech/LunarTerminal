@@ -672,6 +672,25 @@
     diagLog("UNHANDLED_REJ", r && r.message ? r.message : String(r || "unknown"));
   });
 
+  let initialContentReadySent = false;
+  function notifyMenuContentReady(reason) {
+    if (initialContentReadySent) return;
+    initialContentReadySent = true;
+    diagLog("CONTENT_READY", reason || "ready");
+    const fire = () => {
+      try {
+        if (bridge && typeof bridge.notifyContentReady === "function") {
+          bridge.notifyContentReady();
+        }
+      } catch (_) {}
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(fire));
+    } else {
+      setTimeout(fire, 32);
+    }
+  }
+
   function setModelAutoUpdate(model, enabled) {
     if (!model) return;
     const next = Boolean(enabled);
@@ -1468,6 +1487,7 @@
       els.charNameLabel.textContent = "STANDBY ART";
       els.motionBadge.textContent = "FALLBACK MODE";
       renderMotionChips();
+      notifyMenuContentReady("fallback_no_model");
       return;
     }
     let app = ensurePixiApp();
@@ -1526,6 +1546,9 @@
       diagLog("LOAD_OK", `id=${entry.id} a=${retryCount} total=${Math.round(performance.now() - t0)}ms`);
       renderMotionChips();
       if (els.rulesModal && !els.rulesModal.classList.contains("hidden")) renderRulesList();
+      if (!initialContentReadySent) {
+        notifyMenuContentReady(`live2d_loaded_${entry.id}`);
+      }
       triggerEventAction("onAppOpen");
       if (state.studio.pendingEntry && state.studio.pendingEntry.id === entry.id) {
         const pending = state.studio.pendingEntry;
@@ -1548,6 +1571,7 @@
       els.charNameLabel.textContent = "STANDBY ART";
       els.motionBadge.textContent = "LOAD FAILED (タップでログ)";
       showToast(`Live2D読込失敗: ${msg}`);
+      notifyMenuContentReady("load_failed");
     }
   }
 

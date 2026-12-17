@@ -82,6 +82,8 @@ class VisualThemeActivity : AppCompatActivity() {
 
     private val imageDeletionRequester = ImageDeletionRequester(this)
     private var activeThemeId: String = LunarThemeManager.THEME_ID_DEFAULT
+    private var visualReadyNotified: Boolean = false
+    private var visualReadyFallbackRunnable: Runnable? = null
     @Volatile
     private var orderedImages: List<ImageEntry> = emptyList()
     @Volatile
@@ -97,6 +99,7 @@ class VisualThemeActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        TransitionOverlayManager.holdTransitionUntilReady(this)
 
         DataManager.loadData(this)
         TagManager.loadTags(this)
@@ -317,7 +320,24 @@ class VisualThemeActivity : AppCompatActivity() {
                     else -> emptyNotFound()
                 }
             }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                // Three.js / ギャラリーDOMの初期描画完了を待ってからロード画面を解除
+                visualReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
+                val r = Runnable { markVisualContentReady() }
+                visualReadyFallbackRunnable = r
+                window.decorView.postDelayed(r, 380L)
+            }
         }
+    }
+
+    private fun markVisualContentReady() {
+        if (visualReadyNotified) return
+        visualReadyNotified = true
+        visualReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
+        visualReadyFallbackRunnable = null
+        TransitionOverlayManager.notifyActivityReady(this)
     }
 
     private fun serveThemeFile(relativePath: String): WebResourceResponse {
@@ -899,6 +919,15 @@ class VisualThemeActivity : AppCompatActivity() {
     }
 
     private inner class VisualJsBridge {
+
+        @JavascriptInterface
+        fun notifyContentReady() {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    markVisualContentReady()
+                }
+            }
+        }
 
         @JavascriptInterface
         fun getVisualDataJson(): String {

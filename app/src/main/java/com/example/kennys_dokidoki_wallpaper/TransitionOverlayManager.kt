@@ -2,6 +2,7 @@ package com.example.kennys_dokidoki_wallpaper
 
 import android.app.Activity
 import android.app.Application
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -20,7 +21,8 @@ import java.util.WeakHashMap
  * アプリ内の全 Activity / WebView の上に被さる全画面演出オーバーレイマネージャー。
  * - システムオーバーレイ権限（SYSTEM_ALERT_WINDOW）は一切使用しない。
  * - KennysApplication で install(this) することで現在のフォアグラウンド Activity の decorView に直接重畳する。
- * - アセット欠損時は rule.fallback == SKIP なら何もせず即座に素通りする。
+ * - Activity 跨ぎ遷移では、遷移元オーバーレイを遷移先が完全描画されるまで残しつつ、
+ *   遷移先の onStart（初回描画前）に不透明オーバーレイを即時重畳することで暗転・キャラちらつきを防ぐ。
  */
 internal object TransitionOverlayManager {
 
@@ -42,6 +44,12 @@ internal object TransitionOverlayManager {
     private var activePriority: Int = Int.MIN_VALUE
     private var activeToken: String? = null
     private var pendingHandoff: PendingHandoff? = null
+
+    // 遷移先が画面を完全に覆うまで遷移元 Activity に残すオーバーレイ参照
+    private var handoffSourceActivityRef: WeakReference<Activity>? = null
+    private var handoffSourceOverlayView: ShutterOverlayView? = null
+    private var handoffSourceOverlayHost: WeakReference<ViewGroup>? = null
+
     private val asyncLoadingActivities: MutableSet<Activity> =
         Collections.newSetFromMap(WeakHashMap())
 
@@ -63,6 +71,7 @@ internal object TransitionOverlayManager {
             asyncLoadingActivities.remove(activity)
             val host = activeOverlayHost?.get()
             if (host != null && host === activity.window?.decorView) {
+                clearHandoffSourceOverlay()
                 activeOverlayView?.markTargetReady()
             }
         }
@@ -74,24 +83,17 @@ internal object TransitionOverlayManager {
         application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
 
-            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityStarted(activity: Activity) {
+                // 遷移先 Activity の初回描画前にオーバーレイを先回りして重畳（暗転防止）
+                tryConsumePendingHandoff(activity)
+            }
 
             override fun onActivityResumed(activity: Activity) {
                 resumedActivityRef = WeakReference(activity)
-                val handoff = pendingHandoff
-                if (handoff != null) {
-                    val isDifferentActivity = handoff.sourceActivity.get() !== activity
-                    val isFresh = (SystemClock.uptimeMillis() - handoff.createdAtMs) < 2500L
-                    if (isDifferentActivity) {
-                        pendingHandoff = null
-                        if (isFresh) {
-                            attachHandoffFadeOut(activity, handoff)
-                        } else {
-                            dismissImmediate()
-                        }
-                    } else if (!isFresh) {
-                        pendingHandoff = null
-                    }
+                tryConsumePendingHandoff(activity)
+                val host = activeOverlayHost?.get()
+                if (host != null && host === activity.window?.decorView) {
+                    activeOverlayView?.bringToFront()
                 }
             }
 
@@ -99,9 +101,13 @@ internal object TransitionOverlayManager {
                 val handoff = pendingHandoff
                 val waitingHandoffFromThis = handoff != null &&
                     handoff.sourceActivity.get() === activity &&
-                    (SystemClock.uptimeMillis() - handoff.createdAtMs) < 2500L
+                    (SystemClock.uptimeMillis() - handoff.createdAtMs) < 3000L
                 if (waitingHandoffFromThis) {
-                    // 遷移先 Activity の onResume でシームレスに引き継ぐためここでは消さない
+                    // 遷移先 Activity の onStart/onResume でシームレスに引き継ぐためここでは消さない
+                    return
+                }
+                if (handoffSourceActivityRef?.get() === activity) {
+                    // 遷移先が完全描画されて onStop が来るまで遷移元オーバーレイを保持
                     return
                 }
                 if (resumedActivityRef?.get() === activity) {
@@ -110,6 +116,11 @@ internal object TransitionOverlayManager {
             }
 
             override fun onActivityStopped(activity: Activity) {
+                if (handoffSourceActivityRef?.get() === activity) {
+                    // 遷移先 Activity が画面を完全に覆ったため遷移元オーバーレイを安全に撤去
+                    clearHandoffSourceOverlay()
+                    return
+                }
                 val host = activeOverlayHost?.get()
                 if (host != null && host === activity.window?.decorView) {
                     dismissImmediate()
@@ -119,12 +130,47 @@ internal object TransitionOverlayManager {
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
             override fun onActivityDestroyed(activity: Activity) {
+                if (handoffSourceActivityRef?.get() === activity) {
+                    clearHandoffSourceOverlay()
+                }
                 if (resumedActivityRef?.get() === activity) {
                     resumedActivityRef = null
                     dismissImmediate()
                 }
             }
         })
+    }
+
+    private fun tryConsumePendingHandoff(activity: Activity) {
+        val handoff = pendingHandoff ?: return
+        val isDifferentActivity = handoff.sourceActivity.get() !== activity
+        val isFresh = (SystemClock.uptimeMillis() - handoff.createdAtMs) < 3000L
+        if (isDifferentActivity) {
+            pendingHandoff = null
+            if (isFresh) {
+                attachHandoffFadeOut(activity, handoff)
+            } else {
+                clearHandoffSourceOverlay()
+                dismissImmediate()
+            }
+        } else if (!isFresh) {
+            pendingHandoff = null
+        }
+    }
+
+    private fun clearHandoffSourceOverlay() {
+        val srcView = handoffSourceOverlayView
+        val srcHost = handoffSourceOverlayHost?.get()
+        handoffSourceOverlayView = null
+        handoffSourceOverlayHost = null
+        handoffSourceActivityRef = null
+        if (srcView != null) {
+            try {
+                srcView.stopAndRelease()
+                srcHost?.removeView(srcView)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     /**
@@ -207,18 +253,21 @@ internal object TransitionOverlayManager {
     fun markTargetReady(token: String? = null) {
         mainHandler.post {
             if (token != null && activeToken != token) return@post
+            clearHandoffSourceOverlay()
             activeOverlayView?.markTargetReady()
         }
     }
 
     fun dismissCurrent() {
         mainHandler.post {
+            clearHandoffSourceOverlay()
             activeOverlayView?.forceDismiss()
         }
     }
 
     fun dismissImmediate() {
         mainHandler.post {
+            clearHandoffSourceOverlay()
             val view = activeOverlayView ?: return@post
             val host = activeOverlayHost?.get()
             view.stopAndRelease()
@@ -261,6 +310,7 @@ internal object TransitionOverlayManager {
                 return@post
             }
 
+            clearHandoffSourceOverlay()
             // 既存の低い優先度オーバーレイを置き換え
             activeOverlayView?.let { prev ->
                 prev.stopAndRelease()
@@ -274,10 +324,15 @@ internal object TransitionOverlayManager {
                 return@post
             }
 
+            val effectiveRule = if (rule.dismissPolicy == TransitionDismissPolicy.TARGET_READY) {
+                rule.copy(timeoutMs = rule.timeoutMs.coerceAtLeast(5200L))
+            } else {
+                rule
+            }
             val overlayView = ShutterOverlayView(
                 context = activity,
                 resolved = resolved,
-                rule = rule,
+                rule = effectiveRule,
                 onFinished = {
                     if (activeToken == token) {
                         decor.removeView(activeOverlayView)
@@ -303,7 +358,7 @@ internal object TransitionOverlayManager {
             overlayView.startPlayback()
 
             if (onActionReady != null) {
-                // フェードインで画面が完全に覆われた直後（約160ms）に遷移先 Activity の起動・読み込みを開始
+                // フェードイン（10フレーム = 約167ms）で完全に不透明になった直後（210ms）に遷移先を起動
                 overlayView.setHoldDuringHandoff(true)
                 mainHandler.postDelayed({
                     if (activeToken == token && !activity.isFinishing && !activity.isDestroyed) {
@@ -314,15 +369,15 @@ internal object TransitionOverlayManager {
                             initialFrame = activeOverlayView?.currentFramePosition() ?: 12f,
                             createdAtMs = SystemClock.uptimeMillis()
                         )
-                        // 同一 Activity 内遷移（テーマ切替等）で別 Activity が開かない場合は 600ms 後に自動解除
+                        // 同一 Activity 内遷移（テーマ切替等）で別 Activity が開かない場合は 650ms 後に自動解除
                         mainHandler.postDelayed({
                             if (activeToken == token) {
                                 activeOverlayView?.setHoldDuringHandoff(false)
                             }
-                        }, 600L)
+                        }, 650L)
                     }
                     onActionReady.invoke()
-                }, 160L)
+                }, 210L)
             }
         }
 
@@ -351,16 +406,25 @@ internal object TransitionOverlayManager {
             return
         }
 
-        // 遷移元 Activity のオーバーレイを撤去して遷移先へ引き継ぐ
-        activeOverlayView?.let { prev ->
-            prev.stopAndRelease()
-            activeOverlayHost?.get()?.removeView(prev)
+        // 遷移先 Activity のウィンドウ切り替えアニメを無効化してシームレスに接続
+        @Suppress("DEPRECATION")
+        activity.overridePendingTransition(0, 0)
+
+        // 遷移元の現在フレームを引き継ぎ、遷移元オーバーレイは onActivityStopped まで残す（キャラちらつき防止）
+        val liveSourceFrame = activeOverlayView?.currentFramePosition() ?: handoff.initialFrame
+        clearHandoffSourceOverlay()
+        if (activeOverlayView != null && activeOverlayHost != null) {
+            handoffSourceActivityRef = handoff.sourceActivity
+            handoffSourceOverlayView = activeOverlayView
+            handoffSourceOverlayHost = activeOverlayHost
+            activeOverlayView = null
+            activeOverlayHost = null
         }
 
         val handoffRule = handoff.rule.copy(
             dismissPolicy = TransitionDismissPolicy.TARGET_READY,
             minDurationMs = 260L,
-            timeoutMs = 4500L
+            timeoutMs = 5500L
         )
         val token = "handoff_${handoff.rule.id}_${SystemClock.uptimeMillis()}"
         val overlayView = ShutterOverlayView(
@@ -368,9 +432,10 @@ internal object TransitionOverlayManager {
             resolved = resolved,
             rule = handoffRule,
             startFullyOpaque = true,
-            initialFrame = handoff.initialFrame,
+            initialFrame = liveSourceFrame,
             onFinished = {
                 if (activeToken == token) {
+                    clearHandoffSourceOverlay()
                     decor.removeView(activeOverlayView)
                     activeOverlayView = null
                     activeOverlayHost = null
@@ -386,6 +451,7 @@ internal object TransitionOverlayManager {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        overlayView.bringToFront()
         activeOverlayView = overlayView
         activeOverlayHost = WeakReference(decor)
         activePriority = handoffRule.priority
@@ -407,7 +473,8 @@ internal object TransitionOverlayManager {
         fun check() {
             if (activeToken != token || activity.isFinishing || activity.isDestroyed) return
             val elapsed = SystemClock.uptimeMillis() - startedAt
-            if (elapsed >= 4200L) {
+            if (elapsed >= 5200L) {
+                clearHandoffSourceOverlay()
                 overlayView.markTargetReady()
                 return
             }
@@ -418,10 +485,11 @@ internal object TransitionOverlayManager {
                 mainHandler.postDelayed({ check() }, 50L)
                 return
             }
-            // レイアウト＆読込完了後、2フレーム実描画させてからフェードアウト開始
+            // レイアウト＆読込完了後、2フレーム実描画させてから遷移元オーバーレイ撤去＆フェードアウト開始
             Choreographer.getInstance().postFrameCallback {
                 Choreographer.getInstance().postFrameCallback {
                     if (activeToken == token) {
+                        clearHandoffSourceOverlay()
                         overlayView.markTargetReady()
                     }
                 }
