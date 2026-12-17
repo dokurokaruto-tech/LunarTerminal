@@ -1,5 +1,6 @@
 package com.example.kennys_dokidoki_wallpaper
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -13,12 +14,19 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.SystemClock
+import android.util.LruCache
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
 import org.json.JSONObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -52,6 +60,102 @@ internal object ShutterAssetResolver {
     const val ANIM_RANDOM_CHARA = "random_chara"
     const val ANIM_RANDOM_ALL = "random_all"
 
+    // シャッター一枚絵のメモリ常駐キャッシュ上限（32MB：画面解像度相当の画像 3〜5 枚分）
+    private const val BITMAP_CACHE_MAX_KB = 32 * 1024
+    private const val PREWARM_MAX_ANIMATIONS = 3
+
+    private data class CachedVariants(
+        val lastModified: Long,
+        val entries: List<Pair<ShutterAnimationSpec, String>>
+    )
+
+    private data class CachedManifest(
+        val lastModified: Long,
+        val specsById: Map<String, ShutterAnimationSpec>
+    )
+
+    private val prewarmScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val prewarmRunning = AtomicBoolean(false)
+    private val variantsCache = ConcurrentHashMap<String, CachedVariants>()
+    private val manifestCache = ConcurrentHashMap<String, CachedManifest>()
+
+    private val bitmapCache = object : LruCache<String, Bitmap>(BITMAP_CACHE_MAX_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int {
+            return (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
+
+    fun onTrimMemory(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                bitmapCache.evictAll()
+            }
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                bitmapCache.trimToSize(BITMAP_CACHE_MAX_KB / 2)
+            }
+        }
+    }
+
+    fun onLowMemory() {
+        bitmapCache.evictAll()
+        variantsCache.clear()
+        manifestCache.clear()
+    }
+
+    /**
+     * メニュー画面などのアイドル時に、設定済みシャッター画像と JSON メタデータを
+     * 裏スレッドで先読みして LruCache へ常駐させる（初回タップから待ち時間ゼロにする）。
+     */
+    fun prewarmInBackground(context: Context) {
+        val app = context.applicationContext
+        if (!prewarmRunning.compareAndSet(false, true)) return
+        prewarmScope.launch {
+            try {
+                val config = TransitionOverlayStore.load(app)
+                if (!config.globalEnabled) return@launch
+                val searchOrder = themeSearchOrder(app, config.assetThemeId)
+                val targetAnims = LinkedHashSet<String>()
+
+                for (rule in config.rules) {
+                    if (!rule.enabled) continue
+                    val anim = rule.animation.trim().lowercase(Locale.US)
+                    if (anim == ANIM_RANDOM_CHARA || anim == ANIM_RANDOM_ALL) {
+                        targetAnims.add(TransitionOverlayConfig.ANIM_SHUTTER_1)
+                        targetAnims.add(TransitionOverlayConfig.ANIM_SHUTTER_2)
+                        for (themeId in searchOrder) {
+                            val menuDir = LunarThemeManager.getMenuThemeDir(app, themeId)
+                            val firstVariant = loadVariantEntries(menuDir).firstOrNull()?.first?.id
+                            if (!firstVariant.isNullOrBlank()) {
+                                targetAnims.add(firstVariant)
+                                break
+                            }
+                        }
+                    } else if (anim.isNotEmpty()) {
+                        targetAnims.add(anim)
+                    }
+                    if (targetAnims.size >= PREWARM_MAX_ANIMATIONS) break
+                }
+                if (targetAnims.isEmpty()) {
+                    targetAnims.add(TransitionOverlayConfig.ANIM_SHUTTER_1)
+                    targetAnims.add(TransitionOverlayConfig.ANIM_SHUTTER_2)
+                }
+
+                targetAnims.take(PREWARM_MAX_ANIMATIONS).forEach { animId ->
+                    resolve(
+                        context = app,
+                        preferredThemeId = config.assetThemeId,
+                        animationId = animId,
+                        fallback = TransitionFallbackPolicy.SKIP
+                    )
+                }
+            } finally {
+                prewarmRunning.set(false)
+            }
+        }
+    }
+
     private fun themeSearchOrder(context: Context, preferredThemeId: String = ""): List<String> = buildList {
         if (preferredThemeId.isNotBlank() && preferredThemeId != LunarThemeManager.THEME_ID_DEFAULT) {
             add(preferredThemeId)
@@ -68,7 +172,12 @@ internal object ShutterAssetResolver {
     private fun loadVariantEntries(menuDir: File): List<Pair<ShutterAnimationSpec, String>> {
         val file = File(menuDir, VARIANTS_REL)
         if (!file.isFile || file.length() <= 0L) return emptyList()
-        return runCatching {
+        val key = file.absolutePath
+        val lastMod = file.lastModified()
+        variantsCache[key]?.let { cached ->
+            if (cached.lastModified == lastMod) return cached.entries
+        }
+        val parsed = runCatching {
             val root = JSONObject(file.readText(Charsets.UTF_8))
             val arr = root.optJSONArray("variants") ?: return@runCatching emptyList()
             buildList {
@@ -98,6 +207,8 @@ internal object ShutterAssetResolver {
                 }
             }
         }.getOrDefault(emptyList())
+        variantsCache[key] = CachedVariants(lastMod, parsed)
+        return parsed
     }
 
     fun listAvailableAnimations(context: Context): List<Pair<String, String>> {
@@ -167,7 +278,8 @@ internal object ShutterAssetResolver {
                     if (fallback == TransitionFallbackPolicy.SKIP) return null
                     null
                 } else {
-                    decodeSampledBitmap(imgFile, 2048, 3072)
+                    val (maxW, maxH) = resolveTargetDecodeBounds(context)
+                    loadCachedBitmap(imgFile, maxW, maxH)
                 }
             } else {
                 null
@@ -196,26 +308,40 @@ internal object ShutterAssetResolver {
     }
 
     private fun parseManifestForAnimation(manifestFile: File, animationId: String): ShutterAnimationSpec? {
-        return runCatching {
+        val key = manifestFile.absolutePath
+        val lastMod = manifestFile.lastModified()
+        val cached = manifestCache[key]
+        if (cached != null && cached.lastModified == lastMod) {
+            return cached.specsById[animationId]
+        }
+        val parsedMap = runCatching {
             val root = JSONObject(manifestFile.readText(Charsets.UTF_8))
-            val anims = root.optJSONObject("animations") ?: return null
-            val obj = anims.optJSONObject(animationId) ?: return null
-            val labels = obj.optJSONObject("labels")
-            ShutterAnimationSpec(
-                id = animationId,
-                style = obj.optString("style", defaultSpecFor(animationId).style),
-                fps = obj.optInt("fps", 60).coerceIn(24, 120),
-                totalFrames = obj.optInt("totalFrames", 180).coerceAtLeast(30),
-                inEndFrame = labels?.optInt("end_in", 45) ?: obj.optInt("inEndFrame", 45),
-                defaultLoopStart = labels?.optInt("loop", 66) ?: obj.optInt("loopStart", 66),
-                defaultLoopEnd = labels?.optInt("loop_end", labels.optInt("out", 140) - 1)
-                    ?: obj.optInt("loopEnd", 140),
-                outStartFrame = labels?.optInt("out", 141) ?: obj.optInt("outStartFrame", 141),
-                imageRelativePath = obj.optString("image", "").trim().takeIf { it.isNotEmpty() },
-                titleText = obj.optString("title", "VIVID WAVE").trim().ifEmpty { "VIVID WAVE" },
-                subText = obj.optString("subtitle", "LUNAR TERMINAL // LOADING").trim()
-            )
-        }.getOrNull()
+            val anims = root.optJSONObject("animations") ?: return@runCatching emptyMap<String, ShutterAnimationSpec>()
+            val out = LinkedHashMap<String, ShutterAnimationSpec>()
+            val iter = anims.keys()
+            while (iter.hasNext()) {
+                val id = iter.next()
+                val obj = anims.optJSONObject(id) ?: continue
+                val labels = obj.optJSONObject("labels")
+                out[id] = ShutterAnimationSpec(
+                    id = id,
+                    style = obj.optString("style", defaultSpecFor(id).style),
+                    fps = obj.optInt("fps", 60).coerceIn(24, 120),
+                    totalFrames = obj.optInt("totalFrames", 180).coerceAtLeast(30),
+                    inEndFrame = labels?.optInt("end_in", 45) ?: obj.optInt("inEndFrame", 45),
+                    defaultLoopStart = labels?.optInt("loop", 66) ?: obj.optInt("loopStart", 66),
+                    defaultLoopEnd = labels?.optInt("loop_end", labels.optInt("out", 140) - 1)
+                        ?: obj.optInt("loopEnd", 140),
+                    outStartFrame = labels?.optInt("out", 141) ?: obj.optInt("outStartFrame", 141),
+                    imageRelativePath = obj.optString("image", "").trim().takeIf { it.isNotEmpty() },
+                    titleText = obj.optString("title", "VIVID WAVE").trim().ifEmpty { "VIVID WAVE" },
+                    subText = obj.optString("subtitle", "LUNAR TERMINAL // LOADING").trim()
+                )
+            }
+            out
+        }.getOrDefault(emptyMap())
+        manifestCache[key] = CachedManifest(lastMod, parsedMap)
+        return parsedMap[animationId]
     }
 
     private fun defaultSpecFor(animationId: String): ShutterAnimationSpec = when (animationId) {
@@ -271,6 +397,24 @@ internal object ShutterAssetResolver {
             titleText = "VIVID WAVE",
             subText = "SYNC TRANSITION // VER.05"
         )
+    }
+
+    private fun resolveTargetDecodeBounds(context: Context): Pair<Int, Int> {
+        val dm = context.resources.displayMetrics
+        val shortSide = min(dm.widthPixels, dm.heightPixels).coerceIn(720, 1440)
+        val longSide = max(dm.widthPixels, dm.heightPixels).coerceIn(1280, 2560)
+        return shortSide to longSide
+    }
+
+    private fun loadCachedBitmap(file: File, maxW: Int, maxH: Int): Bitmap? {
+        val cacheKey = "${file.absolutePath}|${file.lastModified()}|${maxW}x${maxH}"
+        bitmapCache.get(cacheKey)?.let { cached ->
+            if (!cached.isRecycled) return cached
+            bitmapCache.remove(cacheKey)
+        }
+        val decoded = decodeSampledBitmap(file, maxW, maxH) ?: return null
+        bitmapCache.put(cacheKey, decoded)
+        return decoded
     }
 
     private fun decodeSampledBitmap(file: File, maxW: Int, maxH: Int): Bitmap? {
@@ -366,9 +510,7 @@ internal class ShutterOverlayView(
     fun stopAndRelease() {
         running = false
         Choreographer.getInstance().removeFrameCallback(this)
-        resolved.charaBitmap?.let { bmp ->
-            if (!bmp.isRecycled) bmp.recycle()
-        }
+        // charaBitmap は ShutterAssetResolver の LruCache がライフサイクル管理するため recycle しない
     }
 
     override fun onTouchEvent(event: MotionEvent?): Boolean {

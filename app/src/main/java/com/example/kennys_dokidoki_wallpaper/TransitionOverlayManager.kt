@@ -33,6 +33,7 @@ internal object TransitionOverlayManager {
         val sourceActivity: WeakReference<Activity>,
         val rule: TransitionOverlayRule,
         val assetThemeId: String,
+        val resolved: ResolvedShutterAssets,
         val initialFrame: Float,
         val createdAtMs: Long
     )
@@ -95,6 +96,9 @@ internal object TransitionOverlayManager {
                 if (host != null && host === activity.window?.decorView) {
                     activeOverlayView?.bringToFront()
                 }
+                if (activity is MenuThemeActivity) {
+                    ShutterAssetResolver.prewarmInBackground(activity)
+                }
             }
 
             override fun onActivityPaused(activity: Activity) {
@@ -139,6 +143,9 @@ internal object TransitionOverlayManager {
                 }
             }
         })
+        mainHandler.postDelayed({
+            ShutterAssetResolver.prewarmInBackground(application)
+        }, 800L)
     }
 
     private fun tryConsumePendingHandoff(activity: Activity) {
@@ -305,7 +312,6 @@ internal object TransitionOverlayManager {
 
         mainHandler.post {
             if (activity.isFinishing || activity.isDestroyed) {
-                resolved.charaBitmap?.let { if (!it.isRecycled) it.recycle() }
                 onActionReady?.invoke()
                 return@post
             }
@@ -319,7 +325,6 @@ internal object TransitionOverlayManager {
 
             val decor = activity.window?.decorView as? ViewGroup
             if (decor == null) {
-                resolved.charaBitmap?.let { if (!it.isRecycled) it.recycle() }
                 onActionReady?.invoke()
                 return@post
             }
@@ -366,6 +371,7 @@ internal object TransitionOverlayManager {
                             sourceActivity = WeakReference(activity),
                             rule = rule,
                             assetThemeId = assetThemeId,
+                            resolved = resolved,
                             initialFrame = activeOverlayView?.currentFramePosition() ?: 12f,
                             createdAtMs = SystemClock.uptimeMillis()
                         )
@@ -389,19 +395,23 @@ internal object TransitionOverlayManager {
             dismissImmediate()
             return
         }
-        val resolved = ShutterAssetResolver.resolve(
-            context = activity,
-            preferredThemeId = handoff.assetThemeId,
-            animationId = handoff.rule.animation,
-            fallback = handoff.rule.fallback
-        )
+        val handedBitmap = handoff.resolved.charaBitmap
+        val resolved = if (handedBitmap == null || !handedBitmap.isRecycled) {
+            handoff.resolved
+        } else {
+            ShutterAssetResolver.resolve(
+                context = activity,
+                preferredThemeId = handoff.assetThemeId,
+                animationId = handoff.resolved.spec.id,
+                fallback = handoff.rule.fallback
+            )
+        }
         if (resolved == null) {
             dismissImmediate()
             return
         }
         val decor = activity.window?.decorView as? ViewGroup
         if (decor == null) {
-            resolved.charaBitmap?.let { if (!it.isRecycled) it.recycle() }
             dismissImmediate()
             return
         }
