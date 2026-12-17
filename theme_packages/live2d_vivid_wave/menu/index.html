@@ -25,12 +25,9 @@
     <div id="stageTapLayer" class="stage-tap-layer" aria-label="キャラクターをタップ・上スワイプでAIチャット"></div>
   </div>
 
-  <!-- Top-Left Skewed VIVID WAVE Navigator Plaque -->
+  <!-- Top-Left Skewed VIVID WAVE Navigator Plaque (Name & Motion only) -->
   <header class="top-hud">
     <div class="vw-plaque">
-      <button id="btnPrevChar" class="plaque-nav-btn" type="button" aria-label="前のキャラ">
-        <span class="unskew">◀</span>
-      </button>
       <button id="btnCharPicker" class="plaque-main" type="button">
         <div class="unskew">
           <div class="plaque-kicker">
@@ -43,14 +40,25 @@
           </div>
         </div>
       </button>
-      <button id="btnNextChar" class="plaque-nav-btn" type="button" aria-label="次のキャラ">
-        <span class="unskew">▶</span>
-      </button>
     </div>
     <button id="btnQuickAiChat" class="vw-chat-pill" type="button" aria-label="AIチャットを起動">
       <span class="unskew">▲ AI CHAT</span>
     </button>
   </header>
+
+  <!-- Bottom-Left & Bottom-Right Character Switch Buttons -->
+  <div class="char-nav-dock" aria-label="キャラクター切替">
+    <button id="btnPrevChar" class="char-nav-btn prev" type="button" aria-label="前のキャラ">
+      <span class="unskew">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"><polyline points="15 6 9 12 15 18"/></svg>
+      </span>
+    </button>
+    <button id="btnNextChar" class="char-nav-btn next" type="button" aria-label="次のキャラ">
+      <span class="unskew">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"><polyline points="9 6 15 12 9 18"/></svg>
+      </span>
+    </button>
+  </div>
 
   <!-- Right-Edge Skewed Action Rail -->
   <aside class="side-rail" aria-label="ステージ操作">
@@ -211,9 +219,31 @@
           <button type="button" class="roster-tab" data-roster-filter="local">保存済</button>
           <button type="button" class="roster-tab" data-roster-filter="cloud">未取得</button>
         </div>
+        <button id="btnOpenDiag" class="chip-btn diag-trigger-btn" type="button" title="Live2D診断ログを表示">診断ログ</button>
       </div>
       <input id="charSearchInput" class="search-input" type="search" placeholder="キャラ名・IDで検索..." />
       <div id="charList" class="char-grid"></div>
+    </div>
+  </div>
+
+
+  <!-- Live2D Diagnostic Log Modal -->
+  <div id="diagModal" class="modal-backdrop hidden">
+    <div class="modal-sheet modal-sheet-diag">
+      <div class="modal-header">
+        <div>
+          <div class="modal-kicker">DIAGNOSTICS // LIVE2D WATCHDOG</div>
+          <div class="modal-title">読み込み診断ログ</div>
+          <div id="diagSummary" class="modal-sub">状態を確認中...</div>
+        </div>
+        <button class="close-btn" data-close-modal="diagModal" type="button" aria-label="閉じる">✕</button>
+      </div>
+      <div class="modal-toolbar diag-actions">
+        <button id="btnDiagCopy" class="vw-btn cyan small" type="button"><span class="unskew">ログをコピー</span></button>
+        <button id="btnDiagRecover" class="vw-btn pink small" type="button"><span class="unskew">強制再読込</span></button>
+        <button id="btnDiagClear" class="chip-btn" type="button">消去</button>
+      </div>
+      <pre id="diagLogPre" class="diag-log-box"></pre>
     </div>
   </div>
 

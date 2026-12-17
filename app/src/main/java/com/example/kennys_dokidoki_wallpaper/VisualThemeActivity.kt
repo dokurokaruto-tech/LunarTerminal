@@ -883,7 +883,8 @@ class VisualThemeActivity : AppCompatActivity() {
     override fun onPause() {
         if (::webView.isInitialized) {
             webView.onPause()
-            webView.pauseTimers()
+            // NOTE: Do NOT call webView.pauseTimers() here. pauseTimers() is process-wide across ALL WebViews
+            // and freezes MenuThemeActivity's Live2D WebView (timers / texture decode) when returning to home.
         }
         super.onPause()
     }

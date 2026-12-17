@@ -184,7 +184,7 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 170px;
+  max-width: 215px;
 }
 
 .plaque-sub {
@@ -709,15 +709,65 @@ html, body {
 .toast {
   position: fixed;
   left: 50%;
-  bottom: calc(var(--inset-bottom) + 124px);
+  bottom: calc(var(--inset-bottom) + 178px);
   transform: translateX(-50%) skewX(-10deg);
   z-index: 50;
   padding: 8px 16px;
-  background: #111;
+  background: rgba(14, 15, 24, 0.94);
   border: 1.5px solid var(--vw-pink);
+  border-bottom: 2.5px solid var(--vw-cyan);
   color: #fff;
   font-size: 12px;
   font-weight: 800;
+  pointer-events: none;
+  max-width: 82vw;
+  text-align: center;
+}
+
+/* Bottom-Left & Bottom-Right Character Switch Buttons */
+.char-nav-dock {
+  position: fixed;
+  left: 10px;
+  right: 10px;
+  bottom: calc(var(--inset-bottom) + 126px);
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+}
+
+.char-nav-btn {
+  pointer-events: auto;
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border: 2px solid var(--vw-pink);
+  border-bottom: 3px solid var(--vw-cyan);
+  background: var(--vw-surface);
+  color: #fff;
+  transform: skewX(-12deg);
+  box-shadow: 3px 3px 0 rgba(255, 46, 134, 0.32);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease, background 0.15s ease;
+}
+
+.char-nav-btn:active {
+  transform: skewX(-12deg) scale(0.92);
+  background: var(--vw-pink);
+}
+
+.char-nav-btn .unskew {
+  display: grid;
+  place-items: center;
+}
+
+body.layout-adjust-mode .char-nav-dock,
+body.thumb-studio-mode .char-nav-dock {
+  opacity: 0 !important;
+  pointer-events: none !important;
 }
 
 /* Live Layout Adjust Mode */
@@ -1341,4 +1391,48 @@ body.thumb-studio-mode .bottom-dock {
   flex: 1;
   padding: 9px 10px;
   font-size: 12px;
+}
+
+/* Diagnostic Log Modal & Trigger */
+.roster-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.diag-trigger-btn {
+  flex: 0 0 auto;
+  font-size: 11px;
+  padding: 5px 10px;
+}
+.modal-sheet-diag {
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+}
+.diag-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.diag-log-box {
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: rgba(7, 8, 16, 0.92);
+  border: 1px solid rgba(45, 226, 230, 0.28);
+  color: #d8f4ff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-y: auto;
+  max-height: 52vh;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#motionBadge {
+  cursor: pointer;
 }

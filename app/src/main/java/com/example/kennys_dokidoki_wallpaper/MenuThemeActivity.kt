@@ -225,6 +225,7 @@ class MenuThemeActivity : AppCompatActivity() {
         super.onResume()
         if (::webView.isInitialized) {
             webView.onResume()
+            webView.resumeTimers()
             if (hasPausedOnce) {
                 hasPausedOnce = false
                 pushJsCallback("onLunarMenuResume", buildSectionsPayload())
@@ -546,6 +547,18 @@ class MenuThemeActivity : AppCompatActivity() {
                     .edit()
                     .putString(KEY_CONFIG_JSON, clean)
                     .apply()
+            }
+        }
+
+        @JavascriptInterface
+        fun copyToClipboard(text: String): Boolean {
+            return try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    ?: return false
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("LunarTerminal Diagnostics", text))
+                true
+            } catch (_: Throwable) {
+                false
             }
         }
 
