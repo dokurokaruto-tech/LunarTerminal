@@ -6,9 +6,15 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Choreographer
+import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebView
 import android.widget.FrameLayout
+import android.widget.ProgressBar
 import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.WeakHashMap
 
 /**
  * アプリ内の全 Activity / WebView の上に被さる全画面演出オーバーレイマネージャー。
@@ -36,6 +42,31 @@ internal object TransitionOverlayManager {
     private var activePriority: Int = Int.MIN_VALUE
     private var activeToken: String? = null
     private var pendingHandoff: PendingHandoff? = null
+    private val asyncLoadingActivities: MutableSet<Activity> =
+        Collections.newSetFromMap(WeakHashMap())
+
+    /**
+     * 遷移先 Activity が非同期データ読込を行う場合に onCreate で呼ぶと、
+     * notifyActivityReady(this) が呼ばれるまでロード画面を自動で延長する。
+     */
+    fun holdTransitionUntilReady(activity: Activity) {
+        mainHandler.post {
+            asyncLoadingActivities.add(activity)
+        }
+    }
+
+    /**
+     * 遷移先 Activity の初期表示準備が完了したことを通知し、ロード画面をフェードアウトさせる。
+     */
+    fun notifyActivityReady(activity: Activity) {
+        mainHandler.post {
+            asyncLoadingActivities.remove(activity)
+            val host = activeOverlayHost?.get()
+            if (host != null && host === activity.window?.decorView) {
+                activeOverlayView?.markTargetReady()
+            }
+        }
+    }
 
     fun install(application: Application) {
         if (installed) return
@@ -272,25 +303,26 @@ internal object TransitionOverlayManager {
             overlayView.startPlayback()
 
             if (onActionReady != null) {
-                // フェードインで画面が覆われたタイミング（約220ms）で遷移処理を実行し、
-                // 遷移先 Activity 側へシームレスにフェードアウトを引き継ぐ
-                val launchDelay = if (rule.dismissPolicy == TransitionDismissPolicy.ANIMATION_END) {
-                    minOf(rule.minDurationMs, 260L).coerceAtLeast(180L)
-                } else {
-                    220L
-                }
+                // フェードインで画面が完全に覆われた直後（約160ms）に遷移先 Activity の起動・読み込みを開始
+                overlayView.setHoldDuringHandoff(true)
                 mainHandler.postDelayed({
                     if (activeToken == token && !activity.isFinishing && !activity.isDestroyed) {
                         pendingHandoff = PendingHandoff(
                             sourceActivity = WeakReference(activity),
                             rule = rule,
                             assetThemeId = assetThemeId,
-                            initialFrame = activeOverlayView?.currentFramePosition() ?: 18f,
+                            initialFrame = activeOverlayView?.currentFramePosition() ?: 12f,
                             createdAtMs = SystemClock.uptimeMillis()
                         )
+                        // 同一 Activity 内遷移（テーマ切替等）で別 Activity が開かない場合は 600ms 後に自動解除
+                        mainHandler.postDelayed({
+                            if (activeToken == token) {
+                                activeOverlayView?.setHoldDuringHandoff(false)
+                            }
+                        }, 600L)
                     }
                     onActionReady.invoke()
-                }, launchDelay)
+                }, 160L)
             }
         }
 
@@ -326,9 +358,9 @@ internal object TransitionOverlayManager {
         }
 
         val handoffRule = handoff.rule.copy(
-            dismissPolicy = TransitionDismissPolicy.MIN_DURATION,
-            minDurationMs = 220L,
-            timeoutMs = 900L
+            dismissPolicy = TransitionDismissPolicy.TARGET_READY,
+            minDurationMs = 260L,
+            timeoutMs = 4500L
         )
         val token = "handoff_${handoff.rule.id}_${SystemClock.uptimeMillis()}"
         val overlayView = ShutterOverlayView(
@@ -359,6 +391,59 @@ internal object TransitionOverlayManager {
         activePriority = handoffRule.priority
         activeToken = token
         overlayView.startPlayback()
+
+        // 遷移先 Activity の実描画・WebView・初期ローディング完了を監視し、
+        // 読み込みが終わったタイミングで即座にフェードアウトを開始する
+        watchDestinationReady(activity, decor, overlayView, token)
+    }
+
+    private fun watchDestinationReady(
+        activity: Activity,
+        decor: ViewGroup,
+        overlayView: ShutterOverlayView,
+        token: String
+    ) {
+        val startedAt = SystemClock.uptimeMillis()
+        fun check() {
+            if (activeToken != token || activity.isFinishing || activity.isDestroyed) return
+            val elapsed = SystemClock.uptimeMillis() - startedAt
+            if (elapsed >= 4200L) {
+                overlayView.markTargetReady()
+                return
+            }
+            val stillLoading = asyncLoadingActivities.contains(activity) ||
+                hasIncompleteWebViewOrLoader(decor, overlayView) ||
+                decor.width <= 0 || decor.height <= 0 || decor.isLayoutRequested
+            if (stillLoading) {
+                mainHandler.postDelayed({ check() }, 50L)
+                return
+            }
+            // レイアウト＆読込完了後、2フレーム実描画させてからフェードアウト開始
+            Choreographer.getInstance().postFrameCallback {
+                Choreographer.getInstance().postFrameCallback {
+                    if (activeToken == token) {
+                        overlayView.markTargetReady()
+                    }
+                }
+            }
+        }
+        decor.post { check() }
+    }
+
+    private fun hasIncompleteWebViewOrLoader(root: View, ignoreView: View): Boolean {
+        if (root === ignoreView) return false
+        if (root is WebView && root.visibility == View.VISIBLE) {
+            if (root.progress < 100) return true
+        }
+        if (root is ProgressBar && root.visibility == View.VISIBLE && root.isIndeterminate) {
+            return true
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                if (hasIncompleteWebViewOrLoader(root.getChildAt(i), ignoreView)) return true
+            }
+        }
+        return false
     }
 
     private fun resolveHostActivity(explicit: Activity?): Activity? {

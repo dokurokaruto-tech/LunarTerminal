@@ -229,6 +229,7 @@ internal class ShutterOverlayView(
     private var lastFrameNanos = 0L
     private var currentFrame = initialFrame
     private var targetReady = false
+    private var holdDuringHandoff = false
     private var exiting = false
     private var exitProgress = 0f
     private var finished = false
@@ -266,6 +267,10 @@ internal class ShutterOverlayView(
         targetReady = true
     }
 
+    fun setHoldDuringHandoff(hold: Boolean) {
+        holdDuringHandoff = hold
+    }
+
     fun forceDismiss() {
         if (!exiting) {
             exiting = true
@@ -297,7 +302,7 @@ internal class ShutterOverlayView(
             currentFrame += dtSec * fps
 
             val animationReachedEnd = currentFrame >= loopEnd.toFloat()
-            val shouldStartExit = TransitionOverlayRuleEngine.shouldDismiss(
+            val shouldStartExit = !holdDuringHandoff && TransitionOverlayRuleEngine.shouldDismiss(
                 policy = rule.dismissPolicy,
                 elapsedMs = elapsedMs,
                 minDurationMs = rule.minDurationMs,
@@ -335,7 +340,7 @@ internal class ShutterOverlayView(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val inDurationFrames = max(12f, resolved.spec.inEndFrame.toFloat().coerceAtMost(28f))
+        val inDurationFrames = 10f
         val inT = (currentFrame / inDurationFrames).coerceIn(0f, 1f)
         val easedIn = if (startFullyOpaque) 1f else easeOutExpo(inT)
         val easedOut = easeInCubic(exitProgress.coerceIn(0f, 1f))

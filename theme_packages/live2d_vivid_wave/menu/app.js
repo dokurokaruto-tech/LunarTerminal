@@ -264,6 +264,7 @@
           onComplete: proceed,
         });
         if (played) {
+          state.playedOutMotion = true;
           safetyTimer = setTimeout(proceed, 1800);
         } else {
           proceed();
@@ -695,6 +696,46 @@
   function resolveIdleGroup() {
     const groups = getModelMotionGroups();
     return findMotionGroupCI("Idle") || groups.find((g) => isIdleGroupName(g)) || "";
+  }
+
+  function resetModelParametersToDefault() {
+    try {
+      const internal = state.model && state.model.internalModel;
+      if (internal && internal.motionManager && typeof internal.motionManager.stopAllMotions === "function") {
+        internal.motionManager.stopAllMotions();
+      }
+      const core = internal && internal.coreModel;
+      if (core) {
+        if (typeof core.getParameterCount === "function" && typeof core.getParameterDefaultValue === "function") {
+          const pCount = core.getParameterCount();
+          for (let i = 0; i < pCount; i++) {
+            core.setParameterValueByIndex(i, core.getParameterDefaultValue(i));
+          }
+        } else if (core._parameterDefaultValues && core._parameterValues) {
+          const len = Math.min(core._parameterDefaultValues.length, core._parameterValues.length);
+          for (let i = 0; i < len; i++) {
+            core._parameterValues[i] = core._parameterDefaultValues[i];
+          }
+        }
+        if (typeof core.getPartCount === "function" && typeof core.setPartOpacityByIndex === "function") {
+          const partCount = core.getPartCount();
+          for (let i = 0; i < partCount; i++) {
+            core.setPartOpacityByIndex(i, 1);
+          }
+        } else if (core._partOpacities) {
+          for (let i = 0; i < core._partOpacities.length; i++) {
+            core._partOpacities[i] = 1;
+          }
+        }
+        if (typeof core.update === "function") {
+          core.update();
+        }
+      }
+    } catch (_) {}
+    if (state.model) {
+      state.model.visible = true;
+      state.model.alpha = 1;
+    }
   }
 
   function playMotionGroup(groupName, opts = {}) {
@@ -1361,10 +1402,29 @@
     if (document.hidden) {
       pauseRendering();
     } else {
+      state.sectionLaunching = false;
       resumeRendering();
-      ensureActiveModelVisible();
+      if (!ensureActiveModelVisible()) {
+        recoverFromOutIfNeeded();
+      }
     }
   });
+  function recoverFromOutIfNeeded() {
+    if (!state.playedOutMotion || !state.model) return false;
+    state.playedOutMotion = false;
+    state.motionPlayback = null;
+    resetModelParametersToDefault();
+    fitModel();
+    const inGroup = findMotionGroupCI("In");
+    const idleGroup = resolveIdleGroup();
+    if (inGroup) {
+      playMotionGroup(inGroup, { loop: false, nextGroup: idleGroup });
+    } else if (idleGroup) {
+      playMotionGroup(idleGroup, { loop: true, nextGroup: "" });
+    }
+    return true;
+  }
+
   window.onLunarMenuResume = function (payload) {
     state.sectionLaunching = false;
     resumeRendering();
@@ -1373,6 +1433,7 @@
       renderSections();
     }
     if (ensureActiveModelVisible()) return;
+    if (recoverFromOutIfNeeded()) return;
     if (state.model) {
       fitModel();
       triggerEventAction("onResume");
