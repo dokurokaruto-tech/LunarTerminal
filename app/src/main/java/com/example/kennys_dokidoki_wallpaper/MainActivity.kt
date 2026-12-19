@@ -2674,6 +2674,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                                 SettingsHubBuilder.refreshRootView(settingsLayout)
                             }
                         },
+                        SettingsRowSpec(
+                            "ホーム壁紙タッチシールドの枠線表示",
+                            MenuWallpaperTouchShieldStore.buildOutlineModeSummary(this)
+                        ) {
+                            MenuWallpaperTouchShieldStore.showOutlineModeDialog(this) {
+                                SettingsHubBuilder.refreshRootView(settingsLayout)
+                            }
+                        },
                         SettingsRowSpec("タップ操作のカスタム設定", "壁紙タップ時のアクションを割り当て") {
                             startActivity(Intent(this, TapSettingsActivity::class.java))
                         },

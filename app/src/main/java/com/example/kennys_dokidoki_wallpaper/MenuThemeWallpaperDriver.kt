@@ -70,6 +70,9 @@ import kotlin.math.roundToInt
  * 極小透明オーバーレイ（TYPE_ACCESSIBILITY_OVERLAY）を重ねてランチャー側のエッジ誤爆を防ぐ共有ストア。
  */
 internal object MenuWallpaperTouchShieldStore {
+    private const val PREFS_NAME = "settings"
+    private const val KEY_SHOW_OUTLINE = "menu_wallpaper_shield_show_outline"
+
     data class ShieldRect(
         val id: String,
         val leftRatio: Float,
@@ -81,6 +84,7 @@ internal object MenuWallpaperTouchShieldStore {
     data class ShieldState(
         val wallpaperActive: Boolean = false,
         val modalOpen: Boolean = false,
+        val showOutline: Boolean = true,
         val rects: List<ShieldRect> = emptyList()
     )
 
@@ -90,8 +94,75 @@ internal object MenuWallpaperTouchShieldStore {
     @Volatile
     private var touchTarget: ((MotionEvent, Int, Int) -> Unit)? = null
 
-    fun attachDriver(handler: ((MotionEvent, Int, Int) -> Unit)?) {
+    @Volatile
+    private var frameProvider: (() -> Bitmap?)? = null
+
+    @Volatile
+    private var frameListener: (() -> Unit)? = null
+
+    fun attachDriver(
+        handler: ((MotionEvent, Int, Int) -> Unit)?,
+        bitmapProvider: (() -> Bitmap?)? = null
+    ) {
         touchTarget = handler
+        frameProvider = bitmapProvider
+    }
+
+    fun setFrameListener(listener: (() -> Unit)?) {
+        frameListener = listener
+    }
+
+    fun currentFrame(): Bitmap? = frameProvider?.invoke()
+
+    fun notifyFrameUpdated() {
+        frameListener?.invoke()
+    }
+
+    fun isShowOutlineEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SHOW_OUTLINE, true)
+    }
+
+    fun syncPrefs(context: Context) {
+        val show = isShowOutlineEnabled(context)
+        val cur = _state.value
+        if (cur.showOutline != show) {
+            _state.value = cur.copy(showOutline = show)
+        }
+    }
+
+    fun setShowOutline(context: Context, show: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SHOW_OUTLINE, show)
+            .apply()
+        val cur = _state.value
+        if (cur.showOutline != show) {
+            _state.value = cur.copy(showOutline = show)
+        }
+    }
+
+    fun buildOutlineModeSummary(context: Context): String {
+        return if (isShowOutlineEnabled(context)) {
+            "シアン枠線を表示（動作確認・デバッグ用）"
+        } else {
+            "完全透明（枠線・発光なし）"
+        }
+    }
+
+    fun showOutlineModeDialog(context: Context, onChanged: () -> Unit) {
+        val items = arrayOf(
+            "完全透明（枠線・発光なし）",
+            "シアン枠線を表示（動作確認・デバッグ用）"
+        )
+        AppleMusicSettingsUi.showChoicePopup(
+            context = context,
+            title = "タッチシールドの枠線表示",
+            items = items
+        ) { which ->
+            setShowOutline(context, show = (which == 1))
+            onChanged()
+        }
     }
 
     fun setWallpaperActive(active: Boolean) {
@@ -228,7 +299,11 @@ class MenuThemeWallpaperDriver(
 
     init {
         lastInstance = this
-        MenuWallpaperTouchShieldStore.attachDriver { ev, sw, sh -> dispatchTouchEvent(ev, sw, sh) }
+        MenuWallpaperTouchShieldStore.syncPrefs(appContext)
+        MenuWallpaperTouchShieldStore.attachDriver(
+            handler = { ev, sw, sh -> dispatchTouchEvent(ev, sw, sh) },
+            bitmapProvider = { latestFrame }
+        )
         appContext.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
             .registerOnSharedPreferenceChangeListener(menuConfigPrefsListener)
         configPrefsListenerRegistered = true
@@ -256,7 +331,11 @@ class MenuThemeWallpaperDriver(
         val themeChanged = (nextThemeId != activeThemeId) || (stamp != loadedThemeStamp)
         activeThemeId = nextThemeId
         active = true
-        MenuWallpaperTouchShieldStore.attachDriver { ev, sw, sh -> dispatchTouchEvent(ev, sw, sh) }
+        MenuWallpaperTouchShieldStore.syncPrefs(appContext)
+        MenuWallpaperTouchShieldStore.attachDriver(
+            handler = { ev, sw, sh -> dispatchTouchEvent(ev, sw, sh) },
+            bitmapProvider = { latestFrame }
+        )
         MenuWallpaperTouchShieldStore.setWallpaperActive(true)
 
         if (!pipelineReady) {
@@ -465,7 +544,7 @@ class MenuThemeWallpaperDriver(
     fun destroy() {
         MenuWallpaperTouchShieldStore.setWallpaperActive(false)
         if (lastInstance === this) {
-            MenuWallpaperTouchShieldStore.attachDriver(null)
+            MenuWallpaperTouchShieldStore.attachDriver(null, null)
         }
         if (configPrefsListenerRegistered) {
             runCatching {
@@ -860,6 +939,9 @@ class MenuThemeWallpaperDriver(
             latestFrame = hwBitmap
             closeQuietly(previousHeld)
             onFrameReady()
+            if (MenuWallpaperTouchShieldStore.state.value.modalOpen) {
+                MenuWallpaperTouchShieldStore.notifyFrameUpdated()
+            }
             return
         }
 
@@ -868,6 +950,9 @@ class MenuThemeWallpaperDriver(
         if (swBitmap != null) {
             latestFrame = swBitmap
             onFrameReady()
+            if (MenuWallpaperTouchShieldStore.state.value.modalOpen) {
+                MenuWallpaperTouchShieldStore.notifyFrameUpdated()
+            }
         }
     }
 

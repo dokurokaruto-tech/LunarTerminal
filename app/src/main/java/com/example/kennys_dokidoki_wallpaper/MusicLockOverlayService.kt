@@ -9,6 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -214,6 +217,8 @@ class MusicLockOverlayService : AccessibilityService() {
     private var windowManager: WindowManager? = null
     private val menuShieldViews = ArrayList<View>()
     private var lastAppliedMenuShieldRects: List<MenuWallpaperTouchShieldStore.ShieldRect> = emptyList()
+    private var lastAppliedModalOpen: Boolean = false
+    private var lastAppliedShowOutline: Boolean = true
     private var currentForegroundPackage: String? = null
     private var cachedLauncherPackage: String? = null
     private var lastLauncherResolveMs: Long = 0L
@@ -275,6 +280,7 @@ class MusicLockOverlayService : AccessibilityService() {
             layoutJob?.cancel()
             layoutJob = serviceScope.launch {
                 launch {
+                    MenuWallpaperTouchShieldStore.syncPrefs(this@MusicLockOverlayService)
                     MenuWallpaperTouchShieldStore.state.collect {
                         syncMenuTouchShields()
                     }
@@ -811,13 +817,25 @@ class MusicLockOverlayService : AccessibilityService() {
             removeMenuShieldWindows()
             return
         }
-        showOrUpdateMenuShieldWindows(shieldState.rects)
+        showOrUpdateMenuShieldWindows(
+            rects = shieldState.rects,
+            modalOpen = shieldState.modalOpen,
+            showOutline = shieldState.showOutline
+        )
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun showOrUpdateMenuShieldWindows(rects: List<MenuWallpaperTouchShieldStore.ShieldRect>) {
+    private fun showOrUpdateMenuShieldWindows(
+        rects: List<MenuWallpaperTouchShieldStore.ShieldRect>,
+        modalOpen: Boolean,
+        showOutline: Boolean
+    ) {
         val wm = windowManager ?: return
-        if (menuShieldViews.size == rects.size && lastAppliedMenuShieldRects == rects) {
+        if (menuShieldViews.isNotEmpty() &&
+            lastAppliedModalOpen == modalOpen &&
+            lastAppliedShowOutline == showOutline &&
+            lastAppliedMenuShieldRects == rects
+        ) {
             return
         }
         removeMenuShieldWindows()
@@ -828,6 +846,102 @@ class MusicLockOverlayService : AccessibilityService() {
         val strokePx = (1f * dp).toInt().coerceAtLeast(1)
         val cornerPx = 10f * dp
 
+        if (modalOpen) {
+            val framePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = (2f * dp).coerceAtLeast(2f)
+                color = 0x5500E5FF
+            }
+            val srcRect = Rect()
+            val dstRect = Rect()
+
+            val mirrorView = object : View(this) {
+                override fun onDraw(canvas: Canvas) {
+                    super.onDraw(canvas)
+                    val bmp = MenuWallpaperTouchShieldStore.currentFrame()
+                    if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
+                        srcRect.set(0, 0, bmp.width, bmp.height)
+                        dstRect.set(0, 0, width, height)
+                        val needsSwFallback = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            bmp.config == Bitmap.Config.HARDWARE &&
+                            !canvas.isHardwareAccelerated
+                        if (needsSwFallback) {
+                            val swCopy = runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                            if (swCopy != null) {
+                                try {
+                                    canvas.drawBitmap(swCopy, srcRect, dstRect, framePaint)
+                                } finally {
+                                    swCopy.recycle()
+                                }
+                            }
+                        } else {
+                            runCatching {
+                                canvas.drawBitmap(bmp, srcRect, dstRect, framePaint)
+                            }
+                        }
+                    }
+                    if (showOutline) {
+                        val inset = outlinePaint.strokeWidth * 0.5f
+                        canvas.drawRect(inset, inset, width - inset, height - inset, outlinePaint)
+                    }
+                }
+            }.apply {
+                setOnTouchListener { v, event ->
+                    val copy = MotionEvent.obtain(event)
+                    try {
+                        MenuWallpaperTouchShieldStore.dispatchScreenTouch(copy, screenW, screenH)
+                    } finally {
+                        copy.recycle()
+                    }
+                    v.invalidate()
+                    true
+                }
+            }
+
+            val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+
+            val params = WindowManager.LayoutParams(
+                screenW,
+                screenH,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                flags,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+
+            val added = runCatching {
+                wm.addView(mirrorView, params)
+                true
+            }.getOrDefault(false)
+            if (added) {
+                menuShieldViews.add(mirrorView)
+                MenuWallpaperTouchShieldStore.setFrameListener {
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        mirrorView.invalidate()
+                    } else {
+                        mainHandler.post { mirrorView.invalidate() }
+                    }
+                }
+                mirrorView.invalidate()
+            }
+            lastAppliedModalOpen = true
+            lastAppliedShowOutline = showOutline
+            lastAppliedMenuShieldRects = rects
+            return
+        }
+
         for (r in rects) {
             val leftPx = (r.leftRatio * screenW).toInt().coerceIn(0, screenW - 1)
             val topPx = (r.topRatio * screenH).toInt().coerceIn(0, screenH - 1)
@@ -836,23 +950,33 @@ class MusicLockOverlayService : AccessibilityService() {
             val widthPx = (rightPx - leftPx).coerceAtLeast(1)
             val heightPx = (bottomPx - topPx).coerceAtLeast(1)
 
-            val restBg = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
-                setStroke(strokePx, 0x4400E5FF)
-                cornerRadius = cornerPx
+            val restBg = if (showOutline) {
+                GradientDrawable().apply {
+                    setColor(Color.TRANSPARENT)
+                    setStroke(strokePx, 0x4400E5FF)
+                    cornerRadius = cornerPx
+                }
+            } else {
+                null
             }
-            val pressedBg = GradientDrawable().apply {
-                setColor(0x3300E5FF)
-                setStroke(strokePx, 0xAA00E5FF.toInt())
-                cornerRadius = cornerPx
+            val pressedBg = if (showOutline) {
+                GradientDrawable().apply {
+                    setColor(0x3300E5FF)
+                    setStroke(strokePx, 0xAA00E5FF.toInt())
+                    cornerRadius = cornerPx
+                }
+            } else {
+                null
             }
 
             val shieldView = View(this).apply {
                 background = restBg
                 setOnTouchListener { v, event ->
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> v.background = pressedBg
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.background = restBg
+                    if (showOutline) {
+                        when (event.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> v.background = pressedBg
+                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.background = restBg
+                        }
                     }
                     val copy = MotionEvent.obtain(event)
                     copy.offsetLocation(leftPx.toFloat(), topPx.toFloat())
@@ -894,10 +1018,13 @@ class MusicLockOverlayService : AccessibilityService() {
                 menuShieldViews.add(shieldView)
             }
         }
+        lastAppliedModalOpen = false
+        lastAppliedShowOutline = showOutline
         lastAppliedMenuShieldRects = rects
     }
 
     private fun removeMenuShieldWindows() {
+        MenuWallpaperTouchShieldStore.setFrameListener(null)
         val wm = windowManager
         if (menuShieldViews.isNotEmpty()) {
             for (v in menuShieldViews) {
@@ -905,6 +1032,7 @@ class MusicLockOverlayService : AccessibilityService() {
             }
             menuShieldViews.clear()
         }
+        lastAppliedModalOpen = false
         lastAppliedMenuShieldRects = emptyList()
     }
 
