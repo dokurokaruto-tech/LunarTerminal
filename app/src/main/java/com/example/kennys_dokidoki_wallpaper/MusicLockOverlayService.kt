@@ -35,6 +35,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import android.view.accessibility.AccessibilityWindowInfo
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.abs
 
 /**
@@ -219,6 +222,7 @@ class MusicLockOverlayService : AccessibilityService() {
     private var lastAppliedMenuShieldRects: List<MenuWallpaperTouchShieldStore.ShieldRect> = emptyList()
     private var lastAppliedModalOpen: Boolean = false
     private var lastAppliedShowOutline: Boolean = true
+    private var lastAppliedMenuShieldPixelRects: List<Rect> = emptyList()
     private var currentForegroundPackage: String? = null
     private var cachedLauncherPackage: String? = null
     private var lastLauncherResolveMs: Long = 0L
@@ -833,15 +837,6 @@ class MusicLockOverlayService : AccessibilityService() {
         showOutline: Boolean
     ) {
         val wm = windowManager ?: return
-        if (menuShieldViews.isNotEmpty() &&
-            lastAppliedModalOpen == modalOpen &&
-            lastAppliedShowOutline == showOutline &&
-            lastAppliedMenuShieldRects == rects
-        ) {
-            return
-        }
-        removeMenuShieldWindows()
-
         val (screenW, screenH) = realScreenSize()
         if (screenW <= 0 || screenH <= 0) return
         val dp = resources.displayMetrics.density.coerceAtLeast(1f)
@@ -849,6 +844,15 @@ class MusicLockOverlayService : AccessibilityService() {
         val cornerPx = 10f * dp
 
         if (modalOpen) {
+            if (menuShieldViews.isNotEmpty() &&
+                lastAppliedModalOpen &&
+                lastAppliedShowOutline == showOutline &&
+                lastAppliedMenuShieldRects == rects
+            ) {
+                return
+            }
+            removeMenuShieldWindows()
+
             val framePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
@@ -941,16 +945,41 @@ class MusicLockOverlayService : AccessibilityService() {
             lastAppliedModalOpen = true
             lastAppliedShowOutline = showOutline
             lastAppliedMenuShieldRects = rects
+            lastAppliedMenuShieldPixelRects = emptyList()
             return
         }
 
+        // PiP（YouTube 等）やフローティング窓と重なる領域を自動でくり抜いてシールド矩形を算出
+        val occludingRects = collectOccludingWindowRects(screenW, screenH, dp)
+        val minEdgePx = (16f * dp).toInt().coerceAtLeast(16)
+        val pixelRects = ArrayList<Rect>()
         for (r in rects) {
             val leftPx = (r.leftRatio * screenW).toInt().coerceIn(0, screenW - 1)
             val topPx = (r.topRatio * screenH).toInt().coerceIn(0, screenH - 1)
             val rightPx = (r.rightRatio * screenW).toInt().coerceIn(leftPx + 1, screenW)
             val bottomPx = (r.bottomRatio * screenH).toInt().coerceIn(topPx + 1, screenH)
-            val widthPx = (rightPx - leftPx).coerceAtLeast(1)
-            val heightPx = (bottomPx - topPx).coerceAtLeast(1)
+            val baseRect = Rect(leftPx, topPx, rightPx, bottomPx)
+            if (occludingRects.isEmpty()) {
+                pixelRects.add(baseRect)
+            } else {
+                pixelRects.addAll(subtractRects(baseRect, occludingRects, minEdgePx))
+            }
+        }
+
+        if (!lastAppliedModalOpen &&
+            lastAppliedShowOutline == showOutline &&
+            lastAppliedMenuShieldPixelRects == pixelRects &&
+            menuShieldViews.size == pixelRects.size
+        ) {
+            return
+        }
+        removeMenuShieldWindows()
+
+        for (pr in pixelRects) {
+            val leftPx = pr.left
+            val topPx = pr.top
+            val widthPx = pr.width().coerceAtLeast(1)
+            val heightPx = pr.height().coerceAtLeast(1)
 
             val restBg = if (showOutline) {
                 GradientDrawable().apply {
@@ -1023,6 +1052,82 @@ class MusicLockOverlayService : AccessibilityService() {
         lastAppliedModalOpen = false
         lastAppliedShowOutline = showOutline
         lastAppliedMenuShieldRects = rects
+        lastAppliedMenuShieldPixelRects = pixelRects
+    }
+
+    private fun collectOccludingWindowRects(screenW: Int, screenH: Int, dp: Float): List<Rect> {
+        val windowList = runCatching { windows }.getOrNull() ?: return emptyList()
+        val homePkg = resolveDefaultLauncherPackage()
+        val padPx = (4f * dp).toInt().coerceAtLeast(2)
+        val result = ArrayList<Rect>()
+
+        for (w in windowList) {
+            if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+            val b = Rect()
+            runCatching { w.getBoundsInScreen(b) }
+            if (b.isEmpty || b.width() < 24 || b.height() < 24) continue
+
+            val isPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                runCatching { w.isInPictureInPictureMode }.getOrDefault(false)
+            val isFloatingOtherApp = if (isPip) {
+                false
+            } else if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                val pkg = runCatching { w.root?.packageName?.toString() }.getOrNull()
+                val coversAlmostAll = b.width() >= (screenW * 0.92f).toInt() &&
+                    b.height() >= (screenH * 0.92f).toInt()
+                !pkg.isNullOrBlank() && pkg != homePkg && pkg != packageName && !coversAlmostAll
+            } else {
+                false
+            }
+
+            if (isPip || isFloatingOtherApp) {
+                result.add(
+                    Rect(
+                        (b.left - padPx).coerceIn(0, screenW),
+                        (b.top - padPx).coerceIn(0, screenH),
+                        (b.right + padPx).coerceIn(0, screenW),
+                        (b.bottom + padPx).coerceIn(0, screenH)
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    private fun subtractRects(base: Rect, cutouts: List<Rect>, minEdgePx: Int): List<Rect> {
+        var current = listOf(base)
+        for (cut in cutouts) {
+            if (current.isEmpty()) break
+            val next = ArrayList<Rect>(current.size + 3)
+            for (r in current) {
+                if (!Rect.intersects(r, cut)) {
+                    next.add(r)
+                    continue
+                }
+                val il = max(r.left, cut.left)
+                val it = max(r.top, cut.top)
+                val ir = min(r.right, cut.right)
+                val ib = min(r.bottom, cut.bottom)
+                if (ir <= il || ib <= it) {
+                    next.add(r)
+                    continue
+                }
+                if (it - r.top >= minEdgePx && r.width() >= minEdgePx) {
+                    next.add(Rect(r.left, r.top, r.right, it))
+                }
+                if (r.bottom - ib >= minEdgePx && r.width() >= minEdgePx) {
+                    next.add(Rect(r.left, ib, r.right, r.bottom))
+                }
+                if (il - r.left >= minEdgePx && ib - it >= minEdgePx) {
+                    next.add(Rect(r.left, it, il, ib))
+                }
+                if (r.right - ir >= minEdgePx && ib - it >= minEdgePx) {
+                    next.add(Rect(ir, it, r.right, ib))
+                }
+            }
+            current = next
+        }
+        return current
     }
 
     private fun removeMenuShieldWindows() {
@@ -1036,6 +1141,7 @@ class MusicLockOverlayService : AccessibilityService() {
         }
         lastAppliedModalOpen = false
         lastAppliedMenuShieldRects = emptyList()
+        lastAppliedMenuShieldPixelRects = emptyList()
     }
 
     private val wallpaperShutterHost = object : TransitionOverlayManager.ExternalShutterHost {
