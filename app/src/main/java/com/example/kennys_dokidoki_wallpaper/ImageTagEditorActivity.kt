@@ -779,9 +779,10 @@ class ImageTagEditorActivity : AppCompatActivity() {
         val textColor = if (isMenuOn) {
             Color.parseColor("#FFE4F0")
         } else {
-            Color.parseColor(THREE_OFF_TEXT_HEX)
+            Color.WHITE
         }
 
+        button.backgroundTintList = null
         button.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = THREE_BTN_CORNER_DP * density
