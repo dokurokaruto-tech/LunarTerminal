@@ -1901,14 +1901,4 @@ body.tone-light .char-variant-chip.is-selected {
   text-overflow: ellipsis;
 }
 
-/* Live Wallpaper Mode: keep animated background + Live2D stage, hide interactive HUD */
-body.wallpaper-mode .top-hud,
-body.wallpaper-mode .char-nav-dock,
-body.wallpaper-mode .side-rail,
-body.wallpaper-mode .carousel-dock,
-body.wallpaper-mode .toast,
-body.wallpaper-mode .sync-overlay,
-body.wallpaper-mode .layout-guide,
-body.wallpaper-mode .layout-dock {
-  display: none !important;
-}
+/* Live Wallpaper Mode: keep full interactive menu UI visible */

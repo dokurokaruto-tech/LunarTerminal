@@ -397,6 +397,10 @@ class MyWallpaperService : WallpaperService() {
                         "act=${MotionEvent.actionToString(it.actionMasked)} (${it.x.toInt()},${it.y.toInt()}) tapCnt=$tapCount"
                     )
                 }
+                if (activeSourceKind == WallpaperSourceKind.MENU_THEME && toolFinder == null) {
+                    val (sw, sh) = surfaceDimensions()
+                    menuThemeDriver?.dispatchTouchEvent(it, sw, sh)
+                }
                 when (it.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         onHomeSurfaceTouched()
@@ -1436,13 +1440,17 @@ class MyWallpaperService : WallpaperService() {
         private fun ensureMenuThemeDriver(): MenuThemeWallpaperDriver {
             val existing = menuThemeDriver
             if (existing != null) return existing
-            val created = MenuThemeWallpaperDriver(this@MyWallpaperService) { onMenuThemeFrameReady() }
+            val created = MenuThemeWallpaperDriver(
+                appContext = this@MyWallpaperService,
+                onFrameReady = { onMenuThemeFrameReady() },
+                onLaunchActivity = { intent, reqCode -> launchActivityFromWallpaper(intent, reqCode) }
+            )
             menuThemeDriver = created
             return created
         }
 
         private fun teardownMenuThemeDriver() {
-            menuThemeDriver?.stop()
+            menuThemeDriver?.destroy()
             menuThemeDriver = null
         }
 

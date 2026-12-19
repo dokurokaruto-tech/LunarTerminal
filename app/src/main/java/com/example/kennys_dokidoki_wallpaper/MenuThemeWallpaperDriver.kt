@@ -3,6 +3,7 @@ package com.example.kennys_dokidoki_wallpaper
 import android.annotation.SuppressLint
 import android.app.Presentation
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -21,6 +22,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Display
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
@@ -32,6 +34,14 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -42,14 +52,18 @@ import kotlin.math.roundToInt
 
 /**
  * Offscreen hardware-accelerated WebView driver that renders the active custom menu theme
- * (e.g. Vivid Wave + Live2D Cubism WebGL) into live wallpaper frames via VirtualDisplay + ImageReader.
+ * (e.g. Vivid Wave + Live2D Cubism WebGL + interactive UI) into live wallpaper frames via
+ * VirtualDisplay + ImageReader.
  *
- * Uses proportional VirtualDisplay DPI so CSS/Live2D layout matches MenuThemeActivity 1:1,
- * enabling a seamless zero-flash transition when opening the app from the home screen.
+ * - Keeps all menu UI buttons visible and interactive via forwarded wallpaper MotionEvents.
+ * - Executes in-place actions (character switch, costume update, catalog sync, layout/tone)
+ *   directly on the Home Screen.
+ * - Launches target app Activities after the theme's OUT animation completes via onLaunchActivity.
  */
 class MenuThemeWallpaperDriver(
     private val appContext: Context,
-    private val onFrameReady: () -> Unit
+    private val onFrameReady: () -> Unit,
+    private val onLaunchActivity: (Intent, Int) -> Unit
 ) {
     companion object {
         private const val TAG = "MenuThemeWallpaperDriver"
@@ -67,14 +81,11 @@ class MenuThemeWallpaperDriver(
         private const val MAX_RENDER_EDGE_PX = 1600
         private const val PREFS_MENU_CONFIG = "lunar_menu_live2d_prefs"
         private const val KEY_CONFIG_JSON = "menu_theme_config_json"
+        private const val REQ_CODE_BASE = 2400
 
         @Volatile
         private var lastInstance: MenuThemeWallpaperDriver? = null
 
-        /**
-         * Returns a software ARGB_8888 copy of the latest wallpaper frame so MenuThemeActivity
-         * can display it instantaneously during seamless wallpaper-to-app handoff.
-         */
         fun peekLatestFrameCopy(): Bitmap? {
             val frame = lastInstance?.latestFrame ?: return null
             if (frame.isRecycled) return null
@@ -87,6 +98,8 @@ class MenuThemeWallpaperDriver(
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val driverScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var activeDownloadJob: Job? = null
 
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -190,6 +203,48 @@ class MenuThemeWallpaperDriver(
         }
     }
 
+    /**
+     * Forwards wallpaper touch events into the offscreen WebView (scaled to render coordinates)
+     * so interactive menu buttons, modals, and Live2D tap reactions fire directly on the Home Screen.
+     */
+    fun dispatchTouchEvent(event: MotionEvent, surfaceWidth: Int, surfaceHeight: Int) {
+        if (!active || !pipelineReady) return
+        val view = webView ?: return
+        val w = renderWidth
+        val h = renderHeight
+        if (w <= 0 || h <= 0 || surfaceWidth <= 0 || surfaceHeight <= 0) return
+
+        val action = event.actionMasked
+        if (action != MotionEvent.ACTION_DOWN &&
+            action != MotionEvent.ACTION_MOVE &&
+            action != MotionEvent.ACTION_UP &&
+            action != MotionEvent.ACTION_CANCEL
+        ) {
+            return
+        }
+
+        val scaleX = w.toFloat() / surfaceWidth.toFloat()
+        val scaleY = h.toFloat() / surfaceHeight.toFloat()
+        val scaledX = (event.x * scaleX).coerceIn(0f, (w - 1).toFloat())
+        val scaledY = (event.y * scaleY).coerceIn(0f, (h - 1).toFloat())
+
+        val copy = MotionEvent.obtain(
+            event.downTime,
+            event.eventTime,
+            action,
+            scaledX,
+            scaledY,
+            event.metaState
+        )
+        try {
+            view.dispatchTouchEvent(copy)
+        } catch (t: Throwable) {
+            Log.w(TAG, "WebView touch dispatch failed", t)
+        } finally {
+            copy.recycle()
+        }
+    }
+
     fun dispatchTap() {
         if (!active || !pageReady) return
         webView?.let { view ->
@@ -230,6 +285,8 @@ class MenuThemeWallpaperDriver(
         renderWidth = 0
         renderHeight = 0
         cancelPendingCallbacks()
+        activeDownloadJob?.cancel()
+        activeDownloadJob = null
 
         imageReader?.let { reader ->
             reader.setOnImageAvailableListener(null, null)
@@ -288,10 +345,31 @@ class MenuThemeWallpaperDriver(
         }
     }
 
+    fun destroy() {
+        stop()
+        driverScope.cancel()
+    }
+
     private fun computeScaledDensityDpi(renderW: Int, physW: Int): Int {
         val baseDpi = appContext.resources.displayMetrics.densityDpi.coerceAtLeast(160)
         val ratio = renderW.toFloat() / physW.coerceAtLeast(1).toFloat()
         return (baseDpi * ratio).roundToInt().coerceIn(120, 640)
+    }
+
+    private fun resolveSystemBarInsetDp(name: String, fallbackDp: Int): Int {
+        return try {
+            val res = appContext.resources
+            val id = res.getIdentifier(name, "dimen", "android")
+            if (id > 0) {
+                val px = res.getDimensionPixelSize(id)
+                val density = res.displayMetrics.density.coerceAtLeast(1f)
+                (px / density).roundToInt().coerceAtLeast(0)
+            } else {
+                fallbackDp
+            }
+        } catch (_: Throwable) {
+            fallbackDp
+        }
     }
 
     private fun computeThemeVersionStamp(themeDir: File): Long {
@@ -308,6 +386,62 @@ class MenuThemeWallpaperDriver(
 
     private fun buildThemeUrl(themeId: String, stamp: Long): String {
         return "https://lunar.local/theme/index.html?wallpaper=1&t=$themeId&v=$stamp"
+    }
+
+    private fun buildSectionsPayload(): JSONObject {
+        val sections = HomeSectionOrder.load(appContext)
+        val arr = JSONArray()
+        sections.forEach { sec ->
+            arr.put(JSONObject().apply {
+                put("key", sec.name)
+                put("label", sec.label)
+                put("accent", sectionAccentHex(sec))
+                put("icon", sectionGlyph(sec))
+            })
+        }
+        return JSONObject().put("sections", arr)
+    }
+
+    private fun sectionAccentHex(section: HomeSection): String = when (section) {
+        HomeSection.VISUAL -> "#FA2D48"
+        HomeSection.MUSIC -> "#FF6B8A"
+        HomeSection.DIARY -> "#5AC8FA"
+        HomeSection.SCRIPTS -> "#A855F7"
+        HomeSection.SETTINGS -> "#94A3B8"
+    }
+
+    private fun sectionGlyph(section: HomeSection): String = when (section) {
+        HomeSection.VISUAL -> "🖼️"
+        HomeSection.MUSIC -> "🎵"
+        HomeSection.DIARY -> "📅"
+        HomeSection.SCRIPTS -> "⚡"
+        HomeSection.SETTINGS -> "⚙️"
+    }
+
+    private fun intentFor(section: HomeSection): Intent = when (section) {
+        HomeSection.VISUAL -> if (LunarThemeManager.hasActiveVisualTheme(appContext)) {
+            Intent(appContext, VisualThemeActivity::class.java)
+        } else {
+            Intent(appContext, MainActivity::class.java).putExtra(HomeSection.EXTRA_KEY, section.name)
+        }
+        HomeSection.MUSIC -> Intent(appContext, MusicActivity::class.java)
+        HomeSection.DIARY -> Intent(appContext, DiaryCalendarActivity::class.java)
+        HomeSection.SCRIPTS -> Intent(appContext, ScriptsActivity::class.java)
+        else -> Intent(appContext, MainActivity::class.java).putExtra(HomeSection.EXTRA_KEY, section.name)
+    }
+
+    private fun pushJsCallback(fnName: String, payload: JSONObject) {
+        val view = webView ?: return
+        val json = payload.toString()
+        mainHandler.post {
+            try {
+                view.evaluateJavascript(
+                    "try { if (typeof window.$fnName === 'function') window.$fnName($json); } catch(e) {}",
+                    null
+                )
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun cancelPendingCallbacks() {
@@ -447,8 +581,9 @@ class MenuThemeWallpaperDriver(
                 view.onResume()
                 view.invalidate()
                 if (pageReady) {
+                    val sectionsJson = buildSectionsPayload().toString()
                     view.evaluateJavascript(
-                        "try { if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume({}); if (typeof window.onLunarWallpaperReloadConfig === 'function') window.onLunarWallpaperReloadConfig(); } catch(e) {}",
+                        "try { if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume($sectionsJson); if (typeof window.onLunarWallpaperReloadConfig === 'function') window.onLunarWallpaperReloadConfig(); } catch(e) {}",
                         null
                     )
                 }
@@ -728,8 +863,10 @@ class MenuThemeWallpaperDriver(
             val prefs = appContext.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
             val savedConfig = prefs.getString(KEY_CONFIG_JSON, "{}")?.takeIf { it.isNotBlank() } ?: "{}"
             val meta = LunarThemeManager.getActiveThemeMeta(appContext, ThemeTargetSection.MENU)
+            val topInset = resolveSystemBarInsetDp("status_bar_height", 28)
+            val bottomInset = resolveSystemBarInsetDp("navigation_bar_height", 24)
             val root = JSONObject().apply {
-                put("sections", JSONArray())
+                put("sections", buildSectionsPayload().getJSONArray("sections"))
                 put("theme", JSONObject().apply {
                     put("id", activeThemeId)
                     put("name", meta?.name ?: activeThemeId)
@@ -738,8 +875,8 @@ class MenuThemeWallpaperDriver(
                 put("config", runCatching { JSONObject(savedConfig) }.getOrDefault(JSONObject()))
                 put("live2d", Live2dAssetSyncManager.buildStatusJson(appContext))
                 put("insets", JSONObject().apply {
-                    put("top", 0)
-                    put("bottom", 0)
+                    put("top", topInset)
+                    put("bottom", bottomInset)
                 })
                 put("wallpaperMode", true)
             }
@@ -753,7 +890,260 @@ class MenuThemeWallpaperDriver(
 
         @JavascriptInterface
         fun saveConfigJson(jsonStr: String) {
-            // Read-only in wallpaper mode so background preview never overwrites app menu state.
+            val clean = jsonStr.trim()
+            if (clean.isEmpty()) return
+            runCatching {
+                JSONObject(clean)
+                appContext.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_CONFIG_JSON, clean)
+                    .apply()
+            }
+        }
+
+        @JavascriptInterface
+        fun openSection(sectionKey: String) {
+            mainHandler.post {
+                val sec = HomeSection.of(sectionKey)
+                val target = intentFor(sec).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                onLaunchActivity(target, REQ_CODE_BASE + sec.ordinal)
+            }
+        }
+
+        @JavascriptInterface
+        fun openAiChat() {
+            mainHandler.post {
+                val target = Intent(appContext, ChatOverlayActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                onLaunchActivity(target, ToolFinderSpec.CHAT_ACTIVITY_REQUEST_CODE)
+            }
+        }
+
+        @JavascriptInterface
+        fun openThemePicker() {
+            mainHandler.post {
+                val target = Intent(appContext, MenuThemeActivity::class.java).apply {
+                    putExtra(MenuThemeActivity.EXTRA_SEAMLESS_FROM_WALLPAPER, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                onLaunchActivity(target, REQ_CODE_BASE + 20)
+            }
+        }
+
+        @JavascriptInterface
+        fun openDefaultMenu() {
+            mainHandler.post {
+                val target = Intent(appContext, HomeCarouselActivity::class.java).apply {
+                    putExtra(HomeCarouselActivity.EXTRA_FORCE_DEFAULT_MENU, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                onLaunchActivity(target, REQ_CODE_BASE + 21)
+            }
+        }
+
+        @JavascriptInterface
+        fun openHomeSettings() {
+            mainHandler.post {
+                val target = Intent(appContext, MenuThemeActivity::class.java).apply {
+                    putExtra(MenuThemeActivity.EXTRA_SEAMLESS_FROM_WALLPAPER, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                onLaunchActivity(target, REQ_CODE_BASE + 22)
+            }
+        }
+
+        @JavascriptInterface
+        fun openCloudSyncSettings() {
+            mainHandler.post {
+                val target = Intent(appContext, MainActivity::class.java).apply {
+                    putExtra(HomeSection.EXTRA_KEY, HomeSection.SETTINGS.name)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                onLaunchActivity(target, REQ_CODE_BASE + 23)
+            }
+        }
+
+        @JavascriptInterface
+        fun openOverlaySettings() {
+            mainHandler.post {
+                val target = Intent(appContext, MenuThemeActivity::class.java).apply {
+                    putExtra(MenuThemeActivity.EXTRA_SEAMLESS_FROM_WALLPAPER, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                onLaunchActivity(target, REQ_CODE_BASE + 24)
+            }
+        }
+
+        @JavascriptInterface
+        fun triggerOverlay(triggerType: String, triggerTarget: String): String = ""
+
+        @JavascriptInterface
+        fun previewOverlayAnimation(animationId: String) {}
+
+        @JavascriptInterface
+        fun syncLive2dCatalog() {
+            mainHandler.post {
+                if (activeDownloadJob?.isActive == true) {
+                    pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                        put("type", "busy")
+                        put("message", "別のダウンロードが進行中です")
+                    })
+                    return@post
+                }
+                activeDownloadJob = driverScope.launch {
+                    try {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "progress")
+                            put("message", "カタログを同期中...")
+                        })
+                        val res = Live2dAssetSyncManager.syncCatalogFromDrive(appContext)
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "catalog_done")
+                            put("message", res.message)
+                            put("status", Live2dAssetSyncManager.buildStatusJson(appContext))
+                        })
+                    } catch (ce: CancellationException) {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "cancelled")
+                            put("message", "カタログ同期をキャンセルしました")
+                        })
+                    } catch (e: Exception) {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "error")
+                            put("message", e.message ?: "カタログ同期に失敗しました")
+                        })
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadLive2dFolder(folderName: String) {
+            mainHandler.post {
+                if (activeDownloadJob?.isActive == true) {
+                    pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                        put("type", "busy")
+                        put("message", "別のダウンロードが進行中です")
+                    })
+                    return@post
+                }
+                activeDownloadJob = driverScope.launch {
+                    try {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "progress")
+                            put("folder", folderName)
+                            put("message", "$folderName を確認中...")
+                        })
+                        val res = Live2dAssetSyncManager.downloadModelFolderFromDrive(
+                            appContext,
+                            folderName
+                        ) { detail ->
+                            pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                                put("type", "progress")
+                                put("folder", folderName)
+                                put("message", detail)
+                            })
+                        }
+                        if (res.downloadedFiles > 0) {
+                            runCatching {
+                                Live2dAssetSyncManager.syncCatalogFromDrive(appContext)
+                            }
+                            webView?.clearCache(true)
+                        }
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "folder_done")
+                            put("folder", res.folder)
+                            put("downloadedFiles", res.downloadedFiles)
+                            put("skippedFiles", res.skippedFiles)
+                            put("message", res.message)
+                            put("status", Live2dAssetSyncManager.buildStatusJson(appContext))
+                        })
+                    } catch (ce: CancellationException) {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "cancelled")
+                            put("folder", folderName)
+                            put("message", "ダウンロードをキャンセルしました")
+                        })
+                    } catch (e: Exception) {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "error")
+                            put("folder", folderName)
+                            put("message", e.message ?: "$folderName の更新に失敗しました")
+                        })
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadAllLive2dModels() {
+            mainHandler.post {
+                if (activeDownloadJob?.isActive == true) {
+                    pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                        put("type", "busy")
+                        put("message", "別のダウンロードが進行中です")
+                    })
+                    return@post
+                }
+                activeDownloadJob = driverScope.launch {
+                    try {
+                        val res = Live2dAssetSyncManager.downloadAllModelsFromDrive(appContext) { done, total, currentFolder, detail ->
+                            pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                                put("type", "bulk_progress")
+                                put("done", done)
+                                put("total", total)
+                                put("folder", currentFolder)
+                                put("message", detail)
+                            })
+                        }
+                        if (res.downloadedFiles > 0) {
+                            webView?.clearCache(true)
+                        }
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "bulk_done")
+                            put("downloadedFiles", res.downloadedFiles)
+                            put("skippedFiles", res.skippedFiles)
+                            put("message", res.message)
+                            put("status", Live2dAssetSyncManager.buildStatusJson(appContext))
+                        })
+                    } catch (ce: CancellationException) {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "cancelled")
+                            put("message", "一括ダウンロードを中断しました")
+                            put("status", Live2dAssetSyncManager.buildStatusJson(appContext))
+                        })
+                    } catch (e: Exception) {
+                        pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                            put("type", "error")
+                            put("message", e.message ?: "一括ダウンロードに失敗しました")
+                        })
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteLocalLive2dFolder(folderName: String) {
+            mainHandler.post {
+                val ok = Live2dAssetSyncManager.deleteLocalModelFolder(appContext, folderName)
+                pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                    put("type", "deleted")
+                    put("folder", folderName)
+                    put("ok", ok)
+                    put("message", if (ok) "$folderName を削除しました" else "$folderName の削除に失敗しました")
+                    put("status", Live2dAssetSyncManager.buildStatusJson(appContext))
+                })
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelLive2dDownload() {
+            mainHandler.post {
+                activeDownloadJob?.cancel()
+            }
         }
 
         @JavascriptInterface
@@ -770,7 +1160,12 @@ class MenuThemeWallpaperDriver(
         fun setSystemBarTone(tone: String) {}
 
         @JavascriptInterface
-        fun showToast(msg: String) {}
+        fun showToast(msg: String) {
+            if (msg.isBlank()) return
+            mainHandler.post {
+                Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private inner class MenuThemePresentation(
