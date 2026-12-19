@@ -2907,6 +2907,45 @@
     return true;
   }
 
+  window.onLunarMenuPrewarm = function () {
+    diagLog("NATIVE_PREWARM", `loading=${state.isLoadingModel} out=${state.playedOutMotion}`);
+    state.sectionLaunching = false;
+    resumeRendering();
+    if (ensureActiveModelVisible()) return;
+    if (recoverFromOutIfNeeded()) {
+      state.prewarmActiveUntilMs = Date.now() + 1400;
+      return;
+    }
+    if (state.model) {
+      state.model.visible = true;
+      state.model.alpha = 1;
+      const inCooldown = Date.now() < (state.skipResumeActionUntilMs || 0);
+      const playingOneShot = Boolean(state.motionPlayback && !state.motionPlayback.loop);
+      if (!inCooldown && !playingOneShot) {
+        triggerEventAction("onResume");
+      }
+      state.prewarmActiveUntilMs = Date.now() + 1400;
+    }
+  };
+
+  window.onLunarMenuPrepareBackgroundSnapshot = function () {
+    diagLog("BG_SNAPSHOT", `out=${state.playedOutMotion} hasModel=${!!state.model}`);
+    if (state.model && state.playedOutMotion) {
+      state.playedOutMotion = false;
+      state.sectionLaunching = false;
+      state.model.visible = true;
+      state.model.alpha = 1;
+      try { fitModel(); } catch (_) {}
+      try {
+        if (typeof startIdleMotion === "function") startIdleMotion();
+      } catch (_) {}
+      try {
+        if (app && typeof app.render === "function") app.render();
+      } catch (_) {}
+    }
+    pauseRendering();
+  };
+
   window.onLunarMenuResume = function (payload) {
     diagLog("NATIVE_RESUME", `loading=${state.isLoadingModel} glLost=${isGlContextLost()} out=${state.playedOutMotion}`);
     hideToast();
@@ -2916,18 +2955,21 @@
       state.sections = payload.sections;
       renderSections();
     }
-    scheduleReportInteractiveRects(100);
-    if (syncConfigFromNative()) return;
+    scheduleReportInteractiveRects(60);
     if (ensureActiveModelVisible()) return;
     if (recoverFromOutIfNeeded()) return;
     if (state.model) {
-      fitModel();
-      const inCooldown = Date.now() < (state.skipResumeActionUntilMs || 0);
-      const playingOneShot = Boolean(state.motionPlayback && !state.motionPlayback.loop);
-      if (!inCooldown && !playingOneShot) {
-        state.model.visible = true;
-        state.model.alpha = 1;
-        triggerEventAction("onResume");
+      const alreadyPrewarmed = Date.now() < (state.prewarmActiveUntilMs || 0);
+      state.prewarmActiveUntilMs = 0;
+      if (!alreadyPrewarmed) {
+        fitModel();
+        const inCooldown = Date.now() < (state.skipResumeActionUntilMs || 0);
+        const playingOneShot = Boolean(state.motionPlayback && !state.motionPlayback.loop);
+        if (!inCooldown && !playingOneShot) {
+          state.model.visible = true;
+          state.model.alpha = 1;
+          triggerEventAction("onResume");
+        }
       }
     }
   };

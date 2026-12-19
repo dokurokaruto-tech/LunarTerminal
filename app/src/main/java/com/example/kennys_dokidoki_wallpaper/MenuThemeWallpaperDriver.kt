@@ -9,6 +9,8 @@ import android.webkit.WebChromeClient
 import android.webkit.ConsoleMessage
 import android.content.MutableContextWrapper
 import android.app.Activity
+import android.os.PowerManager
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
@@ -521,6 +523,13 @@ class MenuThemeWallpaperDriver(
         private const val COLD_START_SETTLE_MS = 280L
         private const val RESIZE_DEBOUNCE_MS = 450L
         private const val FRAME_WATCHDOG_MS = 2200L
+        private const val DEEP_PAUSE_DELAY_MS = 180_000L
+        private const val PREWARM_TIMEOUT_MS = 1200L
+        private const val BG_SNAPSHOT_WINDOW_MS = 220L
+
+        fun prewarmActiveForHomeReturn() {
+            lastInstance?.prewarmForHomeReturn()
+        }
         private const val MAX_RENDER_EDGE_PX = 3840
         private const val PREFS_MENU_CONFIG = "lunar_menu_live2d_prefs"
         private const val KEY_CONFIG_JSON = "menu_theme_config_json"
@@ -573,6 +582,13 @@ class MenuThemeWallpaperDriver(
     private var coldBuildRunnable: Runnable? = null
     private var resizeRunnable: Runnable? = null
     private var watchdogRunnable: Runnable? = null
+    private var deepPauseRunnable: Runnable? = null
+    private var prewarmTimeoutRunnable: Runnable? = null
+    private var bgSnapshotDoneRunnable: Runnable? = null
+    private var deepPaused = false
+    private var prewarming = false
+    private var capturingBgSnapshot = false
+    private var lastPushedSectionsJson: String? = null
 
     private var pendingConfigSync = false
     private var configPrefsListenerRegistered = false
@@ -738,27 +754,129 @@ class MenuThemeWallpaperDriver(
         MenuWallpaperTouchShieldStore.setWallpaperActive(false)
         cancelPendingCallbacks()
 
-        imageReader?.let { reader ->
-            drainImageReader(reader)
+        val pm = appContext.getSystemService(PowerManager::class.java)
+        val km = appContext.getSystemService(KeyguardManager::class.java)
+        val screenOffOrLocked = (pm?.isInteractive != true) || (km?.isKeyguardLocked == true)
+
+        if (!SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
+            imageReader?.let { drainImageReader(it) }
+            return
         }
 
-        if (SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
-            webView?.let { view ->
-                try {
-                    view.evaluateJavascript(
-                        "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}"
-                    ) {
-                        if (!active && SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
-                            runCatching { view.onPause() }
-                        }
-                    }
-                } catch (t: Throwable) {
-                    Log.w(TAG, "JS pause failed", t)
-                    if (SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
+        val view = webView
+        if (view == null) {
+            imageReader?.let { drainImageReader(it) }
+            return
+        }
+
+        if (screenOffOrLocked) {
+            // 画面消灯・ロック時は即座に深い省電力モードへ移行
+            imageReader?.let { drainImageReader(it) }
+            runCatching {
+                view.evaluateJavascript(
+                    "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}"
+                ) {
+                    if (!active && !prewarming && SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
                         runCatching { view.onPause() }
+                        deepPaused = true
                     }
                 }
+            }.onFailure {
+                runCatching { view.onPause() }
+                deepPaused = true
             }
+            return
+        }
+
+        // 画面点灯中の他アプリ閲覧時：
+        // 1) アウト演出直後なら裏で1フレームだけ待機フレームを仕込んで latestFrame を更新
+        // 2) JS ticker を止めて CPU/GPU 負荷をほぼ 0 にしつつ、Chromium コンポジタは温かいまま保持（即復帰用）
+        // 3) 3分以上戻らなければ自動的に view.onPause() で深い省電力へ移行
+        capturingBgSnapshot = true
+        runCatching {
+            view.evaluateJavascript(
+                "try { if (typeof window.onLunarMenuPrepareBackgroundSnapshot === 'function') window.onLunarMenuPrepareBackgroundSnapshot(); else if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}",
+                null
+            )
+        }
+        val doneSnap = Runnable {
+            bgSnapshotDoneRunnable = null
+            capturingBgSnapshot = false
+            if (!active && !prewarming) {
+                imageReader?.let { drainImageReader(it) }
+            }
+        }
+        bgSnapshotDoneRunnable = doneSnap
+        mainHandler.postDelayed(doneSnap, BG_SNAPSHOT_WINDOW_MS)
+
+        val deepTask = Runnable {
+            deepPauseRunnable = null
+            if (!active && !prewarming && SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
+                webView?.let { wv ->
+                    runCatching { wv.onPause() }
+                    deepPaused = true
+                }
+            }
+        }
+        deepPauseRunnable = deepTask
+        mainHandler.postDelayed(deepTask, DEEP_PAUSE_DELAY_MS)
+    }
+
+    /**
+     * ホームジェスチャーや Recents 遷移の兆候を検知した瞬間に先読みで描画を再開する。
+     * 実際にホーム画面へ戻らなかった場合は 1.2 秒後に自動停止して省電力を維持する。
+     */
+    fun prewarmForHomeReturn() {
+        mainHandler.post {
+            if (active || prewarming || !pipelineReady || !pageReady) return@post
+            if (!SharedMenuWebViewHost.isOwnedByWallpaper(this)) return@post
+            val view = webView ?: return@post
+
+            deepPauseRunnable?.let { mainHandler.removeCallbacks(it) }
+            deepPauseRunnable = null
+            bgSnapshotDoneRunnable?.let { mainHandler.removeCallbacks(it) }
+            bgSnapshotDoneRunnable = null
+            capturingBgSnapshot = false
+            prewarming = true
+
+            imageReader?.let { reader ->
+                reader.setOnImageAvailableListener({ r -> consumeFrame(r) }, mainHandler)
+            }
+            if (deepPaused) {
+                runCatching {
+                    view.onResume()
+                    view.resumeTimers()
+                }
+                deepPaused = false
+            }
+            runCatching {
+                view.invalidate()
+                view.evaluateJavascript(
+                    "try { if (typeof window.onLunarMenuPrewarm === 'function') window.onLunarMenuPrewarm(); else if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume(); } catch(e) {}",
+                    null
+                )
+            }
+
+            prewarmTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            val timeout = Runnable {
+                prewarmTimeoutRunnable = null
+                if (!active && prewarming) {
+                    prewarming = false
+                    if (SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
+                        webView?.let { wv ->
+                            runCatching {
+                                wv.evaluateJavascript(
+                                    "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}",
+                                    null
+                                )
+                            }
+                        }
+                    }
+                    imageReader?.let { drainImageReader(it) }
+                }
+            }
+            prewarmTimeoutRunnable = timeout
+            mainHandler.postDelayed(timeout, PREWARM_TIMEOUT_MS)
         }
     }
 
@@ -1031,6 +1149,14 @@ class MenuThemeWallpaperDriver(
     private fun disarmFrameWatchdog() {
         watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
         watchdogRunnable = null
+        deepPauseRunnable?.let { mainHandler.removeCallbacks(it) }
+        deepPauseRunnable = null
+        prewarmTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        prewarmTimeoutRunnable = null
+        bgSnapshotDoneRunnable?.let { mainHandler.removeCallbacks(it) }
+        bgSnapshotDoneRunnable = null
+        prewarming = false
+        capturingBgSnapshot = false
     }
 
     private fun buildPipeline(width: Int, height: Int) {
@@ -1116,20 +1242,53 @@ class MenuThemeWallpaperDriver(
     }
 
     private fun resumeExistingPipeline() {
+        deepPauseRunnable?.let { mainHandler.removeCallbacks(it) }
+        deepPauseRunnable = null
+        prewarmTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        prewarmTimeoutRunnable = null
+        bgSnapshotDoneRunnable?.let { mainHandler.removeCallbacks(it) }
+        bgSnapshotDoneRunnable = null
+        val wasPrewarming = prewarming
+        prewarming = false
+        capturingBgSnapshot = false
+
         imageReader?.let { reader ->
-            drainImageReader(reader)
+            if (!wasPrewarming) {
+                drainImageReader(reader)
+            }
             reader.setOnImageAvailableListener({ r -> consumeFrame(r) }, mainHandler)
         }
-        presentation?.attachSharedWebView()
+        val wasAlreadyOwned = SharedMenuWebViewHost.isOwnedByWallpaper(this)
+        presentation?.attachSharedWebView(skipResumeJs = true)
         webView?.let { view ->
             try {
-                view.onResume()
+                if (deepPaused || !wasAlreadyOwned) {
+                    view.onResume()
+                    view.resumeTimers()
+                    deepPaused = false
+                }
                 view.invalidate()
                 if (pageReady) {
+                    val needConfigSync = pendingConfigSync || !wasAlreadyOwned
                     pendingConfigSync = false
-                    val sectionsJson = buildSectionsPayload().toString()
+                    val sectionsStr = buildSectionsPayload().toString()
+                    val sectionsChanged = sectionsStr != lastPushedSectionsJson
+                    if (sectionsChanged) {
+                        lastPushedSectionsJson = sectionsStr
+                    }
+                    val payloadArg = if (sectionsChanged) sectionsStr else "null"
+                    val modeCall = if (!wasAlreadyOwned) {
+                        "if (typeof window.setLunarWallpaperMode === 'function') window.setLunarWallpaperMode(true); "
+                    } else {
+                        ""
+                    }
+                    val configCall = if (needConfigSync) {
+                        "if (typeof window.onLunarMenuConfigSynced === 'function') window.onLunarMenuConfigSynced(); else if (typeof window.onLunarWallpaperReloadConfig === 'function') window.onLunarWallpaperReloadConfig(); "
+                    } else {
+                        ""
+                    }
                     view.evaluateJavascript(
-                        "try { if (typeof window.onLunarMenuConfigSynced === 'function') window.onLunarMenuConfigSynced(); else if (typeof window.onLunarWallpaperReloadConfig === 'function') window.onLunarWallpaperReloadConfig(); if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume($sectionsJson); } catch(e) {}",
+                        "try { ${modeCall}${configCall}if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume($payloadArg); } catch(e) {}",
                         null
                     )
                 }
@@ -1222,7 +1381,7 @@ class MenuThemeWallpaperDriver(
     }
 
     private fun consumeFrame(reader: ImageReader) {
-        if (!active) {
+        if (!active && !prewarming && !capturingBgSnapshot) {
             drainImageReader(reader)
             return
         }
@@ -1913,7 +2072,7 @@ class MenuThemeWallpaperDriver(
             attachSharedWebView()
         }
 
-        fun attachSharedWebView() {
+        fun attachSharedWebView(skipResumeJs: Boolean = false) {
             if (!::rootContainer.isInitialized) return
             val acquired = SharedMenuWebViewHost.acquireForWallpaper(
                 presentationContext = context,
@@ -1926,15 +2085,21 @@ class MenuThemeWallpaperDriver(
             )
             val view = acquired.webView
             webView = view
-            view.onResume()
-            view.resumeTimers()
+            if (deepPaused || !acquired.reusedLoadedPage) {
+                view.onResume()
+                view.resumeTimers()
+                deepPaused = false
+            }
             if (acquired.reusedLoadedPage) {
                 pageReady = true
-                val sectionsJson = buildSectionsPayload().toString()
-                view.evaluateJavascript(
-                    "try { if (typeof window.setLunarWallpaperMode === 'function') window.setLunarWallpaperMode(true); if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume($sectionsJson); } catch(e) {}",
-                    null
-                )
+                if (!skipResumeJs) {
+                    val sectionsJson = buildSectionsPayload().toString()
+                    lastPushedSectionsJson = sectionsJson
+                    view.evaluateJavascript(
+                        "try { if (typeof window.setLunarWallpaperMode === 'function') window.setLunarWallpaperMode(true); if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume($sectionsJson); } catch(e) {}",
+                        null
+                    )
+                }
                 view.invalidate()
             } else {
                 pageReady = false

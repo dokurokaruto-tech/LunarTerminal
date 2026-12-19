@@ -330,9 +330,11 @@ class MusicLockOverlayService : AccessibilityService() {
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                     updateForegroundPackage(event)
                     updateSystemOverlayFlag(event)
+                    maybePrewarmWallpaperForHomeReturn(event)
                     syncOverlayVisibility()
                 }
                 AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                    maybePrewarmWallpaperForHomeReturn(event)
                     syncOverlayVisibility()
                 }
                 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
@@ -766,6 +768,22 @@ class MusicLockOverlayService : AccessibilityService() {
         val dur = localState.durationMs
         if (dur > 0L) {
             MusicPlayerController.seekTo((dur * fraction).toLong())
+        }
+    }
+
+    private fun maybePrewarmWallpaperForHomeReturn(event: AccessibilityEvent?) {
+        val pm = getSystemService(PowerManager::class.java)
+        val km = getSystemService(KeyguardManager::class.java)
+        if (pm?.isInteractive != true || km?.isKeyguardLocked == true) return
+        val pkg = event?.packageName?.toString().orEmpty()
+        val cls = event?.className?.toString().orEmpty().lowercase()
+        val homePkg = resolveDefaultLauncherPackage()
+        val returningHome = (homePkg != null && pkg == homePkg) ||
+            cls.contains("recents") ||
+            cls.contains("overview") ||
+            isLauncherForeground()
+        if (returningHome) {
+            MenuThemeWallpaperDriver.prewarmActiveForHomeReturn()
         }
     }
 
