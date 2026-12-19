@@ -918,7 +918,7 @@ class MenuThemeWallpaperDriver(
                 val target = Intent(appContext, ChatOverlayActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
-                onLaunchActivity(target, ToolFinderSpec.CHAT_ACTIVITY_REQUEST_CODE)
+                onLaunchActivity(target, REQ_CODE_BASE + 19)
             }
         }
 
@@ -1127,15 +1127,23 @@ class MenuThemeWallpaperDriver(
 
         @JavascriptInterface
         fun deleteLocalLive2dFolder(folderName: String) {
-            mainHandler.post {
-                val ok = Live2dAssetSyncManager.deleteLocalModelFolder(appContext, folderName)
-                pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
-                    put("type", "deleted")
-                    put("folder", folderName)
-                    put("ok", ok)
-                    put("message", if (ok) "$folderName を削除しました" else "$folderName の削除に失敗しました")
-                    put("status", Live2dAssetSyncManager.buildStatusJson(appContext))
-                })
+            driverScope.launch {
+                try {
+                    val res = Live2dAssetSyncManager.deleteLocalModelFolder(appContext, folderName)
+                    pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                        put("type", "folder_deleted")
+                        put("folder", res.folder)
+                        put("deleted", res.deleted)
+                        put("message", res.message)
+                        put("status", Live2dAssetSyncManager.buildStatusJson(appContext))
+                    })
+                } catch (e: Exception) {
+                    pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                        put("type", "error")
+                        put("folder", folderName)
+                        put("message", e.message ?: "$folderName の削除に失敗しました")
+                    })
+                }
             }
         }
 
