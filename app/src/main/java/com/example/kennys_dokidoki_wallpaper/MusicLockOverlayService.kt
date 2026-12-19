@@ -188,6 +188,7 @@ class MusicLockOverlayService : AccessibilityService() {
     companion object {
         private const val TAP_SLOP_DP = 18f
         private const val CONTENT_SYNC_DEBOUNCE_MS = 45L
+        private const val WINDOWS_CHANGED_DEBOUNCE_MS = 80L
         private const val MAX_INSPECT_NODES = 180
         private const val MAX_INSPECT_DEPTH = 14
 
@@ -233,6 +234,10 @@ class MusicLockOverlayService : AccessibilityService() {
     private var lastContentCheckMs = 0L
 
     private val deferredSyncRunnable = Runnable {
+        runCatching { syncOverlayVisibility() }
+    }
+
+    private val windowsChangedSyncRunnable = Runnable {
         runCatching { syncOverlayVisibility() }
     }
 
@@ -335,7 +340,8 @@ class MusicLockOverlayService : AccessibilityService() {
                 }
                 AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                     maybePrewarmWallpaperForHomeReturn(event)
-                    syncOverlayVisibility()
+                    mainHandler.removeCallbacks(windowsChangedSyncRunnable)
+                    mainHandler.postDelayed(windowsChangedSyncRunnable, WINDOWS_CHANGED_DEBOUNCE_MS)
                 }
                 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                     val km = getSystemService(KeyguardManager::class.java)
@@ -376,6 +382,7 @@ class MusicLockOverlayService : AccessibilityService() {
 
     override fun onInterrupt() {
         mainHandler.removeCallbacks(deferredSyncRunnable)
+        mainHandler.removeCallbacks(windowsChangedSyncRunnable)
         removeOverlay()
         removeMenuShieldWindows()
     }
@@ -383,6 +390,7 @@ class MusicLockOverlayService : AccessibilityService() {
     override fun onDestroy() {
         TransitionOverlayManager.setExternalShutterHost(null)
         mainHandler.removeCallbacks(deferredSyncRunnable)
+        mainHandler.removeCallbacks(windowsChangedSyncRunnable)
         removeOverlay()
         removeMenuShieldWindows()
         layoutJob?.cancel()
@@ -772,6 +780,7 @@ class MusicLockOverlayService : AccessibilityService() {
     }
 
     private fun maybePrewarmWallpaperForHomeReturn(event: AccessibilityEvent?) {
+        if (MenuWallpaperTouchShieldStore.state.value.wallpaperActive) return
         val pm = getSystemService(PowerManager::class.java)
         val km = getSystemService(KeyguardManager::class.java)
         if (pm?.isInteractive != true || km?.isKeyguardLocked == true) return

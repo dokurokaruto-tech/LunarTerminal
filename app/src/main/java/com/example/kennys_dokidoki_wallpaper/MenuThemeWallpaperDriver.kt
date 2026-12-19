@@ -250,7 +250,9 @@ internal object SharedMenuWebViewHost {
 
     data class AcquireResult(
         val webView: WebView,
-        val reusedLoadedPage: Boolean
+        val reusedLoadedPage: Boolean,
+        val wasPaused: Boolean = false,
+        val reparented: Boolean = false
     )
 
     private const val BRIDGE_NAME = "LunarMenu"
@@ -275,6 +277,7 @@ internal object SharedMenuWebViewHost {
     private var loadedThemeId: String = ""
     private var loadedThemeStamp: Long = 0L
     private var pageLoaded: Boolean = false
+    private var webViewPaused: Boolean = false
 
     private val delegatingBridge = object {
         @JavascriptInterface fun getInitStateJson(): String = activeBridgeDelegate?.getInitStateJson().orEmpty().ifBlank { "{}" }
@@ -393,7 +396,8 @@ internal object SharedMenuWebViewHost {
             view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         }
 
-        if (view.parent !== container) {
+        val reparented = view.parent !== container
+        if (reparented) {
             (view.parent as? ViewGroup)?.removeView(view)
             container.addView(
                 view,
@@ -403,9 +407,15 @@ internal object SharedMenuWebViewHost {
                 )
             )
         }
+        val wasPaused = webViewPaused
+        if (wasPaused || reparented) {
+            runCatching { view.onResume() }
+            runCatching { view.resumeTimers() }
+            webViewPaused = false
+        }
 
         val reused = pageLoaded && loadedThemeId == themeId && loadedThemeStamp == themeStamp
-        return AcquireResult(view, reused)
+        return AcquireResult(view, reused, wasPaused = wasPaused, reparented = reparented)
     }
 
     fun acquireForActivity(
@@ -432,7 +442,8 @@ internal object SharedMenuWebViewHost {
             view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_AUTO
         }
 
-        if (view.parent !== container) {
+        val reparented = view.parent !== container
+        if (reparented) {
             (view.parent as? ViewGroup)?.removeView(view)
             container.addView(
                 view,
@@ -443,9 +454,15 @@ internal object SharedMenuWebViewHost {
                 )
             )
         }
+        val wasPaused = webViewPaused
+        if (wasPaused || reparented) {
+            runCatching { view.onResume() }
+            runCatching { view.resumeTimers() }
+            webViewPaused = false
+        }
 
         val reused = !forceClearCache && pageLoaded && loadedThemeId == themeId && loadedThemeStamp == themeStamp
-        return AcquireResult(view, reused)
+        return AcquireResult(view, reused, wasPaused = wasPaused, reparented = reparented)
     }
 
     fun markThemeLoadStarted(themeId: String, themeStamp: Long) {
@@ -472,6 +489,10 @@ internal object SharedMenuWebViewHost {
         }
         if (currentOwner != Owner.WALLPAPER) return
         currentOwner = Owner.NONE
+        // VirtualDisplay 破棄後に別ディスプレイへ付け替えると WebGL コンテキストが暗転・停止するケースがあるため、
+        // 次回取得時にクリーンに再描画できるよう pageLoaded を無効化しておく（Activity 所有時はここを通らない）。
+        pageLoaded = false
+        webViewPaused = true
         sharedWebView?.let { view ->
             runCatching { (view.parent as? ViewGroup)?.removeView(view) }
             runCatching { view.onPause() }
@@ -499,6 +520,7 @@ internal object SharedMenuWebViewHost {
         }
         sharedWebView = null
         pageLoaded = false
+        webViewPaused = false
         loadedThemeId = ""
         loadedThemeStamp = 0L
         currentOwner = Owner.NONE
@@ -900,6 +922,8 @@ class MenuThemeWallpaperDriver(
         MenuWallpaperTouchShieldStore.setWallpaperActive(false)
         pipelineReady = false
         pageReady = false
+        deepPaused = false
+        lastPushedSectionsJson = null
         renderWidth = 0
         renderHeight = 0
         cancelPendingCallbacks()
@@ -1138,6 +1162,7 @@ class MenuThemeWallpaperDriver(
             val width = renderWidth.takeIf { it > 0 } ?: return@Runnable
             val height = renderHeight.takeIf { it > 0 } ?: return@Runnable
             Log.w(TAG, "No menu theme frame received; rebuilding pipeline")
+            SharedMenuWebViewHost.invalidateLoadedPage()
             stop()
             active = true
             buildPipeline(width, height)
@@ -2085,11 +2110,12 @@ class MenuThemeWallpaperDriver(
             )
             val view = acquired.webView
             webView = view
-            if (deepPaused || !acquired.reusedLoadedPage) {
+            if (deepPaused || !acquired.reusedLoadedPage || acquired.wasPaused || acquired.reparented) {
                 view.onResume()
                 view.resumeTimers()
                 deepPaused = false
             }
+            view.requestLayout()
             if (acquired.reusedLoadedPage) {
                 pageReady = true
                 if (!skipResumeJs) {
