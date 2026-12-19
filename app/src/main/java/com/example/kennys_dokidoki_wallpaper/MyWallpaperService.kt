@@ -101,6 +101,7 @@ class MyWallpaperService : WallpaperService() {
         private var menuThemeDriver: MenuThemeWallpaperDriver? = null
         private var menuThemeBgPurgeRunnable: Runnable? = null
         private val menuThemeDstRect = Rect()
+        private val menuThemeBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val musicRenderer = MusicWallpaperRenderer()
         private var musicStateJob: Job? = null
         private var lockMorphProgress: Float = 0f
@@ -1547,7 +1548,7 @@ class MyWallpaperService : WallpaperService() {
                 frame
             } ?: return
             menuThemeDstRect.set(0, 0, canvas.width, canvas.height)
-            canvas.drawBitmap(drawableFrame, null, menuThemeDstRect, null)
+            canvas.drawBitmap(drawableFrame, null, menuThemeDstRect, menuThemeBitmapPaint)
             if (drawableFrame !== frame) {
                 drawableFrame.recycle()
             }
