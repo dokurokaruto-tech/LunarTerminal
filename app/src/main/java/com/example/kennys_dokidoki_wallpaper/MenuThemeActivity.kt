@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
@@ -56,8 +57,10 @@ import java.util.Locale
 class MenuThemeActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private lateinit var seamlessSplashView: android.widget.ImageView
     private lateinit var errorBanner: LinearLayout
     private lateinit var errorBannerText: TextView
+    private var launchedSeamlesslyFromWallpaper: Boolean = false
 
     private var activeThemeId: String = LunarThemeManager.THEME_ID_DEFAULT
     private var topInsetDp: Int = 28
@@ -72,6 +75,10 @@ class MenuThemeActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        launchedSeamlesslyFromWallpaper = intent.getBooleanExtra(EXTRA_SEAMLESS_FROM_WALLPAPER, false)
+        if (launchedSeamlesslyFromWallpaper) {
+            applyZeroOpenTransition()
+        }
         enableEdgeToEdge()
 
         activeThemeId = LunarThemeManager.getActiveMenuThemeId(this)
@@ -121,6 +128,23 @@ class MenuThemeActivity : AppCompatActivity() {
             }
         }
         root.addView(webView)
+
+        seamlessSplashView = android.widget.ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        if (launchedSeamlesslyFromWallpaper) {
+            MenuThemeWallpaperDriver.peekLatestFrameCopy()?.let { snap ->
+                seamlessSplashView.setImageBitmap(snap)
+                seamlessSplashView.alpha = 1f
+                seamlessSplashView.visibility = View.VISIBLE
+            }
+        }
+        root.addView(seamlessSplashView)
 
         errorBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -226,7 +250,20 @@ class MenuThemeActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_SEAMLESS_FROM_WALLPAPER, false)) {
+            launchedSeamlesslyFromWallpaper = true
+            applyZeroOpenTransition()
+        }
         openUpdateCenterIfRequested(intent)
+    }
+
+    private fun applyZeroOpenTransition() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     override fun onStart() {
@@ -345,12 +382,14 @@ class MenuThemeActivity : AppCompatActivity() {
     private fun beginReloadOverlayHold() {
         contentReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
         contentReadyFallbackRunnable = null
-        TransitionOverlayManager.holdTransitionUntilReady(this)
-        pendingLoadOverlayToken = TransitionOverlayManager.trigger(
-            type = TransitionTriggerType.LIFECYCLE,
-            target = TransitionOverlayConfig.TARGET_SCREEN_LOAD_START,
-            activity = this
-        )
+        if (!launchedSeamlesslyFromWallpaper) {
+            TransitionOverlayManager.holdTransitionUntilReady(this)
+            pendingLoadOverlayToken = TransitionOverlayManager.trigger(
+                type = TransitionTriggerType.LIFECYCLE,
+                target = TransitionOverlayConfig.TARGET_SCREEN_LOAD_START,
+                activity = this
+            )
+        }
         val fallback = Runnable { releaseLoadOverlayNow() }
         contentReadyFallbackRunnable = fallback
         window.decorView.postDelayed(fallback, 4500L)
@@ -401,6 +440,19 @@ class MenuThemeActivity : AppCompatActivity() {
             pendingLoadOverlayToken = null
         }
         TransitionOverlayManager.notifyActivityReady(this)
+        if (::seamlessSplashView.isInitialized && seamlessSplashView.visibility == View.VISIBLE) {
+            seamlessSplashView.animate()
+                .alpha(0f)
+                .setDuration(140L)
+                .withEndAction {
+                    seamlessSplashView.visibility = View.GONE
+                    seamlessSplashView.setImageDrawable(null)
+                    launchedSeamlesslyFromWallpaper = false
+                }
+                .start()
+        } else {
+            launchedSeamlesslyFromWallpaper = false
+        }
     }
 
     private fun openDefaultMenuAndFinish(forceDefault: Boolean) {
@@ -1072,6 +1124,7 @@ class MenuThemeActivity : AppCompatActivity() {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
     companion object {
+        const val EXTRA_SEAMLESS_FROM_WALLPAPER = "extra_seamless_from_wallpaper"
         private const val PREFS_MENU_CONFIG = "lunar_menu_live2d_prefs"
         private const val KEY_CONFIG_JSON = "menu_theme_config_json"
         private const val KEY_WARM_CACHE_MINUTES = "menu_warm_cache_minutes"

@@ -123,7 +123,7 @@ html, body {
   z-index: 12;
   display: flex;
   align-items: flex-start;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 8px;
   pointer-events: none;
 }
@@ -1865,4 +1865,50 @@ body.tone-light .char-variant-chip.is-active {
 body.tone-light .char-variant-chip.is-selected {
   box-shadow: 0 0 0 1px var(--vw-pink);
   border-color: var(--vw-pink);
+}
+
+
+/* Bottom-Center Navigator Plaque inside char-nav-dock */
+.char-nav-dock {
+  gap: 8px;
+}
+
+.char-nav-dock .char-nav-btn {
+  flex: 0 0 auto;
+}
+
+.char-nav-dock .vw-plaque {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: calc(100% - 104px);
+  margin: 0 auto;
+}
+
+.char-nav-dock .plaque-main {
+  width: 100%;
+  padding: 5px 12px;
+  text-align: center;
+}
+
+.char-nav-dock .plaque-kicker {
+  justify-content: center;
+}
+
+.char-nav-dock .plaque-name,
+.char-nav-dock .plaque-sub {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Live Wallpaper Mode: keep animated background + Live2D stage, hide interactive HUD */
+body.wallpaper-mode .top-hud,
+body.wallpaper-mode .char-nav-dock,
+body.wallpaper-mode .side-rail,
+body.wallpaper-mode .carousel-dock,
+body.wallpaper-mode .toast,
+body.wallpaper-mode .sync-overlay,
+body.wallpaper-mode .layout-guide,
+body.wallpaper-mode .layout-dock {
+  display: none !important;
 }

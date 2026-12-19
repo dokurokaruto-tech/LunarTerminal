@@ -3061,6 +3061,53 @@
     }
   };
 
+  const IS_WALLPAPER_MODE = (() => {
+    try {
+      return new URLSearchParams(window.location.search).get("wallpaper") === "1";
+    } catch (_) {
+      return false;
+    }
+  })();
+
+  if (IS_WALLPAPER_MODE) {
+    document.body.classList.add("wallpaper-mode");
+  }
+
+  window.onLunarWallpaperReloadConfig = function () {
+    try {
+      if (!bridge || typeof bridge.getInitStateJson !== "function") return;
+      const fresh = JSON.parse(bridge.getInitStateJson());
+      if (!fresh || !fresh.config) return;
+      const prevModelId = state.config && state.config.selectedModelId;
+      const prevTone = state.config && state.config.tone;
+      state.config = { ...state.config, ...fresh.config };
+      if (state.config.tone && state.config.tone !== prevTone) {
+        applyTone(state.config.tone);
+      }
+      if (fresh.live2d) {
+        parseLive2dStatus(fresh.live2d);
+      }
+      if (state.config.selectedModelId && state.config.selectedModelId !== prevModelId) {
+        const nextModel = state.models.find((m) => m.id === state.config.selectedModelId && m.downloaded && !m.incomplete);
+        if (nextModel) {
+          loadModel(nextModel);
+          return;
+        }
+      }
+      if (state.model) {
+        fitModel();
+      }
+    } catch (_) {}
+  };
+
+  window.onLunarWallpaperTap = function () {
+    try {
+      if (state.model && typeof triggerCharacterTap === "function") {
+        triggerCharacterTap();
+      }
+    } catch (_) {}
+  };
+
   async function init() {
     try {
       renderSections();

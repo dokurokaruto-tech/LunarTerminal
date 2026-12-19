@@ -98,6 +98,7 @@ class MyWallpaperService : WallpaperService() {
         private var previousEntry: ImageEntry? = null
         private var activeSourceKind: WallpaperSourceKind = WallpaperSourceKind.IMAGES
         private var threeJsDriver: ThreeJsWallpaperDriver? = null
+        private var menuThemeDriver: MenuThemeWallpaperDriver? = null
         private val musicRenderer = MusicWallpaperRenderer()
         private var musicStateJob: Job? = null
         private var lockMorphProgress: Float = 0f
@@ -330,6 +331,7 @@ class MyWallpaperService : WallpaperService() {
             goQuiet()
             cancelBackgroundPurge()
             teardownThreeJsDriver()
+            teardownMenuThemeDriver()
             unregisterThermalWatcher()
             engineJob.cancel()
             val settingsPrefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -618,8 +620,16 @@ class MyWallpaperService : WallpaperService() {
             }
         }
 
-        private fun launchActivityFromWallpaper(intent: Intent, requestCode: Int) {
-            val options = ActivityOptions.makeBasic()
+        private fun launchActivityFromWallpaper(
+            intent: Intent,
+            requestCode: Int,
+            seamless: Boolean = false
+        ) {
+            val options = if (seamless) {
+                ActivityOptions.makeCustomAnimation(applicationContext, 0, 0)
+            } else {
+                ActivityOptions.makeBasic()
+            }
 
             // Enable background activity launch on Android 14+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -711,6 +721,7 @@ class MyWallpaperService : WallpaperService() {
                 when (currentSet.sourceKind) {
                     WallpaperSourceKind.THREE_JS -> ThreeJsWorkStore.workCount(applicationContext)
                     WallpaperSourceKind.MUSIC -> MusicLibraryStore.snapshot.value.tracks.size
+                    WallpaperSourceKind.MENU_THEME -> 1
                     WallpaperSourceKind.IMAGES -> currentSet.filterImages(DataManager.allImages).count { it.isActive }
                 }
             } else {
@@ -807,6 +818,25 @@ class MyWallpaperService : WallpaperService() {
         }
 
         private fun openApp() {
+            val isSeamlessMenu = activeSourceKind == WallpaperSourceKind.MENU_THEME &&
+                LunarThemeManager.hasActiveMenuTheme(applicationContext)
+            if (isSeamlessMenu) {
+                val intent = Intent(applicationContext, MenuThemeActivity::class.java).apply {
+                    putExtra(MenuThemeActivity.EXTRA_SEAMLESS_FROM_WALLPAPER, true)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_NO_ANIMATION
+                    )
+                }
+                launchActivityFromWallpaper(
+                    intent,
+                    ToolFinderSpec.HOME_ACTIVITY_REQUEST_CODE,
+                    seamless = true
+                )
+                return
+            }
             val intent = Intent(applicationContext, HomeCarouselActivity::class.java).apply {
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -1013,6 +1043,10 @@ class MyWallpaperService : WallpaperService() {
                 MusicPlayerController.next(applicationContext)
                 return
             }
+            if (activeSet != null && activeSet.sourceKind == WallpaperSourceKind.MENU_THEME) {
+                menuThemeDriver?.dispatchTap()
+                return
+            }
 
             if (isAnimating || isLoading) return
             if (!loadActiveAlbumAndIndex() || imageEntries.isEmpty()) return
@@ -1060,6 +1094,7 @@ class MyWallpaperService : WallpaperService() {
                 val missingFrame = when (activeSourceKind) {
                     WallpaperSourceKind.THREE_JS -> threeJsDriver?.currentFrame() == null
                     WallpaperSourceKind.MUSIC -> musicStateJob?.isActive != true
+                    WallpaperSourceKind.MENU_THEME -> menuThemeDriver?.currentFrame() == null
                     WallpaperSourceKind.IMAGES -> currentBitmap == null
                 }
                 if (activeSourceKind == WallpaperSourceKind.MUSIC) {
@@ -1105,6 +1140,7 @@ class MyWallpaperService : WallpaperService() {
             cancelHomeIdleTimer()
             clearToolFinder()
             threeJsDriver?.pause()
+            menuThemeDriver?.pause()
             ExternalMediaHub.setDisplayVisible(false)
             stopMusicObserver()
             musicRenderer.release()
@@ -1169,8 +1205,13 @@ class MyWallpaperService : WallpaperService() {
                 activateMusicSet()
                 return
             }
+            if (activeSet != null && activeSet.sourceKind == WallpaperSourceKind.MENU_THEME) {
+                activateMenuThemeSet()
+                return
+            }
             stopMusicObserver()
             teardownThreeJsDriver()
+            teardownMenuThemeDriver()
             activeSourceKind = WallpaperSourceKind.IMAGES
             if (loadActiveAlbumAndIndex() && imageEntries.isNotEmpty()) {
                 currentImageIndex = currentImageIndex.coerceIn(0, imageEntries.size - 1)
@@ -1215,6 +1256,16 @@ class MyWallpaperService : WallpaperService() {
                 }
                 return
             }
+            if (activeSet != null && activeSet.sourceKind == WallpaperSourceKind.MENU_THEME) {
+                activeSourceKind = WallpaperSourceKind.MENU_THEME
+                if (engineVisible) {
+                    activateMenuThemeSet()
+                    showSetNameText()
+                } else {
+                    needsReload = true
+                }
+                return
+            }
             if (loadActiveAlbumAndIndex() && imageEntries.isNotEmpty()) {
                 val entry = imageEntries[currentImageIndex]
                 currentEntry = entry
@@ -1226,6 +1277,8 @@ class MyWallpaperService : WallpaperService() {
             super.onSurfaceChanged(holder, format, width, height)
             if (engineVisible && activeSourceKind == WallpaperSourceKind.THREE_JS) {
                 threeJsDriver?.onSurfaceResize(width, height)
+            } else if (engineVisible && activeSourceKind == WallpaperSourceKind.MENU_THEME) {
+                menuThemeDriver?.onSurfaceResize(width, height)
             }
         }
 
@@ -1240,6 +1293,8 @@ class MyWallpaperService : WallpaperService() {
                 canvas.drawColor(Color.BLACK)
                 if (activeSourceKind == WallpaperSourceKind.THREE_JS) {
                     drawThreeJsFrame(canvas)
+                } else if (activeSourceKind == WallpaperSourceKind.MENU_THEME) {
+                    drawMenuThemeFrame(canvas)
                 } else if (activeSourceKind == WallpaperSourceKind.MUSIC) {
                     if (engineVisible &&
                         forceMode == DrawForceMode.VISIBLE_ONLY &&
@@ -1378,6 +1433,62 @@ class MyWallpaperService : WallpaperService() {
             threeJsDriver = null
         }
 
+        private fun ensureMenuThemeDriver(): MenuThemeWallpaperDriver {
+            val existing = menuThemeDriver
+            if (existing != null) return existing
+            val created = MenuThemeWallpaperDriver(this@MyWallpaperService) { onMenuThemeFrameReady() }
+            menuThemeDriver = created
+            return created
+        }
+
+        private fun teardownMenuThemeDriver() {
+            menuThemeDriver?.stop()
+            menuThemeDriver = null
+        }
+
+        private fun onMenuThemeFrameReady() {
+            if (!engineVisible || activeSourceKind != WallpaperSourceKind.MENU_THEME) return
+            draw()
+        }
+
+        private fun activateMenuThemeSet() {
+            stopMusicObserver()
+            teardownThreeJsDriver()
+            animator?.cancel()
+            isAnimating = false
+            previousBitmap = null
+            previousEntry = null
+            currentBitmap = null
+            currentEntry = null
+            activeSourceKind = WallpaperSourceKind.MENU_THEME
+            val (width, height) = surfaceDimensions()
+            ensureMenuThemeDriver().showActiveTheme(width, height)
+            draw()
+        }
+
+        private fun drawMenuThemeFrame(canvas: Canvas) {
+            val frame = menuThemeDriver?.currentFrame() ?: return
+            if (frame.isRecycled) return
+            val drawableFrame = if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                frame.config == Bitmap.Config.HARDWARE &&
+                !canvas.isHardwareAccelerated
+            ) {
+                try {
+                    frame.copy(Bitmap.Config.ARGB_8888, false)
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                frame
+            } ?: return
+            val dst = Rect(0, 0, canvas.width, canvas.height)
+            canvas.drawBitmap(drawableFrame, null, dst, null)
+            if (drawableFrame !== frame) {
+                drawableFrame.recycle()
+            }
+        }
+
         private fun resolveActiveSet(): ImageSet? {
             val settingsPrefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
             val activeSetName = getActiveSetName(settingsPrefs) ?: return null
@@ -1394,6 +1505,7 @@ class MyWallpaperService : WallpaperService() {
         }
 
         private fun activateThreeJsSet(set: ImageSet) {
+            teardownMenuThemeDriver()
             val loadTransition = ThreeJsPolicy.resolveLoadTransition(currentThreeDisplayState())
             if (loadTransition == ThreeJsLoadTransition.FADE_FROM_BLACK) {
                 prepareThreeFadeFromBlack()
@@ -1464,8 +1576,13 @@ class MyWallpaperService : WallpaperService() {
                 activateMusicSet()
                 return
             }
+            if (activeSet != null && activeSet.sourceKind == WallpaperSourceKind.MENU_THEME) {
+                activateMenuThemeSet()
+                return
+            }
 
             stopMusicObserver()
+            teardownMenuThemeDriver()
             val outgoingThreeFrame = if (activeSourceKind == WallpaperSourceKind.THREE_JS) {
                 snapshotFrameForCrossfade(threeJsDriver?.currentFrame())
             } else {
@@ -1550,6 +1667,19 @@ class MyWallpaperService : WallpaperService() {
                 return
             }
 
+            if (targetSet.sourceKind == WallpaperSourceKind.MENU_THEME) {
+                settingsPrefs.edit()
+                    .putString(keyToSave, targetSet.name)
+                    .apply()
+                val intent = Intent("com.example.kennys_dokidoki_wallpaper.ACTION_WALLPAPER_CHANGED").apply {
+                    setPackage(applicationContext.packageName)
+                }
+                applicationContext.sendBroadcast(intent)
+                activateMenuThemeSet()
+                showSetNameText()
+                return
+            }
+
             val newEntries = targetSet.filterImages(DataManager.allImages).filter { it.isActive }
             if (newEntries.isEmpty()) {
                 return
@@ -1567,6 +1697,7 @@ class MyWallpaperService : WallpaperService() {
             prepareCrossfade(nextEntry) { nextBitmap ->
                 stopMusicObserver()
                 teardownThreeJsDriver()
+                teardownMenuThemeDriver()
                 activeSourceKind = WallpaperSourceKind.IMAGES
 
                 val intent = Intent("com.example.kennys_dokidoki_wallpaper.ACTION_WALLPAPER_CHANGED").apply {
@@ -1879,6 +2010,7 @@ class MyWallpaperService : WallpaperService() {
 
         private fun activateMusicSet() {
             teardownThreeJsDriver()
+            teardownMenuThemeDriver()
             activeSourceKind = WallpaperSourceKind.MUSIC
             MusicLibraryStore.ensureLoaded(applicationContext)
             MusicWallpaperLayoutStore.ensureLoaded(applicationContext)

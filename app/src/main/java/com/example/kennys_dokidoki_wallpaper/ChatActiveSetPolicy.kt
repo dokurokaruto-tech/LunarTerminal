@@ -15,7 +15,8 @@ object ChatActiveSetPolicy {
         return when (set.sourceKind) {
             WallpaperSourceKind.IMAGES -> set.filterImages(allImages).any { it.isActive }
             WallpaperSourceKind.THREE_JS,
-            WallpaperSourceKind.MUSIC -> true
+            WallpaperSourceKind.MUSIC,
+            WallpaperSourceKind.MENU_THEME -> true
         }
     }
 
@@ -103,6 +104,7 @@ object ChatActiveSetPolicy {
         val itemCount = when (target.sourceKind) {
             WallpaperSourceKind.THREE_JS -> threeJsCount
             WallpaperSourceKind.MUSIC -> musicCount
+            WallpaperSourceKind.MENU_THEME -> 1
             WallpaperSourceKind.IMAGES -> target.filterImages(allImages).count { it.isActive }
         }
         return String.format(

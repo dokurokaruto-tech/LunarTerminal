@@ -84,6 +84,19 @@ class ImageSetAdapter(private val sets: MutableList<ImageSet>) :
             holder.thumbnail.scaleType = ImageView.ScaleType.CENTER_CROP
             holder.thumbnail.setImageResource(R.drawable.ic_music_set_thumb)
             holder.iconCropped.visibility = View.GONE
+        } else if (set.sourceKind == WallpaperSourceKind.MENU_THEME) {
+            val meta = LunarThemeManager.getActiveThemeMeta(context, ThemeTargetSection.MENU)
+            val themeLabel = meta?.name ?: if (LunarThemeManager.hasActiveMenuTheme(context)) {
+                LunarThemeManager.getActiveMenuThemeId(context)
+            } else {
+                "標準メニュー"
+            }
+            holder.count.text = "現在のメニュー画面 [$themeLabel]\n(Live2D対応・ジェスチャーでシームレス起動)"
+            Glide.with(holder.thumbnail.context).clear(holder.thumbnail)
+            holder.thumbnail.setBackgroundColor(0xFF1A1226.toInt())
+            holder.thumbnail.scaleType = ImageView.ScaleType.CENTER_INSIDE
+            holder.thumbnail.setImageResource(R.drawable.ic_three_js_cube)
+            holder.iconCropped.visibility = View.GONE
         } else {
             val matchDesc = if (set.matchMode == MatchMode.ALL) "[完全一致]" else "[部分一致]"
             val tagsText = if (set.targetTags.isEmpty()) {
@@ -182,7 +195,7 @@ class ImageSetAdapter(private val sets: MutableList<ImageSet>) :
         }
         
         holder.card.setOnClickListener {
-            if (set.sourceKind == WallpaperSourceKind.THREE_JS || set.sourceKind == WallpaperSourceKind.MUSIC) {
+            if (set.sourceKind == WallpaperSourceKind.THREE_JS || set.sourceKind == WallpaperSourceKind.MUSIC || set.sourceKind == WallpaperSourceKind.MENU_THEME) {
                 val intent = Intent(it.context, ImageTagEditorActivity::class.java).apply {
                     putExtra("SET_NAME", set.name)
                     putExtra("CREATE_NEW_SET", false)
@@ -199,7 +212,8 @@ class ImageSetAdapter(private val sets: MutableList<ImageSet>) :
         holder.btnSetWallpaper.setOnClickListener {
             val isThreeJs = set.sourceKind == WallpaperSourceKind.THREE_JS
             val isMusic = set.sourceKind == WallpaperSourceKind.MUSIC
-            val isSpecial = isThreeJs || isMusic
+            val isMenuTheme = set.sourceKind == WallpaperSourceKind.MENU_THEME
+            val isSpecial = isThreeJs || isMusic || isMenuTheme
             if (!isSpecial && filteredEntries.isEmpty()) {
                 Toast.makeText(it.context, "条件に合う画像がないよ！タグを見直しなよｗ", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener

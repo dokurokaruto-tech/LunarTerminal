@@ -165,6 +165,7 @@ class ImageTagEditorActivity : AppCompatActivity() {
         var usageRadioGroup: RadioGroup? = null
         var threeJsButton: AppCompatButton? = null
         var musicButton: AppCompatButton? = null
+        var menuThemeButton: AppCompatButton? = null
 
         if (isImageMode) {
             if (isBatchMode) {
@@ -213,6 +214,9 @@ class ImageTagEditorActivity : AppCompatActivity() {
 
             musicButton = createThreeJsButton()
             headerContainer.addView(musicButton)
+
+            menuThemeButton = createThreeJsButton()
+            headerContainer.addView(menuThemeButton)
 
             radioGroup = RadioGroup(this).apply {
                 orientation = RadioGroup.VERTICAL
@@ -304,13 +308,17 @@ class ImageTagEditorActivity : AppCompatActivity() {
         if (!isImageMode) {
             threeJsButton?.setOnClickListener {
                 currentSourceKind = ThreeJsPolicy.toggledKind(currentSourceKind)
-                applySourceKindUi(threeJsButton, musicButton, radioGroup, nameInput, rvTags, pickerAdapter)
+                applySourceKindUi(threeJsButton, musicButton, menuThemeButton, radioGroup, nameInput, rvTags, pickerAdapter)
             }
             musicButton?.setOnClickListener {
                 currentSourceKind = ThreeJsPolicy.toggledMusicKind(currentSourceKind)
-                applySourceKindUi(threeJsButton, musicButton, radioGroup, nameInput, rvTags, pickerAdapter)
+                applySourceKindUi(threeJsButton, musicButton, menuThemeButton, radioGroup, nameInput, rvTags, pickerAdapter)
             }
-            applySourceKindUi(threeJsButton, musicButton, radioGroup, nameInput, rvTags, pickerAdapter)
+            menuThemeButton?.setOnClickListener {
+                currentSourceKind = ThreeJsPolicy.toggledMenuThemeKind(currentSourceKind)
+                applySourceKindUi(threeJsButton, musicButton, menuThemeButton, radioGroup, nameInput, rvTags, pickerAdapter)
+            }
+            applySourceKindUi(threeJsButton, musicButton, menuThemeButton, radioGroup, nameInput, rvTags, pickerAdapter)
         }
 
         val touchHelper = ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
@@ -412,6 +420,10 @@ class ImageTagEditorActivity : AppCompatActivity() {
                             oldName.ifEmpty { null }
                         )
                         WallpaperSourceKind.MUSIC -> ThreeJsPolicy.suggestMusicSetName(
+                            DataManager.imageSetList.map { it.name }.toSet(),
+                            oldName.ifEmpty { null }
+                        )
+                        WallpaperSourceKind.MENU_THEME -> ThreeJsPolicy.suggestMenuThemeSetName(
                             DataManager.imageSetList.map { it.name }.toSet(),
                             oldName.ifEmpty { null }
                         )
@@ -744,10 +756,52 @@ class ImageTagEditorActivity : AppCompatActivity() {
         }
     }
 
-    // Lock tag controls and match mode whenever a special mode (Three.js / Music) is enabled on the edited set.
+    private fun styleMenuThemeButton(button: AppCompatButton, kind: WallpaperSourceKind) {
+        val density = resources.displayMetrics.density
+        val meta = LunarThemeManager.getActiveThemeMeta(this, ThemeTargetSection.MENU)
+        val themeLabel = meta?.name ?: if (LunarThemeManager.hasActiveMenuTheme(this)) {
+            LunarThemeManager.getActiveMenuThemeId(this)
+        } else {
+            "標準メニュー"
+        }
+        val isMenuOn = kind == WallpaperSourceKind.MENU_THEME
+
+        val bgColor = if (isMenuOn) {
+            Color.parseColor("#3A152B")
+        } else {
+            Color.parseColor(THREE_OFF_BG_HEX)
+        }
+        val strokeColor = if (isMenuOn) {
+            Color.parseColor("#FF2E86")
+        } else {
+            Color.parseColor(THREE_OFF_STROKE_HEX)
+        }
+        val textColor = if (isMenuOn) {
+            Color.parseColor("#FFE4F0")
+        } else {
+            Color.parseColor(THREE_OFF_TEXT_HEX)
+        }
+
+        button.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = THREE_BTN_CORNER_DP * density
+            setColor(bgColor)
+            setStroke((THREE_BTN_STROKE_DP * density).toInt(), strokeColor)
+        }
+        button.setTextColor(textColor)
+        button.text = if (isMenuOn) {
+            "現在のメニュー画面を使用中（$themeLabel / Live2D対応）"
+        } else {
+            "現在のメニュー画面を壁紙にする（$themeLabel / Live2D対応）"
+        }
+        button.setCompoundDrawablesRelative(null, null, null, null)
+    }
+
+    // Lock tag controls and match mode whenever a special mode (Three.js / Music / MenuTheme) is enabled on the edited set.
     private fun applySourceKindUi(
         threeJsButton: AppCompatButton?,
         musicButton: AppCompatButton?,
+        menuThemeButton: AppCompatButton?,
         radioGroup: RadioGroup?,
         nameInput: EditText?,
         rvTags: RecyclerView,
@@ -761,6 +815,9 @@ class ImageTagEditorActivity : AppCompatActivity() {
         }
         if (musicButton != null) {
             styleMusicButton(musicButton, currentSourceKind)
+        }
+        if (menuThemeButton != null) {
+            styleMenuThemeButton(menuThemeButton, currentSourceKind)
         }
 
         pickerAdapter.updateSelectionState(tagState)
@@ -795,6 +852,10 @@ class ImageTagEditorActivity : AppCompatActivity() {
         }
         if (currentSourceKind == WallpaperSourceKind.MUSIC) {
             nameInput.hint = "例: ${ThreeJsPolicy.MUSIC_DEFAULT_SET_BASE_NAME}（空欄なら自動生成）"
+            return
+        }
+        if (currentSourceKind == WallpaperSourceKind.MENU_THEME) {
+            nameInput.hint = "例: ${ThreeJsPolicy.MENU_THEME_DEFAULT_SET_BASE_NAME}（空欄なら自動生成）"
             return
         }
         val autoName = generateAutoName(radioGroup)

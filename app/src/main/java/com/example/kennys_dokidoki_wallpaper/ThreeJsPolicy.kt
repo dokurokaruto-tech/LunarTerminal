@@ -6,7 +6,8 @@ import kotlin.random.Random
 enum class WallpaperSourceKind {
     IMAGES,
     THREE_JS,
-    MUSIC;
+    MUSIC,
+    MENU_THEME;
 
     companion object {
         fun fromStored(raw: String?): WallpaperSourceKind {
@@ -94,6 +95,7 @@ object ThreeJsCatalog {
 object ThreeJsPolicy {
     const val DEFAULT_SET_BASE_NAME = "three.js"
     const val MUSIC_DEFAULT_SET_BASE_NAME = "ミュージック"
+    const val MENU_THEME_DEFAULT_SET_BASE_NAME = "メニュー画面"
     const val PREF_WORK_PREFIX = "last_threejs_work_for_album_"
     const val MAX_RENDER_EDGE_PX = 1600
     const val MIN_RENDER_EDGE_PX = 64
@@ -131,6 +133,25 @@ object ThreeJsPolicy {
 
     fun suggestMusicSetName(existingNames: Set<String>, currentName: String? = null): String {
         val base = MUSIC_DEFAULT_SET_BASE_NAME
+        if (currentName == base || base !in existingNames) {
+            return base
+        }
+        var n = 2
+        while ("$base $n" in existingNames && "$base $n" != currentName) {
+            n++
+        }
+        return "$base $n"
+    }
+
+    fun toggledMenuThemeKind(current: WallpaperSourceKind): WallpaperSourceKind {
+        if (current == WallpaperSourceKind.MENU_THEME) {
+            return WallpaperSourceKind.IMAGES
+        }
+        return WallpaperSourceKind.MENU_THEME
+    }
+
+    fun suggestMenuThemeSetName(existingNames: Set<String>, currentName: String? = null): String {
+        val base = MENU_THEME_DEFAULT_SET_BASE_NAME
         if (currentName == base || base !in existingNames) {
             return base
         }

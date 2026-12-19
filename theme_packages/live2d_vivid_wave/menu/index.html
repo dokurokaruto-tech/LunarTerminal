@@ -26,8 +26,20 @@
     <div id="stageTapLayer" class="stage-tap-layer" aria-label="キャラクターをタップ・上スワイプでAIチャット"></div>
   </div>
 
-  <!-- Top-Left Skewed VIVID WAVE Navigator Plaque (Name & Motion only) -->
+  <!-- Top-Right Quick AI Chat Trigger -->
   <header class="top-hud">
+    <button id="btnQuickAiChat" class="vw-chat-pill" type="button" aria-label="AIチャットを起動">
+      <span class="unskew">▲ AI CHAT</span>
+    </button>
+  </header>
+
+  <!-- Bottom Character Switch Buttons & Centered Navigator Plaque -->
+  <div class="char-nav-dock" aria-label="キャラクター切替">
+    <button id="btnPrevChar" class="char-nav-btn prev" type="button" aria-label="前のキャラ">
+      <span class="unskew">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"><polyline points="15 6 9 12 15 18"/></svg>
+      </span>
+    </button>
     <div class="vw-plaque">
       <button id="btnCharPicker" class="plaque-main" type="button">
         <div class="unskew">
@@ -42,18 +54,6 @@
         </div>
       </button>
     </div>
-    <button id="btnQuickAiChat" class="vw-chat-pill" type="button" aria-label="AIチャットを起動">
-      <span class="unskew">▲ AI CHAT</span>
-    </button>
-  </header>
-
-  <!-- Bottom-Left & Bottom-Right Character Switch Buttons -->
-  <div class="char-nav-dock" aria-label="キャラクター切替">
-    <button id="btnPrevChar" class="char-nav-btn prev" type="button" aria-label="前のキャラ">
-      <span class="unskew">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"><polyline points="15 6 9 12 15 18"/></svg>
-      </span>
-    </button>
     <button id="btnNextChar" class="char-nav-btn next" type="button" aria-label="次のキャラ">
       <span class="unskew">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"><polyline points="9 6 15 12 9 18"/></svg>
