@@ -4,10 +4,12 @@ import android.annotation.SuppressLint
 import android.app.Presentation
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorSpace
+import android.graphics.Matrix
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
@@ -131,8 +133,34 @@ class MenuThemeWallpaperDriver(
     private var resizeRunnable: Runnable? = null
     private var watchdogRunnable: Runnable? = null
 
+    private var pendingConfigSync = false
+    private var configPrefsListenerRegistered = false
+
+    @Volatile
+    private var lastWrittenConfigJson: String? = null
+
+    private val menuConfigPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        if (key != KEY_CONFIG_JSON) return@OnSharedPreferenceChangeListener
+        val latest = prefs.getString(KEY_CONFIG_JSON, null)
+        if (latest != null && latest == lastWrittenConfigJson) {
+            lastWrittenConfigJson = null
+            return@OnSharedPreferenceChangeListener
+        }
+        lastWrittenConfigJson = null
+        mainHandler.post {
+            if (active && pageReady && webView != null) {
+                evaluateConfigSyncOnWebView()
+            } else {
+                pendingConfigSync = true
+            }
+        }
+    }
+
     init {
         lastInstance = this
+        appContext.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
+            .registerOnSharedPreferenceChangeListener(menuConfigPrefsListener)
+        configPrefsListenerRegistered = true
     }
 
     fun currentFrame(): Bitmap? = latestFrame
@@ -216,7 +244,9 @@ class MenuThemeWallpaperDriver(
 
         val action = event.actionMasked
         if (action != MotionEvent.ACTION_DOWN &&
+            action != MotionEvent.ACTION_POINTER_DOWN &&
             action != MotionEvent.ACTION_MOVE &&
+            action != MotionEvent.ACTION_POINTER_UP &&
             action != MotionEvent.ACTION_UP &&
             action != MotionEvent.ACTION_CANCEL
         ) {
@@ -225,17 +255,9 @@ class MenuThemeWallpaperDriver(
 
         val scaleX = w.toFloat() / surfaceWidth.toFloat()
         val scaleY = h.toFloat() / surfaceHeight.toFloat()
-        val scaledX = (event.x * scaleX).coerceIn(0f, (w - 1).toFloat())
-        val scaledY = (event.y * scaleY).coerceIn(0f, (h - 1).toFloat())
-
-        val copy = MotionEvent.obtain(
-            event.downTime,
-            event.eventTime,
-            action,
-            scaledX,
-            scaledY,
-            event.metaState
-        )
+        val copy = MotionEvent.obtain(event)
+        val matrix = Matrix().apply { setScale(scaleX, scaleY) }
+        copy.transform(matrix)
         try {
             view.dispatchTouchEvent(copy)
         } catch (t: Throwable) {
@@ -269,11 +291,30 @@ class MenuThemeWallpaperDriver(
         webView?.let { view ->
             try {
                 view.evaluateJavascript(
-                    "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}",
+                    "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}"
+                ) {
+                    if (!active) {
+                        runCatching { view.onPause() }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "JS pause failed", t)
+                runCatching { view.onPause() }
+            }
+        }
+    }
+
+    fun purgeIdleTextures(reason: String = "wallpaper_bg_idle") {
+        if (active || !pipelineReady) return
+        val reasonLiteral = JSONObject.quote(reason)
+        webView?.let { view ->
+            try {
+                view.evaluateJavascript(
+                    "try { if (typeof window.onLunarMenuIdlePurge === 'function') window.onLunarMenuIdlePurge($reasonLiteral); } catch(e) {}",
                     null
                 )
             } catch (t: Throwable) {
-                Log.w(TAG, "JS pause failed", t)
+                Log.w(TAG, "JS idle purge failed", t)
             }
         }
     }
@@ -346,6 +387,13 @@ class MenuThemeWallpaperDriver(
     }
 
     fun destroy() {
+        if (configPrefsListenerRegistered) {
+            runCatching {
+                appContext.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
+                    .unregisterOnSharedPreferenceChangeListener(menuConfigPrefsListener)
+            }
+            configPrefsListenerRegistered = false
+        }
         stop()
         driverScope.cancel()
     }
@@ -428,6 +476,18 @@ class MenuThemeWallpaperDriver(
         HomeSection.DIARY -> Intent(appContext, DiaryCalendarActivity::class.java)
         HomeSection.SCRIPTS -> Intent(appContext, ScriptsActivity::class.java)
         else -> Intent(appContext, MainActivity::class.java).putExtra(HomeSection.EXTRA_KEY, section.name)
+    }
+
+    private fun evaluateConfigSyncOnWebView() {
+        val view = webView ?: return
+        try {
+            view.evaluateJavascript(
+                "try { if (typeof window.onLunarMenuConfigSynced === 'function') window.onLunarMenuConfigSynced(); else if (typeof window.onLunarWallpaperReloadConfig === 'function') window.onLunarWallpaperReloadConfig(); } catch(e) {}",
+                null
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "JS config sync failed", t)
+        }
     }
 
     private fun pushJsCallback(fnName: String, payload: JSONObject) {
@@ -581,9 +641,10 @@ class MenuThemeWallpaperDriver(
                 view.onResume()
                 view.invalidate()
                 if (pageReady) {
+                    pendingConfigSync = false
                     val sectionsJson = buildSectionsPayload().toString()
                     view.evaluateJavascript(
-                        "try { if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume($sectionsJson); if (typeof window.onLunarWallpaperReloadConfig === 'function') window.onLunarWallpaperReloadConfig(); } catch(e) {}",
+                        "try { if (typeof window.onLunarMenuConfigSynced === 'function') window.onLunarMenuConfigSynced(); else if (typeof window.onLunarWallpaperReloadConfig === 'function') window.onLunarWallpaperReloadConfig(); if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume($sectionsJson); } catch(e) {}",
                         null
                     )
                 }
@@ -894,8 +955,10 @@ class MenuThemeWallpaperDriver(
             if (clean.isEmpty()) return
             runCatching {
                 JSONObject(clean)
-                appContext.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
-                    .edit()
+                val prefs = appContext.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
+                if (prefs.getString(KEY_CONFIG_JSON, null) == clean) return@runCatching
+                lastWrittenConfigJson = clean
+                prefs.edit()
                     .putString(KEY_CONFIG_JSON, clean)
                     .apply()
             }
@@ -927,6 +990,7 @@ class MenuThemeWallpaperDriver(
             mainHandler.post {
                 val target = Intent(appContext, MenuThemeActivity::class.java).apply {
                     putExtra(MenuThemeActivity.EXTRA_SEAMLESS_FROM_WALLPAPER, true)
+                    putExtra(MenuThemeActivity.EXTRA_PENDING_DIALOG, MenuThemeActivity.DIALOG_THEME_PICKER)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 onLaunchActivity(target, REQ_CODE_BASE + 20)
@@ -949,6 +1013,7 @@ class MenuThemeWallpaperDriver(
             mainHandler.post {
                 val target = Intent(appContext, MenuThemeActivity::class.java).apply {
                     putExtra(MenuThemeActivity.EXTRA_SEAMLESS_FROM_WALLPAPER, true)
+                    putExtra(MenuThemeActivity.EXTRA_PENDING_DIALOG, MenuThemeActivity.DIALOG_HOME_SETTINGS)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 onLaunchActivity(target, REQ_CODE_BASE + 22)
@@ -971,6 +1036,7 @@ class MenuThemeWallpaperDriver(
             mainHandler.post {
                 val target = Intent(appContext, MenuThemeActivity::class.java).apply {
                     putExtra(MenuThemeActivity.EXTRA_SEAMLESS_FROM_WALLPAPER, true)
+                    putExtra(MenuThemeActivity.EXTRA_PENDING_DIALOG, MenuThemeActivity.DIALOG_OVERLAY_SETTINGS)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 onLaunchActivity(target, REQ_CODE_BASE + 24)
@@ -1148,6 +1214,86 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
+        fun copyToClipboard(text: String): Boolean {
+            return try {
+                val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    ?: return false
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("LunarTerminal Diagnostics", text))
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun saveLive2dThumbnail(modelId: String, folderName: String, dataUrl: String, isManual: Boolean) {
+            if (modelId.isBlank() || folderName.isBlank() || dataUrl.isBlank()) return
+            driverScope.launch {
+                try {
+                    val res = Live2dAssetSyncManager.saveAndSyncThumbnail(
+                        context = appContext,
+                        modelId = modelId,
+                        folderName = folderName,
+                        dataUrl = dataUrl,
+                        isManual = isManual
+                    )
+                    pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                        put("type", "thumbnail_saved")
+                        put("modelId", res.modelId)
+                        put("folder", res.folder)
+                        put("saved", res.saved)
+                        put("uploaded", res.uploaded)
+                        put("keptExistingRemote", res.keptExistingRemote)
+                        put("isManual", isManual)
+                        put("relativePath", res.relativePath)
+                        put("mtime", res.mtimeMs)
+                        put("message", res.message)
+                        put("status", Live2dAssetSyncManager.buildStatusJson(appContext))
+                    })
+                } catch (e: Exception) {
+                    pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                        put("type", "thumbnail_error")
+                        put("modelId", modelId)
+                        put("isManual", isManual)
+                        put("message", e.message ?: "サムネイル保存に失敗しました")
+                    })
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun saveLive2dOutTiming(modelId: String, outEndSec: Double, updatedAtMs: Long) {
+            if (modelId.isBlank()) return
+            val nullableSec = if (outEndSec.isFinite() && outEndSec > 0.0) outEndSec else null
+            val safeTs = if (updatedAtMs > 0L) updatedAtMs else System.currentTimeMillis()
+            driverScope.launch {
+                try {
+                    val res = Live2dAssetSyncManager.saveAndSyncOutTiming(
+                        context = appContext,
+                        modelId = modelId,
+                        outEndSec = nullableSec,
+                        updatedAtMs = safeTs
+                    )
+                    pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                        put("type", "out_timing_saved")
+                        put("modelId", res.modelId)
+                        put("outEndSec", res.outEndSec ?: JSONObject.NULL)
+                        put("updatedAt", res.updatedAt)
+                        put("uploaded", res.uploaded)
+                        put("message", res.message)
+                        put("status", Live2dAssetSyncManager.buildStatusJson(appContext))
+                    })
+                } catch (e: Throwable) {
+                    pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
+                        put("type", "out_timing_error")
+                        put("modelId", modelId)
+                        put("message", e.message ?: "OUTタイミング保存に失敗しました")
+                    })
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun cancelLive2dDownload() {
             mainHandler.post {
                 activeDownloadJob?.cancel()
@@ -1158,6 +1304,10 @@ class MenuThemeWallpaperDriver(
         fun notifyContentReady() {
             mainHandler.post {
                 pageReady = true
+                if (pendingConfigSync) {
+                    pendingConfigSync = false
+                    evaluateConfigSyncOnWebView()
+                }
             }
         }
 

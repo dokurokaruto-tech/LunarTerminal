@@ -211,10 +211,11 @@ object ThreeJsPolicy {
         activeImageCount: Int,
         threeWorkCount: Int
     ): Int {
-        if (kind == WallpaperSourceKind.THREE_JS) {
-            return threeWorkCount
+        return when (kind) {
+            WallpaperSourceKind.THREE_JS -> threeWorkCount
+            WallpaperSourceKind.MENU_THEME -> 1
+            else -> activeImageCount
         }
-        return activeImageCount
     }
 
     // Format gallery caption in the understated "038 ~ 21 03 10" style.

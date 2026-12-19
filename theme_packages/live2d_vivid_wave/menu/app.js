@@ -1725,7 +1725,7 @@
     });
   }
 
-  async function loadModel(entry, retryCount = 0) {
+  async function loadModel(entry, retryCount = 0, options = null) {
     const token = ++state.loadingToken;
     if (!entry || !entry.downloaded || !entry.modelRelPath) {
       setFallbackVisible(true);
@@ -1746,6 +1746,7 @@
     els.charNameLabel.textContent = entry.name;
     els.motionBadge.textContent = retryCount > 0 ? "RETRYING MODEL..." : "LOADING MODEL...";
     state.isLoadingModel = true;
+    state.loadingModelId = entry.id;
     state.needsModelReload = false;
     state.playedOutMotion = false;
     state.skipResumeActionUntilMs = 0;
@@ -1774,11 +1775,14 @@
         return;
       }
       state.isLoadingModel = false;
+      state.loadingModelId = "";
       state.model = loaded;
       state.activeModel = entry;
       state.defaultPartOpacities = snapshotDefaultPartOpacities(loaded);
       state.config.selectedModelId = entry.id;
-      saveConfig();
+      if (!(options && options.skipSaveConfig)) {
+        saveConfig();
+      }
       saveFastBootModel(entry);
       loaded.visible = true;
       loaded.alpha = 1;
@@ -1815,9 +1819,10 @@
         } else {
           purgeStalePixiCaches(entry.folder, true);
         }
-        return loadModel(entry, retryCount + 1);
+        return loadModel(entry, retryCount + 1, options);
       }
       state.isLoadingModel = false;
+      state.loadingModelId = "";
       setFallbackVisible(true);
       els.charNameLabel.textContent = "STANDBY ART";
       els.motionBadge.textContent = "LOAD FAILED";
@@ -2911,6 +2916,7 @@
       state.sections = payload.sections;
       renderSections();
     }
+    if (syncConfigFromNative()) return;
     if (ensureActiveModelVisible()) return;
     if (recoverFromOutIfNeeded()) return;
     if (state.model) {
@@ -3073,32 +3079,77 @@
     document.body.classList.add("wallpaper-mode");
   }
 
-  window.onLunarWallpaperReloadConfig = function () {
+  function syncConfigFromNative() {
     try {
-      if (!bridge || typeof bridge.getInitStateJson !== "function") return;
+      if (!bridge || typeof bridge.getInitStateJson !== "function") return false;
       const fresh = JSON.parse(bridge.getInitStateJson());
-      if (!fresh || !fresh.config) return;
-      const prevModelId = state.config && state.config.selectedModelId;
+      if (!fresh || !fresh.config || typeof fresh.config !== "object") return false;
+      const rawCfg = fresh.config;
       const prevTone = state.config && state.config.tone;
-      state.config = { ...state.config, ...fresh.config };
+      state.config = {
+        ...state.config,
+        ...rawCfg,
+        globalScale: typeof rawCfg.globalScale === "number" ? clampScale(rawCfg.globalScale) : state.config.globalScale,
+        globalOffsetX: typeof rawCfg.globalOffsetX === "number" ? clampOffset(rawCfg.globalOffsetX) : state.config.globalOffsetX,
+        globalOffsetY: typeof rawCfg.globalOffsetY === "number" ? clampOffset(rawCfg.globalOffsetY) : state.config.globalOffsetY,
+        perModelScale: rawCfg.perModelScale && typeof rawCfg.perModelScale === "object" ? { ...rawCfg.perModelScale } : (state.config.perModelScale || {}),
+        perModelOffsetX: rawCfg.perModelOffsetX && typeof rawCfg.perModelOffsetX === "object" ? { ...rawCfg.perModelOffsetX } : (state.config.perModelOffsetX || {}),
+        perModelOffsetY: rawCfg.perModelOffsetY && typeof rawCfg.perModelOffsetY === "object" ? { ...rawCfg.perModelOffsetY } : (state.config.perModelOffsetY || {}),
+        globalRules: rawCfg.globalRules && typeof rawCfg.globalRules === "object" ? { ...rawCfg.globalRules } : (state.config.globalRules || {}),
+        perModelRules: rawCfg.perModelRules && typeof rawCfg.perModelRules === "object" ? { ...rawCfg.perModelRules } : (state.config.perModelRules || {}),
+        perModelOutTimings: rawCfg.perModelOutTimings && typeof rawCfg.perModelOutTimings === "object" ? { ...rawCfg.perModelOutTimings } : (state.config.perModelOutTimings || {}),
+      };
+      state.outTimings = mergeOutTimingMaps(state.outTimings, state.config.perModelOutTimings);
       if (state.config.tone && state.config.tone !== prevTone) {
         applyTone(state.config.tone);
       }
       if (fresh.live2d) {
         parseLive2dStatus(fresh.live2d);
       }
-      if (state.config.selectedModelId && state.config.selectedModelId !== prevModelId) {
-        const nextModel = state.models.find((m) => m.id === state.config.selectedModelId && m.downloaded && !m.incomplete);
+      const targetId = typeof state.config.selectedModelId === "string" ? state.config.selectedModelId : "";
+      const currentId = state.isLoadingModel
+        ? (state.loadingModelId || "")
+        : ((state.activeModel && state.activeModel.id) || "");
+      if (targetId && targetId !== currentId) {
+        const nextModel = state.models.find((m) => m.id === targetId && m.downloaded && !m.incomplete && m.modelRelPath);
         if (nextModel) {
-          loadModel(nextModel);
-          return;
+          diagLog("CONFIG_SYNC_SWITCH", `from=${currentId || "none"} to=${targetId}`);
+          loadModel(nextModel, 0, { skipSaveConfig: true });
+          if (els.charModal && !els.charModal.classList.contains("hidden")) {
+            renderCharModalList();
+          }
+          return true;
         }
+        diagLog("CONFIG_SYNC_FETCH_CATALOG", `target=${targetId}`);
+        tryFetchCatalog().then(() => {
+          if (state.config.selectedModelId !== targetId) return;
+          const curNow = state.isLoadingModel
+            ? (state.loadingModelId || "")
+            : ((state.activeModel && state.activeModel.id) || "");
+          if (curNow === targetId) return;
+          const fetched = state.models.find((m) => m.id === targetId && m.downloaded && !m.incomplete && m.modelRelPath);
+          if (fetched) {
+            loadModel(fetched, 0, { skipSaveConfig: true });
+            if (els.charModal && !els.charModal.classList.contains("hidden")) {
+              renderCharModalList();
+            }
+          }
+        }).catch(() => {});
+        return true;
       }
       if (state.model) {
         fitModel();
       }
-    } catch (_) {}
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  window.onLunarMenuConfigSynced = function () {
+    return syncConfigFromNative();
   };
+  window.onLunarWallpaperReloadConfig = window.onLunarMenuConfigSynced;
 
   window.onLunarWallpaperTap = function () {
     try {

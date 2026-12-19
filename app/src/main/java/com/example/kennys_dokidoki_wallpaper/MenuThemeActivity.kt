@@ -3,6 +3,7 @@ package com.example.kennys_dokidoki_wallpaper
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -71,6 +72,30 @@ class MenuThemeActivity : AppCompatActivity() {
     private var contentReadyFallbackRunnable: Runnable? = null
     private var idleCachePurgeRunnable: Runnable? = null
     private var idleCachePurged = false
+    private var isActivityResumed = false
+    private var pendingConfigSync = false
+    private var configPrefsListenerRegistered = false
+
+    @Volatile
+    private var lastWrittenConfigJson: String? = null
+
+    private val menuConfigPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        if (key != KEY_CONFIG_JSON) return@OnSharedPreferenceChangeListener
+        val latest = prefs.getString(KEY_CONFIG_JSON, null)
+        if (latest != null && latest == lastWrittenConfigJson) {
+            lastWrittenConfigJson = null
+            return@OnSharedPreferenceChangeListener
+        }
+        lastWrittenConfigJson = null
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (isActivityResumed && ::webView.isInitialized) {
+                evaluateConfigSyncOnWebView()
+            } else {
+                pendingConfigSync = true
+            }
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,6 +111,9 @@ class MenuThemeActivity : AppCompatActivity() {
             openDefaultMenuAndFinish(forceDefault = false)
             return
         }
+        getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
+            .registerOnSharedPreferenceChangeListener(menuConfigPrefsListener)
+        configPrefsListenerRegistered = true
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#13141A"))
@@ -229,6 +257,7 @@ class MenuThemeActivity : AppCompatActivity() {
         window.decorView.post {
             if (isFinishing || isDestroyed) return@post
             openUpdateCenterIfRequested(intent)
+            handlePendingDialogIfRequested(intent)
             LunarCrashReporter.showUnreadCrashDialogIfNeeded(this)
             WallpaperSetupCoordinator.offerIfNeeded(this) {
                 promptLockAccessibilityIfNeeded()
@@ -252,9 +281,11 @@ class MenuThemeActivity : AppCompatActivity() {
         setIntent(intent)
         if (intent.getBooleanExtra(EXTRA_SEAMLESS_FROM_WALLPAPER, false)) {
             launchedSeamlesslyFromWallpaper = true
+            pendingConfigSync = true
             applyZeroOpenTransition()
         }
         openUpdateCenterIfRequested(intent)
+        handlePendingDialogIfRequested(intent)
     }
 
     private fun applyZeroOpenTransition() {
@@ -273,6 +304,7 @@ class MenuThemeActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         cancelIdleCachePurgeTimer()
         if (::webView.isInitialized) {
             webView.onResume()
@@ -281,14 +313,20 @@ class MenuThemeActivity : AppCompatActivity() {
                 idleCachePurged = false
                 beginReloadOverlayHold()
             }
-            if (hasPausedOnce) {
+            if (hasPausedOnce || pendingConfigSync) {
+                val wasPaused = hasPausedOnce
                 hasPausedOnce = false
-                pushJsCallback("onLunarMenuResume", buildSectionsPayload())
+                pendingConfigSync = false
+                evaluateConfigSyncOnWebView()
+                if (wasPaused) {
+                    pushJsCallback("onLunarMenuResume", buildSectionsPayload())
+                }
             }
         }
     }
 
     override fun onPause() {
+        isActivityResumed = false
         hasPausedOnce = true
         if (::webView.isInitialized) {
             webView.evaluateJavascript(
@@ -334,6 +372,13 @@ class MenuThemeActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (configPrefsListenerRegistered) {
+            runCatching {
+                getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
+                    .unregisterOnSharedPreferenceChangeListener(menuConfigPrefsListener)
+            }
+            configPrefsListenerRegistered = false
+        }
         cancelIdleCachePurgeTimer()
         contentReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
         contentReadyFallbackRunnable = null
@@ -463,6 +508,19 @@ class MenuThemeActivity : AppCompatActivity() {
         }
         startActivity(intent)
         finish()
+    }
+
+    private fun handlePendingDialogIfRequested(targetIntent: Intent?) {
+        val target = targetIntent?.getStringExtra(EXTRA_PENDING_DIALOG)?.takeIf { it.isNotBlank() } ?: return
+        targetIntent.removeExtra(EXTRA_PENDING_DIALOG)
+        window.decorView.post {
+            if (isFinishing || isDestroyed) return@post
+            when (target) {
+                DIALOG_THEME_PICKER -> openThemePickerDialog()
+                DIALOG_HOME_SETTINGS -> showHomeSectionOrderDialog()
+                DIALOG_OVERLAY_SETTINGS -> TransitionOverlaySettingsDialog.show(this)
+            }
+        }
     }
 
     private fun openUpdateCenterIfRequested(targetIntent: Intent?) {
@@ -623,6 +681,14 @@ class MenuThemeActivity : AppCompatActivity() {
         HomeSection.SETTINGS -> "⚙️"
     }
 
+    private fun evaluateConfigSyncOnWebView() {
+        if (!::webView.isInitialized) return
+        webView.evaluateJavascript(
+            "try { if (typeof window.onLunarMenuConfigSynced === 'function') window.onLunarMenuConfigSynced(); else if (typeof window.onLunarWallpaperReloadConfig === 'function') window.onLunarWallpaperReloadConfig(); } catch(e) {}",
+            null
+        )
+    }
+
     private fun pushJsCallback(fnName: String, payload: JSONObject) {
         if (!::webView.isInitialized) return
         val jsonLiteral = JSONObject.quote(payload.toString())
@@ -718,8 +784,10 @@ class MenuThemeActivity : AppCompatActivity() {
             if (clean.isEmpty()) return
             runCatching {
                 JSONObject(clean)
-                getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
-                    .edit()
+                val prefs = getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
+                if (prefs.getString(KEY_CONFIG_JSON, null) == clean) return@runCatching
+                lastWrittenConfigJson = clean
+                prefs.edit()
                     .putString(KEY_CONFIG_JSON, clean)
                     .apply()
             }
@@ -1125,6 +1193,10 @@ class MenuThemeActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_SEAMLESS_FROM_WALLPAPER = "extra_seamless_from_wallpaper"
+        const val EXTRA_PENDING_DIALOG = "extra_pending_dialog"
+        const val DIALOG_THEME_PICKER = "theme_picker"
+        const val DIALOG_HOME_SETTINGS = "home_settings"
+        const val DIALOG_OVERLAY_SETTINGS = "overlay_settings"
         private const val PREFS_MENU_CONFIG = "lunar_menu_live2d_prefs"
         private const val KEY_CONFIG_JSON = "menu_theme_config_json"
         private const val KEY_WARM_CACHE_MINUTES = "menu_warm_cache_minutes"

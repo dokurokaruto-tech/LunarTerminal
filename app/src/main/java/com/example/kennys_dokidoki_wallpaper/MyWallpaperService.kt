@@ -99,6 +99,8 @@ class MyWallpaperService : WallpaperService() {
         private var activeSourceKind: WallpaperSourceKind = WallpaperSourceKind.IMAGES
         private var threeJsDriver: ThreeJsWallpaperDriver? = null
         private var menuThemeDriver: MenuThemeWallpaperDriver? = null
+        private var menuThemeBgPurgeRunnable: Runnable? = null
+        private val menuThemeDstRect = Rect()
         private val musicRenderer = MusicWallpaperRenderer()
         private var musicStateJob: Job? = null
         private var lockMorphProgress: Float = 0f
@@ -330,6 +332,7 @@ class MyWallpaperService : WallpaperService() {
             super.onDestroy()
             goQuiet()
             cancelBackgroundPurge()
+            cancelMenuThemeBackgroundPurge()
             teardownThreeJsDriver()
             teardownMenuThemeDriver()
             unregisterThermalWatcher()
@@ -371,6 +374,15 @@ class MyWallpaperService : WallpaperService() {
             return MusicWallpaperLayoutStore.isSystemOverlayActive()
         }
 
+        private fun canForwardMenuThemeTouch(): Boolean {
+            if (activeSourceKind != WallpaperSourceKind.MENU_THEME) return false
+            if (toolFinder != null) return false
+            if (isRecentsObstructingMusicTap()) return false
+            val km = getSystemService(android.app.KeyguardManager::class.java)
+            if (km?.isKeyguardLocked == true) return false
+            return true
+        }
+
         override fun onTouchEvent(event: MotionEvent?) {
             super.onTouchEvent(event)
             event?.let {
@@ -397,7 +409,7 @@ class MyWallpaperService : WallpaperService() {
                         "act=${MotionEvent.actionToString(it.actionMasked)} (${it.x.toInt()},${it.y.toInt()}) tapCnt=$tapCount"
                     )
                 }
-                if (activeSourceKind == WallpaperSourceKind.MENU_THEME && toolFinder == null) {
+                if (canForwardMenuThemeTouch()) {
                     val (sw, sh) = surfaceDimensions()
                     menuThemeDriver?.dispatchTouchEvent(it, sw, sh)
                 }
@@ -1048,7 +1060,7 @@ class MyWallpaperService : WallpaperService() {
                 return
             }
             if (activeSet != null && activeSet.sourceKind == WallpaperSourceKind.MENU_THEME) {
-                menuThemeDriver?.dispatchTap()
+                // MENU_THEME では onTouchEvent で WebView に実タッチを直接転送済みのため二重発火を防ぐ
                 return
             }
 
@@ -1094,6 +1106,7 @@ class MyWallpaperService : WallpaperService() {
             engineVisible = visible
             if (visible) {
                 cancelBackgroundPurge()
+                cancelMenuThemeBackgroundPurge()
                 homeTouchState = HomeTouchState.ACTIVE
                 val missingFrame = when (activeSourceKind) {
                     WallpaperSourceKind.THREE_JS -> threeJsDriver?.currentFrame() == null
@@ -1124,6 +1137,10 @@ class MyWallpaperService : WallpaperService() {
                     if (activeSourceKind == WallpaperSourceKind.THREE_JS) {
                         resetHomeIdleTimer()
                     }
+                    if (activeSourceKind == WallpaperSourceKind.MENU_THEME) {
+                        val (w, h) = surfaceDimensions()
+                        ensureMenuThemeDriver().showActiveTheme(w, h)
+                    }
                     if (needsMusicAnimationLoop()) {
                         scheduleMusicVizFrame()
                     }
@@ -1145,6 +1162,7 @@ class MyWallpaperService : WallpaperService() {
             clearToolFinder()
             threeJsDriver?.pause()
             menuThemeDriver?.pause()
+            scheduleMenuThemeBackgroundPurge()
             ExternalMediaHub.setDisplayVisible(false)
             stopMusicObserver()
             musicRenderer.release()
@@ -1450,8 +1468,29 @@ class MyWallpaperService : WallpaperService() {
         }
 
         private fun teardownMenuThemeDriver() {
+            cancelMenuThemeBackgroundPurge()
             menuThemeDriver?.destroy()
             menuThemeDriver = null
+        }
+
+        private fun cancelMenuThemeBackgroundPurge() {
+            menuThemeBgPurgeRunnable?.let { powerHandler.removeCallbacks(it) }
+            menuThemeBgPurgeRunnable = null
+        }
+
+        private fun scheduleMenuThemeBackgroundPurge() {
+            cancelMenuThemeBackgroundPurge()
+            if (menuThemeDriver == null) return
+            val warmMinutes = MenuThemeActivity.getWarmCacheMinutes(applicationContext)
+            if (warmMinutes < 0) return
+            val delayMs = if (warmMinutes == 0) 3_000L else warmMinutes.toLong() * 60_000L
+            val task = Runnable {
+                menuThemeBgPurgeRunnable = null
+                if (engineVisible) return@Runnable
+                menuThemeDriver?.purgeIdleTextures("wallpaper_bg_${warmMinutes}m")
+            }
+            menuThemeBgPurgeRunnable = task
+            powerHandler.postDelayed(task, delayMs)
         }
 
         private fun onMenuThemeFrameReady() {
@@ -1460,6 +1499,7 @@ class MyWallpaperService : WallpaperService() {
         }
 
         private fun activateMenuThemeSet() {
+            cancelMenuThemeBackgroundPurge()
             stopMusicObserver()
             teardownThreeJsDriver()
             animator?.cancel()
@@ -1475,8 +1515,24 @@ class MyWallpaperService : WallpaperService() {
         }
 
         private fun drawMenuThemeFrame(canvas: Canvas) {
-            val frame = menuThemeDriver?.currentFrame() ?: return
-            if (frame.isRecycled) return
+            val frame = menuThemeDriver?.currentFrame()
+            if (frame == null || frame.isRecycled) {
+                if (!LunarThemeManager.hasActiveMenuTheme(applicationContext)) {
+                    canvas.drawColor(Color.parseColor("#13141A"))
+                    val msgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.argb(210, 235, 240, 255)
+                        textSize = 15f * applicationContext.resources.displayMetrics.scaledDensity
+                        textAlign = Paint.Align.CENTER
+                    }
+                    canvas.drawText(
+                        "カスタムメニューテーマ未設定",
+                        canvas.width * 0.5f,
+                        canvas.height * 0.5f,
+                        msgPaint
+                    )
+                }
+                return
+            }
             val drawableFrame = if (
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                 frame.config == Bitmap.Config.HARDWARE &&
@@ -1490,8 +1546,8 @@ class MyWallpaperService : WallpaperService() {
             } else {
                 frame
             } ?: return
-            val dst = Rect(0, 0, canvas.width, canvas.height)
-            canvas.drawBitmap(drawableFrame, null, dst, null)
+            menuThemeDstRect.set(0, 0, canvas.width, canvas.height)
+            canvas.drawBitmap(drawableFrame, null, menuThemeDstRect, null)
             if (drawableFrame !== frame) {
                 drawableFrame.recycle()
             }
