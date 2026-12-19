@@ -178,9 +178,9 @@ internal object LunarTerminalUpdater {
     private const val NOTIF_CHANNEL_ID = "lunar_terminal_updates"
     private const val NOTIF_ID_READY = 9041
 
-    private const val POLL_INITIAL_WARMUP_MS = 90_000L
-    private const val POLL_INITIAL_INTERVAL_MS = 40_000L
-    private const val POLL_INTERVAL_MS = 25_000L
+    private const val POLL_INITIAL_WARMUP_MS = 0L
+    private const val POLL_INITIAL_INTERVAL_MS = 5_000L
+    private const val POLL_INTERVAL_MS = 5_000L
     private const val RELEASES_LATEST_WEB_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
 
     @Volatile private var cachedAppContext: Context? = null
@@ -230,6 +230,7 @@ internal object LunarTerminalUpdater {
         val primaryAccent: Boolean = true,
         val busy: Boolean = false,
         val polling: Boolean = false,
+        val manualChecking: Boolean = false,
         val downloading: Boolean = false,
         val step1State: StepState = StepState.WAITING,
         val step1Detail: String = "Checks Google Drive for new updates",
@@ -245,6 +246,7 @@ internal object LunarTerminalUpdater {
     // 画面を閉じても継続するアプリ共有スコープ＆状態
     private val updaterScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var backgroundJob: Job? = null
+    private val manualPollWakeup = AtomicBoolean(false)
     private var uiState = UpdaterUiState()
     private var stateListener: ((UpdaterUiState) -> Unit)? = null
 
@@ -1103,6 +1105,21 @@ internal object LunarTerminalUpdater {
      * バックグラウンドで統合チェック＋時間制限付きAPK完成監視を実行する。
      * ダイアログを閉じてもホーム画面へ戻っても継続し、新しいAPKができたら通知する。
      */
+    private fun triggerManualBuildStatusCheck(appContext: Context) {
+        if (uiState.downloading || uiState.busy || uiState.manualChecking) return
+        if (uiState.polling) {
+            manualPollWakeup.set(true)
+            updateState {
+                it.copy(
+                    manualChecking = true,
+                    progressLabel = "Checking GitHub Actions now…"
+                )
+            }
+            return
+        }
+        startUnifiedCheckInBackground(appContext, includeDriveSync = false)
+    }
+
     private fun startUnifiedCheckInBackground(appContext: Context, includeDriveSync: Boolean) {
         ensureCacheLoaded(appContext)
         backgroundJob?.cancel()
@@ -1396,8 +1413,9 @@ internal object LunarTerminalUpdater {
                 )
             }
 
+            manualPollWakeup.set(false)
             while (System.currentTimeMillis() < deadlineMs) {
-                // ビルド序盤(最初の90秒)は40秒おき、以降は25秒おきに問い合わせてAPI消費を抑制
+                // 5秒おきにビルド完成・APK公開を確認（手動ボタン押下時は即座に起床して問い合わせ）
                 val elapsedMs = System.currentTimeMillis() - pollStartedMs
                 val nextIntervalMs = if (elapsedMs < POLL_INITIAL_WARMUP_MS) {
                     POLL_INITIAL_INTERVAL_MS
@@ -1405,20 +1423,39 @@ internal object LunarTerminalUpdater {
                     POLL_INTERVAL_MS
                 }
                 val stepDeadline = (System.currentTimeMillis() + nextIntervalMs).coerceAtMost(deadlineMs)
+                var lastShownSec = -1L
+                var wokenManually = false
                 while (System.currentTimeMillis() < stepDeadline) {
+                    if (manualPollWakeup.compareAndSet(true, false)) {
+                        wokenManually = true
+                        break
+                    }
                     val remSec = ((deadlineMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
-                    val elapsedRatio = ((System.currentTimeMillis() - pollStartedMs).toFloat() / MAX_POLL_DURATION_MS.toFloat())
-                        .coerceIn(0f, 1f)
-                    val barPct = (72 + (elapsedRatio * 24f).toInt()).coerceIn(72, 96)
-                    val mm = remSec / 60L
-                    val ss = remSec % 60L
+                    if (remSec != lastShownSec) {
+                        lastShownSec = remSec
+                        val elapsedRatio = ((System.currentTimeMillis() - pollStartedMs).toFloat() / MAX_POLL_DURATION_MS.toFloat())
+                            .coerceIn(0f, 1f)
+                        val barPct = (72 + (elapsedRatio * 24f).toInt()).coerceIn(72, 96)
+                        val mm = remSec / 60L
+                        val ss = remSec % 60L
+                        updateState {
+                            it.copy(
+                                manualChecking = false,
+                                progress = barPct,
+                                progressLabel = String.format(Locale.US, "Monitoring every 5s… (%d:%02d left)", mm, ss)
+                            )
+                        }
+                    }
+                    delay(200L)
+                }
+
+                if (wokenManually) {
                     updateState {
                         it.copy(
-                            progress = barPct,
-                            progressLabel = String.format(Locale.US, "Monitoring in background… (%d:%02d left)", mm, ss)
+                            manualChecking = true,
+                            progressLabel = "Checking GitHub Actions now…"
                         )
                     }
-                    delay(1000L)
                 }
 
                 val pollGasSnapshot = if (savedGasUrl.isNotBlank() && gasSupportsStatusProxy) {
@@ -1431,6 +1468,7 @@ internal object LunarTerminalUpdater {
                         (latestRel.remoteBuildCode == null && latestRel.tagName.isNotBlank() && latestRel.tagName != pollBaselineTag)
                     )
                 if (foundNewerThanBaseline && latestRel != null) {
+                    updateState { it.copy(manualChecking = false) }
                     applyReadyReleaseState(latestRel)
                     postUpdateNotification(
                         appContext,
@@ -1459,6 +1497,7 @@ internal object LunarTerminalUpdater {
                         it.copy(
                             busy = false,
                             polling = false,
+                            manualChecking = false,
                             progress = 0,
                             heroTitle = "Build Failed",
                             heroSubtitle = if (!errLog.isNullOrBlank()) {
@@ -1483,6 +1522,9 @@ internal object LunarTerminalUpdater {
                     )
                     return@launch
                 }
+                if (uiState.manualChecking) {
+                    updateState { it.copy(manualChecking = false) }
+                }
             }
 
             // 6分の制限時間に到達
@@ -1490,6 +1532,7 @@ internal object LunarTerminalUpdater {
                 it.copy(
                     busy = false,
                     polling = false,
+                    manualChecking = false,
                     progress = 95,
                     heroTitle = "Background Wait Timed Out",
                     heroSubtitle = "The build may still be running. Please wait a moment and try again.",
@@ -1510,6 +1553,7 @@ internal object LunarTerminalUpdater {
             it.copy(
                 busy = false,
                 polling = false,
+                manualChecking = false,
                 latestRelease = rel,
                 progress = 100,
                 heroTitle = "Update Available",
@@ -1532,6 +1576,7 @@ internal object LunarTerminalUpdater {
             it.copy(
                 busy = false,
                 polling = false,
+                manualChecking = false,
                 downloading = false,
                 progressIndeterminate = false,
                 progressLabel = "Background wait cancelled",
@@ -1819,6 +1864,12 @@ internal object LunarTerminalUpdater {
 
         val btnPrimary = makePillButton("Check for Updates", COLOR_ACCENT, Color.WHITE)
         heroCard.addView(btnPrimary)
+
+        val btnManualPoll = makePillButton("↻ Check Build Status", COLOR_ELEVATED, COLOR_TEXT_PRIMARY).apply {
+            (background as? GradientDrawable)?.setStroke((1 * dp).toInt().coerceAtLeast(1), COLOR_BORDER)
+            (layoutParams as? LinearLayout.LayoutParams)?.topMargin = (10 * dp).toInt()
+        }
+        heroCard.addView(btnManualPoll)
 
         val btnInstall = makePillButton("↓ Update Now", COLOR_SUCCESS, Color.BLACK).apply {
             visibility = View.GONE
@@ -2186,6 +2237,15 @@ internal object LunarTerminalUpdater {
                 if (state.primaryAccent) COLOR_ACCENT else COLOR_ELEVATED
             )
 
+            btnManualPoll.visibility = if (!state.downloading) View.VISIBLE else View.GONE
+            btnManualPoll.text = when {
+                state.manualChecking -> "Checking Build Status…"
+                state.polling -> "↻ Check Build Status Now"
+                else -> "↻ Check Build Status"
+            }
+            btnManualPoll.isEnabled = !state.busy && !state.downloading && !state.manualChecking
+            btnManualPoll.alpha = if (btnManualPoll.isEnabled) 1f else 0.55f
+
             tvCancelWait.visibility = if (state.polling) View.VISIBLE else View.GONE
             tvGasSetting.isEnabled = !state.busy && !state.downloading
 
@@ -2265,6 +2325,10 @@ internal object LunarTerminalUpdater {
 
         btnPrimary.setOnClickListener {
             startUnifiedCheckInBackground(appContext, includeDriveSync = true)
+        }
+
+        btnManualPoll.setOnClickListener {
+            triggerManualBuildStatusCheck(appContext)
         }
 
         btnInstall.setOnClickListener {

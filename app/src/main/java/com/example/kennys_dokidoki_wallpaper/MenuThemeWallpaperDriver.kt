@@ -80,7 +80,7 @@ class MenuThemeWallpaperDriver(
         private const val COLD_START_SETTLE_MS = 280L
         private const val RESIZE_DEBOUNCE_MS = 450L
         private const val FRAME_WATCHDOG_MS = 2200L
-        private const val MAX_RENDER_EDGE_PX = 1600
+        private const val MAX_RENDER_EDGE_PX = 3840
         private const val PREFS_MENU_CONFIG = "lunar_menu_live2d_prefs"
         private const val KEY_CONFIG_JSON = "menu_theme_config_json"
         private const val REQ_CODE_BASE = 2400
@@ -178,7 +178,7 @@ class MenuThemeWallpaperDriver(
         val themeDir = LunarThemeManager.getMenuThemeDir(appContext, nextThemeId)
         val stamp = computeThemeVersionStamp(themeDir)
 
-        val dims = ThreeJsPolicy.computeRenderSize(surfaceWidthPx, surfaceHeightPx, MAX_RENDER_EDGE_PX)
+        val dims = computeNativeRenderSize(surfaceWidthPx, surfaceHeightPx)
         val nextDpi = computeScaledDensityDpi(dims.width, surfaceWidthPx)
 
         val themeChanged = (nextThemeId != activeThemeId) || (stamp != loadedThemeStamp)
@@ -223,7 +223,7 @@ class MenuThemeWallpaperDriver(
         if (!active || !pipelineReady) return
         surfaceWidthPx = surfaceWidth.coerceAtLeast(1)
         surfaceHeightPx = surfaceHeight.coerceAtLeast(1)
-        val dims = ThreeJsPolicy.computeRenderSize(surfaceWidthPx, surfaceHeightPx, MAX_RENDER_EDGE_PX)
+        val dims = computeNativeRenderSize(surfaceWidthPx, surfaceHeightPx)
         val nextDpi = computeScaledDensityDpi(dims.width, surfaceWidthPx)
         if (dims.width != renderWidth || dims.height != renderHeight) {
             renderDensityDpi = nextDpi
@@ -398,10 +398,33 @@ class MenuThemeWallpaperDriver(
         driverScope.cancel()
     }
 
+    private fun computeNativeRenderSize(surfaceWidth: Int, surfaceHeight: Int): RenderDimensions {
+        val safeW = surfaceWidth.coerceAtLeast(ThreeJsPolicy.MIN_RENDER_EDGE_PX)
+        val safeH = surfaceHeight.coerceAtLeast(ThreeJsPolicy.MIN_RENDER_EDGE_PX)
+        val longest = maxOf(safeW, safeH)
+        if (longest <= MAX_RENDER_EDGE_PX) {
+            return RenderDimensions(
+                width = (safeW and 1.inv()).coerceAtLeast(ThreeJsPolicy.MIN_RENDER_EDGE_PX),
+                height = (safeH and 1.inv()).coerceAtLeast(ThreeJsPolicy.MIN_RENDER_EDGE_PX)
+            )
+        }
+        val scale = MAX_RENDER_EDGE_PX.toFloat() / longest.toFloat()
+        val scaledW = (safeW * scale).roundToInt()
+        val scaledH = (safeH * scale).roundToInt()
+        return RenderDimensions(
+            width = (scaledW and 1.inv()).coerceAtLeast(ThreeJsPolicy.MIN_RENDER_EDGE_PX),
+            height = (scaledH and 1.inv()).coerceAtLeast(ThreeJsPolicy.MIN_RENDER_EDGE_PX)
+        )
+    }
+
     private fun computeScaledDensityDpi(renderW: Int, physW: Int): Int {
         val baseDpi = appContext.resources.displayMetrics.densityDpi.coerceAtLeast(160)
-        val ratio = renderW.toFloat() / physW.coerceAtLeast(1).toFloat()
-        return (baseDpi * ratio).roundToInt().coerceIn(120, 640)
+        val safePhysW = physW.coerceAtLeast(1)
+        if (kotlin.math.abs(renderW - safePhysW) <= 2) {
+            return baseDpi.coerceIn(120, 720)
+        }
+        val ratio = renderW.toFloat() / safePhysW.toFloat()
+        return (baseDpi * ratio).roundToInt().coerceIn(120, 720)
     }
 
     private fun resolveSystemBarInsetDp(name: String, fallbackDp: Int): Int {
