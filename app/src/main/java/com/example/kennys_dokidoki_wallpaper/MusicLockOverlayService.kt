@@ -281,6 +281,7 @@ class MusicLockOverlayService : AccessibilityService() {
             layoutJob = serviceScope.launch {
                 launch {
                     MenuWallpaperTouchShieldStore.syncPrefs(this@MusicLockOverlayService)
+                    TransitionOverlayManager.setExternalShutterHost(wallpaperShutterHost)
                     MenuWallpaperTouchShieldStore.state.collect {
                         syncMenuTouchShields()
                     }
@@ -374,6 +375,7 @@ class MusicLockOverlayService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        TransitionOverlayManager.setExternalShutterHost(null)
         mainHandler.removeCallbacks(deferredSyncRunnable)
         removeOverlay()
         removeMenuShieldWindows()
@@ -1034,6 +1036,54 @@ class MusicLockOverlayService : AccessibilityService() {
         }
         lastAppliedModalOpen = false
         lastAppliedMenuShieldRects = emptyList()
+    }
+
+    private val wallpaperShutterHost = object : TransitionOverlayManager.ExternalShutterHost {
+        override fun showShutter(
+            resolved: ResolvedShutterAssets,
+            rule: TransitionOverlayRule,
+            onFinished: () -> Unit
+        ): ShutterOverlayView? {
+            val wm = windowManager ?: return null
+            val (screenW, screenH) = realScreenSize()
+            if (screenW <= 0 || screenH <= 0) return null
+            val view = ShutterOverlayView(
+                context = this@MusicLockOverlayService,
+                resolved = resolved,
+                rule = rule,
+                startFullyOpaque = false,
+                initialFrame = 0f,
+                onFinished = onFinished
+            )
+            val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+            val params = WindowManager.LayoutParams(
+                screenW,
+                screenH,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                flags,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            val added = runCatching {
+                wm.addView(view, params)
+                true
+            }.getOrDefault(false)
+            return if (added) view else null
+        }
+
+        override fun removeShutter(view: ShutterOverlayView) {
+            runCatching { windowManager?.removeViewImmediate(view) }
+        }
     }
 
     private fun realScreenSize(): Pair<Int, Int> {

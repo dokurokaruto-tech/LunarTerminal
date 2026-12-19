@@ -1159,7 +1159,13 @@ class MenuThemeWallpaperDriver(
                 val target = intentFor(sec).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 }
-                onLaunchActivity(target, REQ_CODE_BASE + sec.ordinal)
+                TransitionOverlayManager.triggerFromWallpaper(
+                    context = appContext,
+                    type = TransitionTriggerType.UI_ACTION,
+                    target = TransitionOverlayConfig.TARGET_MENU_ICON_TAP
+                ) {
+                    onLaunchActivity(target, REQ_CODE_BASE + sec.ordinal)
+                }
             }
         }
 
@@ -1169,7 +1175,13 @@ class MenuThemeWallpaperDriver(
                 val target = Intent(appContext, ChatOverlayActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
-                onLaunchActivity(target, REQ_CODE_BASE + 19)
+                TransitionOverlayManager.triggerFromWallpaper(
+                    context = appContext,
+                    type = TransitionTriggerType.UI_ACTION,
+                    target = TransitionOverlayConfig.TARGET_HOME_AI_CHAT_GESTURE
+                ) {
+                    onLaunchActivity(target, REQ_CODE_BASE + 19)
+                }
             }
         }
 
@@ -1232,7 +1244,13 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun triggerOverlay(triggerType: String, triggerTarget: String): String = ""
+        fun triggerOverlay(triggerType: String, triggerTarget: String): String {
+            return TransitionOverlayManager.triggerFromWallpaper(
+                context = appContext,
+                type = TransitionTriggerType.fromWire(triggerType),
+                target = triggerTarget
+            ).orEmpty()
+        }
 
         @JavascriptInterface
         fun previewOverlayAnimation(animationId: String) {}

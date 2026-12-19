@@ -2,6 +2,7 @@ package com.example.kennys_dokidoki_wallpaper
 
 import android.app.Activity
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Handler
@@ -29,12 +30,22 @@ internal object TransitionOverlayManager {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ruleEngine = TransitionOverlayRuleEngine()
 
+    internal interface ExternalShutterHost {
+        fun showShutter(
+            resolved: ResolvedShutterAssets,
+            rule: TransitionOverlayRule,
+            onFinished: () -> Unit
+        ): ShutterOverlayView?
+        fun removeShutter(view: ShutterOverlayView)
+    }
+
     private data class PendingHandoff(
         val sourceActivity: WeakReference<Activity>,
         val rule: TransitionOverlayRule,
         val assetThemeId: String,
         val resolved: ResolvedShutterAssets,
         val initialFrame: Float,
+        val startFullyOpaque: Boolean = true,
         val createdAtMs: Long
     )
 
@@ -50,6 +61,33 @@ internal object TransitionOverlayManager {
     private var handoffSourceActivityRef: WeakReference<Activity>? = null
     private var handoffSourceOverlayView: ShutterOverlayView? = null
     private var handoffSourceOverlayHost: WeakReference<ViewGroup>? = null
+
+    // ホーム壁紙からの起動時に AccessibilityService 経由で出す外部シャッター参照
+    @Volatile
+    private var externalShutterHost: ExternalShutterHost? = null
+    private var externalShutterView: ShutterOverlayView? = null
+    private var externalShutterToken: String? = null
+
+    fun setExternalShutterHost(host: ExternalShutterHost?) {
+        externalShutterHost = host
+        if (host == null) {
+            mainHandler.post { clearExternalShutter() }
+        }
+    }
+
+    private fun clearExternalShutter() {
+        val view = externalShutterView ?: return
+        externalShutterView = null
+        externalShutterToken = null
+        try {
+            view.stopAndRelease()
+        } catch (_: Throwable) {
+        }
+        try {
+            externalShutterHost?.removeShutter(view)
+        } catch (_: Throwable) {
+        }
+    }
 
     private val asyncLoadingActivities: MutableSet<Activity> =
         Collections.newSetFromMap(WeakHashMap())
@@ -178,6 +216,7 @@ internal object TransitionOverlayManager {
             } catch (_: Throwable) {
             }
         }
+        clearExternalShutter()
     }
 
     /**
@@ -213,6 +252,100 @@ internal object TransitionOverlayManager {
         )
         if (token == null) {
             onActionReady?.invoke()
+        }
+        return token
+    }
+
+    /**
+     * ライブ壁紙（ホーム画面）からアプリ機能を開く際にシャッター演出を再生する。
+     * - AccessibilityService の外部シャッターホストが接続されていれば、ホーム画面上で
+     *   210ms フェードインしてから遷移先 Activity へシームレスに引き継ぐ。
+     * - 未接続の場合でも遷移先 Activity の起動直後にシャッター演出を再生する。
+     */
+    fun triggerFromWallpaper(
+        context: Context,
+        type: TransitionTriggerType,
+        target: String,
+        onLaunch: (() -> Unit)? = null
+    ): String? {
+        val appContext = context.applicationContext
+        val config = TransitionOverlayStore.load(appContext)
+        val nowMs = SystemClock.uptimeMillis()
+        val matched = ruleEngine.matchRule(config, type, target, nowMs)
+        if (matched == null) {
+            onLaunch?.invoke()
+            return null
+        }
+
+        val resolved = ShutterAssetResolver.resolve(
+            context = appContext,
+            preferredThemeId = config.assetThemeId,
+            animationId = matched.animation,
+            fallback = matched.fallback
+        )
+        if (resolved == null) {
+            onLaunch?.invoke()
+            return null
+        }
+
+        val token = "wp_${matched.id}_$nowMs"
+        ruleEngine.recordFired(matched.id, nowMs)
+
+        mainHandler.post {
+            val host = externalShutterHost
+            val effectiveRule = matched.copy(
+                timeoutMs = matched.timeoutMs.coerceAtLeast(3200L)
+            )
+            if (host != null) {
+                clearExternalShutter()
+                val extView = host.showShutter(resolved, effectiveRule) {
+                    if (externalShutterToken == token) {
+                        clearExternalShutter()
+                    }
+                }
+                if (extView != null) {
+                    externalShutterView = extView
+                    externalShutterToken = token
+                    extView.setHoldDuringHandoff(true)
+                    extView.startPlayback()
+
+                    // フェードインで不透明になった直後に遷移先 Activity を起動して引き継ぐ
+                    mainHandler.postDelayed({
+                        if (externalShutterToken == token) {
+                            pendingHandoff = PendingHandoff(
+                                sourceActivity = WeakReference(null),
+                                rule = matched,
+                                assetThemeId = config.assetThemeId,
+                                resolved = resolved,
+                                initialFrame = externalShutterView?.currentFramePosition() ?: 12f,
+                                startFullyOpaque = true,
+                                createdAtMs = SystemClock.uptimeMillis()
+                            )
+                            // 万一遷移先が開かなかった場合でもホーム画面を塞ぎ続けない安全タイマー
+                            mainHandler.postDelayed({
+                                if (externalShutterToken == token) {
+                                    externalShutterView?.setHoldDuringHandoff(false)
+                                    externalShutterView?.forceDismiss()
+                                }
+                            }, 2800L)
+                        }
+                        onLaunch?.invoke()
+                    }, 210L)
+                    return@post
+                }
+            }
+
+            // AccessibilityService 未接続時は遷移先 Activity 側でフェードインから再生
+            pendingHandoff = PendingHandoff(
+                sourceActivity = WeakReference(null),
+                rule = matched,
+                assetThemeId = config.assetThemeId,
+                resolved = resolved,
+                initialFrame = 0f,
+                startFullyOpaque = false,
+                createdAtMs = SystemClock.uptimeMillis()
+            )
+            onLaunch?.invoke()
         }
         return token
     }
@@ -420,9 +553,13 @@ internal object TransitionOverlayManager {
         @Suppress("DEPRECATION")
         activity.overridePendingTransition(0, 0)
 
-        // 遷移元の現在フレームを引き継ぎ、遷移元オーバーレイは onActivityStopped まで残す（キャラちらつき防止）
-        val liveSourceFrame = activeOverlayView?.currentFramePosition() ?: handoff.initialFrame
-        clearHandoffSourceOverlay()
+        // 遷移元の現在フレームを引き継ぎ、遷移元オーバーレイは遷移先の初回描画まで残す（キャラちらつき防止）
+        val liveSourceFrame = externalShutterView?.currentFramePosition()
+            ?: activeOverlayView?.currentFramePosition()
+            ?: handoff.initialFrame
+        if (externalShutterView == null) {
+            clearHandoffSourceOverlay()
+        }
         if (activeOverlayView != null && activeOverlayHost != null) {
             handoffSourceActivityRef = handoff.sourceActivity
             handoffSourceOverlayView = activeOverlayView
@@ -433,7 +570,7 @@ internal object TransitionOverlayManager {
 
         val handoffRule = handoff.rule.copy(
             dismissPolicy = TransitionDismissPolicy.TARGET_READY,
-            minDurationMs = 260L,
+            minDurationMs = if (handoff.startFullyOpaque) 260L else 420L,
             timeoutMs = 5500L
         )
         val token = "handoff_${handoff.rule.id}_${SystemClock.uptimeMillis()}"
@@ -441,7 +578,7 @@ internal object TransitionOverlayManager {
             context = activity,
             resolved = resolved,
             rule = handoffRule,
-            startFullyOpaque = true,
+            startFullyOpaque = handoff.startFullyOpaque,
             initialFrame = liveSourceFrame,
             onFinished = {
                 if (activeToken == token) {
