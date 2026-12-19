@@ -43,6 +43,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -62,6 +65,73 @@ import kotlin.math.roundToInt
  *   directly on the Home Screen.
  * - Launches target app Activities after the theme's OUT animation completes via onLaunchActivity.
  */
+/**
+ * ホーム画面（ランチャー）表示中に Vivid Wave 等のメニューボタン領域だけへ
+ * 極小透明オーバーレイ（TYPE_ACCESSIBILITY_OVERLAY）を重ねてランチャー側のエッジ誤爆を防ぐ共有ストア。
+ */
+internal object MenuWallpaperTouchShieldStore {
+    data class ShieldRect(
+        val id: String,
+        val leftRatio: Float,
+        val topRatio: Float,
+        val rightRatio: Float,
+        val bottomRatio: Float
+    )
+
+    data class ShieldState(
+        val wallpaperActive: Boolean = false,
+        val modalOpen: Boolean = false,
+        val rects: List<ShieldRect> = emptyList()
+    )
+
+    private val _state = MutableStateFlow(ShieldState())
+    val state: StateFlow<ShieldState> = _state.asStateFlow()
+
+    @Volatile
+    private var touchTarget: ((MotionEvent, Int, Int) -> Unit)? = null
+
+    fun attachDriver(handler: ((MotionEvent, Int, Int) -> Unit)?) {
+        touchTarget = handler
+    }
+
+    fun setWallpaperActive(active: Boolean) {
+        val cur = _state.value
+        if (cur.wallpaperActive == active) return
+        _state.value = cur.copy(wallpaperActive = active)
+    }
+
+    fun updateRectsFromJson(jsonStr: String) {
+        runCatching {
+            val root = JSONObject(jsonStr)
+            val modalOpen = root.optBoolean("modalOpen", false)
+            val arr = root.optJSONArray("rects")
+            val parsed = ArrayList<ShieldRect>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "r$i")
+                    val l = obj.optDouble("l", 0.0).toFloat().coerceIn(0f, 1f)
+                    val t = obj.optDouble("t", 0.0).toFloat().coerceIn(0f, 1f)
+                    val r = obj.optDouble("r", 0.0).toFloat().coerceIn(0f, 1f)
+                    val b = obj.optDouble("b", 0.0).toFloat().coerceIn(0f, 1f)
+                    if (r - l >= 0.01f && b - t >= 0.01f) {
+                        parsed.add(ShieldRect(id, l, t, r, b))
+                    }
+                }
+            }
+            val cur = _state.value
+            if (cur.modalOpen == modalOpen && cur.rects == parsed) return
+            _state.value = cur.copy(modalOpen = modalOpen, rects = parsed)
+        }
+    }
+
+    fun dispatchScreenTouch(event: MotionEvent, screenWidth: Int, screenHeight: Int): Boolean {
+        val handler = touchTarget ?: return false
+        handler(event, screenWidth, screenHeight)
+        return true
+    }
+}
+
 class MenuThemeWallpaperDriver(
     private val appContext: Context,
     private val onFrameReady: () -> Unit,
@@ -158,6 +228,7 @@ class MenuThemeWallpaperDriver(
 
     init {
         lastInstance = this
+        MenuWallpaperTouchShieldStore.attachDriver { ev, sw, sh -> dispatchTouchEvent(ev, sw, sh) }
         appContext.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
             .registerOnSharedPreferenceChangeListener(menuConfigPrefsListener)
         configPrefsListenerRegistered = true
@@ -173,6 +244,7 @@ class MenuThemeWallpaperDriver(
         val nextThemeId = LunarThemeManager.getActiveMenuThemeId(appContext)
         if (!LunarThemeManager.hasActiveMenuTheme(appContext)) {
             active = false
+            MenuWallpaperTouchShieldStore.setWallpaperActive(false)
             return
         }
         val themeDir = LunarThemeManager.getMenuThemeDir(appContext, nextThemeId)
@@ -184,6 +256,8 @@ class MenuThemeWallpaperDriver(
         val themeChanged = (nextThemeId != activeThemeId) || (stamp != loadedThemeStamp)
         activeThemeId = nextThemeId
         active = true
+        MenuWallpaperTouchShieldStore.attachDriver { ev, sw, sh -> dispatchTouchEvent(ev, sw, sh) }
+        MenuWallpaperTouchShieldStore.setWallpaperActive(true)
 
         if (!pipelineReady) {
             renderDensityDpi = nextDpi
@@ -282,6 +356,7 @@ class MenuThemeWallpaperDriver(
 
     fun pause() {
         active = false
+        MenuWallpaperTouchShieldStore.setWallpaperActive(false)
         cancelPendingCallbacks()
 
         imageReader?.let { reader ->
@@ -321,6 +396,7 @@ class MenuThemeWallpaperDriver(
 
     fun stop() {
         active = false
+        MenuWallpaperTouchShieldStore.setWallpaperActive(false)
         pipelineReady = false
         pageReady = false
         renderWidth = 0
@@ -387,6 +463,10 @@ class MenuThemeWallpaperDriver(
     }
 
     fun destroy() {
+        MenuWallpaperTouchShieldStore.setWallpaperActive(false)
+        if (lastInstance === this) {
+            MenuWallpaperTouchShieldStore.attachDriver(null)
+        }
         if (configPrefsListenerRegistered) {
             runCatching {
                 appContext.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
@@ -1321,6 +1401,12 @@ class MenuThemeWallpaperDriver(
             mainHandler.post {
                 activeDownloadJob?.cancel()
             }
+        }
+
+        @JavascriptInterface
+        fun reportInteractiveRectsJson(jsonStr: String) {
+            if (jsonStr.isBlank()) return
+            MenuWallpaperTouchShieldStore.updateRectsFromJson(jsonStr)
         }
 
         @JavascriptInterface

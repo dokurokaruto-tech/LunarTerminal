@@ -2916,6 +2916,7 @@
       state.sections = payload.sections;
       renderSections();
     }
+    scheduleReportInteractiveRects(100);
     if (syncConfigFromNative()) return;
     if (ensureActiveModelVisible()) return;
     if (recoverFromOutIfNeeded()) return;
@@ -3079,6 +3080,91 @@
     document.body.classList.add("wallpaper-mode");
   }
 
+  let shieldRectTimer = null;
+  let lastReportedShieldJson = "";
+
+  function isAnyWallpaperModalOpen() {
+    if (state.layoutAdjustActive || (state.studio && state.studio.active)) return true;
+    const modalIds = ["charModal", "rulesModal", "diagModal", "motionPanel", "layoutDock", "syncOverlay", "thumbStudio"];
+    for (const id of modalIds) {
+      const el = document.getElementById(id);
+      if (el && !el.classList.contains("hidden")) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 10 && r.height > 10) return true;
+      }
+    }
+    return false;
+  }
+
+  function reportWallpaperInteractiveRects() {
+    if (!IS_WALLPAPER_MODE) return;
+    if (!bridge || typeof bridge.reportInteractiveRectsJson !== "function") return;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (vw <= 0 || vh <= 0) return;
+
+    let payload;
+    if (isAnyWallpaperModalOpen()) {
+      payload = { modalOpen: true, rects: [{ id: "modal_full", l: 0, t: 0, r: 1, b: 1 }] };
+    } else {
+      const targets = [
+        { id: "quick_chat", sel: "#btnQuickAiChat" },
+        { id: "side_rail", sel: ".side-rail" },
+        { id: "prev_char", sel: "#btnPrevChar" },
+        { id: "char_plaque", sel: "#btnCharPicker" },
+        { id: "next_char", sel: "#btnNextChar" },
+        { id: "bottom_dock", sel: ".carousel-dock" },
+      ];
+      const pad = 4;
+      const rects = [];
+      for (const item of targets) {
+        const el = document.querySelector(item.sel);
+        if (!el) continue;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") < 0.05) continue;
+        const rc = el.getBoundingClientRect();
+        if (rc.width < 8 || rc.height < 8) continue;
+        const l = Math.max(0, Math.min(1, (rc.left - pad) / vw));
+        const t = Math.max(0, Math.min(1, (rc.top - pad) / vh));
+        const r = Math.max(0, Math.min(1, (rc.right + pad) / vw));
+        const b = Math.max(0, Math.min(1, (rc.bottom + pad) / vh));
+        if (r - l >= 0.01 && b - t >= 0.01) {
+          rects.push({
+            id: item.id,
+            l: Number(l.toFixed(4)),
+            t: Number(t.toFixed(4)),
+            r: Number(r.toFixed(4)),
+            b: Number(b.toFixed(4)),
+          });
+        }
+      }
+      payload = { modalOpen: false, rects };
+    }
+    const json = JSON.stringify(payload);
+    if (json === lastReportedShieldJson) return;
+    lastReportedShieldJson = json;
+    try {
+      bridge.reportInteractiveRectsJson(json);
+    } catch (_) {}
+  }
+
+  function scheduleReportInteractiveRects(delayMs = 80) {
+    if (!IS_WALLPAPER_MODE) return;
+    if (shieldRectTimer) clearTimeout(shieldRectTimer);
+    shieldRectTimer = setTimeout(() => {
+      shieldRectTimer = null;
+      reportWallpaperInteractiveRects();
+    }, delayMs);
+  }
+
+  if (IS_WALLPAPER_MODE) {
+    window.addEventListener("resize", () => scheduleReportInteractiveRects(120));
+    try {
+      const mo = new MutationObserver(() => scheduleReportInteractiveRects(60));
+      mo.observe(document.body, { subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+    } catch (_) {}
+  }
+
   function syncConfigFromNative() {
     try {
       if (!bridge || typeof bridge.getInitStateJson !== "function") return false;
@@ -3210,6 +3296,8 @@
 
     applyTone(state.config.tone);
     renderSections();
+    scheduleReportInteractiveRects(180);
+    setTimeout(() => reportWallpaperInteractiveRects(), 800);
 
     const fastEntry = loadFastBootModel();
     const canFastBoot = Boolean(

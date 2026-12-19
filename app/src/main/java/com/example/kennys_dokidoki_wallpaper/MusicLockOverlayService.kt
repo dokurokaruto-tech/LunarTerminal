@@ -8,9 +8,11 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -210,6 +212,11 @@ class MusicLockOverlayService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var layoutJob: Job? = null
     private var windowManager: WindowManager? = null
+    private val menuShieldViews = ArrayList<View>()
+    private var lastAppliedMenuShieldRects: List<MenuWallpaperTouchShieldStore.ShieldRect> = emptyList()
+    private var currentForegroundPackage: String? = null
+    private var cachedLauncherPackage: String? = null
+    private var lastLauncherResolveMs: Long = 0L
     private var overlayView: View? = null
     private var downX = 0f
     private var downY = 0f
@@ -268,6 +275,11 @@ class MusicLockOverlayService : AccessibilityService() {
             layoutJob?.cancel()
             layoutJob = serviceScope.launch {
                 launch {
+                    MenuWallpaperTouchShieldStore.state.collect {
+                        syncMenuTouchShields()
+                    }
+                }
+                launch {
                     MusicWallpaperLayoutStore.activeLockLayout.collect {
                         if (overlayView != null) {
                             updateOverlayPosition()
@@ -305,6 +317,7 @@ class MusicLockOverlayService : AccessibilityService() {
         runCatching {
             when (type) {
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                    updateForegroundPackage(event)
                     updateSystemOverlayFlag(event)
                     syncOverlayVisibility()
                 }
@@ -351,11 +364,13 @@ class MusicLockOverlayService : AccessibilityService() {
     override fun onInterrupt() {
         mainHandler.removeCallbacks(deferredSyncRunnable)
         removeOverlay()
+        removeMenuShieldWindows()
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(deferredSyncRunnable)
         removeOverlay()
+        removeMenuShieldWindows()
         layoutJob?.cancel()
         serviceScope.cancel()
         runCatching { unregisterReceiver(screenReceiver) }
@@ -377,8 +392,10 @@ class MusicLockOverlayService : AccessibilityService() {
             if (justUnlocked) {
                 MusicWallpaperLayoutStore.notifyDeviceUnlocked()
             }
+            syncMenuTouchShields()
             return
         }
+        removeMenuShieldWindows()
 
         val musicActive = isMusicWallpaperActive()
         val blockedByPinOrShade = if (musicActive) isLockInputOrSystemUiBlocking() else false
@@ -738,6 +755,157 @@ class MusicLockOverlayService : AccessibilityService() {
         if (dur > 0L) {
             MusicPlayerController.seekTo((dur * fraction).toLong())
         }
+    }
+
+    private fun updateForegroundPackage(event: AccessibilityEvent) {
+        val pkg = event.packageName?.toString()?.trim().orEmpty()
+        if (pkg.isEmpty()) return
+        val cls = event.className?.toString().orEmpty().lowercase()
+        if (cls.contains("volume") || cls.contains("toast") || cls.contains("popup")) {
+            return
+        }
+        currentForegroundPackage = pkg
+    }
+
+    private fun resolveDefaultLauncherPackage(): String? {
+        val now = SystemClock.uptimeMillis()
+        val cached = cachedLauncherPackage
+        if (cached != null && now - lastLauncherResolveMs < 15_000L) {
+            return cached
+        }
+        val resolved = runCatching {
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                ?.activityInfo?.packageName
+        }.getOrNull()
+        cachedLauncherPackage = resolved
+        lastLauncherResolveMs = now
+        return resolved
+    }
+
+    private fun isLauncherForeground(): Boolean {
+        val homePkg = resolveDefaultLauncherPackage() ?: return false
+        val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+        if (!rootPkg.isNullOrBlank()) {
+            return rootPkg == homePkg
+        }
+        return currentForegroundPackage == homePkg
+    }
+
+    private fun syncMenuTouchShields() {
+        val pm = getSystemService(PowerManager::class.java)
+        val km = getSystemService(KeyguardManager::class.java)
+        val interactive = pm?.isInteractive == true
+        val locked = km?.isKeyguardLocked == true
+        val shieldState = MenuWallpaperTouchShieldStore.state.value
+
+        val shouldShow = interactive &&
+            !locked &&
+            shieldState.wallpaperActive &&
+            shieldState.rects.isNotEmpty() &&
+            !MusicWallpaperLayoutStore.isSystemOverlayActive() &&
+            isLauncherForeground() &&
+            !isLockInputOrSystemUiBlocking()
+
+        if (!shouldShow) {
+            removeMenuShieldWindows()
+            return
+        }
+        showOrUpdateMenuShieldWindows(shieldState.rects)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showOrUpdateMenuShieldWindows(rects: List<MenuWallpaperTouchShieldStore.ShieldRect>) {
+        val wm = windowManager ?: return
+        if (menuShieldViews.size == rects.size && lastAppliedMenuShieldRects == rects) {
+            return
+        }
+        removeMenuShieldWindows()
+
+        val (screenW, screenH) = realScreenSize()
+        if (screenW <= 0 || screenH <= 0) return
+        val dp = resources.displayMetrics.density.coerceAtLeast(1f)
+        val strokePx = (1f * dp).toInt().coerceAtLeast(1)
+        val cornerPx = 10f * dp
+
+        for (r in rects) {
+            val leftPx = (r.leftRatio * screenW).toInt().coerceIn(0, screenW - 1)
+            val topPx = (r.topRatio * screenH).toInt().coerceIn(0, screenH - 1)
+            val rightPx = (r.rightRatio * screenW).toInt().coerceIn(leftPx + 1, screenW)
+            val bottomPx = (r.bottomRatio * screenH).toInt().coerceIn(topPx + 1, screenH)
+            val widthPx = (rightPx - leftPx).coerceAtLeast(1)
+            val heightPx = (bottomPx - topPx).coerceAtLeast(1)
+
+            val restBg = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke(strokePx, 0x4400E5FF)
+                cornerRadius = cornerPx
+            }
+            val pressedBg = GradientDrawable().apply {
+                setColor(0x3300E5FF)
+                setStroke(strokePx, 0xAA00E5FF.toInt())
+                cornerRadius = cornerPx
+            }
+
+            val shieldView = View(this).apply {
+                background = restBg
+                setOnTouchListener { v, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> v.background = pressedBg
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.background = restBg
+                    }
+                    val copy = MotionEvent.obtain(event)
+                    copy.offsetLocation(leftPx.toFloat(), topPx.toFloat())
+                    try {
+                        MenuWallpaperTouchShieldStore.dispatchScreenTouch(copy, screenW, screenH)
+                    } finally {
+                        copy.recycle()
+                    }
+                    true
+                }
+            }
+
+            val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+
+            val params = WindowManager.LayoutParams(
+                widthPx,
+                heightPx,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                flags,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = leftPx
+                y = topPx
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+
+            val added = runCatching {
+                wm.addView(shieldView, params)
+                true
+            }.getOrDefault(false)
+            if (added) {
+                menuShieldViews.add(shieldView)
+            }
+        }
+        lastAppliedMenuShieldRects = rects
+    }
+
+    private fun removeMenuShieldWindows() {
+        val wm = windowManager
+        if (menuShieldViews.isNotEmpty()) {
+            for (v in menuShieldViews) {
+                runCatching { wm?.removeViewImmediate(v) }
+            }
+            menuShieldViews.clear()
+        }
+        lastAppliedMenuShieldRects = emptyList()
     }
 
     private fun realScreenSize(): Pair<Int, Int> {
