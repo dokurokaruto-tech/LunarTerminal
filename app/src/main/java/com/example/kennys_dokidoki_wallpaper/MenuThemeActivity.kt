@@ -498,14 +498,8 @@ class MenuThemeActivity : AppCompatActivity() {
 
     private fun serveLive2dFile(relativePath: String): WebResourceResponse {
         val file = Live2dAssetSyncManager.resolveLocalAssetFile(this, relativePath) ?: return emptyNotFound()
-        val lower = relativePath.lowercase(Locale.US)
-        val cacheControl = when {
-            lower.endsWith("live2d_catalog.json") -> "no-cache"
-            lower.endsWith(".moc3") || lower.endsWith(".png") || lower.endsWith(".jpg") ||
-                lower.endsWith(".jpeg") || lower.endsWith(".webp") -> "public, max-age=604800"
-            else -> "no-cache"
-        }
-        return streamFileResponse(file, cacheControl)
+        // ローカル端末ストレージからの配信のため常に no-cache とし、差分更新後のテクスチャ・定義を即時反映する
+        return streamFileResponse(file, "no-cache")
     }
 
     private fun streamFileResponse(file: File, cacheControl: String = "no-cache"): WebResourceResponse {
@@ -864,9 +858,19 @@ class MenuThemeActivity : AppCompatActivity() {
                                 put("message", detail)
                             })
                         }
+                        if (res.downloadedFiles > 0) {
+                            runCatching {
+                                Live2dAssetSyncManager.syncCatalogFromDrive(this@MenuThemeActivity)
+                            }
+                            if (::webView.isInitialized) {
+                                webView.clearCache(true)
+                            }
+                        }
                         pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
                             put("type", "folder_done")
                             put("folder", res.folder)
+                            put("downloadedFiles", res.downloadedFiles)
+                            put("skippedFiles", res.skippedFiles)
                             put("message", res.message)
                             put("status", Live2dAssetSyncManager.buildStatusJson(this@MenuThemeActivity))
                         })
@@ -914,8 +918,13 @@ class MenuThemeActivity : AppCompatActivity() {
                                 put("message", detail)
                             })
                         }
+                        if (res.downloadedFiles > 0 && ::webView.isInitialized) {
+                            webView.clearCache(true)
+                        }
                         pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
                             put("type", "bulk_done")
+                            put("downloadedFiles", res.downloadedFiles)
+                            put("skippedFiles", res.skippedFiles)
                             put("message", res.message)
                             put("status", Live2dAssetSyncManager.buildStatusJson(this@MenuThemeActivity))
                         })

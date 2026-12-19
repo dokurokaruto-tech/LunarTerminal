@@ -702,11 +702,19 @@ internal object Live2dAssetSyncManager {
                 metaSemaphore = metaSemaphore,
                 onProgress = onProgress
             )
+            val summaryMsg = when {
+                stats.skipped > 0 && stats.downloaded > 0 ->
+                    "$safeFolder を更新しました（更新/新規 ${stats.downloaded}件 / 変更なし ${stats.skipped}件）"
+                stats.skipped > 0 && stats.downloaded == 0 ->
+                    "$safeFolder はすでに最新です（全${stats.skipped}ファイル変更なし）"
+                else ->
+                    "$safeFolder を準備しました（新規${stats.downloaded} / 既存${stats.skipped}）"
+            }
             Live2dFolderSyncResult(
                 folder = safeFolder,
                 downloadedFiles = stats.downloaded,
                 skippedFiles = stats.skipped,
-                message = "$safeFolder を準備しました（新規${stats.downloaded} / 既存${stats.skipped}）"
+                message = summaryMsg
             )
         }
     }

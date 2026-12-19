@@ -1726,3 +1726,143 @@ body.tone-light .char-card-actions .char-card-del-btn:active {
   justify-content: flex-end;
   margin-top: 6px;
 }
+
+/* Rig-Grouped Multi-Costume Badges & Variant Chips */
+.char-card.is-grouped {
+  border-color: rgba(16, 192, 192, 0.38);
+}
+
+.char-card-group-pill {
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+  padding: 2px 6px;
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  background: rgba(8, 10, 18, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  color: #fff;
+  pointer-events: none;
+}
+
+.char-card-group-pill.all-local {
+  border-color: var(--vw-cyan);
+  color: var(--vw-cyan);
+}
+
+.char-card-group-pill.partial {
+  border-color: var(--vw-pink);
+  color: #ffd1e6;
+}
+
+.char-card-group-pill.none-local {
+  border-color: rgba(255, 255, 255, 0.24);
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.char-variant-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 1px;
+}
+
+.char-variant-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  padding: 2px 6px;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.25;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.85);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.1s ease;
+}
+
+.char-variant-chip:active {
+  transform: scale(0.95);
+}
+
+.char-variant-chip .cv-dot {
+  font-size: 9px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.char-variant-chip .cv-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.char-variant-chip.is-local {
+  border-color: rgba(16, 192, 192, 0.62);
+  background: rgba(16, 192, 192, 0.14);
+  color: #dffefe;
+}
+
+.char-variant-chip.is-local .cv-dot {
+  color: var(--vw-cyan);
+}
+
+.char-variant-chip.is-cloud {
+  border-style: dashed;
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(8, 10, 18, 0.45);
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.char-variant-chip.is-cloud .cv-dot {
+  color: rgba(255, 46, 134, 0.82);
+}
+
+.char-variant-chip.is-incomplete {
+  border-style: dashed;
+  border-color: rgba(255, 190, 64, 0.72);
+  background: rgba(255, 190, 64, 0.12);
+  color: #ffe3a3;
+}
+
+.char-variant-chip.is-active {
+  border-color: var(--vw-pink);
+  background: rgba(255, 46, 134, 0.28);
+  color: #fff;
+}
+
+.char-variant-chip.is-active .cv-dot {
+  color: var(--vw-pink);
+}
+
+.char-variant-chip.is-selected {
+  box-shadow: 0 0 0 1px #fff, 0 0 8px rgba(16, 192, 192, 0.35);
+  border-style: solid;
+  border-color: #fff;
+  color: #fff;
+}
+
+body.tone-light .char-variant-chip.is-local {
+  background: rgba(16, 192, 192, 0.16);
+  color: #09353a;
+  border-color: rgba(10, 145, 150, 0.65);
+}
+
+body.tone-light .char-variant-chip.is-cloud {
+  background: rgba(15, 20, 35, 0.06);
+  color: rgba(20, 26, 42, 0.62);
+  border-color: rgba(20, 26, 42, 0.28);
+}
+
+body.tone-light .char-variant-chip.is-active {
+  background: rgba(255, 46, 134, 0.18);
+  color: #7d0038;
+}
+
+body.tone-light .char-variant-chip.is-selected {
+  box-shadow: 0 0 0 1px var(--vw-pink);
+  border-color: var(--vw-pink);
+}

@@ -140,6 +140,7 @@
     localRawModels: [],
     downloadedFolders: new Set(),
     activeModel: null,
+    pendingReloadModelId: null,
     loadingToken: 0,
     layoutScope: "char",
     rulesScope: "char",
@@ -166,6 +167,7 @@
     outTimings: {},
     thumbnails: {},
     rosterFilter: "all",
+    selectedGroupVariant: {},
     autoThumbAttempted: new Set(),
     autoThumbTimer: null,
     studio: {
@@ -380,12 +382,19 @@
       const id = rawId || folder;
       const modelRel = String(item.entry || item.modelRelPath || item.modelJson || item.path || "").trim();
       if (!id || !folder) return;
+      const displayName = formatModelDisplayName(item, id, folder);
       const entryObj = {
         id: id,
-        name: formatModelDisplayName(item, id, folder),
+        name: displayName,
         folder: folder,
+        rigGroupId: String(item.rigGroupId || folder).trim() || folder,
+        rigGroupName: String(item.rigGroupName || displayName).trim() || displayName,
+        variantLabel: String(item.variantLabel || "").trim(),
+        isDefaultVariant: item.isDefaultVariant !== false,
         modelRelPath: modelRel,
-        downloaded: state.downloadedFolders.has(folder) && Boolean(modelRel),
+        // ローカルスキャン結果がある場合はフォルダ単位ではなく model3.json 実在単位で判定する
+        // （既存フォルダに新衣装が追加された際に未DLの衣装をLOCAL誤認しないため）
+        downloaded: (state.localRawModels.length === 0) && state.downloadedFolders.has(folder) && Boolean(modelRel),
         incomplete: false,
         triggers: Array.isArray(item.triggers) ? item.triggers : [],
       };
@@ -410,10 +419,15 @@
         if (!incomplete) state.downloadedFolders.add(folder);
         return;
       }
+      const displayName = formatModelDisplayName(m, id, folder);
       const entryObj = {
         id: id,
-        name: formatModelDisplayName(m, id, folder),
+        name: displayName,
         folder: folder,
+        rigGroupId: String(m.rigGroupId || folder).trim() || folder,
+        rigGroupName: String(m.rigGroupName || displayName).trim() || displayName,
+        variantLabel: String(m.variantLabel || "").trim(),
+        isDefaultVariant: m.isDefaultVariant !== false,
         modelRelPath: modelRel,
         downloaded: !incomplete,
         incomplete: incomplete,
@@ -837,30 +851,40 @@
     return state.activeModel ? state.activeModel.id : "";
   }
 
+  function findRigGroupLayoutValue(map, entry) {
+    if (!map || !entry) return undefined;
+    if (entry.id && typeof map[entry.id] === "number") {
+      return { value: map[entry.id], inheritedFromRig: false };
+    }
+    const gid = entry.rigGroupId;
+    if (gid) {
+      for (const m of state.models) {
+        if (m.rigGroupId === gid && m.id !== entry.id && typeof map[m.id] === "number") {
+          return { value: map[m.id], inheritedFromRig: true };
+        }
+      }
+    }
+    return undefined;
+  }
+
   function getEffectiveScalePercent() {
     ensureLayoutConfigMaps();
-    const id = getActiveModelId();
-    if (id && typeof state.config.perModelScale[id] === "number") {
-      return clampScale(state.config.perModelScale[id]);
-    }
+    const hit = findRigGroupLayoutValue(state.config.perModelScale, state.activeModel);
+    if (hit) return clampScale(hit.value);
     return clampScale(state.config.globalScale);
   }
 
   function getEffectiveOffsetX() {
     ensureLayoutConfigMaps();
-    const id = getActiveModelId();
-    if (id && typeof state.config.perModelOffsetX[id] === "number") {
-      return clampOffset(state.config.perModelOffsetX[id]);
-    }
+    const hit = findRigGroupLayoutValue(state.config.perModelOffsetX, state.activeModel);
+    if (hit) return clampOffset(hit.value);
     return clampOffset(state.config.globalOffsetX);
   }
 
   function getEffectiveOffsetY() {
     ensureLayoutConfigMaps();
-    const id = getActiveModelId();
-    if (id && typeof state.config.perModelOffsetY[id] === "number") {
-      return clampOffset(state.config.perModelOffsetY[id]);
-    }
+    const hit = findRigGroupLayoutValue(state.config.perModelOffsetY, state.activeModel);
+    if (hit) return clampOffset(hit.value);
     return clampOffset(state.config.globalOffsetY);
   }
 
@@ -889,16 +913,24 @@
 
     if (isCharScope) {
       const id = active.id;
-      const hasS = typeof state.config.perModelScale[id] === "number";
-      const hasX = typeof state.config.perModelOffsetX[id] === "number";
-      const hasY = typeof state.config.perModelOffsetY[id] === "number";
-      const hasCustom = hasS || hasX || hasY;
-      scaleVal = hasS ? clampScale(state.config.perModelScale[id]) : gScale;
-      xVal = hasX ? clampOffset(state.config.perModelOffsetX[id]) : gX;
-      yVal = hasY ? clampOffset(state.config.perModelOffsetY[id]) : gY;
-      els.layoutDockSub.textContent = hasCustom
+      const hitS = findRigGroupLayoutValue(state.config.perModelScale, active);
+      const hitX = findRigGroupLayoutValue(state.config.perModelOffsetX, active);
+      const hitY = findRigGroupLayoutValue(state.config.perModelOffsetY, active);
+      const hasOwnCustom = typeof state.config.perModelScale[id] === "number"
+        || typeof state.config.perModelOffsetX[id] === "number"
+        || typeof state.config.perModelOffsetY[id] === "number";
+      const hasRigInherited = !hasOwnCustom && Boolean(
+        (hitS && hitS.inheritedFromRig) || (hitX && hitX.inheritedFromRig) || (hitY && hitY.inheritedFromRig)
+      );
+      const hasCustom = hasOwnCustom;
+      scaleVal = hitS ? clampScale(hitS.value) : gScale;
+      xVal = hitX ? clampOffset(hitX.value) : gX;
+      yVal = hitY ? clampOffset(hitY.value) : gY;
+      els.layoutDockSub.textContent = hasOwnCustom
         ? `対象: ${active.name}（個別設定中）`
-        : `対象: ${active.name}（共通設定を継承中）`;
+        : hasRigInherited
+          ? `対象: ${active.name}（同骨格から継承中）`
+          : `対象: ${active.name}（共通設定を継承中）`;
       els.btnResetLayout.innerHTML = `<span class="unskew">共通に戻す</span>`;
       els.btnResetLayout.disabled = !hasCustom;
       els.btnResetLayout.style.opacity = hasCustom ? "1" : "0.45";
@@ -1776,8 +1808,13 @@
       diagLog("LOAD_ERR", `id=${entry.id} a=${retryCount} err=${msg}`);
       if (token !== state.loadingToken) return;
       if (retryCount < 1) {
-        diagLog("LOAD_RETRY", `id=${entry.id} recreatingPixi=${isGlContextLost() || !state.pixiApp || !state.pixiApp.renderer}`);
-        forceRecreatePixiApp(`load_retry_${entry.id}`);
+        const needRecreate = isGlContextLost() || !state.pixiApp || !state.pixiApp.renderer;
+        diagLog("LOAD_RETRY", `id=${entry.id} recreatingPixi=${needRecreate}`);
+        if (needRecreate) {
+          forceRecreatePixiApp(`load_retry_${entry.id}`);
+        } else {
+          purgeStalePixiCaches(entry.folder, true);
+        }
         return loadModel(entry, retryCount + 1);
       }
       state.isLoadingModel = false;
@@ -1796,28 +1833,100 @@
     return clean.slice(0, 2).toUpperCase() || "L2";
   }
 
+  function buildRigGroups() {
+    const groupMap = new Map();
+    state.models.forEach((m) => {
+      const gid = m.rigGroupId || m.folder || m.id;
+      let g = groupMap.get(gid);
+      if (!g) {
+        g = {
+          id: gid,
+          name: m.rigGroupName || m.name,
+          variants: [],
+        };
+        groupMap.set(gid, g);
+      }
+      g.variants.push(m);
+    });
+    const groups = Array.from(groupMap.values());
+    groups.forEach((g) => {
+      g.variants.sort((a, b) => {
+        if (a.isDefaultVariant !== b.isDefaultVariant) return a.isDefaultVariant ? -1 : 1;
+        return a.id.localeCompare(b.id, "en");
+      });
+    });
+    groups.sort((a, b) => {
+      const aActive = state.activeModel && a.variants.some((v) => v.id === state.activeModel.id) ? 0 : 1;
+      const bActive = state.activeModel && b.variants.some((v) => v.id === state.activeModel.id) ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      const aReady = a.variants.some((v) => v.downloaded && !v.incomplete) ? 0 : 1;
+      const bReady = b.variants.some((v) => v.downloaded && !v.incomplete) ? 0 : 1;
+      if (aReady !== bReady) return aReady - bReady;
+      return a.name.localeCompare(b.name, "ja");
+    });
+    return groups;
+  }
+
+  function pickSelectedVariantForGroup(group) {
+    const rememberedId = state.selectedGroupVariant[group.id];
+    if (rememberedId) {
+      const found = group.variants.find((v) => v.id === rememberedId);
+      if (found) return found;
+    }
+    if (state.activeModel) {
+      const activeHit = group.variants.find((v) => v.id === state.activeModel.id);
+      if (activeHit) return activeHit;
+    }
+    if (state.rosterFilter === "cloud") {
+      const cloudHit = group.variants.find((v) => !v.downloaded || v.incomplete);
+      if (cloudHit) return cloudHit;
+    }
+    const readyHit = group.variants.find((v) => v.downloaded && !v.incomplete);
+    if (readyHit) return readyHit;
+    return group.variants.find((v) => v.isDefaultVariant) || group.variants[0];
+  }
+
   function renderCharModalList() {
     const q = (els.charSearchInput.value || "").trim().toLowerCase();
+    const allGroups = buildRigGroups();
+    const readyModelCount = state.models.filter((m) => m.downloaded && !m.incomplete).length;
     const thumbCount = state.models.filter((m) => Boolean(getThumbnailUrlForModel(m))).length;
-    els.charCountSub.textContent = `${state.models.length} モデル（保存済 ${state.downloadedFolders.size} / サムネ ${thumbCount}）`;
+    els.charCountSub.textContent = `${allGroups.length} 枠 / ${state.models.length} モデル（保存済 ${readyModelCount} / サムネ ${thumbCount}）`;
     els.charList.innerHTML = "";
-    const filtered = state.models.filter((m) => {
-      if (state.rosterFilter === "local" && (!m.downloaded || m.incomplete)) return false;
-      if (state.rosterFilter === "cloud" && (m.downloaded && !m.incomplete)) return false;
-      if (q && !m.name.toLowerCase().includes(q) && !m.id.toLowerCase().includes(q)) return false;
+
+    const filteredGroups = allGroups.filter((g) => {
+      const hasReady = g.variants.some((v) => v.downloaded && !v.incomplete);
+      const hasCloud = g.variants.some((v) => !v.downloaded || v.incomplete);
+      if (state.rosterFilter === "local" && !hasReady) return false;
+      if (state.rosterFilter === "cloud" && !hasCloud) return false;
+      if (q) {
+        const hitGroup = g.name.toLowerCase().includes(q) || g.id.toLowerCase().includes(q);
+        const hitVariant = g.variants.some((v) =>
+          v.name.toLowerCase().includes(q) ||
+          v.id.toLowerCase().includes(q) ||
+          (v.variantLabel && v.variantLabel.toLowerCase().includes(q))
+        );
+        if (!hitGroup && !hitVariant) return false;
+      }
       return true;
     });
-    if (filtered.length === 0) {
+
+    if (filteredGroups.length === 0) {
       els.charList.innerHTML = `<div class="char-row-sub" style="grid-column:1/-1;padding:12px 4px;">該当するモデルが見つかりません。「カタログ更新」から Drive の Live2D モデル・サムネイルを同期できます。</div>`;
       return;
     }
-    filtered.forEach((m) => {
+
+    filteredGroups.forEach((group) => {
+      const m = pickSelectedVariantForGroup(group);
+      const isMulti = group.variants.length > 1;
+      const isGroupActive = Boolean(state.activeModel && group.variants.some((v) => v.id === state.activeModel.id));
       const isActive = Boolean(state.activeModel && state.activeModel.id === m.id);
       const isReady = Boolean(m.downloaded && !m.incomplete);
       const thumbUrl = getThumbnailUrlForModel(m);
+      const readyInGroup = group.variants.filter((v) => v.downloaded && !v.incomplete).length;
 
       const card = document.createElement("div");
-      card.className = `char-card ${isActive ? "active" : ""}`;
+      card.className = `char-card ${isGroupActive ? "active" : ""} ${isMulti ? "is-grouped" : ""}`;
 
       const media = document.createElement("div");
       media.className = "char-card-media";
@@ -1846,6 +1955,18 @@
       badge.className = `char-card-badge ${isActive ? "active" : isReady ? "local" : "cloud"}`;
       badge.textContent = isActive ? "使用中" : m.incomplete ? "不完全" : isReady ? "LOCAL" : "CLOUD";
       media.appendChild(badge);
+
+      if (isMulti) {
+        const groupPill = document.createElement("span");
+        const statusWord = readyInGroup === group.variants.length
+          ? "全済"
+          : readyInGroup > 0
+            ? `${readyInGroup}済`
+            : "未DL";
+        groupPill.className = `char-card-group-pill ${readyInGroup === group.variants.length ? "all-local" : readyInGroup > 0 ? "partial" : "none-local"}`;
+        groupPill.textContent = `${group.variants.length}衣装 · ${statusWord}`;
+        media.appendChild(groupPill);
+      }
 
       if (isReady) {
         const camBtn = document.createElement("button");
@@ -1880,7 +2001,42 @@
       body.className = "char-card-body";
       const nameEl = document.createElement("div");
       nameEl.className = "char-card-name";
-      nameEl.textContent = m.name;
+      nameEl.textContent = isMulti ? group.name : m.name;
+      body.appendChild(nameEl);
+
+      if (isMulti) {
+        const strip = document.createElement("div");
+        strip.className = "char-variant-strip";
+        group.variants.forEach((v) => {
+          const vReady = Boolean(v.downloaded && !v.incomplete);
+          const vActive = Boolean(state.activeModel && state.activeModel.id === v.id);
+          const vSelected = v.id === m.id;
+          const vChip = document.createElement("button");
+          vChip.type = "button";
+          vChip.className = [
+            "char-variant-chip",
+            vActive ? "is-active" : vReady ? "is-local" : v.incomplete ? "is-incomplete" : "is-cloud",
+            vSelected ? "is-selected" : "",
+          ].filter(Boolean).join(" ");
+          const icon = vActive ? "●" : vReady ? "✓" : v.incomplete ? "!" : "↓";
+          const label = v.variantLabel || v.name;
+          vChip.title = `${v.name}（${vActive ? "使用中" : vReady ? "ダウンロード済" : v.incomplete ? "不完全" : "未ダウンロード"}）`;
+          vChip.innerHTML = `<span class="cv-dot">${icon}</span><span class="cv-txt">${label}</span>`;
+          vChip.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (vSelected && vReady && !vActive) {
+              els.charModal.classList.add("hidden");
+              loadModel(v);
+              return;
+            }
+            state.selectedGroupVariant[group.id] = v.id;
+            renderCharModalList();
+          });
+          strip.appendChild(vChip);
+        });
+        body.appendChild(strip);
+      }
+
       const actions = document.createElement("div");
       actions.className = "char-card-actions";
       const actionBtn = document.createElement("button");
@@ -1889,6 +2045,21 @@
       actionBtn.textContent = isActive ? "表示中" : isReady ? "召喚" : (m.incomplete ? "再DL" : "DL");
       actionBtn.addEventListener("click", triggerMain);
       actions.appendChild(actionBtn);
+
+      if ((isReady || m.incomplete) && bridge && typeof bridge.downloadLive2dFolder === "function") {
+        const updBtn = document.createElement("button");
+        updBtn.type = "button";
+        updBtn.className = "chip-btn cyan char-card-del-btn char-card-upd-btn";
+        updBtn.title = "Googleドライブから差分更新（最新データに置き換え）";
+        updBtn.setAttribute("aria-label", `${m.name} を最新データに更新`);
+        updBtn.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>`;
+        updBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          state.pendingReloadModelId = m.id;
+          bridge.downloadLive2dFolder(m.folder);
+        });
+        actions.appendChild(updBtn);
+      }
 
       if ((isReady || m.incomplete) && bridge && typeof bridge.deleteLocalLive2dFolder === "function") {
         const delBtn = document.createElement("button");
@@ -1901,11 +2072,9 @@
           ev.stopPropagation();
           const sameFolderCount = state.models.filter((x) => x.folder === m.folder && (x.downloaded || x.incomplete)).length;
           const extraNote = sameFolderCount > 1
-            ? `
-（※同じフォルダ内の関連モデル ${sameFolderCount} 件もまとめて端末から削除されます）`
+            ? `\n（※同じフォルダ内の関連モデル ${sameFolderCount} 件もまとめて端末から削除されます）`
             : "";
-          const ok = window.confirm(`「${m.name}」のローカルデータを端末から削除しますか？${extraNote}
-（Googleドライブのデータは消えません）`);
+          const ok = window.confirm(`「${m.name}」のローカルデータを端末から削除しますか？${extraNote}\n（Googleドライブのデータは消えません）`);
           if (!ok) return;
           if (state.activeModel && state.activeModel.folder === m.folder) {
             disposeModel();
@@ -1916,7 +2085,6 @@
         });
         actions.appendChild(delBtn);
       }
-      body.appendChild(nameEl);
       body.appendChild(actions);
 
       card.appendChild(media);
@@ -2865,8 +3033,28 @@
         await tryFetchCatalog();
         renderCharModalList();
         if (type === "folder_done" && evt.folder) {
-          const picked = state.models.find((m) => m.folder === evt.folder);
-          if (picked) loadModel(picked);
+          const targetId = state.pendingReloadModelId || (state.activeModel && state.activeModel.folder === evt.folder ? state.activeModel.id : "");
+          state.pendingReloadModelId = null;
+          if (state.activeModel && state.activeModel.folder === evt.folder) {
+            disposeModel();
+          }
+          purgePixiTextureCaches();
+          const picked =
+            (targetId && state.models.find((m) => m.id === targetId && m.folder === evt.folder)) ||
+            state.models.find((m) => m.folder === evt.folder);
+          if (picked) {
+            els.charModal.classList.add("hidden");
+            loadModel(picked);
+          }
+        } else if (type === "bulk_done" && evt.downloadedFiles > 0) {
+          purgePixiTextureCaches();
+          if (state.activeModel) {
+            const refreshed = state.models.find((m) => m.id === state.activeModel.id);
+            if (refreshed) {
+              disposeModel();
+              loadModel(refreshed);
+            }
+          }
         }
       }
       if (evt.message) showToast(evt.message);
