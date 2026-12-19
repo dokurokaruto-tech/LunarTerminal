@@ -57,7 +57,24 @@ import java.util.Locale
  */
 class MenuThemeActivity : AppCompatActivity() {
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
+    private val activityJsBridgeDelegate by lazy { MenuJsBridge() }
+    private val activityWebViewClient by lazy { createThemeWebViewClient() }
+    private val activityWebChromeClient by lazy {
+        object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    val msg = consoleMessage.message().orEmpty()
+                    runOnUiThread {
+                        errorBannerText.text = "メニューテーマエラー: ${msg.take(120)}"
+                        errorBanner.visibility = View.VISIBLE
+                    }
+                }
+                return super.onConsoleMessage(consoleMessage)
+            }
+        }
+    }
     private lateinit var seamlessSplashView: android.widget.ImageView
     private lateinit var errorBanner: LinearLayout
     private lateinit var errorBannerText: TextView
@@ -122,40 +139,7 @@ class MenuThemeActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-
-        webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#13141A"))
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                cacheMode = WebSettings.LOAD_DEFAULT
-                mediaPlaybackRequiresUserGesture = false
-                allowFileAccess = false
-                allowContentAccess = false
-                useWideViewPort = true
-                loadWithOverviewMode = true
-            }
-            addJavascriptInterface(MenuJsBridge(), "LunarMenu")
-            webViewClient = createThemeWebViewClient()
-            webChromeClient = object : WebChromeClient() {
-                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
-                    if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                        val msg = consoleMessage.message().orEmpty()
-                        runOnUiThread {
-                            errorBannerText.text = "メニューテーマエラー: ${msg.take(120)}"
-                            errorBanner.visibility = View.VISIBLE
-                        }
-                    }
-                    return super.onConsoleMessage(consoleMessage)
-                }
-            }
-        }
-        root.addView(webView)
+        rootContainer = root
 
         seamlessSplashView = android.widget.ImageView(this).apply {
             scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
@@ -306,7 +290,9 @@ class MenuThemeActivity : AppCompatActivity() {
         super.onResume()
         isActivityResumed = true
         cancelIdleCachePurgeTimer()
-        if (::webView.isInitialized) {
+        if (::rootContainer.isInitialized && !SharedMenuWebViewHost.isOwnedByActivity(this)) {
+            loadActiveTheme(forceClearCache = false)
+        } else if (::webView.isInitialized) {
             webView.onResume()
             webView.resumeTimers()
             if (idleCachePurged) {
@@ -328,7 +314,7 @@ class MenuThemeActivity : AppCompatActivity() {
     override fun onPause() {
         isActivityResumed = false
         hasPausedOnce = true
-        if (::webView.isInitialized) {
+        if (::webView.isInitialized && SharedMenuWebViewHost.isOwnedByActivity(this)) {
             webView.evaluateJavascript(
                 "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}",
                 null
@@ -360,7 +346,7 @@ class MenuThemeActivity : AppCompatActivity() {
             level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         ) {
             runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
+                if (!isFinishing && !isDestroyed && SharedMenuWebViewHost.isOwnedByActivity(this)) {
                     webView.evaluateJavascript(
                         "try { if (typeof window.onLunarMenuTrimMemory === 'function') window.onLunarMenuTrimMemory(); } catch(e) {}",
                         null
@@ -383,9 +369,7 @@ class MenuThemeActivity : AppCompatActivity() {
         contentReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
         contentReadyFallbackRunnable = null
         activeDownloadJob?.cancel()
-        if (::webView.isInitialized) {
-            webView.destroy()
-        }
+        SharedMenuWebViewHost.releaseFromActivity(this)
         super.onDestroy()
     }
 
@@ -415,6 +399,7 @@ class MenuThemeActivity : AppCompatActivity() {
 
     private fun purgeIdleLive2dCache(reason: String) {
         if (!::webView.isInitialized || isFinishing || isDestroyed || idleCachePurged) return
+        if (!SharedMenuWebViewHost.isOwnedByActivity(this)) return
         idleCachePurged = true
         val reasonLiteral = JSONObject.quote(reason)
         webView.evaluateJavascript(
@@ -463,6 +448,36 @@ class MenuThemeActivity : AppCompatActivity() {
         }
         contentReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
         contentReadyFallbackRunnable = null
+        val themeDir = LunarThemeManager.getMenuThemeDir(this, activeThemeId)
+        val stamp = computeThemeVersionStamp(themeDir)
+        val acquired = SharedMenuWebViewHost.acquireForActivity(
+            activity = this,
+            container = rootContainer,
+            themeId = activeThemeId,
+            themeStamp = stamp,
+            forceClearCache = forceClearCache,
+            bridgeDelegate = activityJsBridgeDelegate,
+            client = activityWebViewClient,
+            chromeClient = activityWebChromeClient
+        )
+        webView = acquired.webView
+        webView.onResume()
+        webView.resumeTimers()
+
+        if (acquired.reusedLoadedPage) {
+            val sectionsJson = buildSectionsPayload().toString()
+            webView.evaluateJavascript(
+                "try { if (typeof window.setLunarWallpaperMode === 'function') window.setLunarWallpaperMode(false); if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume($sectionsJson); } catch(e) {}",
+                null
+            )
+            pushJsCallback("onLunarMenuInsets", JSONObject().apply {
+                put("top", topInsetDp)
+                put("bottom", bottomInsetDp)
+            })
+            releaseLoadOverlayNow()
+            return
+        }
+
         TransitionOverlayManager.holdTransitionUntilReady(this)
         pendingLoadOverlayToken = TransitionOverlayManager.trigger(
             type = TransitionTriggerType.LIFECYCLE,
@@ -472,8 +487,7 @@ class MenuThemeActivity : AppCompatActivity() {
         if (forceClearCache) {
             webView.clearCache(true)
         }
-        val themeDir = LunarThemeManager.getMenuThemeDir(this, activeThemeId)
-        val stamp = computeThemeVersionStamp(themeDir)
+        SharedMenuWebViewHost.markThemeLoadStarted(activeThemeId, stamp)
         webView.loadUrl("https://lunar.local/theme/index.html?t=${activeThemeId}&v=${stamp}")
     }
 
@@ -749,10 +763,10 @@ class MenuThemeActivity : AppCompatActivity() {
         )
     }
 
-    private inner class MenuJsBridge {
+    private inner class MenuJsBridge : MenuJsBridgeDelegate {
 
         @JavascriptInterface
-        fun getInitStateJson(): String {
+        override fun getInitStateJson(): String {
             val prefs = getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
             val savedConfig = prefs.getString(KEY_CONFIG_JSON, "{}")?.takeIf { it.isNotBlank() } ?: "{}"
             val meta = LunarThemeManager.getActiveThemeMeta(this@MenuThemeActivity, ThemeTargetSection.MENU)
@@ -774,12 +788,12 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun getLive2dStatusJson(): String {
+        override fun getLive2dStatusJson(): String {
             return Live2dAssetSyncManager.buildStatusJson(this@MenuThemeActivity).toString()
         }
 
         @JavascriptInterface
-        fun saveConfigJson(jsonStr: String) {
+        override fun saveConfigJson(jsonStr: String) {
             val clean = jsonStr.trim()
             if (clean.isEmpty()) return
             runCatching {
@@ -794,7 +808,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun copyToClipboard(text: String): Boolean {
+        override fun copyToClipboard(text: String): Boolean {
             return try {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
                     ?: return false
@@ -806,7 +820,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun openSection(sectionKey: String) {
+        override fun openSection(sectionKey: String) {
             runOnUiThread {
                 val section = HomeSection.of(sectionKey)
                 val targetIntent = intentFor(section)
@@ -825,7 +839,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun openAiChat() {
+        override fun openAiChat() {
             runOnUiThread {
                 val chatIntent = Intent(this@MenuThemeActivity, ChatOverlayActivity::class.java)
                 TransitionOverlayManager.trigger(
@@ -843,14 +857,14 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun openOverlaySettings() {
+        override fun openOverlaySettings() {
             runOnUiThread {
                 TransitionOverlaySettingsDialog.show(this@MenuThemeActivity)
             }
         }
 
         @JavascriptInterface
-        fun triggerOverlay(triggerType: String, triggerTarget: String): String {
+        override fun triggerOverlay(triggerType: String, triggerTarget: String): String {
             var token = ""
             runOnUiThread {
                 token = TransitionOverlayManager.trigger(
@@ -863,7 +877,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun previewOverlayAnimation(animationId: String) {
+        override fun previewOverlayAnimation(animationId: String) {
             runOnUiThread {
                 TransitionOverlayManager.playPreview(
                     activity = this@MenuThemeActivity,
@@ -876,7 +890,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun notifyContentReady() {
+        override fun notifyContentReady() {
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
                     releaseLoadOverlayNow()
@@ -885,32 +899,32 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun markOverlayTargetReady(token: String) {
+        override fun markOverlayTargetReady(token: String) {
             TransitionOverlayManager.markTargetReady(token.takeIf { it.isNotBlank() })
         }
 
         @JavascriptInterface
-        fun openThemePicker() {
+        override fun openThemePicker() {
             runOnUiThread { openThemePickerDialog() }
         }
 
         @JavascriptInterface
-        fun openDefaultMenu() {
+        override fun openDefaultMenu() {
             runOnUiThread { openDefaultMenuAndFinish(forceDefault = true) }
         }
 
         @JavascriptInterface
-        fun openHomeSettings() {
+        override fun openHomeSettings() {
             runOnUiThread { showHomeSectionOrderDialog() }
         }
 
         @JavascriptInterface
-        fun openCloudSyncSettings() {
+        override fun openCloudSyncSettings() {
             runOnUiThread { AppCloudSyncSettingsDialog.show(this@MenuThemeActivity) }
         }
 
         @JavascriptInterface
-        fun syncLive2dCatalog() {
+        override fun syncLive2dCatalog() {
             runOnUiThread {
                 if (activeDownloadJob?.isActive == true) {
                     pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
@@ -952,7 +966,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun downloadLive2dFolder(folderName: String) {
+        override fun downloadLive2dFolder(folderName: String) {
             runOnUiThread {
                 if (activeDownloadJob?.isActive == true) {
                     pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
@@ -1012,7 +1026,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun downloadAllLive2dModels() {
+        override fun downloadAllLive2dModels() {
             runOnUiThread {
                 if (activeDownloadJob?.isActive == true) {
                     pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
@@ -1066,7 +1080,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun deleteLocalLive2dFolder(folderName: String) {
+        override fun deleteLocalLive2dFolder(folderName: String) {
             runOnUiThread {
                 lifecycleScope.launch {
                     try {
@@ -1090,7 +1104,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun saveLive2dThumbnail(modelId: String, folderName: String, dataUrl: String, isManual: Boolean) {
+        override fun saveLive2dThumbnail(modelId: String, folderName: String, dataUrl: String, isManual: Boolean) {
             if (modelId.isBlank() || folderName.isBlank() || dataUrl.isBlank()) return
             runOnUiThread {
                 lifecycleScope.launch {
@@ -1128,7 +1142,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun saveLive2dOutTiming(modelId: String, outEndSec: Double, updatedAtMs: Long) {
+        override fun saveLive2dOutTiming(modelId: String, outEndSec: Double, updatedAtMs: Long) {
             if (modelId.isBlank()) return
             val nullableSec = if (outEndSec.isFinite() && outEndSec > 0.0) outEndSec else null
             val safeTs = if (updatedAtMs > 0L) updatedAtMs else System.currentTimeMillis()
@@ -1162,14 +1176,14 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun cancelLive2dDownload() {
+        override fun cancelLive2dDownload() {
             runOnUiThread {
                 activeDownloadJob?.cancel()
             }
         }
 
         @JavascriptInterface
-        fun setSystemBarTone(tone: String) {
+        override fun setSystemBarTone(tone: String) {
             val isLight = tone.equals("light", ignoreCase = true)
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
@@ -1181,7 +1195,7 @@ class MenuThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun showToast(msg: String) {
+        override fun showToast(msg: String) {
             runOnUiThread {
                 Toast.makeText(this@MenuThemeActivity, msg, Toast.LENGTH_SHORT).show()
             }

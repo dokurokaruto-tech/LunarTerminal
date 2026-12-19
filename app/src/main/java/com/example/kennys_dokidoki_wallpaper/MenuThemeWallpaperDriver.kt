@@ -3,6 +3,12 @@ package com.example.kennys_dokidoki_wallpaper
 import android.annotation.SuppressLint
 import android.app.Presentation
 import android.content.Context
+import java.lang.ref.WeakReference
+import android.widget.FrameLayout
+import android.webkit.WebChromeClient
+import android.webkit.ConsoleMessage
+import android.content.MutableContextWrapper
+import android.app.Activity
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
@@ -200,6 +206,300 @@ internal object MenuWallpaperTouchShieldStore {
         val handler = touchTarget ?: return false
         handler(event, screenWidth, screenHeight)
         return true
+    }
+}
+
+
+internal interface MenuJsBridgeDelegate {
+    fun getInitStateJson(): String
+    fun getLive2dStatusJson(): String
+    fun saveConfigJson(jsonStr: String)
+    fun copyToClipboard(text: String): Boolean
+    fun openSection(sectionKey: String)
+    fun openAiChat()
+    fun openOverlaySettings()
+    fun triggerOverlay(triggerType: String, triggerTarget: String): String = ""
+    fun previewOverlayAnimation(animationId: String) {}
+    fun notifyContentReady()
+    fun markOverlayTargetReady(token: String) {}
+    fun openThemePicker()
+    fun openDefaultMenu()
+    fun openHomeSettings()
+    fun openCloudSyncSettings()
+    fun syncLive2dCatalog()
+    fun downloadLive2dFolder(folderName: String)
+    fun downloadAllLive2dModels()
+    fun deleteLocalLive2dFolder(folderName: String)
+    fun saveLive2dThumbnail(modelId: String, folderName: String, dataUrl: String, isManual: Boolean)
+    fun saveLive2dOutTiming(modelId: String, outEndSec: Double, updatedAtMs: Long)
+    fun cancelLive2dDownload()
+    fun setSystemBarTone(tone: String) {}
+    fun showToast(msg: String)
+    fun reportInteractiveRectsJson(jsonStr: String) {}
+}
+
+/**
+ * ホーム画面のライブ壁紙（MenuThemeWallpaperDriver）とアプリ内メニュー（MenuThemeActivity）で
+ * 1つの WebView（PixiJS + Live2D WebGL コンテキスト）を共有・付け替え（reparent）するホスト。
+ * 二重メモリ消費を防ぎ、ホーム ⇄ アプリ内メニュー間の切り替えをほぼ0秒で繋ぐ。
+ */
+internal object SharedMenuWebViewHost {
+    enum class Owner { NONE, WALLPAPER, ACTIVITY }
+
+    data class AcquireResult(
+        val webView: WebView,
+        val reusedLoadedPage: Boolean
+    )
+
+    private const val BRIDGE_NAME = "LunarMenu"
+
+    private var appContextRef: Context? = null
+    private var contextWrapper: MutableContextWrapper? = null
+    private var sharedWebView: WebView? = null
+
+    @Volatile
+    private var activeBridgeDelegate: MenuJsBridgeDelegate? = null
+
+    @Volatile
+    private var activeWebViewClient: WebViewClient? = null
+
+    @Volatile
+    private var activeWebChromeClient: WebChromeClient? = null
+
+    private var currentOwner: Owner = Owner.NONE
+    private var activeWallpaperDriverRef: WeakReference<MenuThemeWallpaperDriver>? = null
+    private var activeActivityRef: WeakReference<Activity>? = null
+
+    private var loadedThemeId: String = ""
+    private var loadedThemeStamp: Long = 0L
+    private var pageLoaded: Boolean = false
+
+    private val delegatingBridge = object {
+        @JavascriptInterface fun getInitStateJson(): String = activeBridgeDelegate?.getInitStateJson().orEmpty().ifBlank { "{}" }
+        @JavascriptInterface fun getLive2dStatusJson(): String = activeBridgeDelegate?.getLive2dStatusJson().orEmpty().ifBlank { "{}" }
+        @JavascriptInterface fun saveConfigJson(jsonStr: String) { activeBridgeDelegate?.saveConfigJson(jsonStr) }
+        @JavascriptInterface fun copyToClipboard(text: String): Boolean = activeBridgeDelegate?.copyToClipboard(text) == true
+        @JavascriptInterface fun openSection(sectionKey: String) { activeBridgeDelegate?.openSection(sectionKey) }
+        @JavascriptInterface fun openAiChat() { activeBridgeDelegate?.openAiChat() }
+        @JavascriptInterface fun openOverlaySettings() { activeBridgeDelegate?.openOverlaySettings() }
+        @JavascriptInterface fun triggerOverlay(triggerType: String, triggerTarget: String): String =
+            activeBridgeDelegate?.triggerOverlay(triggerType, triggerTarget).orEmpty()
+        @JavascriptInterface fun previewOverlayAnimation(animationId: String) { activeBridgeDelegate?.previewOverlayAnimation(animationId) }
+        @JavascriptInterface fun notifyContentReady() { activeBridgeDelegate?.notifyContentReady() }
+        @JavascriptInterface fun markOverlayTargetReady(token: String) { activeBridgeDelegate?.markOverlayTargetReady(token) }
+        @JavascriptInterface fun openThemePicker() { activeBridgeDelegate?.openThemePicker() }
+        @JavascriptInterface fun openDefaultMenu() { activeBridgeDelegate?.openDefaultMenu() }
+        @JavascriptInterface fun openHomeSettings() { activeBridgeDelegate?.openHomeSettings() }
+        @JavascriptInterface fun openCloudSyncSettings() { activeBridgeDelegate?.openCloudSyncSettings() }
+        @JavascriptInterface fun syncLive2dCatalog() { activeBridgeDelegate?.syncLive2dCatalog() }
+        @JavascriptInterface fun downloadLive2dFolder(folderName: String) { activeBridgeDelegate?.downloadLive2dFolder(folderName) }
+        @JavascriptInterface fun downloadAllLive2dModels() { activeBridgeDelegate?.downloadAllLive2dModels() }
+        @JavascriptInterface fun deleteLocalLive2dFolder(folderName: String) { activeBridgeDelegate?.deleteLocalLive2dFolder(folderName) }
+        @JavascriptInterface fun saveLive2dThumbnail(modelId: String, folderName: String, dataUrl: String, isManual: Boolean) {
+            activeBridgeDelegate?.saveLive2dThumbnail(modelId, folderName, dataUrl, isManual)
+        }
+        @JavascriptInterface fun saveLive2dOutTiming(modelId: String, outEndSec: Double, updatedAtMs: Long) {
+            activeBridgeDelegate?.saveLive2dOutTiming(modelId, outEndSec, updatedAtMs)
+        }
+        @JavascriptInterface fun cancelLive2dDownload() { activeBridgeDelegate?.cancelLive2dDownload() }
+        @JavascriptInterface fun setSystemBarTone(tone: String) { activeBridgeDelegate?.setSystemBarTone(tone) }
+        @JavascriptInterface fun showToast(msg: String) { activeBridgeDelegate?.showToast(msg) }
+        @JavascriptInterface fun reportInteractiveRectsJson(jsonStr: String) { activeBridgeDelegate?.reportInteractiveRectsJson(jsonStr) }
+    }
+
+    private val delegatingWebViewClient = object : WebViewClient() {
+        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+            return activeWebViewClient?.shouldInterceptRequest(view, request)
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            if (!url.isNullOrBlank() && url != "about:blank") {
+                pageLoaded = true
+            }
+            activeWebViewClient?.onPageFinished(view, url)
+        }
+
+        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+            val handled = activeWebViewClient?.onRenderProcessGone(view, detail) ?: true
+            handleRenderProcessGone()
+            return handled
+        }
+    }
+
+    private val delegatingWebChromeClient = object : WebChromeClient() {
+        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+            return activeWebChromeClient?.onConsoleMessage(consoleMessage)
+                ?: super.onConsoleMessage(consoleMessage)
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun getOrCreateWebView(baseContext: Context): WebView {
+        val appCtx = baseContext.applicationContext
+        appContextRef = appCtx
+        val existing = sharedWebView
+        if (existing != null) {
+            contextWrapper?.baseContext = baseContext
+            return existing
+        }
+        val wrapper = MutableContextWrapper(baseContext)
+        contextWrapper = wrapper
+        val view = WebView(wrapper).apply {
+            setBackgroundColor(Color.parseColor("#13141A"))
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                cacheMode = WebSettings.LOAD_DEFAULT
+                mediaPlaybackRequiresUserGesture = false
+                allowFileAccess = false
+                allowContentAccess = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            }
+            addJavascriptInterface(delegatingBridge, BRIDGE_NAME)
+            webViewClient = delegatingWebViewClient
+            webChromeClient = delegatingWebChromeClient
+        }
+        sharedWebView = view
+        return view
+    }
+
+    fun acquireForWallpaper(
+        presentationContext: Context,
+        container: FrameLayout,
+        themeId: String,
+        themeStamp: Long,
+        driver: MenuThemeWallpaperDriver,
+        bridgeDelegate: MenuJsBridgeDelegate,
+        client: WebViewClient
+    ): AcquireResult {
+        val view = getOrCreateWebView(presentationContext)
+        activeBridgeDelegate = bridgeDelegate
+        activeWebViewClient = client
+        activeWebChromeClient = null
+        currentOwner = Owner.WALLPAPER
+        activeWallpaperDriverRef = WeakReference(driver)
+
+        view.isFocusable = false
+        view.isFocusableInTouchMode = false
+        view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+
+        if (view.parent !== container) {
+            (view.parent as? ViewGroup)?.removeView(view)
+            container.addView(
+                view,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+
+        val reused = pageLoaded && loadedThemeId == themeId && loadedThemeStamp == themeStamp
+        return AcquireResult(view, reused)
+    }
+
+    fun acquireForActivity(
+        activity: Activity,
+        container: FrameLayout,
+        themeId: String,
+        themeStamp: Long,
+        forceClearCache: Boolean,
+        bridgeDelegate: MenuJsBridgeDelegate,
+        client: WebViewClient,
+        chromeClient: WebChromeClient
+    ): AcquireResult {
+        val view = getOrCreateWebView(activity)
+        activeBridgeDelegate = bridgeDelegate
+        activeWebViewClient = client
+        activeWebChromeClient = chromeClient
+        currentOwner = Owner.ACTIVITY
+        activeActivityRef = WeakReference(activity)
+
+        view.isFocusable = true
+        view.isFocusableInTouchMode = true
+        view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_AUTO
+        }
+
+        if (view.parent !== container) {
+            (view.parent as? ViewGroup)?.removeView(view)
+            container.addView(
+                view,
+                0,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+
+        val reused = !forceClearCache && pageLoaded && loadedThemeId == themeId && loadedThemeStamp == themeStamp
+        return AcquireResult(view, reused)
+    }
+
+    fun markThemeLoadStarted(themeId: String, themeStamp: Long) {
+        loadedThemeId = themeId
+        loadedThemeStamp = themeStamp
+        pageLoaded = false
+    }
+
+    fun invalidateLoadedPage() {
+        pageLoaded = false
+    }
+
+    fun isOwnedByWallpaper(driver: MenuThemeWallpaperDriver): Boolean {
+        return currentOwner == Owner.WALLPAPER && activeWallpaperDriverRef?.get() === driver
+    }
+
+    fun isOwnedByActivity(activity: Activity): Boolean {
+        return currentOwner == Owner.ACTIVITY && activeActivityRef?.get() === activity
+    }
+
+    fun releaseFromWallpaper(driver: MenuThemeWallpaperDriver) {
+        if (activeWallpaperDriverRef?.get() === driver) {
+            activeWallpaperDriverRef = null
+        }
+        if (currentOwner != Owner.WALLPAPER) return
+        currentOwner = Owner.NONE
+        sharedWebView?.let { view ->
+            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+            runCatching { view.onPause() }
+        }
+        appContextRef?.let { contextWrapper?.baseContext = it }
+    }
+
+    fun releaseFromActivity(activity: Activity) {
+        if (activeActivityRef?.get() === activity) {
+            activeActivityRef = null
+        }
+        if (currentOwner != Owner.ACTIVITY) return
+        currentOwner = Owner.NONE
+        sharedWebView?.let { view ->
+            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+        }
+        appContextRef?.let { contextWrapper?.baseContext = it }
+        activeWallpaperDriverRef?.get()?.reclaimSharedWebViewIfActive()
+    }
+
+    fun handleRenderProcessGone() {
+        sharedWebView?.let { view ->
+            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+            runCatching { view.destroy() }
+        }
+        sharedWebView = null
+        pageLoaded = false
+        loadedThemeId = ""
+        loadedThemeStamp = 0L
+        currentOwner = Owner.NONE
     }
 }
 
@@ -442,24 +742,28 @@ class MenuThemeWallpaperDriver(
             drainImageReader(reader)
         }
 
-        webView?.let { view ->
-            try {
-                view.evaluateJavascript(
-                    "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}"
-                ) {
-                    if (!active) {
+        if (SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
+            webView?.let { view ->
+                try {
+                    view.evaluateJavascript(
+                        "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}"
+                    ) {
+                        if (!active && SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
+                            runCatching { view.onPause() }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "JS pause failed", t)
+                    if (SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
                         runCatching { view.onPause() }
                     }
                 }
-            } catch (t: Throwable) {
-                Log.w(TAG, "JS pause failed", t)
-                runCatching { view.onPause() }
             }
         }
     }
 
     fun purgeIdleTextures(reason: String = "wallpaper_bg_idle") {
-        if (active || !pipelineReady) return
+        if (active || !pipelineReady || !SharedMenuWebViewHost.isOwnedByWallpaper(this)) return
         val reasonLiteral = JSONObject.quote(reason)
         webView?.let { view ->
             try {
@@ -490,19 +794,19 @@ class MenuThemeWallpaperDriver(
         }
         releaseFrameBuffers()
 
-        webView?.let { view ->
-            try {
-                view.evaluateJavascript(
-                    "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}",
-                    null
-                )
-                view.stopLoading()
-                view.onPause()
-                view.loadUrl(BLANK_URL)
-            } catch (t: Throwable) {
-                Log.w(TAG, "WebView stop failed", t)
+        if (SharedMenuWebViewHost.isOwnedByWallpaper(this)) {
+            webView?.let { view ->
+                try {
+                    view.evaluateJavascript(
+                        "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}",
+                        null
+                    )
+                } catch (t: Throwable) {
+                    Log.w(TAG, "WebView pause on stop failed", t)
+                }
             }
         }
+        SharedMenuWebViewHost.releaseFromWallpaper(this)
 
         try {
             presentation?.dismiss()
@@ -510,16 +814,6 @@ class MenuThemeWallpaperDriver(
             Log.w(TAG, "Presentation dismiss failed", t)
         }
         presentation = null
-
-        webView?.let { view ->
-            try {
-                (view.parent as? ViewGroup)?.removeView(view)
-                view.removeAllViews()
-                view.destroy()
-            } catch (t: Throwable) {
-                Log.w(TAG, "WebView destroy failed", t)
-            }
-        }
         webView = null
 
         try {
@@ -813,11 +1107,20 @@ class MenuThemeWallpaperDriver(
         }
     }
 
+    internal fun reclaimSharedWebViewIfActive() {
+        mainHandler.post {
+            if (active && pipelineReady) {
+                presentation?.attachSharedWebView()
+            }
+        }
+    }
+
     private fun resumeExistingPipeline() {
         imageReader?.let { reader ->
             drainImageReader(reader)
             reader.setOnImageAvailableListener({ r -> consumeFrame(r) }, mainHandler)
         }
+        presentation?.attachSharedWebView()
         webView?.let { view ->
             try {
                 view.onResume()
@@ -1106,9 +1409,9 @@ class MenuThemeWallpaperDriver(
         )
     }
 
-    private inner class WallpaperMenuJsBridge {
+    private inner class WallpaperMenuJsBridge : MenuJsBridgeDelegate {
         @JavascriptInterface
-        fun getInitStateJson(): String {
+        override fun getInitStateJson(): String {
             val prefs = appContext.getSharedPreferences(PREFS_MENU_CONFIG, Context.MODE_PRIVATE)
             val savedConfig = prefs.getString(KEY_CONFIG_JSON, "{}")?.takeIf { it.isNotBlank() } ?: "{}"
             val meta = LunarThemeManager.getActiveThemeMeta(appContext, ThemeTargetSection.MENU)
@@ -1133,12 +1436,12 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun getLive2dStatusJson(): String {
+        override fun getLive2dStatusJson(): String {
             return Live2dAssetSyncManager.buildStatusJson(appContext).toString()
         }
 
         @JavascriptInterface
-        fun saveConfigJson(jsonStr: String) {
+        override fun saveConfigJson(jsonStr: String) {
             val clean = jsonStr.trim()
             if (clean.isEmpty()) return
             runCatching {
@@ -1153,7 +1456,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun openSection(sectionKey: String) {
+        override fun openSection(sectionKey: String) {
             mainHandler.post {
                 val sec = HomeSection.of(sectionKey)
                 val target = intentFor(sec).apply {
@@ -1170,7 +1473,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun openAiChat() {
+        override fun openAiChat() {
             mainHandler.post {
                 val target = Intent(appContext, ChatOverlayActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -1186,7 +1489,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun openThemePicker() {
+        override fun openThemePicker() {
             mainHandler.post {
                 val target = Intent(appContext, MenuThemeActivity::class.java).apply {
                     putExtra(MenuThemeActivity.EXTRA_SEAMLESS_FROM_WALLPAPER, true)
@@ -1198,7 +1501,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun openDefaultMenu() {
+        override fun openDefaultMenu() {
             mainHandler.post {
                 val target = Intent(appContext, HomeCarouselActivity::class.java).apply {
                     putExtra(HomeCarouselActivity.EXTRA_FORCE_DEFAULT_MENU, true)
@@ -1209,7 +1512,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun openHomeSettings() {
+        override fun openHomeSettings() {
             mainHandler.post {
                 val target = Intent(appContext, MenuThemeActivity::class.java).apply {
                     putExtra(MenuThemeActivity.EXTRA_SEAMLESS_FROM_WALLPAPER, true)
@@ -1221,7 +1524,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun openCloudSyncSettings() {
+        override fun openCloudSyncSettings() {
             mainHandler.post {
                 val target = Intent(appContext, MainActivity::class.java).apply {
                     putExtra(HomeSection.EXTRA_KEY, HomeSection.SETTINGS.name)
@@ -1232,7 +1535,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun openOverlaySettings() {
+        override fun openOverlaySettings() {
             mainHandler.post {
                 val target = Intent(appContext, MenuThemeActivity::class.java).apply {
                     putExtra(MenuThemeActivity.EXTRA_SEAMLESS_FROM_WALLPAPER, true)
@@ -1244,7 +1547,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun triggerOverlay(triggerType: String, triggerTarget: String): String {
+        override fun triggerOverlay(triggerType: String, triggerTarget: String): String {
             return TransitionOverlayManager.triggerFromWallpaper(
                 context = appContext,
                 type = TransitionTriggerType.fromWire(triggerType),
@@ -1253,10 +1556,10 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun previewOverlayAnimation(animationId: String) {}
+        override fun previewOverlayAnimation(animationId: String) {}
 
         @JavascriptInterface
-        fun syncLive2dCatalog() {
+        override fun syncLive2dCatalog() {
             mainHandler.post {
                 if (activeDownloadJob?.isActive == true) {
                     pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
@@ -1293,7 +1596,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun downloadLive2dFolder(folderName: String) {
+        override fun downloadLive2dFolder(folderName: String) {
             mainHandler.post {
                 if (activeDownloadJob?.isActive == true) {
                     pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
@@ -1351,7 +1654,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun downloadAllLive2dModels() {
+        override fun downloadAllLive2dModels() {
             mainHandler.post {
                 if (activeDownloadJob?.isActive == true) {
                     pushJsCallback("onLunarLive2dEvent", JSONObject().apply {
@@ -1398,7 +1701,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun deleteLocalLive2dFolder(folderName: String) {
+        override fun deleteLocalLive2dFolder(folderName: String) {
             driverScope.launch {
                 try {
                     val res = Live2dAssetSyncManager.deleteLocalModelFolder(appContext, folderName)
@@ -1420,7 +1723,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun copyToClipboard(text: String): Boolean {
+        override fun copyToClipboard(text: String): Boolean {
             return try {
                 val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
                     ?: return false
@@ -1432,7 +1735,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun saveLive2dThumbnail(modelId: String, folderName: String, dataUrl: String, isManual: Boolean) {
+        override fun saveLive2dThumbnail(modelId: String, folderName: String, dataUrl: String, isManual: Boolean) {
             if (modelId.isBlank() || folderName.isBlank() || dataUrl.isBlank()) return
             driverScope.launch {
                 try {
@@ -1468,7 +1771,7 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun saveLive2dOutTiming(modelId: String, outEndSec: Double, updatedAtMs: Long) {
+        override fun saveLive2dOutTiming(modelId: String, outEndSec: Double, updatedAtMs: Long) {
             if (modelId.isBlank()) return
             val nullableSec = if (outEndSec.isFinite() && outEndSec > 0.0) outEndSec else null
             val safeTs = if (updatedAtMs > 0L) updatedAtMs else System.currentTimeMillis()
@@ -1500,20 +1803,20 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun cancelLive2dDownload() {
+        override fun cancelLive2dDownload() {
             mainHandler.post {
                 activeDownloadJob?.cancel()
             }
         }
 
         @JavascriptInterface
-        fun reportInteractiveRectsJson(jsonStr: String) {
+        override fun reportInteractiveRectsJson(jsonStr: String) {
             if (jsonStr.isBlank()) return
             MenuWallpaperTouchShieldStore.updateRectsFromJson(jsonStr)
         }
 
         @JavascriptInterface
-        fun notifyContentReady() {
+        override fun notifyContentReady() {
             mainHandler.post {
                 pageReady = true
                 if (pendingConfigSync) {
@@ -1524,13 +1827,13 @@ class MenuThemeWallpaperDriver(
         }
 
         @JavascriptInterface
-        fun markOverlayTargetReady(token: String) {}
+        override fun markOverlayTargetReady(token: String) {}
 
         @JavascriptInterface
-        fun setSystemBarTone(tone: String) {}
+        override fun setSystemBarTone(tone: String) {}
 
         @JavascriptInterface
-        fun showToast(msg: String) {
+        override fun showToast(msg: String) {
             if (msg.isBlank()) return
             mainHandler.post {
                 Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
@@ -1538,10 +1841,41 @@ class MenuThemeWallpaperDriver(
         }
     }
 
+    private val wallpaperJsBridgeDelegate = WallpaperMenuJsBridge()
+
+    private val wallpaperWebViewClient = object : WebViewClient() {
+        override fun shouldInterceptRequest(
+            view: WebView?,
+            request: WebResourceRequest?
+        ): WebResourceResponse? {
+            if (request == null) return emptyNotFound()
+            return interceptRequest(request)
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            super.onPageFinished(view, url)
+            pageReady = true
+            view?.evaluateJavascript(
+                "try { if (typeof window.setLunarWallpaperMode === 'function') window.setLunarWallpaperMode(true); } catch(e) {}",
+                null
+            )
+        }
+
+        override fun onRenderProcessGone(
+            view: WebView?,
+            detail: RenderProcessGoneDetail?
+        ): Boolean {
+            mainHandler.post { handleRendererGone() }
+            return true
+        }
+    }
+
     private inner class MenuThemePresentation(
         outerContext: Context,
         display: Display
     ) : Presentation(outerContext, display, android.R.style.Theme_Black_NoTitleBar_Fullscreen) {
+
+        private lateinit var rootContainer: FrameLayout
 
         init {
             setCancelable(false)
@@ -1568,63 +1902,45 @@ class MenuThemeWallpaperDriver(
                 )
             }
 
-            val view = WebView(context).apply {
+            rootContainer = FrameLayout(context).apply {
+                setBackgroundColor(Color.parseColor("#13141A"))
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
-                setBackgroundColor(Color.parseColor("#13141A"))
-                isFocusable = false
-                isFocusableInTouchMode = false
-                isVerticalScrollBarEnabled = false
-                isHorizontalScrollBarEnabled = false
-                overScrollMode = View.OVER_SCROLL_NEVER
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-                }
-
-                settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    databaseEnabled = true
-                    allowFileAccess = false
-                    allowContentAccess = false
-                    mediaPlaybackRequiresUserGesture = false
-                    cacheMode = WebSettings.LOAD_DEFAULT
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
-                }
-
-                addJavascriptInterface(WallpaperMenuJsBridge(), BRIDGE_NAME)
-                webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): WebResourceResponse? {
-                        if (request == null) return emptyNotFound()
-                        return interceptRequest(request)
-                    }
-
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        super.onPageFinished(view, url)
-                        pageReady = true
-                    }
-
-                    override fun onRenderProcessGone(
-                        view: WebView?,
-                        detail: RenderProcessGoneDetail?
-                    ): Boolean {
-                        mainHandler.post { handleRendererGone() }
-                        return true
-                    }
-                }
             }
+            setContentView(rootContainer)
+            attachSharedWebView()
+        }
 
-            setContentView(view)
+        fun attachSharedWebView() {
+            if (!::rootContainer.isInitialized) return
+            val acquired = SharedMenuWebViewHost.acquireForWallpaper(
+                presentationContext = context,
+                container = rootContainer,
+                themeId = activeThemeId,
+                themeStamp = loadedThemeStamp,
+                driver = this@MenuThemeWallpaperDriver,
+                bridgeDelegate = wallpaperJsBridgeDelegate,
+                client = wallpaperWebViewClient
+            )
+            val view = acquired.webView
             webView = view
             view.onResume()
-            view.loadUrl(buildThemeUrl(activeThemeId, loadedThemeStamp))
+            view.resumeTimers()
+            if (acquired.reusedLoadedPage) {
+                pageReady = true
+                val sectionsJson = buildSectionsPayload().toString()
+                view.evaluateJavascript(
+                    "try { if (typeof window.setLunarWallpaperMode === 'function') window.setLunarWallpaperMode(true); if (typeof window.onLunarMenuResume === 'function') window.onLunarMenuResume($sectionsJson); } catch(e) {}",
+                    null
+                )
+                view.invalidate()
+            } else {
+                pageReady = false
+                SharedMenuWebViewHost.markThemeLoadStarted(activeThemeId, loadedThemeStamp)
+                view.loadUrl(buildThemeUrl(activeThemeId, loadedThemeStamp))
+            }
         }
     }
 }

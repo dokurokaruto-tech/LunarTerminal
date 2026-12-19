@@ -3068,7 +3068,7 @@
     }
   };
 
-  const IS_WALLPAPER_MODE = (() => {
+  let isWallpaperMode = (() => {
     try {
       return new URLSearchParams(window.location.search).get("wallpaper") === "1";
     } catch (_) {
@@ -3076,7 +3076,7 @@
     }
   })();
 
-  if (IS_WALLPAPER_MODE) {
+  if (isWallpaperMode) {
     document.body.classList.add("wallpaper-mode");
   }
 
@@ -3097,7 +3097,7 @@
   }
 
   function reportWallpaperInteractiveRects() {
-    if (!IS_WALLPAPER_MODE) return;
+    if (!isWallpaperMode) return;
     if (!bridge || typeof bridge.reportInteractiveRectsJson !== "function") return;
     const vw = window.innerWidth || document.documentElement.clientWidth || 0;
     const vh = window.innerHeight || document.documentElement.clientHeight || 0;
@@ -3149,7 +3149,7 @@
   }
 
   function scheduleReportInteractiveRects(delayMs = 80) {
-    if (!IS_WALLPAPER_MODE) return;
+    if (!isWallpaperMode) return;
     if (shieldRectTimer) clearTimeout(shieldRectTimer);
     shieldRectTimer = setTimeout(() => {
       shieldRectTimer = null;
@@ -3157,13 +3157,31 @@
     }, delayMs);
   }
 
-  if (IS_WALLPAPER_MODE) {
-    window.addEventListener("resize", () => scheduleReportInteractiveRects(120));
+  window.addEventListener("resize", () => {
+    if (isWallpaperMode) scheduleReportInteractiveRects(120);
+  });
+  try {
+    const mo = new MutationObserver(() => {
+      if (isWallpaperMode) scheduleReportInteractiveRects(60);
+    });
+    mo.observe(document.body, { subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+  } catch (_) {}
+
+  window.setLunarWallpaperMode = function (enabled) {
+    const next = !!enabled;
+    isWallpaperMode = next;
+    document.body.classList.toggle("wallpaper-mode", next);
+    lastReportedShieldJson = "";
+    if (next) {
+      scheduleReportInteractiveRects(60);
+    } else if (shieldRectTimer) {
+      clearTimeout(shieldRectTimer);
+      shieldRectTimer = null;
+    }
     try {
-      const mo = new MutationObserver(() => scheduleReportInteractiveRects(60));
-      mo.observe(document.body, { subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+      window.dispatchEvent(new Event("resize"));
     } catch (_) {}
-  }
+  };
 
   function syncConfigFromNative() {
     try {
