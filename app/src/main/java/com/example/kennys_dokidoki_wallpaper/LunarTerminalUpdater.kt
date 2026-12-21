@@ -1103,8 +1103,7 @@ internal object LunarTerminalUpdater {
         postUpdateNotification(appContext, title, message)
         if (isToastAlertsEnabled(appContext)) {
             val prefix = if (isError) "⚠️ " else ""
-            val text = if (message.isNotBlank()) "$prefix$title
-$message" else "$prefix$title"
+            val text = if (message.isNotBlank()) "$prefix$title\n$message" else "$prefix$title"
             mainHandler.post {
                 runCatching {
                     Toast.makeText(appContext.applicationContext, text, Toast.LENGTH_LONG).show()
