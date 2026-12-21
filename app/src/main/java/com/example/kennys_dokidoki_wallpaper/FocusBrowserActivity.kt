@@ -2559,10 +2559,62 @@ class FocusBrowserActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         FocusDetoxStore.isFocusBrowserForeground = true
+        if (recordFullscreenMode || customFullscreenView != null) {
+            applyTrueImmersiveFullscreen(true)
+        }
         updateDetoxUi()
         handler.removeCallbacks(ticker)
         handler.post(ticker)
         triggerCloudSync(force = false, showToast = false)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && (recordFullscreenMode || customFullscreenView != null)) {
+            applyTrueImmersiveFullscreen(true)
+        }
+    }
+
+    private fun applyTrueImmersiveFullscreen(enable: Boolean) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val lp = window.attributes
+                lp.layoutInDisplayCutoutMode = if (enable) {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                } else {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+                }
+                window.attributes = lp
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.setDecorFitsSystemWindows(!enable)
+                val ctrl = window.insetsController
+                if (enable) {
+                    ctrl?.hide(
+                        android.view.WindowInsets.Type.statusBars() or
+                            android.view.WindowInsets.Type.navigationBars()
+                    )
+                    ctrl?.systemBarsBehavior =
+                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else {
+                    ctrl?.show(
+                        android.view.WindowInsets.Type.statusBars() or
+                            android.view.WindowInsets.Type.navigationBars()
+                    )
+                }
+            }
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (enable) {
+                (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
     }
 
     private fun triggerCloudSync(
@@ -3157,12 +3209,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                         )
                     )
                     fullscreenContainer.visibility = View.VISIBLE
-                    @Suppress("DEPRECATION")
-                    window.decorView.systemUiVisibility = (
-                        View.SYSTEM_UI_FLAG_FULLSCREEN or
-                            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                        )
+                    applyTrueImmersiveFullscreen(true)
                 }
 
                 override fun onHideCustomView() {
@@ -4326,15 +4373,10 @@ class FocusBrowserActivity : AppCompatActivity() {
                 recordFullscreenMode = true
                 pendingAutoPlayTap = true
 
-                // Hide browser chrome & enter immersive fullscreen
+                // Hide browser chrome & enter true device immersive fullscreen (edge-to-edge incl. cutout)
                 browserTopBar?.visibility = View.GONE
                 if (::progressBar.isInitialized) progressBar.visibility = View.GONE
-                @Suppress("DEPRECATION")
-                window.decorView.systemUiVisibility = (
-                    View.SYSTEM_UI_FLAG_FULLSCREEN or
-                        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    )
+                applyTrueImmersiveFullscreen(true)
 
                 // Auto-rotate to match video aspect ratio (landscape video -> landscape fullscreen!)
                 requestedOrientation = when {
@@ -4343,13 +4385,19 @@ class FocusBrowserActivity : AppCompatActivity() {
                     else -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
                 }
 
-                // Wait for rotation & fullscreen relayout to settle, then compute exact centered video crop
+                // Wait for rotation & true fullscreen relayout to settle, then compute exact centered video crop
                 handler.postDelayed({
                     if (isFinishing || isDestroyed || !::webView.isInitialized) return@postDelayed
+                    applyTrueImmersiveFullscreen(true)
+                    val targetHostView: View = if (customFullscreenView != null && fullscreenContainer.visibility == View.VISIBLE) {
+                        fullscreenContainer
+                    } else {
+                        webView
+                    }
                     val loc = IntArray(2)
-                    webView.getLocationOnScreen(loc)
-                    val vw = webView.width.coerceAtLeast(128)
-                    val vh = webView.height.coerceAtLeast(128)
+                    targetHostView.getLocationOnScreen(loc)
+                    val vw = targetHostView.width.coerceAtLeast(128)
+                    val vh = targetHostView.height.coerceAtLeast(128)
                     val viewAspect = vw.toDouble() / vh.toDouble()
 
                     val cropW: Int
@@ -4505,6 +4553,14 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingCropBottomPx = (crop.topPx + crop.heightPx).coerceAtMost(screenH)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (recordFullscreenMode || customFullscreenView != null) {
+            applyTrueImmersiveFullscreen(true)
+            handler.postDelayed({
+                if (recordFullscreenMode || customFullscreenView != null) {
+                    applyTrueImmersiveFullscreen(true)
+                }
+            }, 250L)
+        }
 
         if (!::rootFrame.isInitialized) return
         recordingTouchShieldView?.let { rootFrame.removeView(it) }
@@ -4665,6 +4721,14 @@ class FocusBrowserActivity : AppCompatActivity() {
                 recordingDockSilenceBtn?.text =
                     if (FocusVideoRecordService.autoStopSilenceLive) "🔕 無音停止: ON" else "🔔 無音停止: OFF"
             }
+        } else if (FocusVideoRecordService.isFinalizing) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (recordingFocusActive) {
+                val stage = FocusVideoRecordService.finalizingStageLabel.ifBlank { "保存処理中..." }
+                recordingDockStatusView?.text = "💾 $stage（アプリを閉じずにお待ちください）"
+                recordingDockStatusView?.setTextColor(0xFF4ADE80.toInt())
+                if (!recordingDockVisible) setRecordingDockVisible(true)
+            }
         } else {
             if (recordingFocusActive) {
                 exitRecordingFocusMode()
@@ -4688,11 +4752,19 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingFocusDock = null
         recordingDockStatusView = null
         recordingDockSilenceBtn = null
+        if (customFullscreenView != null) {
+            exitFullscreenVideo()
+        }
         if (recordFullscreenMode) {
             recordFullscreenMode = false
             browserTopBar?.visibility = View.VISIBLE
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+            applyTrueImmersiveFullscreen(false)
+            if (::webView.isInitialized) {
+                webView.evaluateJavascript(
+                    "(function(){try{if(document.fullscreenElement||document.webkitFullscreenElement){(document.exitFullscreen||document.webkitExitFullscreen).call(document);}}catch(_){}})();",
+                    null
+                )
+            }
         }
         pendingAutoPlayTap = false
         if (::webView.isInitialized && recordCleanCssInjected) {
@@ -4863,6 +4935,14 @@ class FocusBrowserActivity : AppCompatActivity() {
                   }, { once: true });
                   try { target.currentTime = 0; target.play(); } catch(_) {}
                 }
+                // Trigger native HTML5 Fullscreen API (same behavior as tapping player's fullscreen button)
+                try {
+                  var fsReq = target.requestFullscreen || target.webkitRequestFullscreen || target.webkitEnterFullscreen;
+                  if (fsReq) {
+                    var fsPromise = fsReq.call(target);
+                    if (fsPromise && fsPromise.catch) { fsPromise.catch(function(){}); }
+                  }
+                } catch(_) {}
               } catch(_) {}
 
               if (window.LunarPageShield && window.LunarPageShield.startAutoFullscreenVideoRecord) {
@@ -5967,8 +6047,9 @@ class FocusBrowserActivity : AppCompatActivity() {
         customFullscreenView = null
         fullscreenContainer.removeView(v)
         fullscreenContainer.visibility = View.GONE
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        if (!recordFullscreenMode) {
+            applyTrueImmersiveFullscreen(false)
+        }
         runCatching { customFullscreenCallback?.onCustomViewHidden() }
         customFullscreenCallback = null
     }

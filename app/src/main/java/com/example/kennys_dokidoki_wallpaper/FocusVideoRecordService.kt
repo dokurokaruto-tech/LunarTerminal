@@ -128,6 +128,14 @@ class FocusVideoRecordService : Service() {
         var autoStopSilenceLive: Boolean = true
 
         @Volatile
+        var isFinalizing: Boolean = false
+            private set
+
+        @Volatile
+        var finalizingStageLabel: String = ""
+            private set
+
+        @Volatile
         var lastSavedEventMessage: String? = null
 
         fun elapsedSeconds(): Int {
@@ -908,13 +916,28 @@ class FocusVideoRecordService : Service() {
 
     private fun stopAndFinalize(reason: String) {
         if (!stopping.compareAndSet(false, true)) return
+        isFinalizing = true
+        finalizingStageLabel = "MP4データを確定中..."
+        updateProgressNotification("💾 保存処理中... (MP4確定中)")
         Thread({
-            cleanupResources(saveFile = true, reason = reason)
-            mainHandler.post {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+            try {
+                cleanupResources(saveFile = true, reason = reason)
+            } finally {
+                isFinalizing = false
+                finalizingStageLabel = ""
+                mainHandler.post {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }, "LunarRecordStopper").start()
+    }
+
+    private fun updateProgressNotification(text: String) {
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification(text))
+        }
     }
 
     private fun cleanupResources(saveFile: Boolean, reason: String) {
@@ -986,11 +1009,14 @@ class FocusVideoRecordService : Service() {
         mediaProjection = null
 
         var muxOk = false
+        var muxErrorMsg: String? = null
         synchronized(muxerLock) {
             if (muxerStarted) {
-                runCatching {
+                try {
                     muxer?.stop()
                     muxOk = true
+                } catch (t: Throwable) {
+                    muxErrorMsg = t.message ?: t.javaClass.simpleName
                 }
             }
             runCatching { muxer?.release() }
@@ -1001,13 +1027,13 @@ class FocusVideoRecordService : Service() {
         val tmp = tempOutputFile
         tempOutputFile = null
         if (saveFile && muxOk && tmp != null && tmp.exists() && tmp.length() > 1024L) {
-            var fileToExport = tmp
-            var trimmedFile: File? = null
-            var trimNote = ""
+            var trimStartUs = 0L
+            var trimEndUs = lastVideoPtsUs
+            var shouldTrim = false
+            var cutTotalSec = 0.0
 
             val totalDurUs = lastVideoPtsUs
             if (totalDurUs > 2_500_000L) {
-                var trimStartUs = 0L
                 val firstContentUs = when {
                     expectAudioTrack && firstActiveAudioPtsUs >= 0L && firstNonBlackPtsUs >= 0L ->
                         minOf(firstActiveAudioPtsUs, firstNonBlackPtsUs)
@@ -1019,7 +1045,6 @@ class FocusVideoRecordService : Service() {
                     trimStartUs = (firstContentUs - 200_000L).coerceAtLeast(0L)
                 }
 
-                var trimEndUs = totalDurUs
                 if (expectAudioTrack && lastActiveAudioPtsUs > 0L) {
                     val trailingSilenceUs = totalDurUs - lastActiveAudioPtsUs
                     if (stoppedBySilence || trailingSilenceUs > 1_800_000L) {
@@ -1034,74 +1059,280 @@ class FocusVideoRecordService : Service() {
                 val cutStartUs = trimStartUs
                 val cutEndUs = (totalDurUs - trimEndUs).coerceAtLeast(0L)
                 if ((cutStartUs > 500_000L || cutEndUs > 1_000_000L) && (trimEndUs - trimStartUs) > 1_500_000L) {
-                    val candidate = File(cacheDir, "lunar_rec_trim_${System.currentTimeMillis()}.mp4")
-                    if (trimMp4Lossless(tmp, candidate, trimStartUs, trimEndUs)) {
-                        trimmedFile = candidate
-                        fileToExport = candidate
-                        val cutTotalSec = (cutStartUs + cutEndUs) / 1_000_000.0
-                        trimNote = String.format(Locale.US, " / 無音・黒画面 %.1f秒を無劣化カット", cutTotalSec)
-                    } else {
-                        runCatching { candidate.delete() }
-                    }
+                    shouldTrim = true
+                    cutTotalSec = (cutStartUs + cutEndUs) / 1_000_000.0
                 }
             }
 
-            val sizeMb = fileToExport.length().toDouble() / (1024.0 * 1024.0)
-            val savedPath = exportToSaveDestination(fileToExport)
-            runCatching { tmp.delete() }
-            runCatching { trimmedFile?.delete() }
+            // 1. 高速ダイレクト書き出し（API 26+: 無劣化カット結果を最終保存先へ直接出力して2重コピーを削減）
+            var savedPath: String? = null
+            var exportedTrimmed = false
+            var exportedBytes = tmp.length()
+            var lastExportError: String? = null
+
+            if (shouldTrim && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                finalizingStageLabel = "無劣化カット＆直接保存中..."
+                updateProgressNotification("💾 無劣化カットしながら保存中...")
+                val directRes = exportTrimmedDirectly(tmp, trimStartUs, trimEndUs)
+                if (directRes != null) {
+                    savedPath = directRes.first
+                    exportedBytes = directRes.second.takeIf { it > 1024L } ?: tmp.length()
+                    exportedTrimmed = true
+                }
+            }
+
+            // 2. フォールバック（直接書き出し非対応SAFやトリム不要時：大容量512KBバッファで高速コピー）
+            if (savedPath == null) {
+                var fileToExport = tmp
+                var trimmedFile: File? = null
+                if (shouldTrim) {
+                    // 空き容量が元ファイルの1.25倍以上ある場合のみキャッシュ内トリミングを実行
+                    val freeBytes = runCatching { cacheDir.usableSpace }.getOrDefault(0L)
+                    if (freeBytes > (tmp.length() * 1.25).toLong()) {
+                        finalizingStageLabel = "無音・黒画面を無劣化カット中..."
+                        updateProgressNotification("💾 無音・黒画面を無劣化カット中...")
+                        val candidate = File(cacheDir, "lunar_rec_trim_${System.currentTimeMillis()}.mp4")
+                        if (trimMp4Lossless(tmp, candidate, trimStartUs, trimEndUs)) {
+                            trimmedFile = candidate
+                            fileToExport = candidate
+                            exportedTrimmed = true
+                        } else {
+                            runCatching { candidate.delete() }
+                        }
+                    }
+                }
+                finalizingStageLabel = "保存先へ高速書き出し中..."
+                updateProgressNotification("💾 保存先へ書き出し中...")
+                val exportRes = exportToSaveDestination(fileToExport)
+                savedPath = exportRes.first
+                lastExportError = exportRes.second
+                exportedBytes = fileToExport.length()
+                if (savedPath != null) {
+                    runCatching { trimmedFile?.delete() }
+                } else {
+                    // 保存失敗時は中間トリムのみ消し、元ファイルは絶対に消さず退避する
+                    runCatching { trimmedFile?.delete() }
+                }
+            }
+
             if (savedPath != null) {
+                // 保存成功を確認してから元の一時ファイルを削除
+                runCatching { tmp.delete() }
+                val sizeMb = exportedBytes.toDouble() / (1024.0 * 1024.0)
+                val trimNote = if (exportedTrimmed && cutTotalSec > 0.0) {
+                    String.format(Locale.US, " / 無音・黒画面 %.1f秒を無劣化カット", cutTotalSec)
+                } else ""
                 val infoLine = String.format(Locale.US, "%s %.1fMB%s", activeCodecLabel, sizeMb, trimNote)
                 val msg = "$reason\n($infoLine)\n保存先: $savedPath"
                 lastSavedEventMessage = msg
                 showToast(msg)
             } else {
-                lastSavedEventMessage = "録画ファイルの保存に失敗しました"
-                showToast("録画ファイルの保存に失敗しました")
+                // データ消失防止：保存に失敗したらアプリ内の保護フォルダへ退避
+                val rescued = rescueUnsavedRecording(tmp)
+                val errDetail = lastExportError?.let { " ($it)" }.orEmpty()
+                val msg = if (rescued != null) {
+                    "保存先への書き出しに失敗しました$errDetail\n元データはアプリ内に保護済み: ${rescued.name}"
+                } else {
+                    "録画ファイルの保存に失敗しました$errDetail"
+                }
+                lastSavedEventMessage = msg
+                showToast(msg)
             }
         } else {
-            runCatching { tmp?.delete() }
-            if (saveFile) {
-                lastSavedEventMessage = "録画データが短すぎるため保存されませんでした"
-                showToast("録画データが短すぎるため保存されませんでした")
+            val hasBigTmp = tmp != null && tmp.exists() && tmp.length() > 100_000L
+            if (saveFile && hasBigTmp && tmp != null) {
+                val rescued = rescueUnsavedRecording(tmp)
+                val errText = muxErrorMsg?.let { " ($it)" }.orEmpty()
+                val msg = if (rescued != null) {
+                    "MP4の確定時にエラーが発生しました$errText\n元データを保護済み: ${rescued.name}"
+                } else {
+                    "MP4の確定に失敗しました$errText"
+                }
+                lastSavedEventMessage = msg
+                showToast(msg)
+            } else {
+                runCatching { tmp?.delete() }
+                if (saveFile) {
+                    val errText = muxErrorMsg?.let { " ($it)" }.orEmpty()
+                    lastSavedEventMessage = "録画データが短すぎるため保存されませんでした$errText"
+                    showToast(lastSavedEventMessage!!)
+                }
             }
         }
     }
 
-    private fun exportToSaveDestination(srcFile: File): String? {
+    private fun rescueUnsavedRecording(srcFile: File): File? {
+        return runCatching {
+            val dir = File(filesDir, "unsaved_recordings").apply { if (!exists()) mkdirs() }
+            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val dst = File(dir, "${recordTitle}_${ts}_rescue.mp4")
+            if (srcFile.renameTo(dst)) dst else {
+                FileInputStream(srcFile).use { input ->
+                    FileOutputStream(dst).use { out ->
+                        copyStreamFast(input, out, srcFile.length(), "保護退避中")
+                    }
+                }
+                runCatching { srcFile.delete() }
+                dst
+            }
+        }.getOrNull()
+    }
+
+    private fun copyStreamFast(
+        input: java.io.InputStream,
+        out: java.io.OutputStream,
+        totalBytes: Long,
+        stagePrefix: String
+    ) {
+        val buf = ByteArray(512 * 1024)
+        var copied = 0L
+        var lastReportMs = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            copied += n
+            val now = System.currentTimeMillis()
+            if (totalBytes > 0L && now - lastReportMs >= 1200L) {
+                lastReportMs = now
+                val pct = ((copied * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                finalizingStageLabel = "$stagePrefix ${pct}%"
+                updateProgressNotification("💾 $stagePrefix (${pct}%)")
+            }
+        }
+        out.flush()
+    }
+
+    private fun exportTrimmedDirectly(
+        srcFile: File,
+        startUs: Long,
+        endUs: Long
+    ): Pair<String, Long>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "${recordTitle}_$ts.mp4"
+
+        // 1. カスタムSAFフォルダへ直接無劣化トリム書き出しを試行
         val treeStr = saveTreeUriStr
         if (treeStr.isNotEmpty()) {
-            val savedCustom = runCatching {
+            var createdUri: Uri? = null
+            val okCustom = runCatching {
                 val treeUri = Uri.parse(treeStr)
                 val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
                 val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
-                val createdUri = DocumentsContract.createDocument(
+                createdUri = DocumentsContract.createDocument(
                     contentResolver,
                     parentDocUri,
                     "video/mp4",
                     fileName
                 ) ?: return@runCatching null
-                contentResolver.openOutputStream(createdUri)?.use { out ->
-                    FileInputStream(srcFile).use { input ->
-                        input.copyTo(out)
-                    }
-                } ?: return@runCatching null
-                "$saveFolderLabel/$fileName"
+                val uri = createdUri!!
+                val pfd = contentResolver.openFileDescriptor(uri, "rw") ?: return@runCatching null
+                pfd.use { fdHolder ->
+                    val trimmed = trimMp4LosslessToFd(srcFile, fdHolder.fileDescriptor, startUs, endUs)
+                    if (!trimmed) return@runCatching null
+                    val outSize = runCatching { fdHolder.statSize }.getOrDefault(-1L)
+                    "$saveFolderLabel/$fileName" to outSize
+                }
             }.getOrNull()
-            if (savedCustom != null) {
-                return savedCustom
+            if (okCustom != null) {
+                return okCustom
+            } else if (createdUri != null) {
+                runCatching { DocumentsContract.deleteDocument(contentResolver, createdUri!!) }
             }
         }
-        val fallbackName = exportToDownloads(srcFile)
-        return fallbackName?.let { "Downloads/$it" }
+
+        // 2. Downloads (MediaStore) へ直接無劣化トリム書き出し
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var insertedUri: Uri? = null
+            val okDl = runCatching {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                insertedUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return@runCatching null
+                val uri = insertedUri!!
+                val pfd = contentResolver.openFileDescriptor(uri, "rw") ?: return@runCatching null
+                val outSize = pfd.use { fdHolder ->
+                    val trimmed = trimMp4LosslessToFd(srcFile, fdHolder.fileDescriptor, startUs, endUs)
+                    if (!trimmed) return@runCatching null
+                    runCatching { fdHolder.statSize }.getOrDefault(-1L)
+                }
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                "Downloads/$fileName" to outSize
+            }.getOrNull()
+            if (okDl != null) {
+                return okDl
+            } else if (insertedUri != null) {
+                runCatching { contentResolver.delete(insertedUri!!, null, null) }
+            }
+        }
+        return null
     }
 
-    private fun exportToDownloads(srcFile: File): String? {
+    private fun exportToSaveDestination(srcFile: File): Pair<String?, String?> {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "${recordTitle}_$ts.mp4"
-        return runCatching {
+        var customErr: String? = null
+        val treeStr = saveTreeUriStr
+        if (treeStr.isNotEmpty()) {
+            var createdUri: Uri? = null
+            val savedCustom = try {
+                val treeUri = Uri.parse(treeStr)
+                val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                createdUri = DocumentsContract.createDocument(
+                    contentResolver,
+                    parentDocUri,
+                    "video/mp4",
+                    fileName
+                )
+                if (createdUri != null) {
+                    val outStream = contentResolver.openOutputStream(createdUri!!)
+                    if (outStream != null) {
+                        outStream.use { out ->
+                            FileInputStream(srcFile).use { input ->
+                                copyStreamFast(input, out, srcFile.length(), "保存先へ書き出し中")
+                            }
+                        }
+                        "$saveFolderLabel/$fileName"
+                    } else {
+                        customErr = "openOutputStream null"
+                        null
+                    }
+                } else {
+                    customErr = "createDocument null"
+                    null
+                }
+            } catch (t: Throwable) {
+                customErr = t.message ?: t.javaClass.simpleName
+                if (createdUri != null) {
+                    runCatching { DocumentsContract.deleteDocument(contentResolver, createdUri!!) }
+                }
+                null
+            }
+            if (savedCustom != null) {
+                return savedCustom to null
+            }
+        }
+        val (fallbackName, dlErr) = exportToDownloads(srcFile)
+        return if (fallbackName != null) {
+            "Downloads/$fallbackName" to null
+        } else {
+            null to (dlErr ?: customErr)
+        }
+    }
+
+    private fun exportToDownloads(srcFile: File): Pair<String?, String?> {
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = "${recordTitle}_$ts.mp4"
+        var insertedUri: Uri? = null
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -1109,17 +1340,19 @@ class FocusVideoRecordService : Service() {
                     put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: return null
-                contentResolver.openOutputStream(uri)?.use { out ->
+                insertedUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                val uri = insertedUri ?: return null to "MediaStore insert failed"
+                val outStream = contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("MediaStore openOutputStream null")
+                outStream.use { out ->
                     FileInputStream(srcFile).use { input ->
-                        input.copyTo(out)
+                        copyStreamFast(input, out, srcFile.length(), "Downloadsへ書き出し中")
                     }
                 }
                 values.clear()
                 values.put(MediaStore.Downloads.IS_PENDING, 0)
                 contentResolver.update(uri, values, null, null)
-                fileName
+                fileName to null
             } else {
                 @Suppress("DEPRECATION")
                 val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -1127,12 +1360,17 @@ class FocusVideoRecordService : Service() {
                 val dst = File(dir, fileName)
                 FileInputStream(srcFile).use { input ->
                     FileOutputStream(dst).use { out ->
-                        input.copyTo(out)
+                        copyStreamFast(input, out, srcFile.length(), "Downloadsへ書き出し中")
                     }
                 }
-                fileName
+                fileName to null
             }
-        }.getOrNull()
+        } catch (t: Throwable) {
+            if (insertedUri != null) {
+                runCatching { contentResolver.delete(insertedUri!!, null, null) }
+            }
+            null to (t.message ?: t.javaClass.simpleName)
+        }
     }
 
     private fun scheduleSmartGateOpen(initialDelayMs: Long) {
@@ -1153,10 +1391,36 @@ class FocusVideoRecordService : Service() {
     /**
      * 再エンコードなし（無劣化・高速）で先頭／末尾の無音・黒画面区間をカットして新MP4を生成する。
      */
+    private fun trimMp4LosslessToFd(
+        srcFile: File,
+        dstFd: java.io.FileDescriptor,
+        startUs: Long,
+        endUs: Long
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        return runTrimMp4Lossless(srcFile, startUs, endUs) {
+            MediaMuxer(dstFd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        }
+    }
+
     private fun trimMp4Lossless(srcFile: File, dstFile: File, startUs: Long, endUs: Long): Boolean {
+        val ok = runTrimMp4Lossless(srcFile, startUs, endUs) {
+            MediaMuxer(dstFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        }
+        return ok && dstFile.exists() && dstFile.length() > 1024L
+    }
+
+    private fun runTrimMp4Lossless(
+        srcFile: File,
+        startUs: Long,
+        endUs: Long,
+        muxerFactory: () -> MediaMuxer
+    ): Boolean {
         val extractor = MediaExtractor()
         var outMuxer: MediaMuxer? = null
         var muxStarted = false
+        var muxStoppedOk = false
+        val spanUs = (endUs - startUs).coerceAtLeast(1L)
         return try {
             extractor.setDataSource(srcFile.absolutePath)
             var srcVideoTrack = -1
@@ -1164,7 +1428,7 @@ class FocusVideoRecordService : Service() {
             var dstVideoTrack = -1
             var dstAudioTrack = -1
 
-            outMuxer = MediaMuxer(dstFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            outMuxer = muxerFactory()
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
@@ -1181,8 +1445,10 @@ class FocusVideoRecordService : Service() {
             outMuxer.start()
             muxStarted = true
 
-            val buf = ByteBuffer.allocateDirect(1024 * 1024)
+            // 4MB buffer so high-detail 1080p HEVC keyframes never overflow
+            val buf = ByteBuffer.allocateDirect(4 * 1024 * 1024)
             val info = MediaCodec.BufferInfo()
+            var lastProgressMs = 0L
 
             // 1. Video track (seek to keyframe <= startUs so trimmed MP4 starts cleanly on an I-frame)
             extractor.selectTrack(srcVideoTrack)
@@ -1206,6 +1472,13 @@ class FocusVideoRecordService : Service() {
                 }
                 info.set(0, sampleSize, outPts, muxFlags)
                 outMuxer.writeSampleData(dstVideoTrack, buf, info)
+                val now = System.currentTimeMillis()
+                if (now - lastProgressMs >= 1200L) {
+                    lastProgressMs = now
+                    val pct = (((pts - startUs).coerceAtLeast(0L) * 75L) / spanUs).toInt().coerceIn(0, 75)
+                    finalizingStageLabel = "無劣化カット＆保存中 ${pct}%"
+                    updateProgressNotification("💾 無劣化カット＆保存中 (${pct}%)")
+                }
                 extractor.advance()
             }
             extractor.unselectTrack(srcVideoTrack)
@@ -1231,11 +1504,23 @@ class FocusVideoRecordService : Service() {
                     lastA = outPts
                     info.set(0, sampleSize, outPts, 0)
                     outMuxer.writeSampleData(dstAudioTrack, buf, info)
+                    val now = System.currentTimeMillis()
+                    if (now - lastProgressMs >= 1200L) {
+                        lastProgressMs = now
+                        val pct = 75 + (((pts - actualStartUs).coerceAtLeast(0L) * 24L) / spanUs).toInt().coerceIn(0, 24)
+                        finalizingStageLabel = "無劣化カット＆保存中 ${pct}%"
+                        updateProgressNotification("💾 無劣化カット＆保存中 (${pct}%)")
+                    }
                     extractor.advance()
                 }
                 extractor.unselectTrack(srcAudioTrack)
             }
 
+            if (muxStarted) {
+                outMuxer.stop()
+                muxStoppedOk = true
+                muxStarted = false
+            }
             true
         } catch (_: Throwable) {
             false
@@ -1245,7 +1530,7 @@ class FocusVideoRecordService : Service() {
                 runCatching { outMuxer?.stop() }
             }
             runCatching { outMuxer?.release() }
-        } && dstFile.exists() && dstFile.length() > 1024L
+        } && muxStoppedOk
     }
 
     private fun openRecordingGate() {
