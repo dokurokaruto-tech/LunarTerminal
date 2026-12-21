@@ -96,6 +96,8 @@ class FocusVideoRecordService : Service() {
         const val EXTRA_QUALITY_PRESET = "quality_preset"
         const val EXTRA_SAVE_TREE_URI = "save_tree_uri"
         const val EXTRA_SAVE_FOLDER_LABEL = "save_folder_label"
+        const val EXTRA_IMMEDIATE_START = "immediate_start"
+        const val EXTRA_DISABLE_LEADING_TRIM = "disable_leading_trim"
         const val PRESET_BALANCED = "balanced"
         const val PRESET_HIGH = "high"
         const val PRESET_ASMR = "asmr"
@@ -212,6 +214,8 @@ class FocusVideoRecordService : Service() {
     private var recordTitle: String = "LunarVideo"
     private var startTimeNs: Long = 0L
     private var autoStopSilence: Boolean = true
+    private var immediateStart: Boolean = false
+    private var disableLeadingTrim: Boolean = false
     private var lockVolume: Boolean = false
     private var savedStreamVolume: Int = -1
 
@@ -277,6 +281,8 @@ class FocusVideoRecordService : Service() {
         val cropH = intent.getIntExtra(EXTRA_CROP_HEIGHT, screenH).coerceIn(64, screenH - cropTop)
         autoStopSilence = intent.getBooleanExtra(EXTRA_AUTO_STOP_SILENCE, true)
         autoStopSilenceLive = autoStopSilence
+        immediateStart = intent.getBooleanExtra(EXTRA_IMMEDIATE_START, false)
+        disableLeadingTrim = intent.getBooleanExtra(EXTRA_DISABLE_LEADING_TRIM, false)
         val autoHeadsetVol = intent.getBooleanExtra(EXTRA_AUTO_HEADSET_VOL, true)
         lockVolume = intent.getBooleanExtra(EXTRA_LOCK_VOLUME, false)
         savedStreamVolume = -1
@@ -406,9 +412,19 @@ class FocusVideoRecordService : Service() {
             isWaitingForPlayback = true
             startedAtMs = 0L
             outputResolutionLabel = "${outW}×${outH} $activeCodecLabel"
-            if (!expectAudioTrack) {
+            if (immediateStart) {
+                // UIゼロ専用プレーヤー／同一オリジン<video>：冒頭無音でも0秒から即録画開始
+                mainHandler.postDelayed({ openRecordingGate() }, 250L)
+            } else if (!expectAudioTrack) {
                 // No audio track: open gate after 1.5s for dialog fade
                 mainHandler.postDelayed({ openRecordingGate() }, 1500L)
+            } else {
+                // 冒頭1〜2分が無音静止画の待機パートでも取りこぼさないよう、最大3.5秒で確実に録画開始
+                mainHandler.postDelayed({
+                    if (!stopping.get() && !recordingGateOpen && isRecording) {
+                        scheduleSmartGateOpen(200L)
+                    }
+                }, 3500L)
             }
             // 映像への映り込み防止のため待機中Toastは出さず、通知とフォーカスドックのみで状態を示す
         } catch (t: Throwable) {
@@ -1041,7 +1057,7 @@ class FocusVideoRecordService : Service() {
                     expectAudioTrack && firstActiveAudioPtsUs >= 0L -> firstActiveAudioPtsUs
                     else -> 0L
                 }
-                if (firstContentUs > 800_000L) {
+                if (!disableLeadingTrim && firstContentUs > 800_000L) {
                     trimStartUs = (firstContentUs - 200_000L).coerceAtLeast(0L)
                 }
 

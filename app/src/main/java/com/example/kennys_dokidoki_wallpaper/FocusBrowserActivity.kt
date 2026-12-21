@@ -2378,7 +2378,9 @@ class FocusBrowserActivity : AppCompatActivity() {
         val heightPx: Int,
         val autoStopSilence: Boolean,
         val lockVolume: Boolean,
-        val title: String
+        val title: String,
+        val immediateStart: Boolean = false,
+        val disableLeadingTrim: Boolean = true
     )
 
     private var pendingRecordCrop: PendingVideoRecordCrop? = null
@@ -2386,6 +2388,19 @@ class FocusBrowserActivity : AppCompatActivity() {
     private var browserTopBar: View? = null
     private var recordFullscreenMode: Boolean = false
     private var pendingAutoPlayTap: Boolean = false
+    private var cleanRecordPlayerActive: Boolean = false
+    private var pendingCleanPlayerPlayback: Boolean = false
+    private var cleanRecordContainer: FrameLayout? = null
+    private var cleanRecordVideoView: android.widget.VideoView? = null
+    private var cleanRecordMediaPlayer: android.media.MediaPlayer? = null
+
+    private fun isRecordingSessionActive(): Boolean =
+        FocusVideoRecordService.isRecording ||
+            FocusVideoRecordService.isFinalizing ||
+            recordingFocusActive ||
+            recordFullscreenMode ||
+            cleanRecordPlayerActive ||
+            pendingRecordCrop != null
     private var recordingFocusActive: Boolean = false
     private var recordingCropTopPx: Int = 0
     private var recordingCropBottomPx: Int = 0
@@ -2559,7 +2574,7 @@ class FocusBrowserActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         FocusDetoxStore.isFocusBrowserForeground = true
-        if (recordFullscreenMode || customFullscreenView != null) {
+        if (recordFullscreenMode || customFullscreenView != null || cleanRecordPlayerActive) {
             applyTrueImmersiveFullscreen(true)
         }
         updateDetoxUi()
@@ -2570,7 +2585,7 @@ class FocusBrowserActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && (recordFullscreenMode || customFullscreenView != null)) {
+        if (hasFocus && (recordFullscreenMode || customFullscreenView != null || cleanRecordPlayerActive)) {
             applyTrueImmersiveFullscreen(true)
         }
     }
@@ -3030,11 +3045,13 @@ class FocusBrowserActivity : AppCompatActivity() {
                     ) {
                         handler.post {
                             updateAdBlockBadge()
-                            Toast.makeText(
-                                this@FocusBrowserActivity,
-                                "🛡️ 勝手なリダイレクトを阻止しました",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            if (!isRecordingSessionActive()) {
+                                Toast.makeText(
+                                    this@FocusBrowserActivity,
+                                    "🛡️ 勝手なリダイレクトを阻止しました",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         }
                         return true
                     }
@@ -3172,11 +3189,13 @@ class FocusBrowserActivity : AppCompatActivity() {
                                         isPopup = true
                                     )
                                 ) {
-                                    Toast.makeText(
-                                        this@FocusBrowserActivity,
-                                        "🛡️ 広告ポップアップを阻止しました",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
+                                    if (!isRecordingSessionActive()) {
+                                        Toast.makeText(
+                                            this@FocusBrowserActivity,
+                                            "🛡️ 広告ポップアップを阻止しました",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
                                 } else {
                                     navigateToUrl(popupUrl)
                                 }
@@ -4419,9 +4438,11 @@ class FocusBrowserActivity : AppCompatActivity() {
                         topPx = cropTop,
                         widthPx = cropW,
                         heightPx = cropH,
-                        autoStopSilence = true,
+                        autoStopSilence = isIframe,
                         lockVolume = false,
-                        title = title
+                        title = title,
+                        immediateStart = !isIframe,
+                        disableLeadingTrim = true
                     )
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                         ContextCompat.checkSelfPermission(
@@ -4482,11 +4503,28 @@ class FocusBrowserActivity : AppCompatActivity() {
             putExtra(FocusVideoRecordService.EXTRA_QUALITY_PRESET, FocusDetoxStore.getRecordPreset(this@FocusBrowserActivity))
             putExtra(FocusVideoRecordService.EXTRA_SAVE_TREE_URI, FocusDetoxStore.getRecordSaveTreeUri(this@FocusBrowserActivity))
             putExtra(FocusVideoRecordService.EXTRA_SAVE_FOLDER_LABEL, FocusDetoxStore.getRecordSaveFolderLabel(this@FocusBrowserActivity))
+            putExtra(FocusVideoRecordService.EXTRA_IMMEDIATE_START, crop.immediateStart)
+            putExtra(FocusVideoRecordService.EXTRA_DISABLE_LEADING_TRIM, crop.disableLeadingTrim)
         }
         ContextCompat.startForegroundService(this, intent)
         enterRecordingFocusMode(crop, screenH)
         updateMediaBadge()
-        if (pendingAutoPlayTap) {
+        if (pendingCleanPlayerPlayback) {
+            pendingCleanPlayerPlayback = false
+            handler.postDelayed({
+                if (cleanRecordPlayerActive && FocusVideoRecordService.isRecording) {
+                    runCatching {
+                        cleanRecordMediaPlayer?.seekTo(0)
+                        cleanRecordMediaPlayer?.start()
+                    }.onFailure {
+                        runCatching {
+                            cleanRecordVideoView?.seekTo(0)
+                            cleanRecordVideoView?.start()
+                        }
+                    }
+                }
+            }, 280L)
+        } else if (pendingAutoPlayTap) {
             pendingAutoPlayTap = false
             scheduleAutoPlayCenterTaps()
         }
@@ -4536,15 +4574,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             }
         }, 550L)
 
-        // 2. 音声がまだ1度も検知されていない場合のみ、最大1回だけ追加タップ（再生中なら絶対タップしない！）
-        handler.postDelayed({
-            if (FocusVideoRecordService.isRecording &&
-                FocusVideoRecordService.isWaitingForPlayback &&
-                !FocusVideoRecordService.hasDetectedPlaybackAudio
-            ) {
-                dispatchWebViewCenterTap()
-            }
-        }, 2600L)
+        // 冒頭が無音静止画の待機パートでも誤って一時停止させないよう、2回目の自動タップは行わない
     }
 
     private fun enterRecordingFocusMode(crop: PendingVideoRecordCrop, screenH: Int) {
@@ -4553,10 +4583,10 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingCropBottomPx = (crop.topPx + crop.heightPx).coerceAtMost(screenH)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (recordFullscreenMode || customFullscreenView != null) {
+        if (recordFullscreenMode || customFullscreenView != null || cleanRecordPlayerActive) {
             applyTrueImmersiveFullscreen(true)
             handler.postDelayed({
-                if (recordFullscreenMode || customFullscreenView != null) {
+                if (recordFullscreenMode || customFullscreenView != null || cleanRecordPlayerActive) {
                     applyTrueImmersiveFullscreen(true)
                 }
             }, 250L)
@@ -4739,6 +4769,7 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun exitRecordingFocusMode() {
+        teardownCleanRecordPlayer()
         recordingFocusActive = false
         recordingDockVisible = false
         handler.removeCallbacks(recordingDockHideRunnable)
@@ -4872,7 +4903,205 @@ class FocusBrowserActivity : AppCompatActivity() {
         )
     }
 
+    private fun pickBestCleanPlayableStream(): DetectedMediaItem? {
+        val candidates = sniffedMediaUrls.values.filter { item ->
+            val u = item.url.lowercase(Locale.US)
+            val isPlayableKind = item.kind == "HLS動画 (m3u8)" ||
+                item.kind == "MP4動画" ||
+                item.kind == "WebM動画" ||
+                item.kind == "MOV動画"
+            val looksLikeAdOrPreview = u.contains("doubleclick") ||
+                u.contains("googlesyndication") ||
+                u.contains("/ads/") ||
+                u.contains("preview") ||
+                u.contains("thumb") ||
+                u.contains("sprite")
+            isPlayableKind && !looksLikeAdOrPreview
+        }
+        if (candidates.isEmpty()) return null
+        return candidates.firstOrNull { it.kind == "HLS動画 (m3u8)" && it.url.lowercase(Locale.US).contains("master") }
+            ?: candidates.firstOrNull { it.kind == "HLS動画 (m3u8)" }
+            ?: candidates.firstOrNull { it.kind == "MP4動画" }
+            ?: candidates.firstOrNull()
+    }
+
+    private fun teardownCleanRecordPlayer() {
+        cleanRecordPlayerActive = false
+        pendingCleanPlayerPlayback = false
+        runCatching { cleanRecordMediaPlayer?.stop() }
+        cleanRecordMediaPlayer = null
+        runCatching { cleanRecordVideoView?.stopPlayback() }
+        cleanRecordVideoView = null
+        if (::rootFrame.isInitialized) {
+            cleanRecordContainer?.let { rootFrame.removeView(it) }
+        }
+        cleanRecordContainer = null
+    }
+
+    private fun startCleanPlayerVideoRecord(stream: DetectedMediaItem) {
+        if (!::rootFrame.isInitialized || !::webView.isInitialized) {
+            startWebViewAutoVideoRecord()
+            return
+        }
+        teardownCleanRecordPlayer()
+        // Pause background WebView videos so audio never doubles
+        webView.evaluateJavascript(
+            "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(_){}})();",
+            null
+        )
+
+        cleanRecordPlayerActive = true
+        recordFullscreenMode = true
+        pendingCleanPlayerPlayback = true
+        browserTopBar?.visibility = View.GONE
+        if (::progressBar.isInitialized) progressBar.visibility = View.GONE
+        applyTrueImmersiveFullscreen(true)
+
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val vv = android.widget.VideoView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+        }
+        container.addView(vv)
+        rootFrame.addView(container)
+        cleanRecordContainer = container
+        cleanRecordVideoView = vv
+
+        var handled = false
+        val fallbackToWebView = {
+            if (!handled) {
+                handled = true
+                teardownCleanRecordPlayer()
+                startWebViewAutoVideoRecord()
+            }
+        }
+
+        // Timeout guard: if stream doesn't prepare within 6.5s (e.g. token/CORS protected), fallback seamlessly
+        handler.postDelayed({
+            if (!handled && cleanRecordPlayerActive && pendingRecordCrop == null && !FocusVideoRecordService.isRecording) {
+                fallbackToWebView()
+            }
+        }, 6500L)
+
+        vv.setOnErrorListener { _, _, _ ->
+            handler.post { fallbackToWebView() }
+            true
+        }
+
+        vv.setOnCompletionListener {
+            handler.post {
+                if (FocusVideoRecordService.isRecording) {
+                    FocusVideoRecordService.requestStop(
+                        this@FocusBrowserActivity,
+                        "専用プレーヤーの再生終了を検知して自動保存しました"
+                    )
+                }
+            }
+        }
+
+        vv.setOnPreparedListener { mp ->
+            if (handled || !cleanRecordPlayerActive) return@setOnPreparedListener
+            handled = true
+            cleanRecordMediaPlayer = mp
+            val vwRaw = mp.videoWidth
+            val vhRaw = mp.videoHeight
+            val safeAspect = if (vwRaw > 0 && vhRaw > 0) {
+                (vwRaw.toDouble() / vhRaw.toDouble()).coerceIn(0.3, 3.5)
+            } else {
+                16.0 / 9.0
+            }
+            // Hold at 0.00s until MediaProjection permission is granted
+            runCatching { mp.seekTo(0) }
+
+            requestedOrientation = when {
+                safeAspect >= 1.15 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                safeAspect <= 0.88 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                else -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            }
+            applyTrueImmersiveFullscreen(true)
+
+            handler.postDelayed({
+                if (isFinishing || isDestroyed || !cleanRecordPlayerActive) return@postDelayed
+                applyTrueImmersiveFullscreen(true)
+                val loc = IntArray(2)
+                container.getLocationOnScreen(loc)
+                val cw = container.width.coerceAtLeast(128)
+                val ch = container.height.coerceAtLeast(128)
+                val containerAspect = cw.toDouble() / ch.toDouble()
+                val cropW: Int
+                val cropH: Int
+                if (containerAspect > safeAspect) {
+                    cropH = ch
+                    cropW = (ch * safeAspect).toInt().coerceIn(64, cw)
+                } else {
+                    cropW = cw
+                    cropH = (cw / safeAspect).toInt().coerceIn(64, ch)
+                }
+                val cropLeft = (loc[0] + (cw - cropW) / 2).coerceAtLeast(0)
+                val cropTop = (loc[1] + (ch - cropH) / 2).coerceAtLeast(0)
+                val title = webView.title?.takeIf { it.isNotBlank() }
+                    ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
+
+                pendingRecordCrop = PendingVideoRecordCrop(
+                    leftPx = cropLeft,
+                    topPx = cropTop,
+                    widthPx = cropW,
+                    heightPx = cropH,
+                    autoStopSilence = false,
+                    lockVolume = false,
+                    title = title,
+                    immediateStart = true,
+                    disableLeadingTrim = true
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    ContextCompat.checkSelfPermission(
+                        this@FocusBrowserActivity,
+                        Manifest.permission.RECORD_AUDIO
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else {
+                    launchScreenCaptureIntent()
+                }
+            }, 480L)
+        }
+
+        val headers = LinkedHashMap<String, String>()
+        val ua = runCatching { webView.settings.userAgentString }.getOrNull().orEmpty()
+        if (ua.isNotBlank()) headers["User-Agent"] = ua
+        val ref = stream.referer.ifBlank { webView.url.orEmpty() }
+        if (ref.isNotBlank()) headers["Referer"] = ref
+        if (stream.origin.isNotBlank()) headers["Origin"] = stream.origin
+        val cookies = runCatching { CookieManager.getInstance().getCookie(stream.url) }.getOrNull().orEmpty()
+        if (cookies.isNotBlank()) headers["Cookie"] = cookies
+
+        runCatching {
+            vv.setVideoURI(Uri.parse(stream.url), headers)
+        }.onFailure {
+            fallbackToWebView()
+        }
+    }
+
     private fun startOneTapAutoVideoRecord() {
+        if (!::webView.isInitialized) return
+        val cleanStream = pickBestCleanPlayableStream()
+        if (cleanStream != null) {
+            startCleanPlayerVideoRecord(cleanStream)
+            return
+        }
+        startWebViewAutoVideoRecord()
+    }
+
+    private fun startWebViewAutoVideoRecord() {
         if (!::webView.isInitialized) return
         recordCleanCssInjected = true
         val autoJs = """
