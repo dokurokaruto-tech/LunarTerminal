@@ -107,7 +107,9 @@ private data class DetectedMediaItem(
     val url: String,
     val kind: String,
     val source: String,
-    val detail: String = ""
+    val detail: String = "",
+    val referer: String = "",
+    val origin: String = ""
 )
 
 /**
@@ -764,6 +766,7 @@ object FocusAdBlockEngine {
     var currentPageHost: String = ""
 
     private val pageBlockedCount = AtomicInteger(0)
+    private val logLock = Any()
     private val recentLog = CopyOnWriteArrayList<AdBlockLogItem>()
     private val sessionNetLog = CopyOnWriteArrayList<SessionNetLogItem>()
     private val redirectLog = CopyOnWriteArrayList<RedirectLogItem>()
@@ -954,7 +957,7 @@ object FocusAdBlockEngine {
     fun resetPageStats(pageUrl: String?) {
         currentPageHost = normalizeHost(pageUrl)
         pageBlockedCount.set(0)
-        recentLog.clear()
+        synchronized(logLock) { recentLog.clear() }
     }
 
     fun getPageBlockedCount(): Int = pageBlockedCount.get()
@@ -992,8 +995,10 @@ object FocusAdBlockEngine {
     }
 
     fun clearDiagnosticLogs() {
-        sessionNetLog.clear()
-        redirectLog.clear()
+        synchronized(logLock) {
+            sessionNetLog.clear()
+            redirectLog.clear()
+        }
     }
 
     fun recordRedirectEvent(
@@ -1003,19 +1008,21 @@ object FocusAdBlockEngine {
         hasGesture: Boolean,
         blocked: Boolean
     ) {
-        redirectLog.add(
-            0,
-            RedirectLogItem(
-                timestampMs = System.currentTimeMillis(),
-                eventType = eventType,
-                fromUrl = fromUrl,
-                toUrl = toUrl,
-                hasGesture = hasGesture,
-                blocked = blocked
+        synchronized(logLock) {
+            redirectLog.add(
+                0,
+                RedirectLogItem(
+                    timestampMs = System.currentTimeMillis(),
+                    eventType = eventType,
+                    fromUrl = fromUrl,
+                    toUrl = toUrl,
+                    hasGesture = hasGesture,
+                    blocked = blocked
+                )
             )
-        )
-        while (redirectLog.size > 60) {
-            redirectLog.removeAt(redirectLog.size - 1)
+            while (redirectLog.size > 60) {
+                redirectLog.removeAt(redirectLog.size - 1)
+            }
         }
     }
 
@@ -1057,19 +1064,21 @@ object FocusAdBlockEngine {
     }
 
     private fun recordSessionNet(pageHost: String, reqHost: String, url: String, status: String, reason: String) {
-        sessionNetLog.add(
-            0,
-            SessionNetLogItem(
-                timestampMs = System.currentTimeMillis(),
-                pageHost = pageHost,
-                reqHost = reqHost,
-                url = url,
-                status = status,
-                reason = reason
+        synchronized(logLock) {
+            sessionNetLog.add(
+                0,
+                SessionNetLogItem(
+                    timestampMs = System.currentTimeMillis(),
+                    pageHost = pageHost,
+                    reqHost = reqHost,
+                    url = url,
+                    status = status,
+                    reason = reason
+                )
             )
-        )
-        while (sessionNetLog.size > 250) {
-            sessionNetLog.removeAt(sessionNetLog.size - 1)
+            while (sessionNetLog.size > 250) {
+                sessionNetLog.removeAt(sessionNetLog.size - 1)
+            }
         }
     }
 
@@ -1224,9 +1233,11 @@ object FocusAdBlockEngine {
         pageBlockedCount.incrementAndGet()
         val p = prefs(context)
         p.edit().putLong(KEY_TOTAL_BLOCKED, p.getLong(KEY_TOTAL_BLOCKED, 0L) + 1L).apply()
-        recentLog.add(0, AdBlockLogItem(reqHost.ifEmpty { "unknown" }, requestUrl, reason, System.currentTimeMillis()))
-        while (recentLog.size > 60) {
-            recentLog.removeAt(recentLog.size - 1)
+        synchronized(logLock) {
+            recentLog.add(0, AdBlockLogItem(reqHost.ifEmpty { "unknown" }, requestUrl, reason, System.currentTimeMillis()))
+            while (recentLog.size > 60) {
+                recentLog.removeAt(recentLog.size - 1)
+            }
         }
         return WebResourceResponse(
             "text/plain",
@@ -1680,6 +1691,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                                 handler.post { updateAdBlockBadge() }
                                 return it
                             }
+                            inspectNetworkMediaRequest(u, request.requestHeaders, isServiceWorker = true)
                         }
                         return null
                     }
@@ -2213,7 +2225,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                             handler.post { updateAdBlockBadge() }
                             return blocked
                         }
-                        inspectNetworkMediaUrl(reqUrl)
+                        inspectNetworkMediaRequest(reqUrl, request?.requestHeaders, isServiceWorker = false)
                     }
                     return super.shouldInterceptRequest(view, request)
                 }
@@ -4532,8 +4544,44 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
     }
 
-    private fun inspectNetworkMediaUrl(url: String) {
+    private fun inspectNetworkMediaRequest(
+        url: String,
+        headers: Map<String, String>?,
+        isServiceWorker: Boolean
+    ) {
         val lower = url.lowercase(Locale.US)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
+
+        val headerValue = { key: String ->
+            headers?.entries?.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value.orEmpty()
+        }
+        val referer = headerValue("Referer")
+        val origin = headerValue("Origin")
+        val range = headerValue("Range")
+        val secFetchDest = headerValue("Sec-Fetch-Dest").lowercase(Locale.US)
+        val pathOnly = lower.substringBefore('?').substringBefore('#')
+
+        // Skip obvious non-media static assets & telemetry endpoints
+        val ignoredExts = listOf(
+            ".js", ".mjs", ".css", ".html", ".htm", ".json", ".xml", ".svg",
+            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".bmp",
+            ".woff", ".woff2", ".ttf", ".otf", ".eot", ".map", ".txt"
+        )
+        val isStaticNonMedia = ignoredExts.any { pathOnly.endsWith(it) } ||
+            lower.contains("/api/analytics") ||
+            lower.contains("/api/heatmap") ||
+            lower.contains("/api/qoe") ||
+            lower.contains("/cdn-cgi/")
+
+        val reqHost = runCatching { Uri.parse(url).host?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
+        val isPlayerReferer = referer.lowercase(Locale.US).let {
+            it.contains("abyssplayer") || it.contains("player.") || it.contains("/embed")
+        }
+        val looksLikeObfuscatedStream = !isStaticNonMedia && (
+            Regex("/[0-9a-z]{1,4}/[0-9a-z]{1,4}/[0-9a-z]{1,4}/[0-9a-f]{16,}\.[0-9]+\.[0-9]+$").containsMatchIn(pathOnly) ||
+                Regex("\.[0-9]{6,}\.[0-9]{1,3}$").containsMatchIn(pathOnly)
+            )
+
         val kind = when {
             lower.contains(".m3u8") -> "HLS動画 (m3u8)"
             lower.contains(".mpd") -> "DASH動画 (mpd)"
@@ -4543,14 +4591,23 @@ class FocusBrowserActivity : AppCompatActivity() {
             lower.contains(".mp3") || lower.contains("mime=audio/mpeg") -> "MP3音声"
             lower.contains(".m4a") || lower.contains("mime=audio/mp4") -> "M4A音声"
             lower.contains(".ogg") || lower.contains(".wav") -> "音声ファイル"
+            !isStaticNonMedia && secFetchDest == "video" -> "動画ストリーム"
+            !isStaticNonMedia && secFetchDest == "audio" -> "音声ストリーム"
+            !isStaticNonMedia && range.isNotBlank() -> "動画ストリーム (Range)"
+            looksLikeObfuscatedStream && (isServiceWorker || isPlayerReferer || reqHost.isNotEmpty()) ->
+                "動画ストリーム (拡張子偽装)"
             else -> return
         }
+
+        val srcTag = if (isServiceWorker) "SW" else "NET"
         val prevSize = sniffedMediaUrls.size
         sniffedMediaUrls[url] = DetectedMediaItem(
             url = url,
             kind = kind,
-            source = "NET",
-            detail = "通信から自動検出"
+            source = srcTag,
+            detail = if (referer.isNotBlank()) "Referer: $referer" else "通信から自動検出",
+            referer = referer,
+            origin = origin
         )
         if (sniffedMediaUrls.size != prevSize) {
             handler.post {
@@ -4700,7 +4757,11 @@ class FocusBrowserActivity : AppCompatActivity() {
             val menuItems = items.map { item ->
                 val isBlob = item.url.startsWith("blob:")
                 val badge = if (isBlob) "BLOB" else item.source
-                val badgeColor = if (item.source == "NET") AppleMusicSettingsUi.COLOR_ACCENT else AppleMusicSettingsUi.COLOR_BLUE
+                val badgeColor = when (item.source) {
+                    "SW" -> AppleMusicSettingsUi.COLOR_GREEN
+                    "NET" -> AppleMusicSettingsUi.COLOR_ACCENT
+                    else -> AppleMusicSettingsUi.COLOR_BLUE
+                }
                 AppleMenuItem(
                     title = "${item.kind}${if (isBlob) " (ストリーム)" else ""}",
                     subtitle = item.url.take(78),
@@ -4722,12 +4783,31 @@ class FocusBrowserActivity : AppCompatActivity() {
         val isBlob = item.url.startsWith("blob:")
         val actions = mutableListOf<AppleMenuItem>()
         if (!isBlob && (item.url.startsWith("http://") || item.url.startsWith("https://"))) {
+            val suggestedExt = when {
+                item.kind.contains("動画") -> ".mp4"
+                item.kind.contains("音声") -> ".mp3"
+                else -> null
+            }
             actions.add(
                 AppleMenuItem(
                     title = "⬇️ 端末にダウンロード保存",
-                    subtitle = "Downloads フォルダへ Cookie 付きで保存",
+                    subtitle = if (item.referer.isNotBlank()) {
+                        "Downloads へ Cookie・Referer 付きで保存"
+                    } else {
+                        "Downloads フォルダへ Cookie 付きで保存"
+                    },
                     accentColor = AppleMusicSettingsUi.COLOR_ACCENT,
-                    onClick = { enqueueDownload(item.url, webView.settings.userAgentString, null, null) }
+                    onClick = {
+                        enqueueDownload(
+                            url = item.url,
+                            userAgent = webView.settings.userAgentString,
+                            contentDisposition = null,
+                            mimeType = if (suggestedExt == ".mp4") "video/mp4" else null,
+                            refererOverride = item.referer,
+                            originOverride = item.origin,
+                            suggestedExt = suggestedExt
+                        )
+                    }
                 )
             )
         }
@@ -4760,7 +4840,10 @@ class FocusBrowserActivity : AppCompatActivity() {
         url: String,
         userAgent: String?,
         contentDisposition: String?,
-        mimeType: String?
+        mimeType: String?,
+        refererOverride: String? = null,
+        originOverride: String? = null,
+        suggestedExt: String? = null
     ) {
         runCatching {
             val req = DownloadManager.Request(Uri.parse(url))
@@ -4771,12 +4854,23 @@ class FocusBrowserActivity : AppCompatActivity() {
             if (!userAgent.isNullOrBlank()) {
                 req.addRequestHeader("User-Agent", userAgent)
             }
-            val currentPage = webView.url
-            if (!currentPage.isNullOrBlank()) {
-                req.addRequestHeader("Referer", currentPage)
+            val effectiveReferer = refererOverride?.takeIf { it.isNotBlank() } ?: webView.url
+            if (!effectiveReferer.isNullOrBlank()) {
+                req.addRequestHeader("Referer", effectiveReferer)
             }
-            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            if (!originOverride.isNullOrBlank()) {
+                req.addRequestHeader("Origin", originOverride)
+            }
+            var fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
                 .ifBlank { "lunar_media_${System.currentTimeMillis()}" }
+            if (!suggestedExt.isNullOrBlank()) {
+                val lowName = fileName.lowercase(Locale.US)
+                val hasMediaExt = listOf(".mp4", ".webm", ".mov", ".m3u8", ".mpd", ".mp3", ".m4a", ".ogg", ".wav")
+                    .any { lowName.endsWith(it) }
+                if (!hasMediaExt) {
+                    fileName = fileName.removeSuffix(".bin") + suggestedExt
+                }
+            }
             req.setTitle(fileName)
             req.setDescription("Lunar Browserからダウンロード")
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
