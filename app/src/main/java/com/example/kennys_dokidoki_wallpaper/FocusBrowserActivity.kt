@@ -4578,8 +4578,8 @@ class FocusBrowserActivity : AppCompatActivity() {
             it.contains("abyssplayer") || it.contains("player.") || it.contains("/embed")
         }
         val looksLikeObfuscatedStream = !isStaticNonMedia && (
-            Regex("/[0-9a-z]{1,4}/[0-9a-z]{1,4}/[0-9a-z]{1,4}/[0-9a-f]{16,}\.[0-9]+\.[0-9]+$").containsMatchIn(pathOnly) ||
-                Regex("\.[0-9]{6,}\.[0-9]{1,3}$").containsMatchIn(pathOnly)
+            Regex("""/[0-9a-z]{1,4}/[0-9a-z]{1,4}/[0-9a-z]{1,4}/[0-9a-f]{16,}\.[0-9]+\.[0-9]+$""").containsMatchIn(pathOnly) ||
+                Regex("""\.[0-9]{6,}\.[0-9]{1,3}$""").containsMatchIn(pathOnly)
             )
 
         val kind = when {
