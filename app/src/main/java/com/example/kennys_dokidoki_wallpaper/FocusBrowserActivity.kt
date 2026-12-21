@@ -57,6 +57,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.graphics.Shader
+import android.graphics.RenderEffect
 import android.widget.LinearLayout
 import android.widget.NumberPicker
 import android.widget.ProgressBar
@@ -664,9 +667,10 @@ class FocusBrowserActivity : AppCompatActivity() {
     private var cooldownPlayer: MediaPlayer? = null
     private var cooldownPlaying: Boolean = false
     private var cooldownDurationMs: Long = 0L
-    private var nativeCooldownDialog: androidx.appcompat.app.AppCompatDialog? = null
+    private var cooldownFullScreenView: FrameLayout? = null
     private var nativeCooldownProgressBar: ProgressBar? = null
-    private var nativeCooldownTimeView: TextView? = null
+    private var nativeCooldownElapsedView: TextView? = null
+    private var nativeCooldownRemainView: TextView? = null
     private val cooldownTicker = object : Runnable {
         override fun run() {
             val mp = cooldownPlayer
@@ -734,6 +738,10 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (cooldownFullScreenView != null) {
+                    cancelCooldownPlayback(silent = true)
+                    return
+                }
                 if (customFullscreenView != null) {
                     exitFullscreenVideo()
                     return
@@ -972,7 +980,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 dp(34)
             ).apply { marginEnd = dp(6) }
-            setOnClickListener { openDrawer() }
+            setOnClickListener { showEmergencyUnlockConfirmDialog() }
         }
         row1.addView(timerPillView)
 
@@ -1605,7 +1613,7 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         drawerDetoxStopBtn = AppleMusicSettingsUi.destructiveButton(this, "🎵 緊急解除（音楽クールダウン）") {
             closeDrawer()
-            showNativeCooldownDialog()
+            showEmergencyUnlockConfirmDialog()
         }.apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -1800,6 +1808,9 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun toggleDrawer() {
+        if (FocusDetoxStore.isDetoxActive(this)) {
+            return
+        }
         if (overlayOpen) {
             closeOverlayUi()
             return
@@ -2577,9 +2588,19 @@ class FocusBrowserActivity : AppCompatActivity() {
             }
             runCatching { mp.release() }
         }
+        dismissFullScreenCooldownView()
         if (!silent && ::overlayWebView.isInitialized && overlayOpen) {
             overlayWebView.evaluateJavascript("window.onCooldownCancelled && window.onCooldownCancelled();", null)
         }
+    }
+
+    private fun dismissFullScreenCooldownView() {
+        val v = cooldownFullScreenView ?: return
+        cooldownFullScreenView = null
+        nativeCooldownProgressBar = null
+        nativeCooldownElapsedView = null
+        nativeCooldownRemainView = null
+        runCatching { rootFrame.removeView(v) }
     }
 
     private fun notifyCooldownProgress(posMs: Long, durMs: Long, playing: Boolean) {
@@ -2593,8 +2614,8 @@ class FocusBrowserActivity : AppCompatActivity() {
             pb.max = durMs.toInt().coerceAtLeast(1)
             pb.progress = posMs.toInt().coerceIn(0, pb.max)
         }
-        nativeCooldownTimeView?.text =
-            "${formatTrackTime(posMs)}  /  残り -${formatTrackTime((durMs - posMs).coerceAtLeast(0L))}"
+        nativeCooldownElapsedView?.text = formatTrackTime(posMs)
+        nativeCooldownRemainView?.text = "-${formatTrackTime((durMs - posMs).coerceAtLeast(0L))}"
     }
 
     private fun formatTrackTime(ms: Long): String {
@@ -2606,8 +2627,6 @@ class FocusBrowserActivity : AppCompatActivity() {
 
     private fun completeCooldownDetoxUnlock() {
         cancelCooldownPlayback(silent = true)
-        nativeCooldownDialog?.dismiss()
-        nativeCooldownDialog = null
         FocusDetoxStore.stopDetox(this)
         blockBanner.visibility = View.GONE
         updateDetoxUi()
@@ -2619,76 +2638,327 @@ class FocusBrowserActivity : AppCompatActivity() {
         Toast.makeText(this, "🎵 完奏しました！デトックスを解除しました", Toast.LENGTH_LONG).show()
     }
 
-    private fun showNativeCooldownDialog() {
+    private fun showEmergencyUnlockConfirmDialog() {
+        if (!FocusDetoxStore.isDetoxActive(this)) return
+        val resolved = resolveCooldownAudio()
+        val infoBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(6), dp(4), dp(4))
+        }
+        infoBox.addView(TextView(this).apply {
+            text = "緊急解除を行うには、設定された音楽を全画面の音楽プレーヤーで最後まで聴き終える必要があります。"
+            textSize = 13.5f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+        infoBox.addView(TextView(this).apply {
+            text = "再生曲: ${resolved.title}\nアーティスト: ${resolved.artist}\n\n※ シークバーは操作できません。途中で画面を閉じると 00:00 にリセットされます。"
+            textSize = 12f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(10), 0, 0)
+        })
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "緊急停止の手順を開始しますか？",
+            subtitle = "「はい」を押すと全画面音楽プレーヤーで再生を開始します",
+            contentView = infoBox,
+            positiveLabel = "はい（開始する）",
+            negativeLabel = "いいえ（続ける）",
+            destructive = true,
+            onPositive = {
+                closeOverlayUi()
+                closeDrawer()
+                showFullScreenCooldownPlayer()
+            }
+        )
+    }
+
+    private fun showFullScreenCooldownPlayer() {
+        dismissFullScreenCooldownView()
+        val resolved = resolveCooldownAudio()
         val res = startCooldownPlaybackInternal()
         if (!res.optBoolean("ok", false)) {
             Toast.makeText(this, res.optString("error", "音源を再生できませんでした"), Toast.LENGTH_LONG).show()
             return
         }
-        val title = res.optString("title", "Clair de lune")
-        val artist = res.optString("artist", "Claude Debussy")
-        val dur = res.optLong("durationMs", 1000L)
+        val title = res.optString("title", resolved.title)
+        val artist = res.optString("artist", resolved.artist)
+        val durMs = res.optLong("durationMs", 1000L).coerceAtLeast(1000L)
 
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(8), dp(4), dp(4))
+        val artBitmap = runCatching {
+            val path = resolved.artPath
+            if (!path.isNullOrBlank() && File(path).exists()) BitmapFactory.decodeFile(path) else null
+        }.getOrNull()
+
+        val screen = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#08090E"))
+            isClickable = true
+            isFocusable = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
-        box.addView(TextView(this).apply {
-            text = "🎵 $title"
-            textSize = 16f
+
+        // Blurred ambient cover background
+        val bgGradient = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#18264A"),
+                    Color.parseColor("#0D101D"),
+                    Color.parseColor("#07080D")
+                )
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        screen.addView(bgGradient)
+
+        if (artBitmap != null) {
+            val bgImg = ImageView(this).apply {
+                setImageBitmap(artBitmap)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                alpha = 0.55f
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setRenderEffect(RenderEffect.createBlurEffect(64f, 64f, Shader.TileMode.CLAMP))
+                }
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            screen.addView(bgImg)
+        }
+
+        val vignette = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.argb(120, 8, 9, 14),
+                    Color.argb(75, 8, 9, 14),
+                    Color.argb(215, 8, 9, 14)
+                )
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        screen.addView(vignette)
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setPadding(dp(24), dp(48), dp(24), dp(34))
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(content) { v, insets ->
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(dp(24), sysBars.top + dp(16), dp(24), sysBars.bottom + dp(22))
+            insets
+        }
+
+        // Top bar: badge + close button
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val badge = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBg(Color.argb(40, 255, 255, 255), 99f, Color.argb(55, 255, 255, 255))
+            setPadding(dp(12), dp(7), dp(14), dp(7))
+        }
+        badge.addView(View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(AppleMusicSettingsUi.COLOR_ACCENT)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
+        })
+        badge.addView(TextView(this).apply {
+            text = "緊急解除クールダウン"
+            textSize = 12f
             setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
-            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
         })
-        box.addView(TextView(this).apply {
+        topBar.addView(badge)
+        topBar.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+        topBar.addView(TextView(this).apply {
+            text = "✕"
+            textSize = 15f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = pillBg(Color.argb(40, 255, 255, 255), 99f, Color.argb(55, 255, 255, 255))
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+            setOnClickListener { cancelCooldownPlayback(silent = true) }
+        })
+        content.addView(topBar)
+
+        // Center square album artwork
+        val artStage = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val artSize = (resources.displayMetrics.widthPixels * 0.74f).toInt().coerceIn(dp(200), dp(320))
+        val artCard = FrameLayout(this).apply {
+            background = pillBg(Color.parseColor("#182544"), 24f, Color.argb(60, 255, 255, 255))
+            clipToOutline = true
+            elevation = dp(18).toFloat()
+            layoutParams = FrameLayout.LayoutParams(artSize, artSize, Gravity.CENTER)
+        }
+        if (artBitmap != null) {
+            artCard.addView(ImageView(this).apply {
+                setImageBitmap(artBitmap)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            })
+        } else {
+            artCard.addView(TextView(this).apply {
+                text = "🌙"
+                textSize = 76f
+                gravity = Gravity.CENTER
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            })
+        }
+        artStage.addView(artCard)
+        content.addView(artStage)
+
+        // Lower controls (no play/pause/skip, locked non-draggable seek bar)
+        val lower = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        lower.addView(TextView(this).apply {
+            text = title
+            textSize = 22f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(Color.WHITE)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        lower.addView(TextView(this).apply {
             text = artist
-            textSize = 13f
-            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(2), 0, dp(14))
+            textSize = 15f
+            setTextColor(Color.argb(190, 255, 255, 255))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(3), 0, dp(16))
         })
+
         val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = dur.toInt().coerceAtLeast(1)
+            max = durMs.toInt().coerceAtLeast(1)
             progress = 0
             progressTintList = ColorStateList.valueOf(AppleMusicSettingsUi.COLOR_ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(Color.argb(70, 255, 255, 255))
+            isClickable = false
+            isFocusable = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8))
         }
         nativeCooldownProgressBar = pb
-        box.addView(pb)
+        lower.addView(pb)
 
-        val tv = TextView(this).apply {
-            text = "00:00  /  残り -${formatTrackTime(dur)}"
+        val timeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val elapsedTv = TextView(this).apply {
+            text = "00:00"
             textSize = 12f
-            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(10))
+            setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
+            setTextColor(Color.argb(200, 255, 255, 255))
         }
-        nativeCooldownTimeView = tv
-        box.addView(tv)
-
-        box.addView(TextView(this).apply {
-            text = "シークバーは操作できません。最後まで聴き終えると自動でデトックスが解除されます（途中で閉じると 00:00 にリセット）。"
-            textSize = 11.5f
-            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_TERTIARY)
+        nativeCooldownElapsedView = elapsedTv
+        val lockCenterTv = TextView(this).apply {
+            text = "🔒 シーク不可・完奏で解除"
+            textSize = 11f
+            setTextColor(Color.argb(175, 255, 255, 255))
             gravity = Gravity.CENTER
-        })
-
-        val dlg = AppleMusicSettingsUi.showPopup(
-            context = this,
-            title = "🌙 緊急解除（音楽クールダウン）",
-            subtitle = "曲を完奏するとデトックスが解除されます",
-            contentView = box,
-            positiveLabel = "やめる（デトックス継続）",
-            negativeLabel = null,
-            onPositive = { cancelCooldownPlayback(silent = true) }
-        )
-        dlg.setOnDismissListener {
-            cancelCooldownPlayback(silent = true)
-            nativeCooldownDialog = null
-            nativeCooldownProgressBar = null
-            nativeCooldownTimeView = null
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        nativeCooldownDialog = dlg
+        val remainTv = TextView(this).apply {
+            text = "-${formatTrackTime(durMs)}"
+            textSize = 12f
+            setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
+            setTextColor(Color.argb(200, 255, 255, 255))
+        }
+        nativeCooldownRemainView = remainTv
+        timeRow.addView(elapsedTv)
+        timeRow.addView(lockCenterTv)
+        timeRow.addView(remainTv)
+        lower.addView(timeRow)
+
+        val noticeBox = TextView(this).apply {
+            text = "この曲を最後まで聴き終えると自動でデトックスが解除されます。\n途中で画面を閉じると 00:00 にリセットされます。"
+            textSize = 12f
+            setTextColor(Color.argb(205, 255, 255, 255))
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(2).toFloat(), 1f)
+            background = pillBg(Color.argb(28, 255, 255, 255), 14f, Color.argb(42, 255, 255, 255))
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(18)
+                bottomMargin = dp(12)
+            }
+        }
+        lower.addView(noticeBox)
+
+        val cancelBtn = TextView(this).apply {
+            text = "デトックスを続ける（中止して戻る）"
+            textSize = 14.5f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = pillBg(Color.argb(42, 255, 255, 255), 16f, Color.argb(65, 255, 255, 255))
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener { cancelCooldownPlayback(silent = true) }
+        }
+        lower.addView(cancelBtn)
+
+        content.addView(lower)
+        screen.addView(content)
+
+        cooldownFullScreenView = screen
+        rootFrame.addView(screen)
+        ViewCompat.requestApplyInsets(content)
     }
 
     private fun updateDrawerDynamicViews() {
@@ -2770,8 +3040,11 @@ class FocusBrowserActivity : AppCompatActivity() {
             closeBtn.visibility = View.GONE
             addressInput.visibility = View.GONE
             lockedTitleView.visibility = View.VISIBLE
-            hamburgerBtn.background = pillBg(AppleMusicSettingsUi.COLOR_ACCENT_SOFT, 12f, 0x66FA2D48)
-            hamburgerBtn.setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
+            hamburgerBtn.isEnabled = false
+            hamburgerBtn.isClickable = false
+            hamburgerBtn.alpha = 0.38f
+            hamburgerBtn.background = pillBg(0xFF1F2127.toInt(), 12f, 0xFF323640.toInt())
+            hamburgerBtn.setTextColor(0xFF6E7380.toInt())
             if (::webView.isInitialized && lockedTitleView.text.isNullOrBlank()) {
                 lockedTitleView.text = "🔒 " + (webView.title?.takeIf { it.isNotBlank() } ?: webView.url.orEmpty())
             }
@@ -2791,6 +3064,9 @@ class FocusBrowserActivity : AppCompatActivity() {
             addressInput.visibility = View.VISIBLE
             lockedTitleView.visibility = View.GONE
             blockBanner.visibility = View.GONE
+            hamburgerBtn.isEnabled = true
+            hamburgerBtn.isClickable = true
+            hamburgerBtn.alpha = 1.0f
             hamburgerBtn.background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 12f, AppleMusicSettingsUi.COLOR_BORDER)
             hamburgerBtn.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
 
