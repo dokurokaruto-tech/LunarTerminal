@@ -22,7 +22,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.provider.OpenableColumns
+import android.util.Base64
+import java.io.ByteArrayOutputStream
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -108,6 +115,11 @@ object FocusDetoxStore {
     private const val KEY_WHITELIST_JSON = "whitelist_json"
     private const val KEY_NOTIFY_ON_FINISH = "detox_notify_on_finish"
     private const val KEY_DETOX_NOTIFIED = "detox_finish_notified"
+    private const val KEY_COOLDOWN_TYPE = "detox_cooldown_audio_type"
+    private const val KEY_COOLDOWN_REF = "detox_cooldown_audio_ref"
+    private const val KEY_COOLDOWN_TITLE = "detox_cooldown_audio_title"
+    private const val KEY_COOLDOWN_ARTIST = "detox_cooldown_audio_artist"
+    const val DEFAULT_CLAIR_DE_LUNE_DRIVE_ID = "1nOoDE3itxksKNosnfZ4ccBxIy7LVezdh"
     const val ACTION_DETOX_EXPIRED = "com.example.kennys_dokidoki_wallpaper.ACTION_DETOX_EXPIRED"
     private const val NOTIF_CHANNEL_ID = "lunar_browser_detox_channel"
     private const val NOTIF_ID_DETOX_DONE = 26501
@@ -169,6 +181,36 @@ object FocusDetoxStore {
 
     fun setNotifyOnFinishEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_NOTIFY_ON_FINISH, enabled).apply()
+    }
+
+    fun getCooldownAudioType(context: Context): String =
+        prefs(context).getString(KEY_COOLDOWN_TYPE, "auto").orEmpty().ifBlank { "auto" }
+
+    fun getCooldownAudioRef(context: Context): String =
+        prefs(context).getString(KEY_COOLDOWN_REF, "").orEmpty()
+
+    fun getCooldownAudioTitle(context: Context): String =
+        prefs(context).getString(KEY_COOLDOWN_TITLE, "").orEmpty()
+
+    fun getCooldownAudioArtist(context: Context): String =
+        prefs(context).getString(KEY_COOLDOWN_ARTIST, "").orEmpty()
+
+    fun setCooldownAudio(context: Context, type: String, ref: String, title: String, artist: String) {
+        prefs(context).edit()
+            .putString(KEY_COOLDOWN_TYPE, type)
+            .putString(KEY_COOLDOWN_REF, ref)
+            .putString(KEY_COOLDOWN_TITLE, title)
+            .putString(KEY_COOLDOWN_ARTIST, artist)
+            .apply()
+    }
+
+    fun resetCooldownAudio(context: Context) {
+        prefs(context).edit()
+            .putString(KEY_COOLDOWN_TYPE, "auto")
+            .putString(KEY_COOLDOWN_REF, "")
+            .putString(KEY_COOLDOWN_TITLE, "")
+            .putString(KEY_COOLDOWN_ARTIST, "")
+            .apply()
     }
 
     private fun finishAlarmPendingIntent(context: Context): PendingIntent {
@@ -582,7 +624,6 @@ class FocusBrowserActivity : AppCompatActivity() {
     private lateinit var addressInput: EditText
     private lateinit var lockedTitleView: TextView
     private lateinit var timerPillView: TextView
-    private lateinit var devUnlockTopBtn: TextView
     private lateinit var closeBtn: TextView
     private lateinit var backBtn: TextView
     private lateinit var forwardBtn: TextView
@@ -618,6 +659,47 @@ class FocusBrowserActivity : AppCompatActivity() {
     private var customFullscreenView: View? = null
     private var customFullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
+
+    // Musical Cooldown Unlock state
+    private var cooldownPlayer: MediaPlayer? = null
+    private var cooldownPlaying: Boolean = false
+    private var cooldownDurationMs: Long = 0L
+    private var nativeCooldownDialog: androidx.appcompat.app.AppCompatDialog? = null
+    private var nativeCooldownProgressBar: ProgressBar? = null
+    private var nativeCooldownTimeView: TextView? = null
+    private val cooldownTicker = object : Runnable {
+        override fun run() {
+            val mp = cooldownPlayer
+            if (mp != null && cooldownPlaying) {
+                val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
+                val dur = cooldownDurationMs.coerceAtLeast(1000L)
+                notifyCooldownProgress(pos, dur, true)
+                handler.postDelayed(this, 250L)
+            }
+        }
+    }
+    private val audioPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val displayName = queryUriDisplayName(uri)
+                ?.substringBeforeLast('.')
+                ?.ifBlank { null }
+                ?: "端末の音楽ファイル"
+            FocusDetoxStore.setCooldownAudio(
+                this,
+                type = "uri",
+                ref = uri.toString(),
+                title = displayName,
+                artist = "端末内の音声ファイル"
+            )
+            Toast.makeText(this, "解除用の曲を設定しました: $displayName", Toast.LENGTH_SHORT).show()
+            pushStateToOverlay()
+        }
+    }
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -728,11 +810,13 @@ class FocusBrowserActivity : AppCompatActivity() {
 
     override fun onPause() {
         FocusDetoxStore.isFocusBrowserForeground = false
+        cancelCooldownPlayback(silent = true)
         super.onPause()
         handler.removeCallbacks(ticker)
     }
 
     override fun onDestroy() {
+        cancelCooldownPlayback(silent = true)
         handler.removeCallbacks(ticker)
         if (::overlayWebView.isInitialized) {
             runCatching {
@@ -891,23 +975,6 @@ class FocusBrowserActivity : AppCompatActivity() {
             setOnClickListener { openDrawer() }
         }
         row1.addView(timerPillView)
-
-        devUnlockTopBtn = TextView(this).apply {
-            text = "DEV解除"
-            setTextColor(AppleMusicSettingsUi.COLOR_DESTRUCTIVE)
-            textSize = 11f
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            gravity = Gravity.CENTER
-            background = pillBg(AppleMusicSettingsUi.COLOR_DESTRUCTIVE_BG, 12f, 0x55FF453A)
-            setPadding(dp(9), dp(6), dp(9), dp(6))
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(34)
-            )
-            setOnClickListener { triggerDevDetoxUnlock() }
-        }
-        row1.addView(devUnlockTopBtn)
 
         closeBtn = TextView(this).apply {
             text = "✕"
@@ -1536,8 +1603,9 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
         detoxCard.addView(drawerDetoxStartBtn)
 
-        drawerDetoxStopBtn = AppleMusicSettingsUi.destructiveButton(this, "[DEV] デトックスを即時解除") {
-            triggerDevDetoxUnlock()
+        drawerDetoxStopBtn = AppleMusicSettingsUi.destructiveButton(this, "🎵 緊急解除（音楽クールダウン）") {
+            closeDrawer()
+            showNativeCooldownDialog()
         }.apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -1765,9 +1833,17 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun closeOverlayUi() {
+        cancelCooldownPlayback(silent = true)
         overlayOpen = false
         if (::overlayWebView.isInitialized) {
             overlayWebView.visibility = View.GONE
+        }
+    }
+
+    private fun pushStateToOverlay() {
+        if (overlayOpen && ::overlayWebView.isInitialized) {
+            val st = JSONObject.quote(buildBridgeStateJson())
+            overlayWebView.evaluateJavascript("window.onBrowserOverlayState && window.onBrowserOverlayState($st);", null)
         }
     }
 
@@ -1804,6 +1880,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             .put("remainingText", FocusDetoxStore.formatRemaining(remMs))
             .put("whitelist", wlArr)
             .put("sniffedMedia", mediaArr)
+            .put("cooldown", buildCooldownConfigObject(includeArt = false))
             .toString()
     }
 
@@ -1891,7 +1968,83 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun stopDetox() {
-            handler.post { triggerDevDetoxUnlock() }
+            handler.post {
+                Toast.makeText(
+                    this@FocusBrowserActivity,
+                    "緊急解除は音楽クールダウンを最後まで聴くと実行されます",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun getCooldownConfigJson(): String = buildCooldownConfigObject(includeArt = true).toString()
+
+        @JavascriptInterface
+        fun getLibraryTracksJson(): String = buildLibraryTracksJson()
+
+        @JavascriptInterface
+        fun selectLibraryCooldownTrack(trackId: String) {
+            handler.post {
+                MusicLibraryStore.ensureLoaded(this@FocusBrowserActivity)
+                val track = MusicLibraryStore.snapshot.value.tracks.firstOrNull {
+                    it.id == trackId || it.driveFileId == trackId
+                }
+                if (track != null) {
+                    FocusDetoxStore.setCooldownAudio(
+                        this@FocusBrowserActivity,
+                        type = "library",
+                        ref = track.id,
+                        title = track.title,
+                        artist = track.artist
+                    )
+                    Toast.makeText(
+                        this@FocusBrowserActivity,
+                        "解除用の曲を設定しました: ${track.title}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    pushStateToOverlay()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun pickDeviceCooldownAudio() {
+            handler.post {
+                runCatching { audioPickerLauncher.launch(arrayOf("audio/*")) }
+                    .onFailure {
+                        Toast.makeText(this@FocusBrowserActivity, "音声ファイル選択を開けませんでした", Toast.LENGTH_SHORT).show()
+                    }
+            }
+        }
+
+        @JavascriptInterface
+        fun resetCooldownToDefault() {
+            handler.post {
+                FocusDetoxStore.resetCooldownAudio(this@FocusBrowserActivity)
+                Toast.makeText(
+                    this@FocusBrowserActivity,
+                    "解除用の曲をデフォルト（Clair de lune）に戻しました",
+                    Toast.LENGTH_SHORT
+                ).show()
+                pushStateToOverlay()
+            }
+        }
+
+        @JavascriptInterface
+        fun startCooldownUnlock() {
+            handler.post {
+                val res = startCooldownPlaybackInternal()
+                if (::overlayWebView.isInitialized) {
+                    val quoted = JSONObject.quote(res.toString())
+                    overlayWebView.evaluateJavascript("window.onCooldownStarted && window.onCooldownStarted($quoted);", null)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun cancelCooldownUnlock() {
+            handler.post { cancelCooldownPlayback(silent = false) }
         }
 
         @JavascriptInterface
@@ -2214,12 +2367,328 @@ class FocusBrowserActivity : AppCompatActivity() {
         Toast.makeText(this, "デトックスモードを開始しました（$label）", Toast.LENGTH_SHORT).show()
     }
 
-    private fun triggerDevDetoxUnlock() {
+    private data class ResolvedCooldownAudio(
+        val sourceType: String,
+        val ref: String,
+        val localPath: String?,
+        val uriString: String?,
+        val artPath: String?,
+        val title: String,
+        val artist: String,
+        val durationMs: Long,
+        val ready: Boolean,
+        val missingReason: String = ""
+    )
+
+    private fun queryUriDisplayName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
+
+    private fun resolveCooldownAudio(): ResolvedCooldownAudio {
+        MusicLibraryStore.ensureLoaded(this)
+        val tracks = MusicLibraryStore.snapshot.value.tracks
+        val type = FocusDetoxStore.getCooldownAudioType(this)
+        val ref = FocusDetoxStore.getCooldownAudioRef(this)
+
+        if (type == "uri" && ref.isNotBlank()) {
+            val savedTitle = FocusDetoxStore.getCooldownAudioTitle(this).ifBlank { "端末の音楽ファイル" }
+            val savedArtist = FocusDetoxStore.getCooldownAudioArtist(this).ifBlank { "端末内の音声ファイル" }
+            return ResolvedCooldownAudio(
+                sourceType = "uri",
+                ref = ref,
+                localPath = null,
+                uriString = ref,
+                artPath = null,
+                title = savedTitle,
+                artist = savedArtist,
+                durationMs = 0L,
+                ready = true
+            )
+        }
+
+        if (type == "library" && ref.isNotBlank()) {
+            val match = tracks.firstOrNull { it.id == ref || it.driveFileId == ref }
+            if (match != null && File(match.localPath).exists()) {
+                return ResolvedCooldownAudio(
+                    sourceType = "library",
+                    ref = match.id,
+                    localPath = match.localPath,
+                    uriString = null,
+                    artPath = match.artPath,
+                    title = match.title,
+                    artist = match.artist.ifBlank { "Unknown Artist" },
+                    durationMs = match.durationMs,
+                    ready = true
+                )
+            }
+        }
+
+        // Default: Clair de lune (Claude Debussy)
+        val debussy = tracks.firstOrNull { it.driveFileId == FocusDetoxStore.DEFAULT_CLAIR_DE_LUNE_DRIVE_ID }
+            ?: tracks.firstOrNull {
+                it.title.contains("clair de lune", ignoreCase = true) || it.title.contains("月の光")
+            }
+            ?: tracks.firstOrNull { it.artist.contains("debussy", ignoreCase = true) }
+
+        if (debussy != null && File(debussy.localPath).exists()) {
+            return ResolvedCooldownAudio(
+                sourceType = "auto",
+                ref = debussy.id,
+                localPath = debussy.localPath,
+                uriString = null,
+                artPath = debussy.artPath,
+                title = debussy.title,
+                artist = debussy.artist.ifBlank { "Claude Debussy" },
+                durationMs = debussy.durationMs,
+                ready = true
+            )
+        }
+
+        return ResolvedCooldownAudio(
+            sourceType = "auto",
+            ref = "",
+            localPath = null,
+            uriString = null,
+            artPath = null,
+            title = "Clair de lune (月の光)",
+            artist = "Claude Debussy",
+            durationMs = 291774L,
+            ready = false,
+            missingReason = "「Clair de lune (月の光)」が端末に未同期です。LunarTune で音楽同期を行うか、「解除用の曲を選ぶ」から別の曲・端末内ファイルを選択してください。"
+        )
+    }
+
+    private fun loadSmallArtDataUrl(artPath: String?): String {
+        if (artPath.isNullOrBlank()) return ""
+        val f = File(artPath)
+        if (!f.exists() || !f.isFile) return ""
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(f.absolutePath, bounds)
+            var sample = 1
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxDim / sample > 240) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = BitmapFactory.decodeFile(f.absolutePath, opts) ?: return ""
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 82, out)
+            bmp.recycle()
+            "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        }.getOrDefault("")
+    }
+
+    private fun buildCooldownConfigObject(includeArt: Boolean): JSONObject {
+        val r = resolveCooldownAudio()
+        return JSONObject()
+            .put("sourceType", r.sourceType)
+            .put("ref", r.ref)
+            .put("title", r.title)
+            .put("artist", r.artist)
+            .put("durationMs", r.durationMs)
+            .put("ready", r.ready)
+            .put("missingReason", r.missingReason)
+            .put("playing", cooldownPlaying)
+            .put("artDataUrl", if (includeArt) loadSmallArtDataUrl(r.artPath) else "")
+    }
+
+    private fun buildLibraryTracksJson(): String {
+        MusicLibraryStore.ensureLoaded(this)
+        val arr = JSONArray()
+        MusicLibraryStore.snapshot.value.tracks
+            .filter { File(it.localPath).exists() }
+            .forEach { t ->
+                arr.put(
+                    JSONObject()
+                        .put("id", t.id)
+                        .put("title", t.title)
+                        .put("artist", t.artist)
+                        .put("album", t.album)
+                        .put("durationMs", t.durationMs)
+                )
+            }
+        return arr.toString()
+    }
+
+    private fun startCooldownPlaybackInternal(): JSONObject {
+        cancelCooldownPlayback(silent = true)
+        val resolved = resolveCooldownAudio()
+        if (!resolved.ready) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", resolved.missingReason)
+        }
+        return runCatching {
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            if (!resolved.localPath.isNullOrBlank()) {
+                mp.setDataSource(resolved.localPath)
+            } else if (!resolved.uriString.isNullOrBlank()) {
+                mp.setDataSource(this, Uri.parse(resolved.uriString))
+            } else {
+                throw IllegalStateException("音源パスが取得できませんでした")
+            }
+            mp.prepare()
+            val dur = mp.duration.toLong().coerceAtLeast(1000L)
+            cooldownPlayer = mp
+            cooldownDurationMs = dur
+            cooldownPlaying = true
+            mp.setOnCompletionListener {
+                handler.post { completeCooldownDetoxUnlock() }
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                handler.post {
+                    cancelCooldownPlayback(silent = false)
+                    Toast.makeText(this, "音楽の再生中にエラーが発生しました", Toast.LENGTH_SHORT).show()
+                }
+                true
+            }
+            mp.start()
+            handler.removeCallbacks(cooldownTicker)
+            handler.post(cooldownTicker)
+            JSONObject()
+                .put("ok", true)
+                .put("title", resolved.title)
+                .put("artist", resolved.artist)
+                .put("durationMs", dur)
+                .put("artDataUrl", loadSmallArtDataUrl(resolved.artPath))
+        }.getOrElse { e ->
+            cancelCooldownPlayback(silent = true)
+            JSONObject()
+                .put("ok", false)
+                .put("error", "音源を再生できませんでした: ${e.message ?: "unknown"}")
+        }
+    }
+
+    private fun cancelCooldownPlayback(silent: Boolean) {
+        handler.removeCallbacks(cooldownTicker)
+        cooldownPlaying = false
+        val mp = cooldownPlayer
+        cooldownPlayer = null
+        if (mp != null) {
+            runCatching {
+                if (mp.isPlaying) mp.stop()
+            }
+            runCatching { mp.release() }
+        }
+        if (!silent && ::overlayWebView.isInitialized && overlayOpen) {
+            overlayWebView.evaluateJavascript("window.onCooldownCancelled && window.onCooldownCancelled();", null)
+        }
+    }
+
+    private fun notifyCooldownProgress(posMs: Long, durMs: Long, playing: Boolean) {
+        if (overlayOpen && ::overlayWebView.isInitialized) {
+            overlayWebView.evaluateJavascript(
+                "window.onCooldownProgress && window.onCooldownProgress($posMs, $durMs, $playing);",
+                null
+            )
+        }
+        nativeCooldownProgressBar?.let { pb ->
+            pb.max = durMs.toInt().coerceAtLeast(1)
+            pb.progress = posMs.toInt().coerceIn(0, pb.max)
+        }
+        nativeCooldownTimeView?.text =
+            "${formatTrackTime(posMs)}  /  残り -${formatTrackTime((durMs - posMs).coerceAtLeast(0L))}"
+    }
+
+    private fun formatTrackTime(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val m = totalSec / 60L
+        val s = totalSec % 60L
+        return String.format(Locale.US, "%02d:%02d", m, s)
+    }
+
+    private fun completeCooldownDetoxUnlock() {
+        cancelCooldownPlayback(silent = true)
+        nativeCooldownDialog?.dismiss()
+        nativeCooldownDialog = null
         FocusDetoxStore.stopDetox(this)
         blockBanner.visibility = View.GONE
         updateDetoxUi()
         updateDrawerDynamicViews()
-        Toast.makeText(this, "【DEV】デトックスを解除しました（通常ブラウザへ復帰）", Toast.LENGTH_SHORT).show()
+        pushStateToOverlay()
+        if (overlayOpen && ::overlayWebView.isInitialized) {
+            overlayWebView.evaluateJavascript("window.onCooldownCompleted && window.onCooldownCompleted();", null)
+        }
+        Toast.makeText(this, "🎵 完奏しました！デトックスを解除しました", Toast.LENGTH_LONG).show()
+    }
+
+    private fun showNativeCooldownDialog() {
+        val res = startCooldownPlaybackInternal()
+        if (!res.optBoolean("ok", false)) {
+            Toast.makeText(this, res.optString("error", "音源を再生できませんでした"), Toast.LENGTH_LONG).show()
+            return
+        }
+        val title = res.optString("title", "Clair de lune")
+        val artist = res.optString("artist", "Claude Debussy")
+        val dur = res.optLong("durationMs", 1000L)
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(8), dp(4), dp(4))
+        }
+        box.addView(TextView(this).apply {
+            text = "🎵 $title"
+            textSize = 16f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            gravity = Gravity.CENTER
+        })
+        box.addView(TextView(this).apply {
+            text = artist
+            textSize = 13f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(2), 0, dp(14))
+        })
+        val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = dur.toInt().coerceAtLeast(1)
+            progress = 0
+            progressTintList = ColorStateList.valueOf(AppleMusicSettingsUi.COLOR_ACCENT)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8))
+        }
+        nativeCooldownProgressBar = pb
+        box.addView(pb)
+
+        val tv = TextView(this).apply {
+            text = "00:00  /  残り -${formatTrackTime(dur)}"
+            textSize = 12f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(10))
+        }
+        nativeCooldownTimeView = tv
+        box.addView(tv)
+
+        box.addView(TextView(this).apply {
+            text = "シークバーは操作できません。最後まで聴き終えると自動でデトックスが解除されます（途中で閉じると 00:00 にリセット）。"
+            textSize = 11.5f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_TERTIARY)
+            gravity = Gravity.CENTER
+        })
+
+        val dlg = AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "🌙 緊急解除（音楽クールダウン）",
+            subtitle = "曲を完奏するとデトックスが解除されます",
+            contentView = box,
+            positiveLabel = "やめる（デトックス継続）",
+            negativeLabel = null,
+            onPositive = { cancelCooldownPlayback(silent = true) }
+        )
+        dlg.setOnDismissListener {
+            cancelCooldownPlayback(silent = true)
+            nativeCooldownDialog = null
+            nativeCooldownProgressBar = null
+            nativeCooldownTimeView = null
+        }
+        nativeCooldownDialog = dlg
     }
 
     private fun updateDrawerDynamicViews() {
@@ -2298,7 +2767,6 @@ class FocusBrowserActivity : AppCompatActivity() {
             val remText = FocusDetoxStore.formatRemaining(rem)
             timerPillView.text = "🔒 $remText"
             timerPillView.visibility = View.VISIBLE
-            devUnlockTopBtn.visibility = View.VISIBLE
             closeBtn.visibility = View.GONE
             addressInput.visibility = View.GONE
             lockedTitleView.visibility = View.VISIBLE
@@ -2319,7 +2787,6 @@ class FocusBrowserActivity : AppCompatActivity() {
             }
         } else {
             timerPillView.visibility = View.GONE
-            devUnlockTopBtn.visibility = View.GONE
             closeBtn.visibility = View.VISIBLE
             addressInput.visibility = View.VISIBLE
             lockedTitleView.visibility = View.GONE

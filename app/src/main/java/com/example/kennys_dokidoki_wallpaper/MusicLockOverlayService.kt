@@ -1452,33 +1452,20 @@ class MusicLockOverlayService : AccessibilityService() {
         }
         card.addView(backBtn)
 
-        val devUnlockBtn = TextView(this).apply {
-            text = "[DEV] デトックスを即時解除"
-            setTextColor(AppleMusicSettingsUi.COLOR_DESTRUCTIVE)
-            textSize = 13.5f
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+        val cooldownHint = TextView(this).apply {
+            text = "緊急解除は Lunar Browser のメニュー内\n「音楽クールダウン」から曲を最後まで聴くと実行できます"
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            textSize = 12f
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(AppleMusicSettingsUi.COLOR_DESTRUCTIVE_BG)
-                cornerRadius = dpPx(14).toFloat()
-                setStroke(dpPx(1).coerceAtLeast(1), 0x55FF453A)
-            }
-            setPadding(dpPx(16), dpPx(11), dpPx(16), dpPx(11))
+            setLineSpacing(dpPx(2).toFloat(), 1f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener {
-                FocusDetoxStore.stopDetox(this@MusicLockOverlayService)
-                removeDetoxBlocker()
-                Toast.makeText(
-                    this@MusicLockOverlayService,
-                    "【DEV】デトックスロックを解除しました",
-                    Toast.LENGTH_SHORT
-                ).show()
+            ).apply {
+                topMargin = dpPx(6)
             }
         }
-        card.addView(devUnlockBtn)
+        card.addView(cooldownHint)
 
         container.addView(card)
 
