@@ -15,7 +15,13 @@ import android.graphics.Paint
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -241,6 +247,24 @@ class MusicLockOverlayService : AccessibilityService() {
         runCatching { syncOverlayVisibility() }
     }
 
+    private var detoxBlockerView: View? = null
+    private var detoxBlockerTimerView: TextView? = null
+    private var lastDetoxPullBackMs: Long = 0L
+    private val detoxTickerRunnable = object : Runnable {
+        override fun run() {
+            if (!FocusDetoxStore.isDetoxActive(this@MusicLockOverlayService)) {
+                removeDetoxBlocker()
+                return
+            }
+            detoxBlockerTimerView?.text = "残り " + FocusDetoxStore.formatRemaining(
+                FocusDetoxStore.remainingMs(this@MusicLockOverlayService)
+            )
+            if (detoxBlockerView != null) {
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }
+    }
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             runCatching {
@@ -336,10 +360,12 @@ class MusicLockOverlayService : AccessibilityService() {
                     updateForegroundPackage(event)
                     updateSystemOverlayFlag(event)
                     maybePrewarmWallpaperForHomeReturn(event)
+                    syncDetoxLock(event)
                     syncOverlayVisibility()
                 }
                 AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                     maybePrewarmWallpaperForHomeReturn(event)
+                    syncDetoxLock(event)
                     mainHandler.removeCallbacks(windowsChangedSyncRunnable)
                     mainHandler.postDelayed(windowsChangedSyncRunnable, WINDOWS_CHANGED_DEBOUNCE_MS)
                 }
@@ -383,16 +409,20 @@ class MusicLockOverlayService : AccessibilityService() {
     override fun onInterrupt() {
         mainHandler.removeCallbacks(deferredSyncRunnable)
         mainHandler.removeCallbacks(windowsChangedSyncRunnable)
+        mainHandler.removeCallbacks(detoxTickerRunnable)
         removeOverlay()
         removeMenuShieldWindows()
+        removeDetoxBlocker()
     }
 
     override fun onDestroy() {
         TransitionOverlayManager.setExternalShutterHost(null)
         mainHandler.removeCallbacks(deferredSyncRunnable)
         mainHandler.removeCallbacks(windowsChangedSyncRunnable)
+        mainHandler.removeCallbacks(detoxTickerRunnable)
         removeOverlay()
         removeMenuShieldWindows()
+        removeDetoxBlocker()
         layoutJob?.cancel()
         serviceScope.cancel()
         runCatching { unregisterReceiver(screenReceiver) }
@@ -414,9 +444,11 @@ class MusicLockOverlayService : AccessibilityService() {
             if (justUnlocked) {
                 MusicWallpaperLayoutStore.notifyDeviceUnlocked()
             }
+            syncDetoxLock(null)
             syncMenuTouchShields()
             return
         }
+        removeDetoxBlocker()
         removeMenuShieldWindows()
 
         val musicActive = isMusicWallpaperActive()
@@ -1228,4 +1260,202 @@ class MusicLockOverlayService : AccessibilityService() {
         val dm = resources.displayMetrics
         return dm.widthPixels to dm.heightPixels
     }
+
+    private fun isAllowedDuringDetox(pkg: String, cls: String): Boolean {
+        val p = pkg.trim().lowercase()
+        val c = cls.trim().lowercase()
+        if (p.isEmpty()) return true
+        if (p == packageName.lowercase()) return true
+        // 電話・緊急通報・通話UIは安全のため常に許可
+        if (p.contains("incallui") || p.contains("dialer") || p.contains("telecom") ||
+            p.contains("emergency") || p == "com.android.phone" || p.contains("cellbroadcast")
+        ) {
+            return true
+        }
+        // キーボード（IME）は文字入力のため許可
+        if (p.contains("inputmethod") || p.contains("gboard") || p.contains("keyboard") ||
+            p.contains("wnn") || p.contains("atok") || p.contains("simeji")
+        ) {
+            return true
+        }
+        // 音量・トースト・電源メニュー・ロック画面等の一時システムUIは許可（最近使ったアプリ画面は遮断）
+        if (p == "com.android.systemui") {
+            val isRecents = c.contains("recents") || c.contains("overview") ||
+                c.contains("taskstack") || c.contains("recentapps")
+            if (!isRecents) return true
+        }
+        return false
+    }
+
+    private fun syncDetoxLock(event: AccessibilityEvent?) {
+        val pm = getSystemService(PowerManager::class.java)
+        val km = getSystemService(KeyguardManager::class.java)
+        val interactive = pm?.isInteractive == true
+        val locked = km?.isKeyguardLocked == true
+        if (!interactive || locked || !FocusDetoxStore.isDetoxActive(this)) {
+            removeDetoxBlocker()
+            return
+        }
+
+        val eventPkg = event?.packageName?.toString()?.trim().orEmpty()
+        val eventCls = event?.className?.toString()?.trim().orEmpty()
+        val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString()?.trim().orEmpty() }.getOrDefault("")
+        val activePkg = when {
+            rootPkg.isNotEmpty() -> rootPkg
+            eventPkg.isNotEmpty() -> eventPkg
+            else -> currentForegroundPackage.orEmpty()
+        }
+
+        if (isAllowedDuringDetox(activePkg, eventCls)) {
+            removeDetoxBlocker()
+            return
+        }
+
+        // デトックス期間中に他アプリ・ホーム画面・最近使ったアプリへ離脱した場合、集中ブラウザへ引き戻す
+        showDetoxBlocker()
+        val now = SystemClock.uptimeMillis()
+        if (now - lastDetoxPullBackMs >= 700L) {
+            lastDetoxPullBackMs = now
+            runCatching {
+                startActivity(FocusBrowserActivity.createLaunchIntent(this))
+            }
+        }
+    }
+
+    private fun showDetoxBlocker() {
+        val wm = windowManager ?: return
+        if (detoxBlockerView != null) {
+            detoxBlockerTimerView?.text = "残り " + FocusDetoxStore.formatRemaining(
+                FocusDetoxStore.remainingMs(this)
+            )
+            return
+        }
+
+        fun dpPx(v: Int): Int = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
+        ).toInt()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#F50B0D12"))
+            setPadding(dpPx(28), dpPx(28), dpPx(28), dpPx(28))
+        }
+
+        val title = TextView(this).apply {
+            text = "🔒 デトックス集中モード中"
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        container.addView(title)
+
+        val timer = TextView(this).apply {
+            text = "残り " + FocusDetoxStore.formatRemaining(FocusDetoxStore.remainingMs(this@MusicLockOverlayService))
+            setTextColor(Color.parseColor("#FCA5A5"))
+            textSize = 28f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dpPx(10)
+                bottomMargin = dpPx(14)
+            }
+        }
+        detoxBlockerTimerView = timer
+        container.addView(timer)
+
+        val desc = TextView(this).apply {
+            text = "期間中は許可URL専用の集中ブラウザのみ利用できます。"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 13f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dpPx(24)
+            }
+        }
+        container.addView(desc)
+
+        val backBtn = TextView(this).apply {
+            text = "集中ブラウザに戻る"
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2563EB"))
+                cornerRadius = dpPx(12).toFloat()
+            }
+            setPadding(dpPx(20), dpPx(14), dpPx(20), dpPx(14))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dpPx(12)
+            }
+            setOnClickListener {
+                runCatching {
+                    startActivity(FocusBrowserActivity.createLaunchIntent(this@MusicLockOverlayService))
+                }
+            }
+        }
+        container.addView(backBtn)
+
+        val devUnlockBtn = TextView(this).apply {
+            text = "[DEV] デトックスを即時解除"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#D97706"))
+                cornerRadius = dpPx(10).toFloat()
+            }
+            setPadding(dpPx(16), dpPx(10), dpPx(16), dpPx(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener {
+                FocusDetoxStore.stopDetox(this@MusicLockOverlayService)
+                removeDetoxBlocker()
+                Toast.makeText(
+                    this@MusicLockOverlayService,
+                    "【DEV】デトックスロックを解除しました",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        container.addView(devUnlockBtn)
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        runCatching {
+            wm.addView(container, lp)
+            detoxBlockerView = container
+            mainHandler.removeCallbacks(detoxTickerRunnable)
+            mainHandler.postDelayed(detoxTickerRunnable, 1000L)
+        }
+    }
+
+    private fun removeDetoxBlocker() {
+        mainHandler.removeCallbacks(detoxTickerRunnable)
+        val view = detoxBlockerView ?: return
+        detoxBlockerView = null
+        detoxBlockerTimerView = null
+        runCatching { windowManager?.removeViewImmediate(view) }
+    }
+
 }

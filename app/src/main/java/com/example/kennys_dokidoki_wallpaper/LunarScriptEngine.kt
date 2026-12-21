@@ -660,7 +660,10 @@ class LunarScriptRunner(
       fileName: String(fileName || "output.txt"),
       text: String(text == null ? "" : text),
       mimeType: String(mimeType || "text/plain")
-    })
+    }),
+    openFocusBrowser: (opts) => callNative("openFocusBrowser", opts || {}),
+    getDetoxStatus: () => callNative("getDetoxStatus", {}),
+    stopDetox: () => callNative("stopDetox", {})
   };
 })();
 """.trimIndent()
@@ -884,6 +887,36 @@ ${buildLunarBootstrapJs()}
                             val text = args.optString("text", "")
                             val mimeType = args.optString("mimeType", "text/plain")
                             LunarDriveScriptHelper.driveUploadText(context, parentId, fileName, text, mimeType).toString()
+                        }
+
+                        "openFocusBrowser" -> {
+                            val startUrl = args.optString("url", "").trim()
+                            val whitelistArr = args.optJSONArray("whitelist") ?: JSONArray()
+                            val detoxMinutes = args.optInt("detoxMinutes", 0)
+                            val endMs = FocusDetoxStore.startSession(
+                                context = context,
+                                startUrl = startUrl,
+                                whitelistJson = whitelistArr.toString(),
+                                detoxMinutes = detoxMinutes
+                            )
+                            withContext(Dispatchers.Main) {
+                                val intent = FocusBrowserActivity.createLaunchIntent(context, startUrl)
+                                context.applicationContext.startActivity(intent)
+                            }
+                            JSONObject()
+                                .put("ok", true)
+                                .put("detoxActive", FocusDetoxStore.isDetoxActive(context))
+                                .put("endTimeMs", endMs)
+                                .toString()
+                        }
+
+                        "getDetoxStatus" -> {
+                            FocusDetoxStore.toStatusJson(context).toString()
+                        }
+
+                        "stopDetox" -> {
+                            FocusDetoxStore.stopDetox(context)
+                            "true"
                         }
 
                         else -> throw IllegalArgumentException("未対応のAPIです: $method")

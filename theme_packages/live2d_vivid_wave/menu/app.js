@@ -2907,6 +2907,32 @@
     return true;
   }
 
+  function isModelPartsHidden() {
+    try {
+      const core = state.model && state.model.internalModel && state.model.internalModel.coreModel;
+      if (!core) return false;
+      if (typeof core.getPartCount === "function" && typeof core.getPartOpacityByIndex === "function") {
+        const count = core.getPartCount();
+        if (count <= 0) return false;
+        let maxOpacity = 0;
+        for (let i = 0; i < count; i++) {
+          const op = Number(core.getPartOpacityByIndex(i)) || 0;
+          if (op > maxOpacity) maxOpacity = op;
+        }
+        return maxOpacity < 0.05;
+      }
+      if (core._partOpacities && core._partOpacities.length > 0) {
+        let maxOpacity = 0;
+        for (let i = 0; i < core._partOpacities.length; i++) {
+          const op = Number(core._partOpacities[i]) || 0;
+          if (op > maxOpacity) maxOpacity = op;
+        }
+        return maxOpacity < 0.05;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   window.onLunarMenuPrewarm = function () {
     diagLog("NATIVE_PREWARM", `loading=${state.isLoadingModel} out=${state.playedOutMotion}`);
     state.sectionLaunching = false;
@@ -2917,6 +2943,10 @@
       return;
     }
     if (state.model) {
+      if (isModelPartsHidden()) {
+        resetModelParametersToDefault();
+        fitModel();
+      }
       state.model.visible = true;
       state.model.alpha = 1;
       const inCooldown = Date.now() < (state.skipResumeActionUntilMs || 0);
@@ -2930,17 +2960,18 @@
 
   window.onLunarMenuPrepareBackgroundSnapshot = function () {
     diagLog("BG_SNAPSHOT", `out=${state.playedOutMotion} hasModel=${!!state.model}`);
-    if (state.model && state.playedOutMotion) {
-      state.playedOutMotion = false;
+    if (state.model && (state.playedOutMotion || isModelPartsHidden())) {
       state.sectionLaunching = false;
-      state.model.visible = true;
-      state.model.alpha = 1;
+      state.motionPlayback = null;
+      state.motionQueue = Promise.resolve();
+      // Out モーションで 0 になった Cubism パーツ不透明度・パラメータを標準値へ戻して 1 フレーム描画する。
+      // state.playedOutMotion は維持し、次回ホーム復帰時に recoverFromOutIfNeeded() が In モーションを正常再生できるようにする。
+      resetModelParametersToDefault();
       try { fitModel(); } catch (_) {}
       try {
-        if (typeof startIdleMotion === "function") startIdleMotion();
-      } catch (_) {}
-      try {
-        if (app && typeof app.render === "function") app.render();
+        if (state.pixiApp && state.pixiApp.renderer && state.pixiApp.stage) {
+          state.pixiApp.renderer.render(state.pixiApp.stage);
+        }
       } catch (_) {}
     }
     pauseRendering();
@@ -2959,6 +2990,10 @@
     if (ensureActiveModelVisible()) return;
     if (recoverFromOutIfNeeded()) return;
     if (state.model) {
+      if (isModelPartsHidden()) {
+        resetModelParametersToDefault();
+        fitModel();
+      }
       const alreadyPrewarmed = Date.now() < (state.prewarmActiveUntilMs || 0);
       state.prewarmActiveUntilMs = 0;
       if (!alreadyPrewarmed) {
