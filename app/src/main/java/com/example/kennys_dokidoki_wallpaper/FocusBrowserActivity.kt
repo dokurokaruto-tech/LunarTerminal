@@ -3674,6 +3674,99 @@ class FocusBrowserActivity : AppCompatActivity() {
         )
     }
 
+    private fun buildAppIconRow(
+        icon: android.graphics.drawable.Drawable?,
+        title: String,
+        subtitle: String,
+        trailingValue: String,
+        trailingColor: Int,
+        showChevron: Boolean,
+        onClick: () -> Unit
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+
+        val iconBox = FrameLayout(this).apply {
+            background = pillBg(AppleMusicSettingsUi.COLOR_BG_ALT, 10f, AppleMusicSettingsUi.COLOR_BORDER)
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                marginEnd = dp(12)
+            }
+        }
+        if (icon != null) {
+            iconBox.addView(ImageView(this).apply {
+                setImageDrawable(icon)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(3), dp(3), dp(3), dp(3))
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            })
+        } else {
+            iconBox.addView(TextView(this).apply {
+                text = "📱"
+                textSize = 18f
+                gravity = Gravity.CENTER
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            })
+        }
+        row.addView(iconBox)
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        textCol.addView(TextView(this).apply {
+            text = title
+            textSize = 14f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        textCol.addView(TextView(this).apply {
+            text = subtitle
+            textSize = 11f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_TERTIARY)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        row.addView(textCol)
+
+        row.addView(TextView(this).apply {
+            text = trailingValue
+            textSize = 12f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(trailingColor)
+        })
+
+        if (showChevron) {
+            row.addView(TextView(this).apply {
+                text = "›"
+                textSize = 16f
+                setTextColor(AppleMusicSettingsUi.COLOR_TEXT_TERTIARY)
+                setPadding(dp(6), 0, 0, 0)
+            })
+        }
+        return row
+    }
+
     private fun showAllowedAppsDialog() {
         val detoxActive = FocusDetoxStore.isDetoxActive(this)
         val apps = FocusDetoxStore.getAllowedApps(this)
@@ -3708,12 +3801,13 @@ class FocusBrowserActivity : AppCompatActivity() {
         var dialogRef: androidx.appcompat.app.AppCompatDialog? = null
 
         apps.forEachIndexed { idx, app ->
-            val row = AppleMusicSettingsUi.actionRow(
-                context = this,
-                title = "📱 ${app.label}",
+            val icon = runCatching { packageManager.getApplicationIcon(app.packageName) }.getOrNull()
+            val row = buildAppIconRow(
+                icon = icon,
+                title = app.label,
                 subtitle = app.packageName,
                 trailingValue = "開く",
-                accentColor = AppleMusicSettingsUi.COLOR_TEXT_PRIMARY,
+                trailingColor = AppleMusicSettingsUi.COLOR_ACCENT,
                 showChevron = true
             ) {
                 dialogRef?.dismiss()
@@ -3766,6 +3860,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                 .sortedBy { it.label.lowercase(Locale.US) }
         }.getOrDefault(emptyList())
 
+        val iconCache = HashMap<String, android.graphics.drawable.Drawable?>()
         val selectedSet = FocusDetoxStore.getAllowedApps(this)
             .map { it.packageName.lowercase(Locale.US) }
             .toMutableSet()
@@ -3810,14 +3905,18 @@ class FocusBrowserActivity : AppCompatActivity() {
                 })
                 return
             }
-            filtered.take(120).forEachIndexed { idx, app ->
+            val visible = filtered.take(120)
+            visible.forEachIndexed { idx, app ->
                 val isChecked = app.packageName.lowercase(Locale.US) in selectedSet
-                val row = AppleMusicSettingsUi.actionRow(
-                    context = this,
-                    title = (if (isChecked) "✅ " else "⬜ ") + app.label,
+                val icon = iconCache.getOrPut(app.packageName) {
+                    runCatching { pm.getApplicationIcon(app.packageName) }.getOrNull()
+                }
+                val row = buildAppIconRow(
+                    icon = icon,
+                    title = app.label,
                     subtitle = app.packageName,
-                    trailingValue = if (isChecked) "許可中" else "追加",
-                    accentColor = if (isChecked) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_TEXT_SECONDARY,
+                    trailingValue = if (isChecked) "✅ 許可中" else "追加",
+                    trailingColor = if (isChecked) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_TEXT_SECONDARY,
                     showChevron = false
                 ) {
                     val nowAllowed = FocusDetoxStore.toggleAllowedApp(this, app)
@@ -3829,7 +3928,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                     updateDetoxUi()
                     renderList(searchInput.text?.toString().orEmpty())
                 }
-                AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = idx < filtered.take(120).lastIndex)
+                AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = idx < visible.lastIndex)
             }
             listHolder.addView(group)
         }
