@@ -1338,66 +1338,100 @@ class MusicLockOverlayService : AccessibilityService() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#F50B0D12"))
-            setPadding(dpPx(28), dpPx(28), dpPx(28), dpPx(28))
+            setBackgroundColor(0xF5000000.toInt())
+            setPadding(dpPx(24), dpPx(24), dpPx(24), dpPx(24))
         }
 
-        val title = TextView(this).apply {
-            text = "🔒 デトックス集中モード中"
-            setTextColor(Color.WHITE)
-            textSize = 20f
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = GradientDrawable().apply {
+                setColor(AppleMusicSettingsUi.COLOR_CARD)
+                cornerRadius = dpPx(22).toFloat()
+                setStroke(dpPx(1).coerceAtLeast(1), AppleMusicSettingsUi.COLOR_BORDER)
+            }
+            setPadding(dpPx(24), dpPx(26), dpPx(24), dpPx(24))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
-        container.addView(title)
+
+        val badge = TextView(this).apply {
+            text = "🔒 DETOX LOCK"
+            setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
+            textSize = 11.5f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(AppleMusicSettingsUi.COLOR_ACCENT_SOFT)
+                cornerRadius = dpPx(14).toFloat()
+                setStroke(dpPx(1).coerceAtLeast(1), 0x66FA2D48)
+            }
+            setPadding(dpPx(12), dpPx(5), dpPx(12), dpPx(5))
+        }
+        card.addView(badge)
+
+        val title = TextView(this).apply {
+            text = "デトックス集中モード中"
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            textSize = 20f
+            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpPx(14) }
+        }
+        card.addView(title)
 
         val timer = TextView(this).apply {
             text = "残り " + FocusDetoxStore.formatRemaining(FocusDetoxStore.remainingMs(this@MusicLockOverlayService))
-            setTextColor(Color.parseColor("#FCA5A5"))
-            textSize = 28f
-            setTypeface(null, Typeface.BOLD)
+            setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
+            textSize = 32f
+            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dpPx(10)
-                bottomMargin = dpPx(14)
+                topMargin = dpPx(8)
+                bottomMargin = dpPx(10)
             }
         }
         detoxBlockerTimerView = timer
-        container.addView(timer)
+        card.addView(timer)
 
         val desc = TextView(this).apply {
-            text = "期間中は許可URL専用の集中ブラウザのみ利用できます。"
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = "期間中は許可URL専用の Lunar Browser のみ利用できます。"
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
             textSize = 13f
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dpPx(24)
+                bottomMargin = dpPx(22)
             }
         }
-        container.addView(desc)
+        card.addView(desc)
 
         val backBtn = TextView(this).apply {
-            text = "集中ブラウザに戻る"
+            text = "Lunar Browser に戻る"
             setTextColor(Color.WHITE)
             textSize = 15f
-            setTypeface(null, Typeface.BOLD)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#2563EB"))
-                cornerRadius = dpPx(12).toFloat()
+                setColor(AppleMusicSettingsUi.COLOR_ACCENT)
+                cornerRadius = dpPx(14).toFloat()
             }
             setPadding(dpPx(20), dpPx(14), dpPx(20), dpPx(14))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dpPx(12)
+                bottomMargin = dpPx(10)
             }
             setOnClickListener {
                 runCatching {
@@ -1405,19 +1439,20 @@ class MusicLockOverlayService : AccessibilityService() {
                 }
             }
         }
-        container.addView(backBtn)
+        card.addView(backBtn)
 
         val devUnlockBtn = TextView(this).apply {
             text = "[DEV] デトックスを即時解除"
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
+            setTextColor(AppleMusicSettingsUi.COLOR_DESTRUCTIVE)
+            textSize = 13.5f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#D97706"))
-                cornerRadius = dpPx(10).toFloat()
+                setColor(AppleMusicSettingsUi.COLOR_DESTRUCTIVE_BG)
+                cornerRadius = dpPx(14).toFloat()
+                setStroke(dpPx(1).coerceAtLeast(1), 0x55FF453A)
             }
-            setPadding(dpPx(16), dpPx(10), dpPx(16), dpPx(10))
+            setPadding(dpPx(16), dpPx(11), dpPx(16), dpPx(11))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1432,7 +1467,9 @@ class MusicLockOverlayService : AccessibilityService() {
                 ).show()
             }
         }
-        container.addView(devUnlockBtn)
+        card.addView(devUnlockBtn)
+
+        container.addView(card)
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,

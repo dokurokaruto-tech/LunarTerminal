@@ -6,10 +6,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -19,8 +21,10 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
@@ -34,11 +38,12 @@ import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.NumberPicker
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -117,17 +122,26 @@ object FocusDetoxStore {
         return endMs
     }
 
-    fun startDetoxOnly(context: Context, detoxMinutes: Int): Long {
-        if (detoxMinutes <= 0) {
+    fun startDetoxSeconds(context: Context, totalSeconds: Long): Long {
+        if (totalSeconds <= 0L) {
             stopDetox(context)
             return 0L
         }
-        val endMs = System.currentTimeMillis() + detoxMinutes.toLong() * 60_000L
+        val clampedSec = totalSeconds.coerceIn(1L, 24L * 3600L)
+        val endMs = System.currentTimeMillis() + clampedSec * 1000L
         prefs(context).edit()
             .putBoolean(KEY_DETOX_ACTIVE, true)
             .putLong(KEY_DETOX_END_MS, endMs)
             .apply()
         return endMs
+    }
+
+    fun startDetoxOnly(context: Context, detoxMinutes: Int): Long {
+        if (detoxMinutes <= 0) {
+            stopDetox(context)
+            return 0L
+        }
+        return startDetoxSeconds(context, detoxMinutes.toLong() * 60L)
     }
 
     fun stopDetox(context: Context) {
@@ -154,9 +168,9 @@ object FocusDetoxStore {
     }
 
     fun remainingMs(context: Context): Long {
-        val endMs = getEndTimeMs(context)
-        if (endMs <= 0L) return 0L
-        return (endMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        val end = getEndTimeMs(context)
+        if (end <= 0L) return 0L
+        return (end - System.currentTimeMillis()).coerceAtLeast(0L)
     }
 
     fun getCurrentUrl(context: Context): String {
@@ -164,21 +178,24 @@ object FocusDetoxStore {
     }
 
     fun setCurrentUrl(context: Context, url: String) {
-        if (url.isBlank()) return
-        prefs(context).edit().putString(KEY_CURRENT_URL, url.trim()).apply()
+        val clean = url.trim()
+        if (clean.isEmpty()) return
+        prefs(context).edit().putString(KEY_CURRENT_URL, clean).apply()
     }
 
     fun getWhitelist(context: Context): List<FocusWhitelistEntry> {
         val raw = prefs(context).getString(KEY_WHITELIST_JSON, "[]").orEmpty()
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-        val out = ArrayList<FocusWhitelistEntry>(arr.length())
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val url = obj.optString("url", "").trim()
-            if (url.isEmpty()) continue
-            val title = obj.optString("title", "").trim().ifBlank { url }
-            val mode = FocusWhitelistEntry.normalizeMode(obj.optString("matchMode", FocusWhitelistEntry.MATCH_DOMAIN))
-            out.add(FocusWhitelistEntry(title = title, url = url, matchMode = mode))
+        val out = mutableListOf<FocusWhitelistEntry>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val url = obj.optString("url").trim()
+                if (url.isEmpty()) continue
+                val title = obj.optString("title").trim().ifEmpty { url }
+                val mode = FocusWhitelistEntry.normalizeMode(obj.optString("matchMode"))
+                out.add(FocusWhitelistEntry(title = title, url = url, matchMode = mode))
+            }
         }
         return out
     }
@@ -187,10 +204,11 @@ object FocusDetoxStore {
         val arr = JSONArray()
         entries.forEach { e ->
             arr.put(
-                JSONObject()
-                    .put("title", e.title)
-                    .put("url", e.url)
-                    .put("matchMode", e.matchMode)
+                JSONObject().apply {
+                    put("title", e.title)
+                    put("url", e.url)
+                    put("matchMode", FocusWhitelistEntry.normalizeMode(e.matchMode))
+                }
             )
         }
         return arr.toString()
@@ -198,98 +216,94 @@ object FocusDetoxStore {
 
     private fun mergeWhitelistJsonInternal(context: Context, incomingJson: String): String {
         val existing = getWhitelist(context).toMutableList()
-        val incomingArr = runCatching { JSONArray(incomingJson) }.getOrNull() ?: return serializeWhitelist(existing)
-        for (i in 0 until incomingArr.length()) {
-            val obj = incomingArr.optJSONObject(i) ?: continue
-            val url = obj.optString("url", "").trim()
-            if (url.isEmpty()) continue
-            val title = obj.optString("title", "").trim().ifBlank { url }
-            val mode = FocusWhitelistEntry.normalizeMode(obj.optString("matchMode", FocusWhitelistEntry.MATCH_DOMAIN))
-            if (existing.none { it.url.equals(url, ignoreCase = true) }) {
-                existing.add(FocusWhitelistEntry(title = title, url = url, matchMode = mode))
+        val existingUrls = existing.map { it.url.lowercase(Locale.US) }.toMutableSet()
+        runCatching {
+            val arr = JSONArray(incomingJson)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val url = obj.optString("url").trim()
+                if (url.isEmpty()) continue
+                val title = obj.optString("title").trim().ifEmpty { url }
+                val mode = FocusWhitelistEntry.normalizeMode(obj.optString("matchMode"))
+                if (existingUrls.add(url.lowercase(Locale.US))) {
+                    existing.add(FocusWhitelistEntry(title = title, url = url, matchMode = mode))
+                }
             }
         }
         return serializeWhitelist(existing)
     }
 
     fun addWhitelistEntry(context: Context, entry: FocusWhitelistEntry) {
-        val current = getWhitelist(context).toMutableList()
-        val existingIdx = current.indexOfFirst { it.url.equals(entry.url, ignoreCase = true) }
-        if (existingIdx >= 0) {
-            current[existingIdx] = entry
+        val list = getWhitelist(context).toMutableList()
+        val idx = list.indexOfFirst { it.url.equals(entry.url, ignoreCase = true) }
+        if (idx >= 0) {
+            list[idx] = entry
         } else {
-            current.add(entry)
+            list.add(entry)
         }
-        prefs(context).edit().putString(KEY_WHITELIST_JSON, serializeWhitelist(current)).apply()
+        prefs(context).edit().putString(KEY_WHITELIST_JSON, serializeWhitelist(list)).apply()
     }
 
     fun removeWhitelistEntry(context: Context, url: String) {
-        val current = getWhitelist(context).filterNot { it.url.equals(url, ignoreCase = true) }
-        prefs(context).edit().putString(KEY_WHITELIST_JSON, serializeWhitelist(current)).apply()
+        val list = getWhitelist(context).filterNot { it.url.equals(url, ignoreCase = true) }
+        prefs(context).edit().putString(KEY_WHITELIST_JSON, serializeWhitelist(list)).apply()
     }
 
     fun toStatusJson(context: Context): JSONObject {
         val active = isDetoxActive(context)
         val endMs = if (active) getEndTimeMs(context) else 0L
         val remMs = if (active) remainingMs(context) else 0L
-        return JSONObject()
-            .put("active", active)
-            .put("endTimeMs", endMs)
-            .put("remainingMs", remMs)
-            .put("currentUrl", getCurrentUrl(context))
-            .put("whitelistCount", getWhitelist(context).size)
+        return JSONObject().apply {
+            put("active", active)
+            put("endTimeMs", endMs)
+            put("remainingMs", remMs)
+            put("currentUrl", getCurrentUrl(context))
+            put("whitelistCount", getWhitelist(context).size)
+        }
     }
 
     fun isUrlAllowed(context: Context, candidateUrl: String?): Boolean {
         val raw = candidateUrl?.trim().orEmpty()
         if (raw.isEmpty()) return false
-        if (raw.equals("about:blank", ignoreCase = true)) return true
-
-        val targetUri = runCatching { Uri.parse(raw) }.getOrNull() ?: return false
-        val scheme = targetUri.scheme?.lowercase(Locale.US).orEmpty()
+        if (raw.startsWith("about:blank") || raw.startsWith("data:") || raw.startsWith("blob:")) {
+            return true
+        }
+        val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
         if (scheme != "http" && scheme != "https") return false
-        val targetHost = normalizeHost(targetUri.host)
-        if (targetHost.isEmpty()) return false
-        val targetPath = normalizePath(targetUri.path)
 
-        val entries = getWhitelist(context)
-        if (entries.isEmpty()) {
-            val cur = getCurrentUrl(context)
-            return cur.isNotEmpty() && matchesEntry(
-                targetHost,
-                targetPath,
-                targetUri.query,
-                FocusWhitelistEntry(cur, cur, FocusWhitelistEntry.MATCH_DOMAIN)
+        val whitelist = getWhitelist(context)
+        if (whitelist.isEmpty()) {
+            val current = getCurrentUrl(context)
+            if (current.isEmpty()) return true
+            return matchesEntry(
+                uri,
+                FocusWhitelistEntry(title = current, url = current, matchMode = FocusWhitelistEntry.MATCH_DOMAIN)
             )
         }
-        return entries.any { entry -> matchesEntry(targetHost, targetPath, targetUri.query, entry) }
+        return whitelist.any { matchesEntry(uri, it) }
     }
 
-    private fun matchesEntry(
-        targetHost: String,
-        targetPath: String,
-        targetQuery: String?,
-        entry: FocusWhitelistEntry
-    ): Boolean {
-        val allowedUri = runCatching { Uri.parse(entry.url) }.getOrNull() ?: return false
-        val allowedHost = normalizeHost(allowedUri.host)
-        if (allowedHost.isEmpty()) return false
-        val allowedPath = normalizePath(allowedUri.path)
+    private fun matchesEntry(candidate: Uri, entry: FocusWhitelistEntry): Boolean {
+        val base = runCatching { Uri.parse(entry.url) }.getOrNull() ?: return false
+        val candHost = normalizeHost(candidate.host)
+        val baseHost = normalizeHost(base.host)
+        if (candHost.isEmpty() || baseHost.isEmpty()) return false
 
-        return when (entry.matchMode) {
-            FocusWhitelistEntry.MATCH_DOMAIN -> {
-                targetHost == allowedHost || targetHost.endsWith(".$allowedHost")
+        return when (FocusWhitelistEntry.normalizeMode(entry.matchMode)) {
+            FocusWhitelistEntry.MATCH_EXACT -> {
+                candHost == baseHost &&
+                    normalizePath(candidate.path) == normalizePath(base.path) &&
+                    (base.query.isNullOrEmpty() || candidate.query == base.query)
             }
             FocusWhitelistEntry.MATCH_PREFIX -> {
-                if (targetHost != allowedHost && !targetHost.endsWith(".$allowedHost")) return false
-                if (allowedPath == "/") true
-                else targetPath == allowedPath || targetPath.startsWith("$allowedPath/")
+                val basePath = normalizePath(base.path)
+                val candPath = normalizePath(candidate.path)
+                (candHost == baseHost || candHost.endsWith(".$baseHost")) &&
+                    (basePath == "/" || candPath == basePath || candPath.startsWith("$basePath/"))
             }
             else -> {
-                if (targetHost != allowedHost) return false
-                if (targetPath != allowedPath) return false
-                val allowedQuery = allowedUri.query
-                if (allowedQuery.isNullOrEmpty()) true else targetQuery == allowedQuery
+                candHost == baseHost || candHost.endsWith(".$baseHost")
             }
         }
     }
@@ -300,18 +314,18 @@ object FocusDetoxStore {
     }
 
     private fun normalizePath(path: String?): String {
-        val raw = path?.trim().orEmpty()
-        if (raw.isEmpty() || raw == "/") return "/"
-        return raw.trimEnd('/').ifEmpty { "/" }
+        val p = path?.trim().orEmpty()
+        if (p.isEmpty() || p == "/") return "/"
+        return p.trimEnd('/')
     }
 
     fun formatRemaining(ms: Long): String {
-        val totalSec = ((ms + 999L) / 1000L).coerceAtLeast(0L)
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
         val hours = totalSec / 3600L
         val mins = (totalSec % 3600L) / 60L
         val secs = totalSec % 60L
         return if (hours > 0L) {
-            String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs)
+            String.format(Locale.US, "%02d:%02d:%02d", hours, mins, secs)
         } else {
             String.format(Locale.US, "%02d:%02d", mins, secs)
         }
@@ -319,132 +333,150 @@ object FocusDetoxStore {
 }
 
 /**
- * 自分専用の多機能パワーブラウザ（Lunar パワーブラウザ）。
- * 通常時はアドレスバーで自由に閲覧でき、埋め込み動画・音声の強制抽出、PC版表示切替、
- * 任意JSコマンド実行などの拡張ツールを備える。
- * デトックスモードをオンにすると、事前登録したホワイトリストURLのみ閲覧可能になり、
- * 他アプリ・ホーム画面への離脱をユーザー補助サービス連携でロックする。
+ * Lunar パワーブラウザ本体（Apple Music スタイル UI）。
+ *
+ * - 左上ハンバーガー（☰）からスライドインするサイドバーに
+ *   デトックス設定（時・分・秒スワイプホイール）、パワーコマンド、ホワイトリスト管理を集約。
+ * - 通常時は自由なアドレスバーブラウジング＋埋め込み動画/音声強制抽出・PC版切替・JS実行・リンク抽出。
+ * - デトックス開始時はホワイトリスト限定（ドメイン派生URL自動許可）＋端末ロックへシームレス切替。
  */
 class FocusBrowserActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_START_URL = "extra_start_url"
-        private const val DEFAULT_HOME_URL = "https://www.google.com/"
+        private const val DEFAULT_HOME_URL = "https://www.google.com"
         private const val DESKTOP_USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
         fun createLaunchIntent(context: Context, url: String? = null): Intent {
             return Intent(context, FocusBrowserActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP
-                )
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 if (!url.isNullOrBlank()) {
-                    putExtra(EXTRA_START_URL, url.trim())
+                    putExtra(EXTRA_START_URL, url)
                 }
             }
         }
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val sniffedMedia = ConcurrentHashMap<String, DetectedMediaItem>()
-
-    private lateinit var topBar: LinearLayout
-    private lateinit var urlInput: EditText
+    private lateinit var rootFrame: FrameLayout
+    private lateinit var webView: WebView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var hamburgerBtn: TextView
+    private lateinit var addressInput: EditText
     private lateinit var lockedTitleView: TextView
-    private lateinit var timerBadge: TextView
-    private lateinit var actionBtn: TextView
+    private lateinit var timerPillView: TextView
+    private lateinit var devUnlockTopBtn: TextView
+    private lateinit var closeBtn: TextView
     private lateinit var backBtn: TextView
     private lateinit var forwardBtn: TextView
     private lateinit var reloadBtn: TextView
-    private lateinit var whitelistBtn: TextView
-    private lateinit var toolsBtn: TextView
-    private lateinit var mediaCountBadge: TextView
-    private lateinit var progressBar: ProgressBar
-    private lateinit var webView: WebView
+    private lateinit var mediaBadgeBtn: TextView
+    private lateinit var whitelistTopBtn: TextView
+    private lateinit var blockBanner: LinearLayout
+    private lateinit var blockMessageView: TextView
 
-    private var defaultUserAgent: String = ""
+    // Slide-in Left Sidebar Drawer
+    private lateinit var drawerScrim: View
+    private lateinit var drawerPanel: LinearLayout
+    private lateinit var drawerModeBadge: TextView
+    private lateinit var drawerDetoxCountdown: TextView
+    private lateinit var drawerHourPicker: NumberPicker
+    private lateinit var drawerMinPicker: NumberPicker
+    private lateinit var drawerSecPicker: NumberPicker
+    private lateinit var drawerDetoxStartBtn: TextView
+    private lateinit var drawerDetoxStopBtn: TextView
+    private lateinit var drawerMediaCountLabel: TextView
+    private lateinit var drawerDesktopStatusLabel: TextView
+    private lateinit var drawerWhitelistCountLabel: TextView
+
+    private var drawerOpen = false
+    private var drawerWidthPx = 0
+
+    private var mobileUserAgent: String = ""
     private var desktopMode: Boolean = false
-    private var wasDetoxActive: Boolean = false
+    private val sniffedMediaUrls = ConcurrentHashMap<String, DetectedMediaItem>()
 
-    private val tickerRunnable = object : Runnable {
+    private val handler = Handler(Looper.getMainLooper())
+    private val ticker = object : Runnable {
         override fun run() {
             updateDetoxUi()
-            mainHandler.postDelayed(this, 1000L)
+            handler.postDelayed(this, 1000L)
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(buildUi())
+
+        window?.apply {
+            statusBarColor = AppleMusicSettingsUi.COLOR_BG_ALT
+            navigationBarColor = AppleMusicSettingsUi.COLOR_BG_ALT
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (drawerOpen) {
+                    closeDrawer()
+                    return
+                }
                 if (::webView.isInitialized && webView.canGoBack()) {
                     webView.goBack()
                     return
                 }
                 if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) {
-                    val rem = FocusDetoxStore.formatRemaining(FocusDetoxStore.remainingMs(this@FocusBrowserActivity))
                     Toast.makeText(
                         this@FocusBrowserActivity,
-                        "デトックス集中モード中です（残り $rem・テスト時は右上の DEV解除 で終了できます）",
+                        "デトックス中のためブラウザを終了できません",
                         Toast.LENGTH_SHORT
                     ).show()
-                    return
+                } else {
+                    finish()
                 }
-                finish()
             }
         })
 
-        wasDetoxActive = FocusDetoxStore.isDetoxActive(this)
-        updateDetoxUi()
+        setContentView(buildUi())
 
         val initialUrl = intent?.getStringExtra(EXTRA_START_URL)?.trim().orEmpty()
-            .ifBlank { FocusDetoxStore.getCurrentUrl(this) }
-            .ifBlank {
-                if (wasDetoxActive) {
-                    FocusDetoxStore.getWhitelist(this).firstOrNull()?.url.orEmpty()
-                } else {
-                    DEFAULT_HOME_URL
-                }
-            }
-            .ifBlank { DEFAULT_HOME_URL }
+            .ifEmpty { FocusDetoxStore.getCurrentUrl(this) }
+            .ifEmpty { FocusDetoxStore.getWhitelist(this).firstOrNull()?.url.orEmpty() }
+            .ifEmpty { DEFAULT_HOME_URL }
 
-        navigateToUrl(initialUrl)
+        updateDetoxUi()
+        updateMediaBadge()
+        updateDrawerDynamicViews()
+
+        if (initialUrl.isNotEmpty()) {
+            navigateToUrl(initialUrl)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val nextUrl = intent.getStringExtra(EXTRA_START_URL)?.trim().orEmpty()
-        wasDetoxActive = FocusDetoxStore.isDetoxActive(this)
+        val url = intent.getStringExtra(EXTRA_START_URL)?.trim().orEmpty()
         updateDetoxUi()
-        if (nextUrl.isNotEmpty() && nextUrl != webView.url) {
-            navigateToUrl(nextUrl)
+        if (url.isNotEmpty()) {
+            navigateToUrl(url)
         }
     }
 
     override fun onResume() {
         super.onResume()
-        runCatching { webView.onResume() }
-        mainHandler.removeCallbacks(tickerRunnable)
-        mainHandler.post(tickerRunnable)
+        updateDetoxUi()
+        handler.removeCallbacks(ticker)
+        handler.post(ticker)
     }
 
     override fun onPause() {
-        mainHandler.removeCallbacks(tickerRunnable)
-        runCatching { webView.onPause() }
         super.onPause()
+        handler.removeCallbacks(ticker)
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(tickerRunnable)
+        handler.removeCallbacks(ticker)
         if (::webView.isInitialized) {
             runCatching {
-                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.stopLoading()
                 webView.destroy()
             }
         }
@@ -454,280 +486,348 @@ class FocusBrowserActivity : AppCompatActivity() {
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
-    private fun pillBg(fill: Int, radiusDp: Int = 10, strokeColor: Int = Color.TRANSPARENT): GradientDrawable =
-        GradientDrawable().apply {
-            setColor(fill)
-            cornerRadius = dp(radiusDp).toFloat()
-            if (strokeColor != Color.TRANSPARENT) {
-                setStroke(dp(1), strokeColor)
-            }
+    private fun pillBg(
+        fill: Int,
+        radiusDp: Float = 12f,
+        strokeColor: Int? = null
+    ): GradientDrawable = AppleMusicSettingsUi.roundedBg(this, fill, radiusDp, strokeColor, 1f)
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun buildUi(): View {
+        val screenWidth = resources.displayMetrics.widthPixels
+        drawerWidthPx = minOf(dp(312), (screenWidth * 0.86f).toInt())
+
+        rootFrame = FrameLayout(this).apply {
+            setBackgroundColor(AppleMusicSettingsUi.COLOR_BG)
         }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun buildUi(): View {
-        val root = LinearLayout(this).apply {
+        val mainColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0D0F14"))
-            layoutParams = ViewGroup.LayoutParams(
+            setBackgroundColor(AppleMusicSettingsUi.COLOR_BG)
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
 
-        topBar = LinearLayout(this).apply {
+        val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#161923"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setBackgroundColor(AppleMusicSettingsUi.COLOR_BG_ALT)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
-        ViewCompat.setOnApplyWindowInsetsListener(topBar) { v, insets ->
-            val topInset = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
-            v.setPadding(dp(10), topInset + dp(8), dp(10), dp(8))
+        // Handle status bar insets cleanly for both topBar and drawerPanel
+        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            topBar.setPadding(dp(12), sysBars.top + dp(8), dp(12), dp(8))
+            if (::drawerPanel.isInitialized) {
+                drawerPanel.setPadding(0, sysBars.top, 0, sysBars.bottom)
+            }
             insets
         }
 
-        // Row 1: Editable URL bar (Normal) OR Locked title (Detox) + Timer + DEV Unlock / Close
+        // ── Row 1: Far-left Hamburger (☰) | Address Bar / Locked Title | Detox Pill | Close / DEV ──
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
 
-        urlInput = EditText(this).apply {
-            hint = "URL または検索ワードを入力..."
-            setHintTextColor(Color.parseColor("#64748B"))
-            setTextColor(Color.parseColor("#F1F5F9"))
-            textSize = 13f
-            isSingleLine = true
-            imeOptions = EditorInfo.IME_ACTION_GO
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            background = pillBg(Color.parseColor("#0B0E15"), 10, Color.parseColor("#2A3245"))
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
+        hamburgerBtn = TextView(this).apply {
+            text = "☰"
+            textSize = 18f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 12f, AppleMusicSettingsUi.COLOR_BORDER)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(38)).apply {
+                marginEnd = dp(8)
             }
+            contentDescription = "サイドバーを開く"
+            setOnClickListener { toggleDrawer() }
+        }
+        row1.addView(hamburgerBtn)
+
+        val addressContainer = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+
+        addressInput = EditText(this).apply {
+            hint = "URL または検索ワード"
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            setHintTextColor(AppleMusicSettingsUi.COLOR_TEXT_TERTIARY)
+            textSize = 13.5f
+            isSingleLine = true
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 12f, AppleMusicSettingsUi.COLOR_BORDER)
+            setPadding(dp(12), 0, dp(12), 0)
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
             setOnEditorActionListener { v, actionId, event ->
-                val isGo = actionId == EditorInfo.IME_ACTION_GO ||
-                    actionId == EditorInfo.IME_ACTION_DONE ||
+                val isEnter = actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_SEARCH ||
                     (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
-                if (isGo) {
-                    val query = v.text?.toString().orEmpty().trim()
-                    if (query.isNotEmpty()) {
-                        navigateFromAddressBar(query)
-                    }
+                if (isEnter) {
                     hideKeyboard(v)
-                    v.clearFocus()
+                    navigateFromAddressBar(text?.toString().orEmpty())
                     true
                 } else {
                     false
                 }
             }
         }
-        row1.addView(urlInput)
+        addressContainer.addView(addressInput)
 
         lockedTitleView = TextView(this).apply {
-            text = "🔒 許可URLのみ閲覧可能"
-            setTextColor(Color.parseColor("#F5F7FA"))
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
+            text = "🔒 Lunar Browser"
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            textSize = 13.5f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 12f, 0x55FA2D48)
+            setPadding(dp(12), 0, dp(12), 0)
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
-            }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { showWhitelistPickerDialog() }
         }
-        row1.addView(lockedTitleView)
+        addressContainer.addView(lockedTitleView)
+        row1.addView(addressContainer)
 
-        timerBadge = TextView(this).apply {
+        timerPillView = TextView(this).apply {
             text = "🔒 00:00"
-            setTextColor(Color.parseColor("#FCA5A5"))
-            textSize = 11f
-            setTypeface(null, Typeface.BOLD)
-            background = pillBg(Color.parseColor("#450A0A"), 99, Color.parseColor("#EF4444"))
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
+            textSize = 11.5f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            background = pillBg(AppleMusicSettingsUi.COLOR_ACCENT_SOFT, 18f, 0x66FA2D48)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(6)
-            }
+                dp(34)
+            ).apply { marginEnd = dp(6) }
+            setOnClickListener { openDrawer() }
         }
-        row1.addView(timerBadge)
+        row1.addView(timerPillView)
 
-        actionBtn = TextView(this).apply {
-            text = "✕"
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            setTypeface(null, Typeface.BOLD)
-            background = pillBg(Color.parseColor("#334155"), 10)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            setOnClickListener {
-                if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) {
-                    FocusDetoxStore.stopDetox(this@FocusBrowserActivity)
-                    wasDetoxActive = false
-                    updateDetoxUi()
-                    Toast.makeText(
-                        this@FocusBrowserActivity,
-                        "【DEV】デトックスロックを解除しました",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    finish()
-                }
-            }
+        devUnlockTopBtn = TextView(this).apply {
+            text = "DEV解除"
+            setTextColor(AppleMusicSettingsUi.COLOR_DESTRUCTIVE)
+            textSize = 11f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            background = pillBg(AppleMusicSettingsUi.COLOR_DESTRUCTIVE_BG, 12f, 0x55FF453A)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(34)
+            )
+            setOnClickListener { triggerDevDetoxUnlock() }
         }
-        row1.addView(actionBtn)
+        row1.addView(devUnlockTopBtn)
+
+        closeBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            textSize = 14f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 12f, AppleMusicSettingsUi.COLOR_BORDER)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener { finish() }
+        }
+        row1.addView(closeBtn)
         topBar.addView(row1)
 
-        // Row 2: Nav buttons + Whitelist/Bookmarks + Power Tools (Video Extract, JS, Desktop, Detox)
+        // ── Row 2: Slim Apple Music Navigation Bar ──
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(6)
-            }
+            ).apply { topMargin = dp(8) }
         }
 
-        fun navButton(label: String, bgHex: String = "#222736", onClick: () -> Unit): TextView = TextView(this).apply {
+        fun navPill(
+            label: String,
+            fill: Int = AppleMusicSettingsUi.COLOR_CARD,
+            textColor: Int = AppleMusicSettingsUi.COLOR_TEXT_PRIMARY,
+            stroke: Int? = AppleMusicSettingsUi.COLOR_BORDER,
+            onClick: () -> Unit
+        ): TextView = TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor("#F1F5F9"))
-            textSize = 12f
-            setTypeface(null, Typeface.BOLD)
+            setTextColor(textColor)
+            textSize = 13f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
             gravity = Gravity.CENTER
-            background = pillBg(Color.parseColor(bgHex), 8)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(6)
-            }
+            background = pillBg(fill, 10f, stroke)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             setOnClickListener { onClick() }
         }
 
-        backBtn = navButton("←") { if (webView.canGoBack()) webView.goBack() }
-        forwardBtn = navButton("→") { if (webView.canGoForward()) webView.goForward() }
-        reloadBtn = navButton("↻") { webView.reload() }
-        row2.addView(backBtn)
-        row2.addView(forwardBtn)
-        row2.addView(reloadBtn)
+        backBtn = navPill("‹") { if (webView.canGoBack()) webView.goBack() }
+        forwardBtn = navPill("›") { if (webView.canGoForward()) webView.goForward() }
+        reloadBtn = navPill("↻") { webView.reload() }
 
-        val spacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        row2.addView(backBtn, LinearLayout.LayoutParams(dp(38), dp(32)).apply { marginEnd = dp(6) })
+        row2.addView(forwardBtn, LinearLayout.LayoutParams(dp(38), dp(32)).apply { marginEnd = dp(6) })
+        row2.addView(reloadBtn, LinearLayout.LayoutParams(dp(38), dp(32)))
+
+        row2.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+
+        mediaBadgeBtn = navPill(
+            label = "🎬 0",
+            fill = AppleMusicSettingsUi.COLOR_CARD,
+            textColor = AppleMusicSettingsUi.COLOR_TEXT_SECONDARY
+        ) {
+            runMediaExtractorCommand()
         }
-        row2.addView(spacer)
+        row2.addView(mediaBadgeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+            marginEnd = dp(6)
+        })
 
-        mediaCountBadge = TextView(this).apply {
-            text = "🎬 0"
-            setTextColor(Color.parseColor("#86EFAC"))
-            textSize = 11f
-            setTypeface(null, Typeface.BOLD)
-            background = pillBg(Color.parseColor("#14532D"), 8, Color.parseColor("#22C55E"))
-            setPadding(dp(8), dp(5), dp(8), dp(5))
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(6)
-            }
-            setOnClickListener { runMediaExtractorCommand() }
+        whitelistTopBtn = navPill(
+            label = "★ 一覧",
+            fill = AppleMusicSettingsUi.COLOR_CARD,
+            textColor = AppleMusicSettingsUi.COLOR_TEXT_PRIMARY
+        ) {
+            showWhitelistPickerDialog()
         }
-        row2.addView(mediaCountBadge)
-
-        whitelistBtn = navButton("★ 一覧", "#1E3A8A") { showWhitelistPickerDialog() }
-        row2.addView(whitelistBtn)
-
-        toolsBtn = navButton("⚡ ツール", "#7C3AED") { showPowerToolsDialog() }
-        (toolsBtn.layoutParams as LinearLayout.LayoutParams).marginEnd = 0
-        row2.addView(toolsBtn)
+        row2.addView(whitelistTopBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)))
 
         topBar.addView(row2)
-        root.addView(topBar)
+        mainColumn.addView(topBar)
+
+        // Subtle divider + crimson progress bar
+        mainColumn.addView(View(this).apply {
+            setBackgroundColor(AppleMusicSettingsUi.COLOR_DIVIDER)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        })
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
+            progress = 0
             visibility = View.GONE
+            progressTintList = ColorStateList.valueOf(AppleMusicSettingsUi.COLOR_ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(AppleMusicSettingsUi.COLOR_BG_ALT)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3))
         }
-        root.addView(progressBar)
+        mainColumn.addView(progressBar)
 
-        val webWrap = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+        // Detox Blocked Banner (Apple Music style)
+        blockBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(AppleMusicSettingsUi.COLOR_DESTRUCTIVE_BG)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            visibility = View.GONE
         }
-
-        webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#0D0F14"))
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                cacheMode = WebSettings.LOAD_DEFAULT
-                mediaPlaybackRequiresUserGesture = false
-                setSupportMultipleWindows(false)
-                builtInZoomControls = true
-                displayZoomControls = false
-                useWideViewPort = true
-                loadWithOverviewMode = true
-                defaultUserAgent = userAgentString
+        blockMessageView = TextView(this).apply {
+            text = "デトックス中のため許可リスト外のURLをブロックしました"
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            textSize = 12.5f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
             }
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        }
+        val bannerAction = TextView(this).apply {
+            text = "許可一覧"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            background = pillBg(AppleMusicSettingsUi.COLOR_ACCENT, 10f)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener {
+                blockBanner.visibility = View.GONE
+                showWhitelistPickerDialog()
+            }
+        }
+        blockBanner.addView(blockMessageView)
+        blockBanner.addView(bannerAction)
+        mainColumn.addView(blockBanner)
+
+        // WebView
+        webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            setBackgroundColor(AppleMusicSettingsUi.COLOR_BG)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.loadWithOverviewMode = true
+            settings.useWideViewPort = true
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            mobileUserAgent = settings.userAgentString.orEmpty()
+
             setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-                if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity) &&
-                    !FocusDetoxStore.isUrlAllowed(this@FocusBrowserActivity, url)
-                ) {
-                    Toast.makeText(this@FocusBrowserActivity, "デトックス中は許可外のダウンロードをブロックします", Toast.LENGTH_SHORT).show()
-                    return@setDownloadListener
-                }
                 enqueueDownload(url, userAgent, contentDisposition, mimeType)
             }
+
             webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                    val targetUrl = request?.url?.toString().orEmpty()
-                    val scheme = request?.url?.scheme?.lowercase(Locale.US).orEmpty()
-                    if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) {
-                        if (FocusDetoxStore.isUrlAllowed(this@FocusBrowserActivity, targetUrl)) {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val target = request?.url?.toString().orEmpty()
+                    if (target.isEmpty()) return false
+                    val detoxActive = FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)
+                    if (!detoxActive) {
+                        val scheme = request?.url?.scheme?.lowercase(Locale.US).orEmpty()
+                        if (scheme == "http" || scheme == "https") {
+                            blockBanner.visibility = View.GONE
                             return false
                         }
-                        // 許可済みサイトからのサーバーリダイレクト先（例: google.com -> google.co.jp 等）は派生URLとして自動許可
-                        val isRedirect = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N &&
-                            request?.isRedirect == true
-                        val currentAllowed = FocusDetoxStore.isUrlAllowed(this@FocusBrowserActivity, view?.url)
-                        if (isRedirect && currentAllowed && (scheme == "http" || scheme == "https")) {
-                            val host = runCatching { Uri.parse(targetUrl).host }.getOrNull().orEmpty()
-                            if (host.isNotEmpty()) {
+                        return true
+                    }
+
+                    // Detox mode: auto-allow derived redirect URLs from whitelisted origin
+                    val isRedirect = request?.isRedirect == true
+                    val currentLoaded = view?.url.orEmpty()
+                    if (!FocusDetoxStore.isUrlAllowed(this@FocusBrowserActivity, target)) {
+                        val isDerivedRedirect = isRedirect &&
+                            currentLoaded.isNotEmpty() &&
+                            FocusDetoxStore.isUrlAllowed(this@FocusBrowserActivity, currentLoaded)
+                        if (isDerivedRedirect) {
+                            val targetHost = runCatching { Uri.parse(target).host }.getOrNull().orEmpty()
+                            if (targetHost.isNotEmpty()) {
                                 FocusDetoxStore.addWhitelistEntry(
                                     this@FocusBrowserActivity,
                                     FocusWhitelistEntry(
-                                        title = "$host (自動派生)",
-                                        url = targetUrl,
+                                        title = targetHost,
+                                        url = target,
                                         matchMode = FocusWhitelistEntry.MATCH_DOMAIN
                                     )
                                 )
+                                blockBanner.visibility = View.GONE
                                 return false
                             }
                         }
-                        Toast.makeText(
-                            this@FocusBrowserActivity,
-                            "デトックス中：許可リスト外のURLはブロックされました",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        blockMessageView.text = "デトックス中ブロック: ${target.take(64)}"
+                        blockBanner.visibility = View.VISIBLE
                         return true
                     }
-                    // 通常モード: http/https はそのまま WebView 内で開く（外部アプリへの意図しない遷移は抑止）
-                    if (scheme == "http" || scheme == "https" || targetUrl.equals("about:blank", ignoreCase = true)) {
-                        return false
-                    }
-                    return true
+                    blockBanner.visibility = View.GONE
+                    return false
                 }
 
                 override fun shouldInterceptRequest(
@@ -743,27 +843,32 @@ class FocusBrowserActivity : AppCompatActivity() {
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(view, url, favicon)
-                    sniffedMedia.clear()
+                    sniffedMediaUrls.clear()
                     updateMediaBadge()
-                    if (!url.isNullOrBlank() && !urlInput.hasFocus()) {
-                        urlInput.setText(url)
+                    if (!url.isNullOrBlank()) {
+                        FocusDetoxStore.setCurrentUrl(this@FocusBrowserActivity, url)
+                        if (!addressInput.hasFocus()) {
+                            addressInput.setText(url)
+                        }
                     }
+                    updateNavButtons()
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (!url.isNullOrBlank()) {
                         FocusDetoxStore.setCurrentUrl(this@FocusBrowserActivity, url)
-                        if (!urlInput.hasFocus()) {
-                            urlInput.setText(url)
+                        if (!addressInput.hasFocus()) {
+                            addressInput.setText(url)
                         }
-                        val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty()
-                        val pageTitle = view?.title?.trim().orEmpty()
-                        lockedTitleView.text = if (pageTitle.isNotEmpty()) "🔒 $pageTitle" else "🔒 $host"
+                        if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) {
+                            lockedTitleView.text = "🔒 " + (view?.title?.takeIf { it.isNotBlank() } ?: url)
+                        }
                     }
                     updateNavButtons()
                 }
             }
+
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     if (newProgress in 1..99) {
@@ -775,570 +880,1169 @@ class FocusBrowserActivity : AppCompatActivity() {
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                    val t = title?.trim().orEmpty()
-                    if (t.isNotEmpty()) {
-                        lockedTitleView.text = "🔒 $t"
+                    if (!title.isNullOrBlank() && FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) {
+                        lockedTitleView.text = "🔒 $title"
                     }
                 }
             }
         }
-        webWrap.addView(
-            webView,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        mainColumn.addView(webView)
+        rootFrame.addView(mainColumn)
+
+        // ── Slide-In Left Sidebar Drawer & Dimmed Scrim ──
+        drawerScrim = View(this).apply {
+            setBackgroundColor(0x9E000000.toInt())
+            alpha = 0f
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { closeDrawer() }
+        }
+        rootFrame.addView(drawerScrim)
+
+        drawerPanel = buildSidebarDrawer()
+        rootFrame.addView(drawerPanel)
+
+        return rootFrame
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildSidebarDrawer(): LinearLayout {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(AppleMusicSettingsUi.COLOR_SURFACE)
+            elevation = dp(18).toFloat()
+            visibility = View.GONE
+            translationX = -drawerWidthPx.toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                drawerWidthPx,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.START
+            )
+            // Prevent clicks inside panel from falling through to scrim/WebView
+            isClickable = true
+            isFocusable = true
+        }
+
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val contentCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+
+        // Sidebar Header
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(16), dp(12))
+        }
+        val headerTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headerTop.addView(TextView(this).apply {
+            text = "Lunar Browser"
+            textSize = 21f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        headerTop.addView(TextView(this).apply {
+            text = "✕"
+            textSize = 14f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 14f, AppleMusicSettingsUi.COLOR_BORDER)
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+            setOnClickListener { closeDrawer() }
+        })
+        header.addView(headerTop)
+
+        drawerModeBadge = TextView(this).apply {
+            text = "フリーブラウズ"
+            textSize = 11.5f
+            setTextColor(AppleMusicSettingsUi.COLOR_BLUE)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            background = pillBg(0x245AC8FA, 10f, 0x445AC8FA)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        header.addView(drawerModeBadge)
+        contentCol.addView(header)
+
+        contentCol.addView(View(this).apply {
+            setBackgroundColor(AppleMusicSettingsUi.COLOR_DIVIDER)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        })
+
+        // Scrollable Sidebar Body
+        val scrollView = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            isVerticalScrollBarEnabled = false
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(8), dp(14), dp(24))
+        }
+
+        // ═══════════════════════════════════════════════════════════════
+        // Section 1: デトックスタイマー (Swipeable H / M / S Wheels)
+        // ═══════════════════════════════════════════════════════════════
+        body.addView(AppleMusicSettingsUi.sectionHeader(this, "デトックスタイマー", topMarginDp = 6))
+
+        val detoxCard = AppleMusicSettingsUi.cardGroup(this).apply {
+            setPadding(dp(12), dp(12), dp(12), dp(14))
+        }
+
+        drawerDetoxCountdown = TextView(this).apply {
+            text = "残り 00:00"
+            textSize = 22f
+            setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
+            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        detoxCard.addView(drawerDetoxCountdown)
+
+        val wheelHint = TextView(this).apply {
+            text = "上下にスワイプして 時・分・秒 を設定"
+            textSize = 11.5f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        detoxCard.addView(wheelHint)
+
+        // 3-column Swipeable Wheel Picker (Hours / Minutes / Seconds)
+        val wheelBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = pillBg(AppleMusicSettingsUi.COLOR_BG_ALT, 14f, AppleMusicSettingsUi.COLOR_BORDER)
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val styledContext = AppleMusicSettingsUi.wrapContext(this)
+
+        fun buildWheelColumn(unitLabel: String, maxVal: Int, initialVal: Int): Pair<LinearLayout, NumberPicker> {
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            col.addView(TextView(this).apply {
+                text = unitLabel
+                textSize = 11f
+                setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+                setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+                gravity = Gravity.CENTER
+            })
+            val picker = NumberPicker(styledContext).apply {
+                minValue = 0
+                maxValue = maxVal
+                value = initialVal
+                wrapSelectorWheel = true
+                descendantFocusability = NumberPicker.FOCUS_BLOCK_DESCENDANTS
+                setFormatter { v -> String.format(Locale.US, "%02d", v) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    textColor = AppleMusicSettingsUi.COLOR_TEXT_PRIMARY
+                    textSize = dp(20).toFloat()
+                    selectionDividerHeight = dp(1)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(124)
+                )
+                // Prevent outer ScrollView from hijacking vertical swipe gestures on the wheel
+                setOnTouchListener { v, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                    false
+                }
+                setOnValueChangedListener { _, _, _ -> updateDetoxStartButtonLabel() }
+            }
+            col.addView(picker)
+            return col to picker
+        }
+
+        fun wheelColon(): TextView = TextView(this).apply {
+            text = ":"
+            textSize = 20f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_TERTIARY)
+            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            setPadding(dp(2), dp(14), dp(2), 0)
+        }
+
+        val (hourCol, hourPicker) = buildWheelColumn("時間", 23, 0)
+        val (minCol, minPicker) = buildWheelColumn("分", 59, 30)
+        val (secCol, secPicker) = buildWheelColumn("秒", 59, 0)
+        drawerHourPicker = hourPicker
+        drawerMinPicker = minPicker
+        drawerSecPicker = secPicker
+
+        wheelBox.addView(hourCol)
+        wheelBox.addView(wheelColon())
+        wheelBox.addView(minCol)
+        wheelBox.addView(wheelColon())
+        wheelBox.addView(secCol)
+        detoxCard.addView(wheelBox)
+
+        // Quick preset pills
+        val presetRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(10)
+            }
+        }
+        val presets = listOf(
+            Triple("30秒", Triple(0, 0, 30), false),
+            Triple("15分", Triple(0, 15, 0), false),
+            Triple("30分", Triple(0, 30, 0), false),
+            Triple("1時間", Triple(1, 0, 0), false)
         )
-        root.addView(webWrap)
-        return root
+        presets.forEachIndexed { idx, (label, hms, _) ->
+            val pill = TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+                setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
+                gravity = Gravity.CENTER
+                background = pillBg(AppleMusicSettingsUi.COLOR_CARD_ELEVATED, 10f, AppleMusicSettingsUi.COLOR_BORDER)
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < presets.lastIndex) marginEnd = dp(5)
+                }
+                setOnClickListener {
+                    drawerHourPicker.value = hms.first
+                    drawerMinPicker.value = hms.second
+                    drawerSecPicker.value = hms.third
+                    updateDetoxStartButtonLabel()
+                }
+            }
+            presetRow.addView(pill)
+        }
+        detoxCard.addView(presetRow)
+
+        drawerDetoxStartBtn = AppleMusicSettingsUi.primaryButton(this, "デトックス開始 (00:30:00)") {
+            startDetoxFromWheels()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        detoxCard.addView(drawerDetoxStartBtn)
+
+        drawerDetoxStopBtn = AppleMusicSettingsUi.destructiveButton(this, "[DEV] デトックスを即時解除") {
+            triggerDevDetoxUnlock()
+        }.apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        detoxCard.addView(drawerDetoxStopBtn)
+
+        body.addView(detoxCard)
+
+        // ═══════════════════════════════════════════════════════════════
+        // Section 2: パワーコマンド
+        // ═══════════════════════════════════════════════════════════════
+        body.addView(AppleMusicSettingsUi.sectionHeader(this, "パワーコマンド", topMarginDp = 16))
+
+        val toolsCard = AppleMusicSettingsUi.cardGroup(this)
+
+        val (mediaRow, mediaTrail) = buildDrawerActionRow(
+            title = "🎬 埋め込み動画・音声抽出",
+            subtitle = "ページの動画・音声・HLSを強制抽出",
+            initialTrailing = "スキャン"
+        ) {
+            closeDrawer()
+            runMediaExtractorCommand()
+        }
+        drawerMediaCountLabel = mediaTrail
+        AppleMusicSettingsUi.addCardRow(this, toolsCard, mediaRow, showDivider = true)
+
+        val (desktopRow, desktopTrail) = buildDrawerActionRow(
+            title = "🖥️ PC版サイト表示",
+            subtitle = "デスクトップUAでページを再読み込み",
+            initialTrailing = "OFF"
+        ) {
+            closeDrawer()
+            toggleDesktopMode()
+        }
+        drawerDesktopStatusLabel = desktopTrail
+        AppleMusicSettingsUi.addCardRow(this, toolsCard, desktopRow, showDivider = true)
+
+        val (jsRow, _) = buildDrawerActionRow(
+            title = "🧩 JavaScript コマンド実行",
+            subtitle = "表示中のページで任意JSを実行"
+        ) {
+            closeDrawer()
+            showRunJsDialog()
+        }
+        AppleMusicSettingsUi.addCardRow(this, toolsCard, jsRow, showDivider = true)
+
+        val (linksRow, _) = buildDrawerActionRow(
+            title = "🔗 ページ内リンク抽出",
+            subtitle = "全リンクを一覧化して開く・コピー"
+        ) {
+            closeDrawer()
+            runExtractLinksCommand()
+        }
+        AppleMusicSettingsUi.addCardRow(this, toolsCard, linksRow, showDivider = false)
+
+        body.addView(toolsCard)
+
+        // ═══════════════════════════════════════════════════════════════
+        // Section 3: ホワイトリスト・ブックマーク
+        // ═══════════════════════════════════════════════════════════════
+        body.addView(AppleMusicSettingsUi.sectionHeader(this, "ホワイトリスト・一覧", topMarginDp = 16))
+
+        val wlCard = AppleMusicSettingsUi.cardGroup(this)
+
+        val (wlListRow, wlCountTrail) = buildDrawerActionRow(
+            title = "★ 許可URL一覧を開く",
+            subtitle = "登録済みサイトへジャンプ",
+            initialTrailing = "0件"
+        ) {
+            closeDrawer()
+            showWhitelistPickerDialog()
+        }
+        drawerWhitelistCountLabel = wlCountTrail
+        AppleMusicSettingsUi.addCardRow(this, wlCard, wlListRow, showDivider = true)
+
+        val (wlAddCurrentRow, _) = buildDrawerActionRow(
+            title = "＋ 今のページを追加",
+            subtitle = "派生URLも自動的に許可（ドメイン一致）"
+        ) {
+            bookmarkCurrentPage()
+            updateDrawerDynamicViews()
+        }
+        AppleMusicSettingsUi.addCardRow(this, wlCard, wlAddCurrentRow, showDivider = true)
+
+        val (wlAddManualRow, _) = buildDrawerActionRow(
+            title = "＋ URLを手入力で追加",
+            subtitle = "例: google.com などを直接登録"
+        ) {
+            closeDrawer()
+            showManualAddWhitelistDialog()
+        }
+        AppleMusicSettingsUi.addCardRow(this, wlCard, wlAddManualRow, showDivider = true)
+
+        val (wlDelRow, _) = buildDrawerActionRow(
+            title = "🗑️ 登録URLを削除",
+            accentColor = AppleMusicSettingsUi.COLOR_DESTRUCTIVE
+        ) {
+            closeDrawer()
+            val list = FocusDetoxStore.getWhitelist(this)
+            if (list.isEmpty()) {
+                Toast.makeText(this, "削除できる登録URLがありません", Toast.LENGTH_SHORT).show()
+            } else {
+                showDeleteWhitelistDialog(list)
+            }
+        }
+        AppleMusicSettingsUi.addCardRow(this, wlCard, wlDelRow, showDivider = false)
+
+        body.addView(wlCard)
+
+        scrollView.addView(body)
+        contentCol.addView(scrollView)
+        inner.addView(contentCol)
+
+        // Right 1dp Apple Music border
+        inner.addView(View(this).apply {
+            setBackgroundColor(AppleMusicSettingsUi.COLOR_BORDER)
+            layoutParams = LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT)
+        })
+
+        panel.addView(inner)
+        return panel
+    }
+
+    private fun buildDrawerActionRow(
+        title: String,
+        subtitle: String? = null,
+        initialTrailing: String? = null,
+        accentColor: Int? = null,
+        onClick: () -> Unit
+    ): Pair<LinearLayout, TextView> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(12), dp(12))
+            setOnClickListener { onClick() }
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(this).apply {
+            text = title
+            textSize = 14f
+            setTextColor(accentColor ?: AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
+        })
+        if (!subtitle.isNullOrBlank()) {
+            textCol.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 11.5f
+                setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+                setPadding(0, dp(2), 0, 0)
+            })
+        }
+        row.addView(textCol)
+
+        val trailing = TextView(this).apply {
+            text = initialTrailing.orEmpty()
+            textSize = 12f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            visibility = if (initialTrailing.isNullOrBlank()) View.GONE else View.VISIBLE
+            setPadding(dp(6), 0, dp(4), 0)
+        }
+        row.addView(trailing)
+
+        row.addView(TextView(this).apply {
+            text = "›"
+            textSize = 18f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_TERTIARY)
+            setPadding(dp(2), 0, 0, 0)
+        })
+
+        return row to trailing
+    }
+
+    private fun toggleDrawer() {
+        if (drawerOpen) closeDrawer() else openDrawer()
+    }
+
+    private fun openDrawer() {
+        if (drawerOpen) return
+        hideKeyboard(addressInput)
+        updateDrawerDynamicViews()
+        updateDetoxUi()
+        drawerOpen = true
+        drawerScrim.visibility = View.VISIBLE
+        drawerPanel.visibility = View.VISIBLE
+        drawerScrim.animate().cancel()
+        drawerPanel.animate().cancel()
+        drawerScrim.animate().alpha(1f).setDuration(220L).start()
+        drawerPanel.animate()
+            .translationX(0f)
+            .setDuration(240L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
+    private fun closeDrawer() {
+        if (!drawerOpen) return
+        drawerOpen = false
+        drawerScrim.animate().cancel()
+        drawerPanel.animate().cancel()
+        drawerScrim.animate().alpha(0f).setDuration(180L).withEndAction {
+            if (!drawerOpen) drawerScrim.visibility = View.GONE
+        }.start()
+        drawerPanel.animate()
+            .translationX(-drawerWidthPx.toFloat())
+            .setDuration(200L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                if (!drawerOpen) drawerPanel.visibility = View.GONE
+            }
+            .start()
+    }
+
+    private fun updateDetoxStartButtonLabel() {
+        if (!::drawerDetoxStartBtn.isInitialized) return
+        val h = drawerHourPicker.value
+        val m = drawerMinPicker.value
+        val s = drawerSecPicker.value
+        val formatted = String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+        drawerDetoxStartBtn.text = if (FocusDetoxStore.isDetoxActive(this)) {
+            "タイマーを再設定 ($formatted)"
+        } else {
+            "デトックス開始 ($formatted)"
+        }
+    }
+
+    private fun startDetoxFromWheels() {
+        val totalSec = drawerHourPicker.value * 3600L +
+            drawerMinPicker.value * 60L +
+            drawerSecPicker.value.toLong()
+        if (totalSec <= 0L) {
+            Toast.makeText(this, "1秒以上を設定してください", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val currentUrl = webView.url?.trim().orEmpty()
+        if (FocusDetoxStore.getWhitelist(this).isEmpty() && currentUrl.startsWith("http")) {
+            val title = webView.title?.trim().orEmpty().ifEmpty { currentUrl }
+            FocusDetoxStore.addWhitelistEntry(
+                this,
+                FocusWhitelistEntry(
+                    title = title,
+                    url = currentUrl,
+                    matchMode = FocusWhitelistEntry.MATCH_DOMAIN
+                )
+            )
+        }
+        FocusDetoxStore.startDetoxSeconds(this, totalSec)
+        updateDetoxUi()
+        updateDrawerDynamicViews()
+        closeDrawer()
+        val label = FocusDetoxStore.formatRemaining(totalSec * 1000L)
+        Toast.makeText(this, "デトックスモードを開始しました（$label）", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun triggerDevDetoxUnlock() {
+        FocusDetoxStore.stopDetox(this)
+        blockBanner.visibility = View.GONE
+        updateDetoxUi()
+        updateDrawerDynamicViews()
+        Toast.makeText(this, "【DEV】デトックスを解除しました（通常ブラウザへ復帰）", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateDrawerDynamicViews() {
+        if (!::drawerWhitelistCountLabel.isInitialized) return
+        val wlCount = FocusDetoxStore.getWhitelist(this).size
+        drawerWhitelistCountLabel.text = "${wlCount}件"
+
+        val mediaCount = sniffedMediaUrls.size
+        drawerMediaCountLabel.text = if (mediaCount > 0) "${mediaCount}件" else "スキャン"
+        drawerMediaCountLabel.setTextColor(
+            if (mediaCount > 0) AppleMusicSettingsUi.COLOR_ACCENT else AppleMusicSettingsUi.COLOR_TEXT_SECONDARY
+        )
+
+        drawerDesktopStatusLabel.text = if (desktopMode) "ON" else "OFF"
+        drawerDesktopStatusLabel.setTextColor(
+            if (desktopMode) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_TEXT_SECONDARY
+        )
+        updateDetoxStartButtonLabel()
     }
 
     private fun hideKeyboard(view: View) {
-        runCatching {
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.hideSoftInputFromWindow(view.windowToken, 0)
-        }
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        view.clearFocus()
     }
 
     private fun navigateFromAddressBar(rawInput: String) {
-        if (FocusDetoxStore.isDetoxActive(this)) {
-            Toast.makeText(this, "デトックス中はアドレスバー入力はロックされています", Toast.LENGTH_SHORT).show()
-            return
-        }
         val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return
         val url = when {
             trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true) -> trimmed
-            !trimmed.contains(" ") && trimmed.contains(".") -> "https://$trimmed"
-            else -> "https://www.google.com/search?q=" + URLEncoder.encode(trimmed, "UTF-8")
+            trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
+            else -> {
+                val q = runCatching { URLEncoder.encode(trimmed, "UTF-8") }.getOrDefault(trimmed)
+                "https://www.google.com/search?q=$q"
+            }
         }
         navigateToUrl(url)
     }
 
     private fun navigateToUrl(url: String) {
         if (FocusDetoxStore.isDetoxActive(this) && !FocusDetoxStore.isUrlAllowed(this, url)) {
-            Toast.makeText(this, "デトックス中：許可リスト外のURLは開けません", Toast.LENGTH_SHORT).show()
+            blockMessageView.text = "許可リスト外のURLです: ${url.take(64)}"
+            blockBanner.visibility = View.VISIBLE
             return
         }
+        blockBanner.visibility = View.GONE
         FocusDetoxStore.setCurrentUrl(this, url)
-        urlInput.setText(url)
+        addressInput.setText(url)
         webView.loadUrl(url)
-        updateNavButtons()
     }
 
     private fun updateNavButtons() {
-        backBtn.alpha = if (webView.canGoBack()) 1f else 0.35f
-        forwardBtn.alpha = if (webView.canGoForward()) 1f else 0.35f
+        val canBack = ::webView.isInitialized && webView.canGoBack()
+        val canFwd = ::webView.isInitialized && webView.canGoForward()
+        backBtn.alpha = if (canBack) 1.0f else 0.35f
+        forwardBtn.alpha = if (canFwd) 1.0f else 0.35f
     }
 
     private fun updateDetoxUi() {
         val active = FocusDetoxStore.isDetoxActive(this)
-        if (wasDetoxActive && !active) {
-            Toast.makeText(this, "デトックス期間が終了しました！通常ブラウザへ戻りました", Toast.LENGTH_LONG).show()
-        }
-        wasDetoxActive = active
-
         if (active) {
-            val rem = FocusDetoxStore.formatRemaining(FocusDetoxStore.remainingMs(this))
-            urlInput.visibility = View.GONE
+            val rem = FocusDetoxStore.remainingMs(this)
+            val remText = FocusDetoxStore.formatRemaining(rem)
+            timerPillView.text = "🔒 $remText"
+            timerPillView.visibility = View.VISIBLE
+            devUnlockTopBtn.visibility = View.VISIBLE
+            closeBtn.visibility = View.GONE
+            addressInput.visibility = View.GONE
             lockedTitleView.visibility = View.VISIBLE
-            timerBadge.visibility = View.VISIBLE
-            timerBadge.text = "🔒 $rem"
-            actionBtn.text = "DEV解除"
-            actionBtn.background = pillBg(Color.parseColor("#D97706"), 10)
+            hamburgerBtn.background = pillBg(AppleMusicSettingsUi.COLOR_ACCENT_SOFT, 12f, 0x66FA2D48)
+            hamburgerBtn.setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
+            if (::webView.isInitialized && lockedTitleView.text.isNullOrBlank()) {
+                lockedTitleView.text = "🔒 " + (webView.title?.takeIf { it.isNotBlank() } ?: webView.url.orEmpty())
+            }
+
+            if (::drawerModeBadge.isInitialized) {
+                drawerModeBadge.text = "🔒 デトックス集中モード中"
+                drawerModeBadge.setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
+                drawerModeBadge.background = pillBg(AppleMusicSettingsUi.COLOR_ACCENT_SOFT, 10f, 0x66FA2D48)
+                drawerDetoxCountdown.text = "残り $remText"
+                drawerDetoxCountdown.visibility = View.VISIBLE
+                drawerDetoxStopBtn.visibility = View.VISIBLE
+                updateDetoxStartButtonLabel()
+            }
         } else {
-            urlInput.visibility = View.VISIBLE
+            timerPillView.visibility = View.GONE
+            devUnlockTopBtn.visibility = View.GONE
+            closeBtn.visibility = View.VISIBLE
+            addressInput.visibility = View.VISIBLE
             lockedTitleView.visibility = View.GONE
-            timerBadge.visibility = View.GONE
-            actionBtn.text = "✕"
-            actionBtn.background = pillBg(Color.parseColor("#334155"), 10)
+            blockBanner.visibility = View.GONE
+            hamburgerBtn.background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 12f, AppleMusicSettingsUi.COLOR_BORDER)
+            hamburgerBtn.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+
+            if (::drawerModeBadge.isInitialized) {
+                drawerModeBadge.text = "フリーブラウズ"
+                drawerModeBadge.setTextColor(AppleMusicSettingsUi.COLOR_BLUE)
+                drawerModeBadge.background = pillBg(0x245AC8FA, 10f, 0x445AC8FA)
+                drawerDetoxCountdown.visibility = View.GONE
+                drawerDetoxStopBtn.visibility = View.GONE
+                updateDetoxStartButtonLabel()
+            }
         }
     }
 
-    // --- Network Media Sniffer (Passive) ---
-
     private fun inspectNetworkMediaUrl(url: String) {
         val lower = url.lowercase(Locale.US)
-        if (lower.startsWith("data:") || lower.startsWith("about:")) return
-        val pathOnly = lower.substringBefore('?').substringBefore('#')
         val kind = when {
-            pathOnly.endsWith(".mp4") || lower.contains("mime=video%2fmp4") || lower.contains("mime=video/mp4") -> "MP4"
-            pathOnly.endsWith(".m3u8") || lower.contains(".m3u8?") -> "HLS (m3u8)"
-            pathOnly.endsWith(".webm") || lower.contains("mime=video%2fwebm") -> "WEBM"
-            pathOnly.endsWith(".mov") || pathOnly.endsWith(".m4v") -> "VIDEO"
-            pathOnly.endsWith(".mpd") -> "DASH (mpd)"
-            pathOnly.endsWith(".mp3") || pathOnly.endsWith(".m4a") || pathOnly.endsWith(".aac") ||
-                pathOnly.endsWith(".ogg") || pathOnly.endsWith(".wav") -> "AUDIO"
-            lower.contains("/videoplayback") && lower.contains("mime=video") -> "STREAM"
+            lower.contains(".m3u8") -> "HLS動画 (m3u8)"
+            lower.contains(".mpd") -> "DASH動画 (mpd)"
+            lower.contains(".mp4") || lower.contains("mime=video/mp4") -> "MP4動画"
+            lower.contains(".webm") || lower.contains("mime=video/webm") -> "WebM動画"
+            lower.contains(".mov") -> "MOV動画"
+            lower.contains(".mp3") || lower.contains("mime=audio/mpeg") -> "MP3音声"
+            lower.contains(".m4a") || lower.contains("mime=audio/mp4") -> "M4A音声"
+            lower.contains(".ogg") || lower.contains(".wav") -> "音声ファイル"
             else -> return
         }
-        if (sniffedMedia.size >= 40) return
-        val added = sniffedMedia.putIfAbsent(
-            url,
-            DetectedMediaItem(url = url, kind = kind, source = "NET")
-        ) == null
-        if (added) {
-            mainHandler.post { updateMediaBadge() }
+        val prevSize = sniffedMediaUrls.size
+        sniffedMediaUrls[url] = DetectedMediaItem(
+            url = url,
+            kind = kind,
+            source = "NET",
+            detail = "通信から自動検出"
+        )
+        if (sniffedMediaUrls.size != prevSize) {
+            handler.post {
+                updateMediaBadge()
+                updateDrawerDynamicViews()
+            }
         }
     }
 
     private fun updateMediaBadge() {
-        val count = sniffedMedia.size
+        val count = sniffedMediaUrls.size
+        mediaBadgeBtn.text = "🎬 $count"
         if (count > 0) {
-            mediaCountBadge.visibility = View.VISIBLE
-            mediaCountBadge.text = "🎬 $count"
+            mediaBadgeBtn.background = pillBg(AppleMusicSettingsUi.COLOR_ACCENT_SOFT, 10f, 0x66FA2D48)
+            mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
         } else {
-            mediaCountBadge.visibility = View.GONE
+            mediaBadgeBtn.background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 10f, AppleMusicSettingsUi.COLOR_BORDER)
+            mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
         }
-    }
-
-    // --- Power Tools Menu ---
-
-    private fun showPowerToolsDialog() {
-        val detoxActive = FocusDetoxStore.isDetoxActive(this)
-        val items = arrayOf(
-            "🎬 埋め込み動画・音声を強制抽出（検出: ${sniffedMedia.size}件＋DOM解析）",
-            if (desktopMode) "📱 モバイル表示に戻す" else "🖥️ PC版サイト表示に切替",
-            "🧩 任意 JavaScript コマンドを実行",
-            "🔗 ページ内の全リンクを抽出",
-            "★ 今のページをホワイトリスト／一覧へ追加",
-            if (detoxActive) "🔓 [DEV] デトックスロックを解除" else "🔒 このブラウザからデトックスを開始"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("⚡ パワーブラウザ ツール")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> runMediaExtractorCommand()
-                    1 -> toggleDesktopMode()
-                    2 -> showRunJsDialog()
-                    3 -> runExtractLinksCommand()
-                    4 -> bookmarkCurrentPage()
-                    5 -> {
-                        if (detoxActive) {
-                            FocusDetoxStore.stopDetox(this)
-                            wasDetoxActive = false
-                            updateDetoxUi()
-                            Toast.makeText(this, "【DEV】デトックスロックを解除しました", Toast.LENGTH_SHORT).show()
-                        } else {
-                            showQuickDetoxStartDialog()
-                        }
-                    }
-                }
-            }
-            .setNegativeButton("閉じる", null)
-            .show()
     }
 
     private fun toggleDesktopMode() {
         desktopMode = !desktopMode
-        webView.settings.userAgentString = if (desktopMode) DESKTOP_USER_AGENT else defaultUserAgent
-        webView.reload()
+        webView.settings.userAgentString = if (desktopMode) DESKTOP_USER_AGENT else mobileUserAgent
+        updateDrawerDynamicViews()
         Toast.makeText(
             this,
-            if (desktopMode) "PC版サイト表示に切り替えました" else "モバイル表示に戻しました",
+            if (desktopMode) "PC版サイト表示をONにしました" else "モバイル表示に戻しました",
+            Toast.LENGTH_SHORT
+        ).show()
+        webView.reload()
+    }
+
+    private fun bookmarkCurrentPage() {
+        val url = webView.url?.trim().orEmpty()
+        if (url.isEmpty() || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            Toast.makeText(this, "登録できるURLが表示されていません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val title = webView.title?.trim().orEmpty().ifEmpty { url }
+        FocusDetoxStore.addWhitelistEntry(
+            this,
+            FocusWhitelistEntry(
+                title = title,
+                url = url,
+                matchMode = FocusWhitelistEntry.MATCH_DOMAIN
+            )
+        )
+        val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty()
+        Toast.makeText(
+            this,
+            "★ 登録しました: $title（${host.ifEmpty { "ドメイン" }} の派生URLも自動許可）",
             Toast.LENGTH_SHORT
         ).show()
     }
 
-    private fun bookmarkCurrentPage() {
-        val curUrl = webView.url?.trim().orEmpty()
-        if (curUrl.isEmpty() || (!curUrl.startsWith("http://") && !curUrl.startsWith("https://"))) {
-            Toast.makeText(this, "保存できるURLが開かれていません", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val curTitle = webView.title?.trim().orEmpty().ifBlank {
-            runCatching { Uri.parse(curUrl).host }.getOrNull().orEmpty().ifBlank { curUrl }
-        }
-        val modes = arrayOf(
-            "派生URLも自動許可・おすすめ (domain)",
-            "このパス配下を許可 (prefix)",
-            "このURL完全固定 (exact)"
-        )
-        val modeKeys = arrayOf(
-            FocusWhitelistEntry.MATCH_DOMAIN,
-            FocusWhitelistEntry.MATCH_PREFIX,
-            FocusWhitelistEntry.MATCH_EXACT
-        )
-        AlertDialog.Builder(this)
-            .setTitle("許可リスト／一覧に追加: $curTitle")
-            .setItems(modes) { _, idx ->
-                FocusDetoxStore.addWhitelistEntry(
-                    this,
-                    FocusWhitelistEntry(title = curTitle, url = curUrl, matchMode = modeKeys[idx])
-                )
-                Toast.makeText(this, "一覧へ追加しました（デトックス時も閲覧可能）", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
-    }
-
-    private fun showQuickDetoxStartDialog() {
-        val wl = FocusDetoxStore.getWhitelist(this)
-        if (wl.isEmpty()) {
-            Toast.makeText(this, "先に「★ 今のページを一覧へ追加」等で許可URLを1つ以上登録してください", Toast.LENGTH_LONG).show()
-            return
-        }
-        val labels = arrayOf("15分デトックス", "30分デトックス", "60分デトックス", "90分デトックス")
-        val mins = intArrayOf(15, 30, 60, 90)
-        AlertDialog.Builder(this)
-            .setTitle("🔒 デトックスモードを開始")
-            .setItems(labels) { _, which ->
-                val curUrl = webView.url?.trim().orEmpty()
-                FocusDetoxStore.startDetoxOnly(this, mins[which])
-                wasDetoxActive = true
-                updateDetoxUi()
-                if (!FocusDetoxStore.isUrlAllowed(this, curUrl)) {
-                    navigateToUrl(wl.first().url)
-                }
-                Toast.makeText(this, "${mins[which]}分間のデトックスを開始しました", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
-    }
-
+    /**
+     * 埋め込み動画・音声強制抽出コマンド。
+     */
     private fun runMediaExtractorCommand() {
         val js = """
             (function() {
-              try {
-                var out = [];
+                var results = [];
                 var seen = {};
                 function add(u, kind, detail) {
-                  if (!u || typeof u !== 'string') return;
-                  u = u.trim();
-                  if (!u || seen[u]) return;
-                  seen[u] = true;
-                  out.push({ url: u, kind: kind || 'MEDIA', source: 'DOM', detail: detail || '' });
+                    if (!u || typeof u !== 'string') return;
+                    u = u.trim();
+                    if (!u || seen[u]) return;
+                    seen[u] = true;
+                    results.push({ url: u, kind: kind, detail: detail || '' });
                 }
-                document.querySelectorAll('video').forEach(function(v) {
-                  var info = (v.videoWidth && v.videoHeight ? (v.videoWidth + 'x' + v.videoHeight) : '') +
-                             (v.duration && isFinite(v.duration) ? (' ' + Math.round(v.duration) + 's') : '');
-                  if (v.currentSrc) add(v.currentSrc, 'VIDEO', info.trim());
-                  if (v.src) add(v.src, 'VIDEO', info.trim());
-                  v.querySelectorAll('source').forEach(function(s) {
-                    if (s.src) add(s.src, s.type || 'VIDEO', info.trim());
-                  });
+                document.querySelectorAll('video').forEach(function(v, idx) {
+                    if (v.currentSrc) add(v.currentSrc, 'video', 'video#' + (idx+1) + ' currentSrc');
+                    if (v.src) add(v.src, 'video', 'video#' + (idx+1) + ' src');
+                    v.querySelectorAll('source').forEach(function(s) {
+                        if (s.src) add(s.src, 'video', 'video#' + (idx+1) + ' source ' + (s.type || ''));
+                    });
                 });
-                document.querySelectorAll('audio').forEach(function(a) {
-                  if (a.currentSrc) add(a.currentSrc, 'AUDIO', '');
-                  if (a.src) add(a.src, 'AUDIO', '');
-                  a.querySelectorAll('source').forEach(function(s) {
-                    if (s.src) add(s.src, s.type || 'AUDIO', '');
-                  });
+                document.querySelectorAll('audio').forEach(function(a, idx) {
+                    if (a.currentSrc) add(a.currentSrc, 'audio', 'audio#' + (idx+1) + ' currentSrc');
+                    if (a.src) add(a.src, 'audio', 'audio#' + (idx+1) + ' src');
+                    a.querySelectorAll('source').forEach(function(s) {
+                        if (s.src) add(s.src, 'audio', 'audio#' + (idx+1) + ' source ' + (s.type || ''));
+                    });
                 });
-                document.querySelectorAll('iframe').forEach(function(f) {
-                  if (f.src && /youtube|vimeo|dailymotion|nicovideo|tiktok|player|embed|video/i.test(f.src)) {
-                    add(f.src, 'IFRAME', '埋め込みプレーヤー');
-                  }
-                });
-                if (window.performance && typeof performance.getEntriesByType === 'function') {
-                  performance.getEntriesByType('resource').forEach(function(r) {
-                    var u = r && r.name ? String(r.name) : '';
-                    if (/\.(mp4|m3u8|webm|mov|m4v|mpd|mp3|m4a|ogg)(\?|$)/i.test(u)) {
-                      add(u, 'RES', '');
+                document.querySelectorAll('iframe').forEach(function(f, idx) {
+                    var s = f.src || '';
+                    if (s && /(youtube|youtu\.be|vimeo|nicovideo|bilibili|dailymotion|twitch|player|embed|video)/i.test(s)) {
+                        add(s, 'iframe', '埋め込みプレーヤー iframe#' + (idx+1));
                     }
-                  });
-                }
-                return JSON.stringify(out);
-              } catch (e) {
-                return JSON.stringify([]);
-              }
+                });
+                var metaV = document.querySelector('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"]');
+                if (metaV && metaV.content) add(metaV.content, 'meta-video', 'og:video');
+                try {
+                    if (window.performance && performance.getEntriesByType) {
+                        performance.getEntriesByType('resource').forEach(function(r) {
+                            var n = r.name || '';
+                            if (/\.(mp4|m3u8|webm|mpd|mov|mp3|m4a)(\?|$)/i.test(n)) {
+                                add(n, 'perf-media', 'PerformanceAPI検出');
+                            }
+                        });
+                    }
+                } catch (e) {}
+                return JSON.stringify(results);
             })();
         """.trimIndent()
 
-        webView.evaluateJavascript(js) { raw ->
+        webView.evaluateJavascript(js) { rawResult ->
             val combined = LinkedHashMap<String, DetectedMediaItem>()
-            // 1. DOM 検出分
             runCatching {
-                val decoded = JSONTokenerUnwrap(raw)
-                val arr = JSONArray(decoded)
+                val jsonText = JSONTokenerUnwrap(rawResult)
+                val arr = JSONArray(jsonText)
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val u = obj.optString("url", "").trim()
+                    val u = obj.optString("url").trim()
                     if (u.isEmpty()) continue
                     combined[u] = DetectedMediaItem(
                         url = u,
-                        kind = obj.optString("kind", "MEDIA"),
-                        source = obj.optString("source", "DOM"),
+                        kind = obj.optString("kind", "media"),
+                        source = "DOM",
                         detail = obj.optString("detail", "")
                     )
                 }
             }
-            // 2. ネットワークスニッファー検出分
-            sniffedMedia.values.forEach { item ->
-                combined.putIfAbsent(item.url, item)
+            sniffedMediaUrls.values.forEach { item ->
+                if (!combined.containsKey(item.url)) {
+                    combined[item.url] = item
+                }
             }
 
-            val list = combined.values.toList()
-            if (list.isEmpty()) {
-                Toast.makeText(
-                    this,
-                    "埋め込み動画・音声は見つかりませんでした（動画を一度再生してから再実行すると検出しやすくなります）",
-                    Toast.LENGTH_LONG
-                ).show()
+            val items = combined.values.toList()
+            if (items.isEmpty()) {
+                AppleMusicSettingsUi.showPopup(
+                    context = this,
+                    title = "🎬 メディア抽出結果",
+                    subtitle = "埋め込み動画・音声を検出できませんでした",
+                    contentView = TextView(this).apply {
+                        text = "動画を一度再生してからもう一度「埋め込み動画・音声抽出」を実行すると、通信経由（MP4 / HLS m3u8 等）で自動検出できる場合があります。"
+                        textSize = 13.5f
+                        setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+                    },
+                    negativeLabel = "閉じる"
+                )
                 return@evaluateJavascript
             }
 
-            val labels = list.map { item ->
-                val shortUrl = if (item.url.length > 72) item.url.take(69) + "..." else item.url
-                val extra = if (item.detail.isNotEmpty()) " (${item.detail})" else ""
-                "[${item.kind}/${item.source}]$extra\n$shortUrl"
-            }.toTypedArray()
-
-            AlertDialog.Builder(this)
-                .setTitle("🎬 検出された動画・メディア (${list.size}件)")
-                .setItems(labels) { _, which ->
-                    val chosen = list.getOrNull(which) ?: return@setItems
-                    showMediaActionDialog(chosen)
-                }
-                .setNegativeButton("閉じる", null)
-                .show()
+            val menuItems = items.map { item ->
+                val isBlob = item.url.startsWith("blob:")
+                val badge = if (isBlob) "BLOB" else item.source
+                val badgeColor = if (item.source == "NET") AppleMusicSettingsUi.COLOR_ACCENT else AppleMusicSettingsUi.COLOR_BLUE
+                AppleMenuItem(
+                    title = "${item.kind}${if (isBlob) " (ストリーム)" else ""}",
+                    subtitle = item.url.take(78),
+                    badge = badge,
+                    accentColor = if (isBlob) AppleMusicSettingsUi.COLOR_AMBER else badgeColor,
+                    onClick = { showMediaActionDialog(item) }
+                )
+            }
+            AppleMusicSettingsUi.showMenuPopup(
+                context = this,
+                title = "🎬 抽出されたメディア (${items.size}件)",
+                subtitle = "タップしてダウンロード・コピー・直接再生を選択",
+                items = menuItems
+            )
         }
     }
 
     private fun showMediaActionDialog(item: DetectedMediaItem) {
-        val isBlob = item.url.startsWith("blob:", ignoreCase = true)
-        val isStream = item.url.lowercase(Locale.US).let { it.contains(".m3u8") || it.contains(".mpd") }
-        val actions = if (isBlob) {
-            arrayOf("URLをコピー（blob URL）")
-        } else if (isStream) {
-            arrayOf("URLをコピー（m3u8/mpd ストリーム）", "そのままダウンロードを試行", "このURLをブラウザで直接開く")
-        } else {
-            arrayOf("端末へダウンロード（Downloads）", "URLをコピー", "このURLをブラウザで直接開く")
+        val isBlob = item.url.startsWith("blob:")
+        val actions = mutableListOf<AppleMenuItem>()
+        if (!isBlob && (item.url.startsWith("http://") || item.url.startsWith("https://"))) {
+            actions.add(
+                AppleMenuItem(
+                    title = "⬇️ 端末にダウンロード保存",
+                    subtitle = "Downloads フォルダへ Cookie 付きで保存",
+                    accentColor = AppleMusicSettingsUi.COLOR_ACCENT,
+                    onClick = { enqueueDownload(item.url, webView.settings.userAgentString, null, null) }
+                )
+            )
+        }
+        actions.add(
+            AppleMenuItem(
+                title = "📋 メディアURLをコピー",
+                subtitle = "クリップボードへコピー",
+                onClick = { copyText("メディアURL", item.url) }
+            )
+        )
+        if (!isBlob && (item.url.startsWith("http://") || item.url.startsWith("https://"))) {
+            actions.add(
+                AppleMenuItem(
+                    title = "🌐 このURLをブラウザで直接開く",
+                    subtitle = "プレーヤー単体で読み込み",
+                    onClick = { navigateToUrl(item.url) }
+                )
+            )
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("${item.kind} メディア操作")
-            .setItems(actions) { _, which ->
-                when {
-                    isBlob -> copyText("Media URL", item.url)
-                    isStream && which == 0 -> copyText("Stream URL", item.url)
-                    isStream && which == 1 -> enqueueDownload(item.url, webView.settings.userAgentString, null, null)
-                    isStream && which == 2 -> navigateToUrl(item.url)
-                    which == 0 -> enqueueDownload(item.url, webView.settings.userAgentString, null, null)
-                    which == 1 -> copyText("Media URL", item.url)
-                    which == 2 -> navigateToUrl(item.url)
-                }
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        AppleMusicSettingsUi.showMenuPopup(
+            context = this,
+            title = item.kind,
+            subtitle = item.url.take(100),
+            items = actions
+        )
     }
 
-    private fun enqueueDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
-        try {
-            val uri = Uri.parse(url)
-            val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
-            if (scheme != "http" && scheme != "https") {
-                copyText("Media URL", url)
-                Toast.makeText(this, "直接DL非対応のURLのためクリップボードへコピーしました", Toast.LENGTH_LONG).show()
-                return
+    private fun enqueueDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?
+    ) {
+        runCatching {
+            val req = DownloadManager.Request(Uri.parse(url))
+            val cookies = CookieManager.getInstance().getCookie(url)
+            if (!cookies.isNullOrBlank()) {
+                req.addRequestHeader("Cookie", cookies)
+            }
+            if (!userAgent.isNullOrBlank()) {
+                req.addRequestHeader("User-Agent", userAgent)
+            }
+            val currentPage = webView.url
+            if (!currentPage.isNullOrBlank()) {
+                req.addRequestHeader("Referer", currentPage)
             }
             val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                .ifBlank { "lunar_media_${System.currentTimeMillis()}.mp4" }
-            val req = DownloadManager.Request(uri).apply {
-                setTitle(fileName)
-                setDescription("Lunar パワーブラウザからダウンロード")
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-                val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-                if (!cookie.isNullOrBlank()) addRequestHeader("Cookie", cookie)
-                if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
-                val referer = webView.url
-                if (!referer.isNullOrBlank()) addRequestHeader("Referer", referer)
-            }
+                .ifBlank { "lunar_media_${System.currentTimeMillis()}" }
+            req.setTitle(fileName)
+            req.setDescription("Lunar パワーブラウザからダウンロード")
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             dm.enqueue(req)
             Toast.makeText(this, "ダウンロードを開始しました: $fileName", Toast.LENGTH_LONG).show()
-        } catch (t: Throwable) {
-            copyText("Media URL", url)
-            Toast.makeText(this, "ダウンロード失敗のためURLをコピーしました: ${t.message}", Toast.LENGTH_LONG).show()
+        }.onFailure { err ->
+            Toast.makeText(this, "ダウンロード開始に失敗: ${err.message}", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun showRunJsDialog() {
-        val input = EditText(this).apply {
-            hint = "例: document.title"
-            minLines = 3
-            setPadding(dp(16), dp(12), dp(16), dp(12))
+        val input = AppleMusicSettingsUi.inputField(
+            context = this,
+            hint = "例: document.title や document.querySelectorAll('img').length",
+            initialText = "",
+            singleLine = false,
+            minLines = 4
+        ).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 13f
         }
-        AlertDialog.Builder(this)
-            .setTitle("🧩 JavaScript コマンド実行")
-            .setView(input)
-            .setPositiveButton("実行") { _, _ ->
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "🧩 JavaScript コマンド実行",
+            subtitle = "現在表示中のページ上で任意のJSを実行します",
+            contentView = input,
+            positiveLabel = "実行",
+            negativeLabel = "キャンセル",
+            onPositive = {
                 val code = input.text?.toString()?.trim().orEmpty()
-                if (code.isEmpty()) return@setPositiveButton
-                webView.evaluateJavascript(code) { res ->
-                    val out = res ?: "null"
-                    AlertDialog.Builder(this)
-                        .setTitle("実行結果")
-                        .setMessage(out)
-                        .setPositiveButton("コピー") { _, _ -> copyText("JS Result", out) }
-                        .setNegativeButton("閉じる", null)
-                        .show()
+                if (code.isNotEmpty()) {
+                    webView.evaluateJavascript(code) { res ->
+                        val text = res ?: "null"
+                        AppleMusicSettingsUi.showPopup(
+                            context = this,
+                            title = "実行結果",
+                            contentView = TextView(this).apply {
+                                this.text = text.take(2000)
+                                textSize = 13f
+                                typeface = Typeface.MONOSPACE
+                                setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+                                setTextIsSelectable(true)
+                            },
+                            positiveLabel = "コピー",
+                            negativeLabel = "閉じる",
+                            onPositive = { copyText("JS結果", text) }
+                        )
+                    }
                 }
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        )
     }
 
     private fun runExtractLinksCommand() {
         val js = """
             (function() {
-              var out = [], seen = {};
-              document.querySelectorAll('a[href]').forEach(function(a) {
-                var h = a.href;
-                if (!h || !/^https?:\/\//i.test(h) || seen[h]) return;
-                seen[h] = true;
-                out.push({ text: (a.innerText || '').trim().slice(0, 50) || h, url: h });
-              });
-              return JSON.stringify(out.slice(0, 60));
+                var out = [];
+                var seen = {};
+                document.querySelectorAll('a[href]').forEach(function(a) {
+                    var h = a.href || '';
+                    if (!h || !/^https?:\/\//i.test(h) || seen[h]) return;
+                    seen[h] = true;
+                    var t = (a.innerText || a.title || h).replace(/\s+/g, ' ').trim();
+                    out.push({ title: t.slice(0, 60) || h, url: h });
+                });
+                return JSON.stringify(out.slice(0, 80));
             })();
         """.trimIndent()
         webView.evaluateJavascript(js) { raw ->
-            val items = ArrayList<Pair<String, String>>()
+            val links = mutableListOf<Pair<String, String>>()
             runCatching {
                 val arr = JSONArray(JSONTokenerUnwrap(raw))
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
-                    items.add(o.optString("text", "") to o.optString("url", ""))
+                    val u = o.optString("url")
+                    if (u.isNotEmpty()) links.add(o.optString("title", u) to u)
                 }
             }
-            if (items.isEmpty()) {
-                Toast.makeText(this, "抽出できるリンクがありませんでした", Toast.LENGTH_SHORT).show()
+            if (links.isEmpty()) {
+                Toast.makeText(this, "ページ内にリンクが見つかりませんでした", Toast.LENGTH_SHORT).show()
                 return@evaluateJavascript
             }
-            val labels = items.map { (t, u) -> "$t\n${u.take(70)}" }.toTypedArray()
-            AlertDialog.Builder(this)
-                .setTitle("🔗 ページ内リンク (${items.size}件)")
-                .setItems(labels) { _, which ->
-                    val (_, url) = items[which]
-                    AlertDialog.Builder(this)
-                        .setTitle("リンク操作")
-                        .setItems(arrayOf("このURLを開く", "URLをコピー")) { _, a ->
-                            if (a == 0) navigateToUrl(url) else copyText("Link URL", url)
-                        }
-                        .show()
-                }
-                .setNegativeButton("閉じる", null)
-                .show()
+            val menuItems = links.map { (title, url) ->
+                AppleMenuItem(
+                    title = title,
+                    subtitle = url.take(78),
+                    onClick = { navigateToUrl(url) }
+                )
+            }
+            AppleMusicSettingsUi.showMenuPopup(
+                context = this,
+                title = "🔗 ページ内リンク (${links.size}件)",
+                subtitle = "タップするとそのURLへ移動します",
+                items = menuItems
+            )
         }
     }
 
     private fun JSONTokenerUnwrap(raw: String?): String {
-        val s = raw?.trim().orEmpty()
-        if (s.isEmpty() || s == "null") return "[]"
-        return if (s.startsWith("\"") && s.endsWith("\"")) {
-            runCatching { JSONObject("{\"v\":$s}").getString("v") }.getOrDefault("[]")
-        } else {
-            s
-        }
+        if (raw.isNullOrBlank() || raw == "null") return "[]"
+        return runCatching {
+            if (raw.startsWith("\"") && raw.endsWith("\"")) {
+                JSONObject("{\"v\":$raw}").getString("v")
+            } else {
+                raw
+            }
+        }.getOrDefault("[]")
     }
 
     private fun copyText(label: String, text: String) {
-        runCatching {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText(label, text))
-            Toast.makeText(this, "コピーしました", Toast.LENGTH_SHORT).show()
-        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(this, "${label}をコピーしました", Toast.LENGTH_SHORT).show()
     }
 
     private fun showManualAddWhitelistDialog() {
-        val wrap = LinearLayout(this).apply {
+        val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(10), dp(18), dp(4))
         }
-        val titleIn = EditText(this).apply {
-            hint = "表示名（空欄ならドメイン名）"
-            isSingleLine = true
-        }
-        val urlIn = EditText(this).apply {
-            hint = "URL（例: google.com / https://...）"
-            isSingleLine = true
+        box.addView(TextView(this).apply {
+            text = "URL（例: google.com / https://example.com）"
+            textSize = 12f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            setPadding(dp(2), 0, 0, dp(6))
+        })
+        val urlInput = AppleMusicSettingsUi.inputField(
+            context = this,
+            hint = "https://google.com",
+            initialText = "",
+            singleLine = true,
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }
-        wrap.addView(titleIn)
-        wrap.addView(urlIn)
+        )
+        box.addView(urlInput)
 
-        AlertDialog.Builder(this)
-            .setTitle("＋ URLを一覧へ追加（派生URL自動許可）")
-            .setView(wrap)
-            .setPositiveButton("追加") { _, _ ->
-                var rawUrl = urlIn.text?.toString()?.trim().orEmpty()
-                if (rawUrl.isEmpty()) return@setPositiveButton
-                if (!rawUrl.startsWith("http://", ignoreCase = true) &&
-                    !rawUrl.startsWith("https://", ignoreCase = true)
-                ) {
-                    rawUrl = "https://$rawUrl"
+        box.addView(TextView(this).apply {
+            text = "表示名（空欄なら自動設定）"
+            textSize = 12f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            setPadding(dp(2), dp(12), 0, dp(6))
+        })
+        val titleInput = AppleMusicSettingsUi.inputField(
+            context = this,
+            hint = "例: Google",
+            initialText = "",
+            singleLine = true
+        )
+        box.addView(titleInput)
+
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "＋ ホワイトリストへURL追加",
+            subtitle = "追加したドメインから派生するURLも自動的に許可されます",
+            contentView = box,
+            positiveLabel = "追加",
+            negativeLabel = "キャンセル",
+            onPositive = {
+                var u = urlInput.text?.toString()?.trim().orEmpty()
+                if (u.isEmpty()) return@showPopup
+                if (!u.startsWith("http://", ignoreCase = true) && !u.startsWith("https://", ignoreCase = true)) {
+                    u = "https://$u"
                 }
-                val host = runCatching { Uri.parse(rawUrl).host }.getOrNull().orEmpty()
-                if (host.isEmpty()) {
-                    Toast.makeText(this, "正しいURL形式で入力してください", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                val title = titleIn.text?.toString()?.trim().orEmpty().ifBlank { host }
+                val host = runCatching { Uri.parse(u).host }.getOrNull().orEmpty()
+                val t = titleInput.text?.toString()?.trim().orEmpty().ifEmpty { host.ifEmpty { u } }
                 FocusDetoxStore.addWhitelistEntry(
                     this,
-                    FocusWhitelistEntry(title = title, url = rawUrl, matchMode = FocusWhitelistEntry.MATCH_DOMAIN)
+                    FocusWhitelistEntry(title = t, url = u, matchMode = FocusWhitelistEntry.MATCH_DOMAIN)
                 )
-                Toast.makeText(this, "「$title」を追加しました（配下の派生URLも自動許可）", Toast.LENGTH_SHORT).show()
+                updateDrawerDynamicViews()
+                Toast.makeText(this, "★ 追加しました: $t（派生URL自動許可）", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        )
     }
 
     private fun showDeleteWhitelistDialog(entries: List<FocusWhitelistEntry>) {
-        if (entries.isEmpty()) {
-            Toast.makeText(this, "削除できるURLがありません", Toast.LENGTH_SHORT).show()
-            return
+        val items = entries.map { e ->
+            AppleMenuItem(
+                title = "削除: ${e.title}",
+                subtitle = e.url.take(78),
+                destructive = true,
+                onClick = {
+                    FocusDetoxStore.removeWhitelistEntry(this, e.url)
+                    updateDrawerDynamicViews()
+                    Toast.makeText(this, "削除しました: ${e.title}", Toast.LENGTH_SHORT).show()
+                }
+            )
         }
-        val labels = entries.map { "${it.title}\n${it.url}" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("🗑️ 一覧から削除するURLを選択")
-            .setItems(labels) { _, which ->
-                val target = entries.getOrNull(which) ?: return@setItems
-                FocusDetoxStore.removeWhitelistEntry(this, target.url)
-                Toast.makeText(this, "「${target.title}」を削除しました", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
+        AppleMusicSettingsUi.showMenuPopup(
+            context = this,
+            title = "🗑️ 登録URLを削除",
+            subtitle = "削除するURLを選択してください",
+            items = items
+        )
     }
 
     private fun showWhitelistPickerDialog() {
         val entries = FocusDetoxStore.getWhitelist(this)
-        val detoxActive = FocusDetoxStore.isDetoxActive(this)
-        val labels = ArrayList<String>()
-        val headerActions = if (!detoxActive) 3 else 0
-        if (!detoxActive) {
-            labels.add("＋ 今のページを一覧へ追加（派生URL自動許可）")
-            labels.add("＋ URLを手入力して追加")
-            labels.add("🗑️ 登録済みURLを削除")
-        }
-        entries.forEach { e ->
-            val modeTag = when (e.matchMode) {
-                FocusWhitelistEntry.MATCH_DOMAIN -> "[派生OK]"
-                FocusWhitelistEntry.MATCH_PREFIX -> "[配下OK]"
-                else -> "[固定]"
-            }
-            val host = runCatching { Uri.parse(e.url).host }.getOrNull().orEmpty()
-            labels.add("$modeTag ${e.title}\n$host")
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
 
-        if (labels.isEmpty()) {
-            Toast.makeText(this, "一覧にURLがありません", Toast.LENGTH_SHORT).show()
+        if (entries.isEmpty()) {
+            container.addView(TextView(this).apply {
+                text = "まだURLが登録されていません。\n下の「＋ 手入力追加」またはサイドバーの「＋ 今のページを追加」から追加できます。"
+                textSize = 13.5f
+                setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+            })
+            AppleMusicSettingsUi.showPopup(
+                context = this,
+                title = "★ ブックマーク／デトックス許可URL",
+                subtitle = "登録したドメインから派生するURLも自動で許可されます",
+                contentView = container,
+                positiveLabel = "＋ 手入力追加",
+                negativeLabel = "閉じる",
+                onPositive = { showManualAddWhitelistDialog() }
+            )
             return
         }
 
-        AlertDialog.Builder(this)
-            .setTitle(if (detoxActive) "🔒 デトックス許可URLリスト" else "★ ブックマーク／デトックス許可一覧")
-            .setItems(labels.toTypedArray()) { _, which ->
-                if (!detoxActive) {
-                    when (which) {
-                        0 -> { bookmarkCurrentPage(); return@setItems }
-                        1 -> { showManualAddWhitelistDialog(); return@setItems }
-                        2 -> { showDeleteWhitelistDialog(entries); return@setItems }
-                    }
-                }
-                val entryIdx = which - headerActions
-                val target = entries.getOrNull(entryIdx) ?: return@setItems
-                navigateToUrl(target.url)
+        val group = AppleMusicSettingsUi.cardGroup(this)
+        var dialogRef: androidx.appcompat.app.AppCompatDialog? = null
+
+        entries.forEachIndexed { idx, e ->
+            val modeLabel = when (FocusWhitelistEntry.normalizeMode(e.matchMode)) {
+                FocusWhitelistEntry.MATCH_EXACT -> "完全一致"
+                FocusWhitelistEntry.MATCH_PREFIX -> "配下パス"
+                else -> "派生OK"
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+            val row = AppleMusicSettingsUi.actionRow(
+                context = this,
+                title = "★ ${e.title}",
+                subtitle = e.url.take(66),
+                trailingValue = modeLabel,
+                accentColor = AppleMusicSettingsUi.COLOR_TEXT_PRIMARY,
+                showChevron = true
+            ) {
+                dialogRef?.dismiss()
+                navigateToUrl(e.url)
+            }
+            AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = idx < entries.lastIndex)
+        }
+        container.addView(group)
+
+        dialogRef = AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "★ ブックマーク／許可URL (${entries.size}件)",
+            subtitle = "タップして移動（ドメイン派生URLは自動許可）",
+            contentView = container,
+            positiveLabel = "＋ 手入力追加",
+            neutralLabel = "🗑️ 削除",
+            negativeLabel = "閉じる",
+            onNeutral = { dlg ->
+                dlg.dismiss()
+                showDeleteWhitelistDialog(entries)
+            },
+            onPositive = { showManualAddWhitelistDialog() }
+        )
     }
 }
