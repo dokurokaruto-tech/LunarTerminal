@@ -1,6 +1,12 @@
 package com.example.kennys_dokidoki_wallpaper
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import android.app.AlarmManager
 import android.app.DownloadManager
 import android.app.NotificationChannel
@@ -1664,12 +1670,58 @@ class FocusBrowserActivity : AppCompatActivity() {
             cb.onReceiveValue(uris)
         }
     }
+    private data class PendingVideoRecordCrop(
+        val leftPx: Int,
+        val topPx: Int,
+        val widthPx: Int,
+        val heightPx: Int,
+        val autoStopSilence: Boolean,
+        val lockVolume: Boolean,
+        val title: String
+    )
+
+    private var pendingRecordCrop: PendingVideoRecordCrop? = null
+    private var recordCleanCssInjected: Boolean = false
+    private var recordingFocusActive: Boolean = false
+    private var recordingCropTopPx: Int = 0
+    private var recordingCropBottomPx: Int = 0
+    private var recordingTouchShieldView: View? = null
+    private var recordingFocusDock: LinearLayout? = null
+    private var recordingDockStatusView: TextView? = null
+    private var recordingDockSilenceBtn: TextView? = null
+    private var recordingDockVisible: Boolean = false
+    private val recordingDockHideRunnable = Runnable {
+        if (FocusVideoRecordService.isRecording && !FocusVideoRecordService.isWaitingForPlayback) {
+            setRecordingDockVisible(false)
+        }
+    }
+
+    private val recordAudioPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        launchScreenCaptureIntent()
+    }
+
+    private val screenCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val crop = pendingRecordCrop
+        pendingRecordCrop = null
+        if (result.resultCode != RESULT_OK || result.data == null || crop == null) {
+            Toast.makeText(this, "動画領域の録画をキャンセルしました", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+        startFocusVideoRecordService(result.resultCode, result.data!!, crop)
+    }
+
     private val sniffedMediaUrls = ConcurrentHashMap<String, DetectedMediaItem>()
 
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
             updateDetoxUi()
+            updateMediaBadge()
+            syncRecordingFocusModeUi()
             if (overlayOpen && ::overlayWebView.isInitialized) {
                 val st = JSONObject.quote(buildBridgeStateJson())
                 overlayWebView.evaluateJavascript("window.onBrowserTick && window.onBrowserTick($st);", null)
@@ -1706,6 +1758,15 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (FocusVideoRecordService.isRecording) {
+                    showRecordingFocusDockTemporarily()
+                    Toast.makeText(
+                        this@FocusBrowserActivity,
+                        "🔒 録画フォーカスモード中です。「録画停止」から終了してください",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return
+                }
                 if (cooldownFullScreenView != null) {
                     cancelCooldownPlayback(silent = true)
                     return
@@ -2038,7 +2099,12 @@ class FocusBrowserActivity : AppCompatActivity() {
             fill = AppleMusicSettingsUi.COLOR_CARD,
             textColor = AppleMusicSettingsUi.COLOR_TEXT_SECONDARY
         ) {
-            runMediaExtractorCommand()
+            if (FocusVideoRecordService.isRecording) {
+                FocusVideoRecordService.requestStop(this, "録画を停止して保存しました")
+                updateMediaBadge()
+            } else {
+                runMediaExtractorCommand()
+            }
         }
         row2.addView(mediaBadgeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
             marginEnd = dp(6)
@@ -3453,6 +3519,488 @@ class FocusBrowserActivity : AppCompatActivity() {
                 }
             }
         }
+
+        @JavascriptInterface
+        fun startVideoAreaRecord(
+            leftCss: Double,
+            topCss: Double,
+            widthCss: Double,
+            heightCss: Double,
+            dpr: Double,
+            autoStopSilence: Boolean,
+            lockVolume: Boolean
+        ) {
+            handler.post {
+                if (!::webView.isInitialized) return@post
+                val loc = IntArray(2)
+                webView.getLocationOnScreen(loc)
+                val dm = resources.displayMetrics
+                val scale = if (dpr > 0.5) dpr else dm.density.toDouble()
+                val leftPx = (loc[0] + leftCss * scale).toInt().coerceAtLeast(0)
+                val topPx = (loc[1] + topCss * scale).toInt().coerceAtLeast(0)
+                val widthPx = (widthCss * scale).toInt().coerceAtLeast(64)
+                val heightPx = (heightCss * scale).toInt().coerceAtLeast(64)
+                val title = webView.title?.takeIf { it.isNotBlank() }
+                    ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
+                pendingRecordCrop = PendingVideoRecordCrop(
+                    leftPx = leftPx,
+                    topPx = topPx,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    autoStopSilence = autoStopSilence,
+                    lockVolume = lockVolume,
+                    title = title
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    ContextCompat.checkSelfPermission(
+                        this@FocusBrowserActivity,
+                        Manifest.permission.RECORD_AUDIO
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else {
+                    launchScreenCaptureIntent()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onRecordedVideoEnded() {
+            handler.post {
+                if (FocusVideoRecordService.isRecording) {
+                    FocusVideoRecordService.requestStop(
+                        this@FocusBrowserActivity,
+                        "動画の再生終了を検知して自動保存しました"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun launchScreenCaptureIntent() {
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    private fun startFocusVideoRecordService(
+        resultCode: Int,
+        resultData: Intent,
+        crop: PendingVideoRecordCrop
+    ) {
+        val dm = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        val screenW = dm.widthPixels.coerceAtLeast(320)
+        val screenH = dm.heightPixels.coerceAtLeast(320)
+        val intent = Intent(this, FocusVideoRecordService::class.java).apply {
+            action = FocusVideoRecordService.ACTION_START
+            putExtra(FocusVideoRecordService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(FocusVideoRecordService.EXTRA_RESULT_DATA, resultData)
+            putExtra(FocusVideoRecordService.EXTRA_CROP_LEFT, crop.leftPx)
+            putExtra(FocusVideoRecordService.EXTRA_CROP_TOP, crop.topPx)
+            putExtra(FocusVideoRecordService.EXTRA_CROP_WIDTH, crop.widthPx)
+            putExtra(FocusVideoRecordService.EXTRA_CROP_HEIGHT, crop.heightPx)
+            putExtra(FocusVideoRecordService.EXTRA_SCREEN_WIDTH, screenW)
+            putExtra(FocusVideoRecordService.EXTRA_SCREEN_HEIGHT, screenH)
+            putExtra(FocusVideoRecordService.EXTRA_SCREEN_DPI, dm.densityDpi)
+            putExtra(FocusVideoRecordService.EXTRA_AUTO_STOP_SILENCE, crop.autoStopSilence)
+            putExtra(FocusVideoRecordService.EXTRA_LOCK_VOLUME, crop.lockVolume)
+            putExtra(FocusVideoRecordService.EXTRA_TITLE, crop.title)
+        }
+        ContextCompat.startForegroundService(this, intent)
+        enterRecordingFocusMode(crop, screenH)
+        updateMediaBadge()
+    }
+
+    private fun enterRecordingFocusMode(crop: PendingVideoRecordCrop, screenH: Int) {
+        recordingFocusActive = true
+        recordingCropTopPx = crop.topPx
+        recordingCropBottomPx = (crop.topPx + crop.heightPx).coerceAtMost(screenH)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        if (!::rootFrame.isInitialized) return
+        recordingTouchShieldView?.let { rootFrame.removeView(it) }
+        recordingFocusDock?.let { rootFrame.removeView(it) }
+
+        // Transparent touch shield: inactive while waiting for Play tap, active once clean recording begins
+        // Prevents accidental scroll or player seekbar wake-up; tapping toggles the out-of-crop control dock!
+        val shield = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = true
+            isFocusable = false
+            visibility = View.GONE
+            setOnClickListener {
+                if (recordingDockVisible) {
+                    setRecordingDockVisible(false)
+                } else {
+                    showRecordingFocusDockTemporarily()
+                }
+            }
+        }
+        recordingTouchShieldView = shield
+        rootFrame.addView(
+            shield,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // Place minimal dock strictly OUTSIDE the cropped video area so it NEVER enters the recording
+        val spaceBelow = screenH - recordingCropBottomPx
+        val placeAtBottom = spaceBelow >= dp(104) || spaceBelow >= recordingCropTopPx
+        val dock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(0xEB12141B.toInt())
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), 0x66FA2D48)
+            }
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            elevation = dp(16).toFloat()
+        }
+
+        val statusTv = TextView(this).apply {
+            text = "⏳ 再生待機中 — 動画を再生してください（回転ロック中）"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(0xFFFFD166.toInt())
+        }
+        recordingDockStatusView = statusTv
+        dock.addView(statusTv, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val silenceBtn = TextView(this).apply {
+            text = if (FocusVideoRecordService.autoStopSilenceLive) "🔕 無音停止: ON" else "🔔 無音停止: OFF"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = pillBg(0xFF232734.toInt(), 12f, 0xFF3A4154.toInt())
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setOnClickListener {
+                val next = !FocusVideoRecordService.autoStopSilenceLive
+                FocusVideoRecordService.autoStopSilenceLive = next
+                text = if (next) "🔕 無音停止: ON" else "🔔 無音停止: OFF"
+                showRecordingFocusDockTemporarily()
+            }
+        }
+        recordingDockSilenceBtn = silenceBtn
+        btnRow.addView(silenceBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
+
+        val stopBtn = TextView(this).apply {
+            text = "⏹ 録画停止して保存"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = pillBg(0xFFFA2D48.toInt(), 12f, 0xFFFF6B82.toInt())
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            setOnClickListener {
+                FocusVideoRecordService.requestStop(this@FocusBrowserActivity, "録画を停止して保存しました")
+                updateMediaBadge()
+            }
+        }
+        btnRow.addView(stopBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
+        dock.addView(btnRow)
+
+        val dockLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = if (placeAtBottom) Gravity.BOTTOM else Gravity.TOP
+            marginStart = dp(12)
+            marginEnd = dp(12)
+            if (placeAtBottom) {
+                bottomMargin = dp(20)
+            } else {
+                topMargin = dp(12)
+            }
+        }
+        recordingFocusDock = dock
+        rootFrame.addView(dock, dockLp)
+        setRecordingDockVisible(true)
+    }
+
+    private fun setRecordingDockVisible(visible: Boolean) {
+        recordingDockVisible = visible
+        handler.removeCallbacks(recordingDockHideRunnable)
+        recordingFocusDock?.visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    private fun showRecordingFocusDockTemporarily() {
+        if (!recordingFocusActive) return
+        setRecordingDockVisible(true)
+        if (!FocusVideoRecordService.isWaitingForPlayback) {
+            handler.postDelayed(recordingDockHideRunnable, 5000L)
+        }
+    }
+
+    private fun syncRecordingFocusModeUi() {
+        if (FocusVideoRecordService.isRecording) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (recordingFocusActive) {
+                if (FocusVideoRecordService.isWaitingForPlayback) {
+                    // Let user tap Play on the video while waiting
+                    recordingTouchShieldView?.visibility = View.GONE
+                    recordingDockStatusView?.text = "⏳ 再生待機中 — 動画を再生するとUI消去後に自動開始（回転ロック中）"
+                    recordingDockStatusView?.setTextColor(0xFFFFD166.toInt())
+                    if (!recordingDockVisible) setRecordingDockVisible(true)
+                } else {
+                    // Clean recording active: lock screen touches & auto-hide dock so video stays spotless
+                    val shield = recordingTouchShieldView
+                    if (shield != null && shield.visibility != View.VISIBLE) {
+                        shield.visibility = View.VISIBLE
+                        // Auto-hide dock shortly after clean recording starts
+                        handler.removeCallbacks(recordingDockHideRunnable)
+                        handler.postDelayed(recordingDockHideRunnable, 2000L)
+                    }
+                    val sec = FocusVideoRecordService.elapsedSeconds()
+                    val mm = sec / 60
+                    val ss = sec % 60
+                    val res = FocusVideoRecordService.outputResolutionLabel
+                    recordingDockStatusView?.text = String.format(
+                        Locale.US,
+                        "🔴 録画フォーカス中 %02d:%02d (%s) ・ 🔒 回転＆誤操作ロック",
+                        mm, ss, res
+                    )
+                    recordingDockStatusView?.setTextColor(0xFFFF6B82.toInt())
+                }
+                recordingDockSilenceBtn?.text =
+                    if (FocusVideoRecordService.autoStopSilenceLive) "🔕 無音停止: ON" else "🔔 無音停止: OFF"
+            }
+        } else {
+            if (recordingFocusActive) {
+                exitRecordingFocusMode()
+            } else {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
+
+    private fun exitRecordingFocusMode() {
+        recordingFocusActive = false
+        recordingDockVisible = false
+        handler.removeCallbacks(recordingDockHideRunnable)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (::rootFrame.isInitialized) {
+            recordingTouchShieldView?.let { rootFrame.removeView(it) }
+            recordingFocusDock?.let { rootFrame.removeView(it) }
+        }
+        recordingTouchShieldView = null
+        recordingFocusDock = null
+        recordingDockStatusView = null
+        recordingDockSilenceBtn = null
+        if (::webView.isInitialized && recordCleanCssInjected) {
+            recordCleanCssInjected = false
+            webView.evaluateJavascript(
+                "(function(){var s=document.getElementById('__lunar_rec_clean_css');if(s)s.remove();document.querySelectorAll('video[data-lunar-had-controls]').forEach(function(v){v.controls=true;v.removeAttribute('data-lunar-had-controls');});})();",
+                null
+            )
+        }
+    }
+
+    private fun startOneTapAutoVideoRecord() {
+        if (!::webView.isInitialized) return
+        recordCleanCssInjected = true
+        val autoJs = """
+            (function(){
+              var target = null;
+              var vids = Array.from(document.querySelectorAll('video'));
+              for (var i = 0; i < vids.length; i++) {
+                var r = vids[i].getBoundingClientRect();
+                if (r.width >= 140 && r.height >= 80) { target = vids[i]; break; }
+              }
+              if (!target) {
+                var ifs = Array.from(document.querySelectorAll('iframe'));
+                var bestArea = 0;
+                for (var j = 0; j < ifs.length; j++) {
+                  var ir = ifs[j].getBoundingClientRect();
+                  var area = ir.width * ir.height;
+                  if (ir.width >= 160 && ir.height >= 90 && area > bestArea) {
+                    bestArea = area;
+                    target = ifs[j];
+                  }
+                }
+              }
+              if (!target) {
+                return 'NOT_FOUND';
+              }
+              try { target.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch(_) {}
+
+              // Hide player UI / seekbars on same-origin players
+              try {
+                var st = document.getElementById('__lunar_rec_clean_css');
+                if (!st) {
+                  st = document.createElement('style');
+                  st.id = '__lunar_rec_clean_css';
+                  st.textContent = '.vjs-control-bar,.vjs-big-play-button,.plyr__controls,.jw-controls,.ytp-chrome-bottom,.ytp-chrome-top,.ytp-gradient-bottom,.ytp-gradient-top,[class*="control-bar"],[class*="player-controls"]{opacity:0 !important;pointer-events:none !important;} video::-webkit-media-controls{display:none !important;}';
+                  document.documentElement.appendChild(st);
+                }
+                if (target.tagName && target.tagName.toLowerCase() === 'video') {
+                  if (target.controls) {
+                    target.setAttribute('data-lunar-had-controls', '1');
+                    target.controls = false;
+                  }
+                  target.addEventListener('ended', function() {
+                    if (window.LunarShieldPage && window.LunarShieldPage.onRecordedVideoEnded) {
+                      window.LunarShieldPage.onRecordedVideoEnded();
+                    }
+                  }, { once: true });
+                  try { target.play(); } catch(_) {}
+                }
+              } catch(_) {}
+
+              setTimeout(function() {
+                var rect = target.getBoundingClientRect();
+                var dpr = window.devicePixelRatio || 1;
+                if (window.LunarShieldPage && window.LunarShieldPage.startVideoAreaRecord) {
+                  window.LunarShieldPage.startVideoAreaRecord(rect.left, rect.top, rect.width, rect.height, dpr, true, false);
+                }
+              }, 160);
+              return 'OK';
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(autoJs) { raw ->
+            if (raw != null && raw.contains("NOT_FOUND")) {
+                Toast.makeText(this, "動画を自動検出できなかったため手動選択を開きます", Toast.LENGTH_SHORT).show()
+                startVideoRecordPicker()
+            }
+        }
+    }
+
+    private fun startVideoRecordPicker() {
+        if (!::webView.isInitialized) return
+        val pickerJs = """
+            (function(){
+              if(window.__lunarRecPickerCleanup){window.__lunarRecPickerCleanup();return;}
+              var curEl=null;
+              var autoSilence=true;
+              var lockVol=false;
+              var hl=document.createElement('div');
+              hl.id='__lunar_rec_hl';
+              hl.style.cssText='position:fixed;pointer-events:none;z-index:2147483645;border:3px solid #fa2d48;background:rgba(250,45,72,0.16);border-radius:6px;transition:all 0.1s ease;display:none;box-sizing:border-box;';
+              document.documentElement.appendChild(hl);
+
+              var bar=document.createElement('div');
+              bar.id='__lunar_rec_bar';
+              bar.style.cssText='position:fixed;left:10px;right:10px;bottom:14px;z-index:2147483647;background:rgba(16,18,24,0.96);color:#fff;border:1px solid rgba(250,45,72,0.7);border-radius:16px;padding:12px;font-family:-apple-system,sans-serif;box-shadow:0 14px 36px rgba(0,0,0,0.65);';
+              bar.innerHTML=''
+                + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
+                + '<span style="font-size:12px;font-weight:800;color:#ff6b82;">🔴 録画する動画エリアをタップ</span>'
+                + '<button id="__lr_exit" style="background:rgba(255,255,255,0.14);color:#fff;border:none;border-radius:8px;padding:4px 10px;font-size:12px;font-weight:700;">✕ 終了</button>'
+                + '</div>'
+                + '<div id="__lr_info" style="font-size:11.5px;font-family:monospace;color:#c8d0e0;background:rgba(255,255,255,0.06);padding:6px 8px;border-radius:8px;margin-bottom:8px;">動画または埋め込みプレーヤーをタップしてください</div>'
+                + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#e5e7eb;margin-bottom:6px;">'
+                + '<input id="__lr_silence" type="checkbox" checked style="width:16px;height:16px;accent-color:#fa2d48;" />'
+                + '<span>再生終了（無音8秒）で自動停止＆保存</span>'
+                + '</label>'
+                + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#e5e7eb;margin-bottom:10px;">'
+                + '<input id="__lr_lockvol" type="checkbox" style="width:16px;height:16px;accent-color:#fa2d48;" />'
+                + '<span>録画中だけ音量を80%に固定（終了時復帰・イヤホン推奨）</span>'
+                + '</label>'
+                + '<div style="display:flex;gap:8px;">'
+                + '<button id="__lr_parent" style="flex:1;background:rgba(255,255,255,0.12);color:#fff;border:none;border-radius:10px;padding:10px;font-size:12.5px;font-weight:700;">⬆ 親要素へ</button>'
+                + '<button id="__lr_start" style="flex:2;background:#fa2d48;color:#fff;border:none;border-radius:10px;padding:10px;font-size:12.5px;font-weight:800;">🔴 この動画領域を録画開始</button>'
+                + '</div>';
+              document.documentElement.appendChild(bar);
+
+              function fmtAspect(w,h){
+                if(!w||!h)return '';
+                var r=w/h;
+                if(Math.abs(r-16/9)<0.08)return '16:9';
+                if(Math.abs(r-4/3)<0.08)return '4:3';
+                if(Math.abs(r-9/16)<0.08)return '9:16';
+                if(Math.abs(r-1)<0.08)return '1:1';
+                return r.toFixed(2)+':1';
+              }
+
+              function selectEl(el){
+                if(!el||el===document.body||el===document.documentElement||bar.contains(el)||el===hl)return;
+                curEl=el;
+                var r=el.getBoundingClientRect();
+                hl.style.display='block';
+                hl.style.left=r.left+'px';
+                hl.style.top=r.top+'px';
+                hl.style.width=r.width+'px';
+                hl.style.height=r.height+'px';
+                var tag=el.tagName.toLowerCase();
+                var info=document.getElementById('__lr_info');
+                if(info){
+                  info.textContent='<'+tag+'> '+Math.round(r.width)+'x'+Math.round(r.height)+' ('+fmtAspect(r.width,r.height)+')';
+                }
+              }
+
+              var autoCand=document.querySelector('video')||document.querySelector('iframe[src*="player"],iframe[src*="video"],iframe[src*="embed"],iframe');
+              if(autoCand){
+                var ar=autoCand.getBoundingClientRect();
+                if(ar.width>=160&&ar.height>=90) selectEl(autoCand);
+              }
+
+              function onClick(e){
+                if(bar.contains(e.target))return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                var t=e.target;
+                var best=t.closest&&t.closest('video,iframe')||t;
+                selectEl(best);
+              }
+
+              function cleanup(){
+                document.removeEventListener('click',onClick,true);
+                if(hl.parentNode)hl.parentNode.removeChild(hl);
+                if(bar.parentNode)bar.parentNode.removeChild(bar);
+                delete window.__lunarRecPickerCleanup;
+              }
+              window.__lunarRecPickerCleanup=cleanup;
+              document.addEventListener('click',onClick,true);
+
+              document.getElementById('__lr_exit').onclick=function(e){e.stopPropagation();cleanup();};
+              document.getElementById('__lr_silence').onchange=function(e){autoSilence=!!e.target.checked;};
+              document.getElementById('__lr_lockvol').onchange=function(e){lockVol=!!e.target.checked;};
+              document.getElementById('__lr_parent').onclick=function(e){
+                e.stopPropagation();
+                if(curEl&&curEl.parentElement&&curEl.parentElement!==document.body){selectEl(curEl.parentElement);}
+              };
+              document.getElementById('__lr_start').onclick=function(e){
+                e.stopPropagation();
+                if(!curEl)return;
+                var target=curEl;
+                var r=target.getBoundingClientRect();
+                if(r.width<64||r.height<64)return;
+                try{
+                  var v=(target.tagName&&target.tagName.toLowerCase()==='video')?target:(target.querySelector?target.querySelector('video'):null);
+                  if(v){
+                    v.addEventListener('ended',function(){
+                      if(window.LunarShieldPage&&window.LunarShieldPage.onRecordedVideoEnded){
+                        window.LunarShieldPage.onRecordedVideoEnded();
+                      }
+                    },{once:true});
+                  }
+                }catch(_){}
+                cleanup();
+                var dpr=window.devicePixelRatio||1;
+                setTimeout(function(){
+                  if(window.LunarShieldPage&&window.LunarShieldPage.startVideoAreaRecord){
+                    window.LunarShieldPage.startVideoAreaRecord(r.left,r.top,r.width,r.height,dpr,autoSilence,lockVol);
+                  }
+                },120);
+              };
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(pickerJs, null)
     }
 
     private fun injectAdBlockIntoPage(view: WebView?, url: String?) {
@@ -4618,6 +5166,22 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun updateMediaBadge() {
+        if (!::mediaBadgeBtn.isInitialized) return
+        if (FocusVideoRecordService.isRecording) {
+            if (FocusVideoRecordService.isWaitingForPlayback) {
+                mediaBadgeBtn.text = "⏳ 待機中"
+                mediaBadgeBtn.background = pillBg(AppleMusicSettingsUi.COLOR_AMBER, 10f, 0xFFFFD166.toInt())
+                mediaBadgeBtn.setTextColor(Color.BLACK)
+            } else {
+                val sec = FocusVideoRecordService.elapsedSeconds()
+                val mm = sec / 60
+                val ss = sec % 60
+                mediaBadgeBtn.text = String.format(Locale.US, "⏹ %02d:%02d", mm, ss)
+                mediaBadgeBtn.background = pillBg(0xFFFA2D48.toInt(), 10f, 0xFFFF6B82.toInt())
+                mediaBadgeBtn.setTextColor(Color.WHITE)
+            }
+            return
+        }
         val count = sniffedMediaUrls.size
         mediaBadgeBtn.text = "🎬 $count"
         if (count > 0) {
@@ -4739,22 +5303,26 @@ class FocusBrowserActivity : AppCompatActivity() {
             }
 
             val items = combined.values.toList()
-            if (items.isEmpty()) {
-                AppleMusicSettingsUi.showPopup(
-                    context = this,
-                    title = "🎬 メディア抽出結果",
-                    subtitle = "埋め込み動画・音声を検出できませんでした",
-                    contentView = TextView(this).apply {
-                        text = "動画を一度再生してからもう一度「埋め込み動画・音声抽出」を実行すると、通信経由（MP4 / HLS m3u8 等）で自動検出できる場合があります。"
-                        textSize = 13.5f
-                        setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
-                    },
-                    negativeLabel = "閉じる"
+            val menuItems = mutableListOf<AppleMenuItem>()
+            menuItems.add(
+                AppleMenuItem(
+                    title = "🔴 ワンタップ自動録画（おすすめ）",
+                    subtitle = "動画自動検出・アスペクト比クロップ・UI消去後に自動開始＆終了時自動保存",
+                    badge = "AUTO",
+                    accentColor = AppleMusicSettingsUi.COLOR_ACCENT,
+                    onClick = { startOneTapAutoVideoRecord() }
                 )
-                return@evaluateJavascript
-            }
-
-            val menuItems = items.map { item ->
+            )
+            menuItems.add(
+                AppleMenuItem(
+                    title = "🎯 録画エリアを手動調整して開始",
+                    subtitle = "赤枠で動画領域や音量固定を手動指定",
+                    badge = "MANUAL",
+                    accentColor = AppleMusicSettingsUi.COLOR_BLUE,
+                    onClick = { startVideoRecordPicker() }
+                )
+            )
+            items.forEach { item ->
                 val isBlob = item.url.startsWith("blob:")
                 val badge = if (isBlob) "BLOB" else item.source
                 val badgeColor = when (item.source) {
@@ -4762,18 +5330,20 @@ class FocusBrowserActivity : AppCompatActivity() {
                     "NET" -> AppleMusicSettingsUi.COLOR_ACCENT
                     else -> AppleMusicSettingsUi.COLOR_BLUE
                 }
-                AppleMenuItem(
-                    title = "${item.kind}${if (isBlob) " (ストリーム)" else ""}",
-                    subtitle = item.url.take(78),
-                    badge = badge,
-                    accentColor = if (isBlob) AppleMusicSettingsUi.COLOR_AMBER else badgeColor,
-                    onClick = { showMediaActionDialog(item) }
+                menuItems.add(
+                    AppleMenuItem(
+                        title = "${item.kind}${if (isBlob) " (ストリーム)" else ""}",
+                        subtitle = item.url.take(78),
+                        badge = badge,
+                        accentColor = if (isBlob) AppleMusicSettingsUi.COLOR_AMBER else badgeColor,
+                        onClick = { showMediaActionDialog(item) }
+                    )
                 )
             }
             AppleMusicSettingsUi.showMenuPopup(
                 context = this,
-                title = "🎬 抽出されたメディア (${items.size}件)",
-                subtitle = "タップしてダウンロード・コピー・直接再生を選択",
+                title = "🎬 メディア抽出・録画 (${items.size}件)",
+                subtitle = "動画エリアを録画保存、または検出URLをダウンロード",
                 items = menuItems
             )
         }

@@ -1,0 +1,960 @@
+package com.example.kennys_dokidoki_wallpaper
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.SurfaceTexture
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.provider.MediaStore
+import android.view.Surface
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+import kotlin.math.tanh
+
+/**
+ * Lunar Browser 内の指定された動画領域（アスペクト比を維持）を
+ * MediaProjection + OpenGL ES リアルタイムクロップ + 内部音声キャプチャで
+ * MP4 録画・自動停止保存するフォアグラウンドサービス。
+ */
+class FocusVideoRecordService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.example.kennys_dokidoki_wallpaper.ACTION_FOCUS_REC_START"
+        const val ACTION_STOP = "com.example.kennys_dokidoki_wallpaper.ACTION_FOCUS_REC_STOP"
+
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_CROP_LEFT = "crop_left"
+        const val EXTRA_CROP_TOP = "crop_top"
+        const val EXTRA_CROP_WIDTH = "crop_width"
+        const val EXTRA_CROP_HEIGHT = "crop_height"
+        const val EXTRA_SCREEN_WIDTH = "screen_width"
+        const val EXTRA_SCREEN_HEIGHT = "screen_height"
+        const val EXTRA_SCREEN_DPI = "screen_dpi"
+        const val EXTRA_AUTO_STOP_SILENCE = "auto_stop_silence"
+        const val EXTRA_LOCK_VOLUME = "lock_volume"
+        const val EXTRA_AUTO_HEADSET_VOL = "auto_headset_vol"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_STOP_REASON = "stop_reason"
+
+        private const val CHANNEL_ID = "lunar_video_record_channel"
+        private const val NOTIF_ID = 49210
+
+        @Volatile
+        var isRecording: Boolean = false
+            private set
+
+        @Volatile
+        var isWaitingForPlayback: Boolean = false
+            private set
+
+        @Volatile
+        var startedAtMs: Long = 0L
+            private set
+
+        @Volatile
+        var outputResolutionLabel: String = ""
+            private set
+
+        @Volatile
+        var autoStopSilenceLive: Boolean = true
+
+        @Volatile
+        var lastSavedEventMessage: String? = null
+
+        fun elapsedSeconds(): Int {
+            if (!isRecording || startedAtMs <= 0L) return 0
+            return ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtLeast(0)
+        }
+
+        fun requestStop(context: Context, reason: String = "録画を停止して保存しました") {
+            val intent = Intent(context, FocusVideoRecordService::class.java).apply {
+                action = ACTION_STOP
+                putExtra(EXTRA_STOP_REASON, reason)
+            }
+            runCatching { context.startService(intent) }
+        }
+    }
+
+    private val stopping = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var videoCodec: MediaCodec? = null
+    private var audioCodec: MediaCodec? = null
+    private var audioRecord: AudioRecord? = null
+    private var muxer: MediaMuxer? = null
+
+    private val muxerLock = Any()
+    private var videoTrackIndex = -1
+    private var audioTrackIndex = -1
+    private var muxerStarted = false
+    private var expectAudioTrack = false
+    private var lastVideoPtsUs = -1L
+    private var lastAudioPtsUs = -1L
+    @Volatile
+    private var recordingGateOpen = false
+    private var wroteFirstKeyframe = false
+    private var gateBasePtsUs = -1L
+    private var serviceStartedMs = 0L
+
+    private var glThread: HandlerThread? = null
+    private var glHandler: Handler? = null
+    private var audioThread: Thread? = null
+    private var videoDrainThread: Thread? = null
+    private var audioDrainThread: Thread? = null
+
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var glProgram = 0
+    private var oesTexId = 0
+    private var inputSurfaceTexture: SurfaceTexture? = null
+    private var inputSurface: Surface? = null
+    private var encoderInputSurface: Surface? = null
+
+    private var tempOutputFile: File? = null
+    private var recordTitle: String = "LunarVideo"
+    private var startTimeNs: Long = 0L
+    private var autoStopSilence: Boolean = true
+    private var lockVolume: Boolean = false
+    private var savedStreamVolume: Int = -1
+
+    private var cropU0 = 0f
+    private var cropU1 = 1f
+    private var cropVBottom = 0f
+    private var cropVTop = 1f
+    private var outW = 720
+    private var outH = 400
+
+    private val stMatrix = FloatArray(16)
+    private lateinit var vertexBuf: FloatBuffer
+    private lateinit var texBuf: FloatBuffer
+    private var aPosLoc = -1
+    private var aTexLoc = -1
+    private var uTexMatrixLoc = -1
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "録画を停止して保存しました"
+                stopAndFinalize(reason)
+                return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                if (isRecording) {
+                    showToast("すでに録画中です")
+                    return START_NOT_STICKY
+                }
+                startRecordingFromIntent(intent)
+                return START_NOT_STICKY
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        if (isRecording) {
+            stopAndFinalize("録画を終了しました")
+        }
+        super.onDestroy()
+    }
+
+    private fun startRecordingFromIntent(intent: Intent) {
+        stopping.set(false)
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+        @Suppress("DEPRECATION")
+        val resultData: Intent? = intent.getParcelableExtra(EXTRA_RESULT_DATA)
+        if (resultCode != Activity.RESULT_OK || resultData == null) {
+            showToast("画面録画の許可が取得できませんでした")
+            stopSelf()
+            return
+        }
+
+        val screenW = intent.getIntExtra(EXTRA_SCREEN_WIDTH, 1080).coerceAtLeast(320)
+        val screenH = intent.getIntExtra(EXTRA_SCREEN_HEIGHT, 1920).coerceAtLeast(320)
+        val screenDpi = intent.getIntExtra(EXTRA_SCREEN_DPI, 320).coerceIn(120, 640)
+        val cropLeft = intent.getIntExtra(EXTRA_CROP_LEFT, 0).coerceIn(0, screenW - 32)
+        val cropTop = intent.getIntExtra(EXTRA_CROP_TOP, 0).coerceIn(0, screenH - 32)
+        val cropW = intent.getIntExtra(EXTRA_CROP_WIDTH, screenW).coerceIn(64, screenW - cropLeft)
+        val cropH = intent.getIntExtra(EXTRA_CROP_HEIGHT, screenH).coerceIn(64, screenH - cropTop)
+        autoStopSilence = intent.getBooleanExtra(EXTRA_AUTO_STOP_SILENCE, true)
+        autoStopSilenceLive = autoStopSilence
+        val autoHeadsetVol = intent.getBooleanExtra(EXTRA_AUTO_HEADSET_VOL, true)
+        lockVolume = intent.getBooleanExtra(EXTRA_LOCK_VOLUME, false)
+        savedStreamVolume = -1
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val headsetConnected = isHeadsetOrBluetoothConnected(am)
+            if (lockVolume || (autoHeadsetVol && headsetConnected)) {
+                savedStreamVolume = curVol
+                val targetVol = (maxVol * 0.8f).roundToInt().coerceIn(1, maxVol)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+            } else if (curVol == 0) {
+                showToast("⚠️ 端末音量が0のため音声が録音されません。1目盛り以上上げてください")
+            }
+        }
+        recordTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
+            .replace(Regex("""[\\/:*?"<>|\r\n]+"""), "_")
+            .trim()
+            .take(40)
+            .ifBlank { "LunarVideo" }
+
+        // Compute output dimensions keeping exact video aspect ratio (aligned to 16px for H.264)
+        val maxDim = 1280f
+        val scale = if (cropW >= cropH) {
+            (maxDim / cropW.toFloat()).coerceAtMost(1f)
+        } else {
+            (maxDim / cropH.toFloat()).coerceAtMost(1f)
+        }
+        outW = align16((cropW * scale).roundToInt()).coerceAtLeast(128)
+        outH = align16((cropH * scale).roundToInt()).coerceAtLeast(128)
+
+        cropU0 = (cropLeft.toFloat() / screenW.toFloat()).coerceIn(0f, 1f)
+        cropU1 = ((cropLeft + cropW).toFloat() / screenW.toFloat()).coerceIn(cropU0 + 0.01f, 1f)
+        cropVTop = (1f - (cropTop.toFloat() / screenH.toFloat())).coerceIn(0f, 1f)
+        cropVBottom = (1f - ((cropTop + cropH).toFloat() / screenH.toFloat())).coerceIn(0f, cropVTop - 0.01f)
+
+        ensureNotificationChannel()
+        val notif = buildNotification("動画領域を録画中 (${outW}×${outH})")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+
+        try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection = mpm.getMediaProjection(resultCode, resultData)
+            if (projection == null) {
+                showToast("MediaProjection の開始に失敗しました")
+                stopSelf()
+                return
+            }
+            mediaProjection = projection
+            projection.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (!stopping.get()) {
+                        stopAndFinalize("システムにより録画が終了されました")
+                    }
+                }
+            }, mainHandler)
+
+            val outFile = File(cacheDir, "lunar_rec_${System.currentTimeMillis()}.mp4")
+            tempOutputFile = outFile
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            videoTrackIndex = -1
+            audioTrackIndex = -1
+            muxerStarted = false
+            lastVideoPtsUs = -1L
+            lastAudioPtsUs = -1L
+            recordingGateOpen = false
+            wroteFirstKeyframe = false
+            gateBasePtsUs = -1L
+            serviceStartedMs = System.currentTimeMillis()
+            startTimeNs = System.nanoTime()
+
+            val hasAudioPerm = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            expectAudioTrack = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasAudioPerm
+
+            setupVideoEncoder(outW, outH)
+            if (expectAudioTrack) {
+                val audioOk = setupAudioCaptureAndEncoder(projection)
+                if (!audioOk) {
+                    expectAudioTrack = false
+                }
+            }
+
+            startGlPipeline(projection, screenW, screenH, screenDpi)
+            startDrainThreads()
+
+            isRecording = true
+            isWaitingForPlayback = true
+            startedAtMs = 0L
+            outputResolutionLabel = "${outW}×${outH}"
+            if (!expectAudioTrack) {
+                // No audio track: open gate after 1.5s for dialog fade
+                mainHandler.postDelayed({ openRecordingGate() }, 1500L)
+            }
+            showToast("録画待機中 (${outW}×${outH}) — 再生中なら自動で、停止中なら再生後にUIが消えてから開始します")
+        } catch (t: Throwable) {
+            lastSavedEventMessage = "録画開始エラー: ${t.message}"
+            showToast("録画開始に失敗しました: ${t.message}")
+            cleanupResources(saveFile = false, reason = "")
+            stopSelf()
+        }
+    }
+
+    private fun setupVideoEncoder(width: Int, height: Int) {
+        val bitrate = (width.toLong() * height.toLong() * 5L).coerceIn(2_000_000L, 6_000_000L).toInt()
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        }
+        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        encoderInputSurface = codec.createInputSurface()
+        codec.start()
+        videoCodec = codec
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun setupAudioCaptureAndEncoder(projection: MediaProjection): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return runCatching {
+            val sampleRate = 44100
+            val channelCount = 2
+            val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            }
+            val aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            aCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            aCodec.start()
+            audioCodec = aCodec
+
+            val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .build()
+            val audioFormat = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(4096)
+
+            val rec = AudioRecord.Builder()
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(minBuf * 2)
+                .setAudioPlaybackCaptureConfig(captureConfig)
+                .build()
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                aCodec.stop()
+                aCodec.release()
+                audioCodec = null
+                return false
+            }
+            rec.startRecording()
+            audioRecord = rec
+
+            audioThread = Thread({
+                val pcm = ByteArray(4096)
+                var heardSound = false
+                var silentSinceMs = 0L
+                var agcGain = 1.0
+                while (!stopping.get()) {
+                    val read = runCatching { rec.read(pcm, 0, pcm.size) }.getOrDefault(-1)
+                    if (read <= 0) {
+                        if (stopping.get()) break
+                        continue
+                    }
+
+                    // Compute raw RMS (for silence auto-stop and smooth AGC)
+                    var sumSq = 0.0
+                    val samples = read / 2
+                    var idx = 0
+                    while (idx + 1 < read) {
+                        val s = ((pcm[idx + 1].toInt() shl 8) or (pcm[idx].toInt() and 0xFF)).toShort().toDouble()
+                        sumSq += s * s
+                        idx += 2
+                    }
+                    val rms = if (samples > 0) sqrt(sumSq / samples) else 0.0
+
+                    val nowMs = System.currentTimeMillis()
+                    if (rms > 120.0) {
+                        if (!heardSound) {
+                            heardSound = true
+                            // If audio was already playing within 800ms of start, wait only 1.2s for OS dialog fade;
+                            // otherwise wait 3.8s so player UI / seekbar completely fades out before recording!
+                            val delayMs = if (nowMs - serviceStartedMs <= 900L) 1200L else 3800L
+                            mainHandler.postDelayed({ openRecordingGate() }, delayMs)
+                        }
+                        silentSinceMs = 0L
+                    } else if (autoStopSilenceLive && heardSound && recordingGateOpen) {
+                        if (silentSinceMs == 0L) {
+                            silentSinceMs = nowMs
+                        } else if (nowMs - silentSinceMs >= 8000L) {
+                            mainHandler.post {
+                                stopAndFinalize("再生終了（無音）を検知して自動保存しました")
+                            }
+                            break
+                        }
+                    }
+
+                    // Gentle ASMR-friendly AGC + soft-knee peak limiter (avoids noise pumping & clipping)
+                    if (rms > 180.0) {
+                        val desiredGain = (4200.0 / rms).coerceIn(0.5, 6.0)
+                        val alpha = if (desiredGain < agcGain) 0.25 else 0.04
+                        agcGain += (desiredGain - agcGain) * alpha
+                    }
+                    if (agcGain != 1.0) {
+                        var j = 0
+                        while (j + 1 < read) {
+                            val raw = ((pcm[j + 1].toInt() shl 8) or (pcm[j].toInt() and 0xFF)).toShort().toDouble()
+                            var scaled = raw * agcGain
+                            if (scaled > 29000.0 || scaled < -29000.0) {
+                                scaled = 32000.0 * tanh(scaled / 32000.0)
+                            }
+                            val clamped = scaled.roundToInt().coerceIn(-32768, 32767)
+                            pcm[j] = (clamped and 0xFF).toByte()
+                            pcm[j + 1] = ((clamped shr 8) and 0xFF).toByte()
+                            j += 2
+                        }
+                    }
+
+                    val inIdx = runCatching { aCodec.dequeueInputBuffer(10_000L) }.getOrDefault(-1)
+                    if (inIdx >= 0) {
+                        val inBuf = aCodec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            inBuf.clear()
+                            val toCopy = read.coerceAtMost(inBuf.remaining())
+                            inBuf.put(pcm, 0, toCopy)
+                            val ptsUs = (System.nanoTime() - startTimeNs) / 1000L
+                            aCodec.queueInputBuffer(inIdx, 0, toCopy, ptsUs, 0)
+                        }
+                    }
+                }
+                // Signal EOS to audio encoder
+                runCatching {
+                    val inIdx = aCodec.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val ptsUs = (System.nanoTime() - startTimeNs) / 1000L
+                        aCodec.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    }
+                }
+            }, "LunarAudioCapture").apply { start() }
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun startGlPipeline(projection: MediaProjection, screenW: Int, screenH: Int, screenDpi: Int) {
+        val thread = HandlerThread("LunarGlCropThread").apply { start() }
+        glThread = thread
+        val h = Handler(thread.looper)
+        glHandler = h
+
+        val ready = AtomicBoolean(false)
+        var initErr: Throwable? = null
+        h.post {
+            try {
+                initEglAndShaders()
+                val st = SurfaceTexture(oesTexId).apply {
+                    setDefaultBufferSize(screenW, screenH)
+                    setOnFrameAvailableListener({ surfaceTex ->
+                        if (stopping.get()) return@setOnFrameAvailableListener
+                        runCatching {
+                            surfaceTex.updateTexImage()
+                            surfaceTex.getTransformMatrix(stMatrix)
+                            drawCroppedFrame()
+                            val ptsNs = System.nanoTime() - startTimeNs
+                            EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNs)
+                            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                        }
+                    }, h)
+                }
+                inputSurfaceTexture = st
+                val surf = Surface(st)
+                inputSurface = surf
+                virtualDisplay = projection.createVirtualDisplay(
+                    "LunarVideoCropRec",
+                    screenW,
+                    screenH,
+                    screenDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    surf,
+                    null,
+                    h
+                )
+            } catch (t: Throwable) {
+                initErr = t
+            } finally {
+                ready.set(true)
+            }
+        }
+        val deadline = System.currentTimeMillis() + 5000L
+        while (!ready.get() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        initErr?.let { throw it }
+    }
+
+    private fun initEglAndShaders() {
+        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        val version = IntArray(2)
+        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+
+        val attribList = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            0x3142, 1, // EGL_RECORDABLE_ANDROID
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, configs.size, numConfigs, 0)
+        val config = configs[0] ?: throw IllegalStateException("EGLConfig unavailable")
+
+        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+        eglContext = EGL14.eglCreateContext(eglDisplay, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+
+        val surfAttribs = intArrayOf(EGL14.EGL_NONE)
+        eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, encoderInputSurface, surfAttribs, 0)
+        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+
+        val vsCode = """
+            attribute vec2 aPos;
+            attribute vec2 aTexCoord;
+            uniform mat4 uTexMatrix;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = vec4(aPos, 0.0, 1.0);
+                vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+            }
+        """.trimIndent()
+        val fsCode = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform samplerExternalOES sTexture;
+            void main() {
+                gl_FragColor = texture2D(sTexture, vTexCoord);
+            }
+        """.trimIndent()
+
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsCode)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsCode)
+        glProgram = GLES20.glCreateProgram()
+        GLES20.glAttachShader(glProgram, vs)
+        GLES20.glAttachShader(glProgram, fs)
+        GLES20.glLinkProgram(glProgram)
+        aPosLoc = GLES20.glGetAttribLocation(glProgram, "aPos")
+        aTexLoc = GLES20.glGetAttribLocation(glProgram, "aTexCoord")
+        uTexMatrixLoc = GLES20.glGetUniformLocation(glProgram, "uTexMatrix")
+
+        val texIds = IntArray(1)
+        GLES20.glGenTextures(1, texIds, 0)
+        oesTexId = texIds[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+        val verts = floatArrayOf(
+            -1f, -1f,
+            1f, -1f,
+            -1f, 1f,
+            1f, 1f
+        )
+        val uvs = floatArrayOf(
+            cropU0, cropVBottom,
+            cropU1, cropVBottom,
+            cropU0, cropVTop,
+            cropU1, cropVTop
+        )
+        vertexBuf = ByteBuffer.allocateDirect(verts.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+            put(verts)
+            position(0)
+        }
+        texBuf = ByteBuffer.allocateDirect(uvs.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+            put(uvs)
+            position(0)
+        }
+    }
+
+    private fun drawCroppedFrame() {
+        GLES20.glViewport(0, 0, outW, outH)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glUseProgram(glProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, stMatrix, 0)
+
+        GLES20.glEnableVertexAttribArray(aPosLoc)
+        GLES20.glVertexAttribPointer(aPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuf)
+        GLES20.glEnableVertexAttribArray(aTexLoc)
+        GLES20.glVertexAttribPointer(aTexLoc, 2, GLES20.GL_FLOAT, false, 0, texBuf)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(aPosLoc)
+        GLES20.glDisableVertexAttribArray(aTexLoc)
+    }
+
+    private fun compileShader(type: Int, code: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, code)
+        GLES20.glCompileShader(shader)
+        return shader
+    }
+
+    private fun startDrainThreads() {
+        videoDrainThread = Thread({
+            drainCodec(videoCodec, isVideo = true)
+        }, "LunarVideoDrain").apply { start() }
+
+        if (expectAudioTrack && audioCodec != null) {
+            audioDrainThread = Thread({
+                drainCodec(audioCodec, isVideo = false)
+            }, "LunarAudioDrain").apply { start() }
+        }
+    }
+
+    private fun drainCodec(codec: MediaCodec?, isVideo: Boolean) {
+        if (codec == null) return
+        val info = MediaCodec.BufferInfo()
+        while (true) {
+            val outIdx = runCatching { codec.dequeueOutputBuffer(info, 20_000L) }.getOrDefault(-1)
+            if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (stopping.get()) break
+                continue
+            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                synchronized(muxerLock) {
+                    val m = muxer ?: return
+                    if (isVideo && videoTrackIndex < 0) {
+                        videoTrackIndex = m.addTrack(codec.outputFormat)
+                    } else if (!isVideo && audioTrackIndex < 0) {
+                        audioTrackIndex = m.addTrack(codec.outputFormat)
+                    }
+                    if (!muxerStarted && videoTrackIndex >= 0 && (!expectAudioTrack || audioTrackIndex >= 0)) {
+                        m.start()
+                        muxerStarted = true
+                    }
+                }
+            } else if (outIdx >= 0) {
+                val outBuf = codec.getOutputBuffer(outIdx)
+                val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                if (outBuf != null && info.size > 0 && !isConfig) {
+                    synchronized(muxerLock) {
+                        if (muxerStarted && recordingGateOpen) {
+                            val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
+                            if (trackIdx >= 0) {
+                                if (isVideo && !wroteFirstKeyframe) {
+                                    val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                    if (isKey) {
+                                        wroteFirstKeyframe = true
+                                        gateBasePtsUs = info.presentationTimeUs
+                                    }
+                                }
+                                if (wroteFirstKeyframe) {
+                                    val adjPts = (info.presentationTimeUs - gateBasePtsUs).coerceAtLeast(0L)
+                                    info.presentationTimeUs = adjPts
+                                    if (isVideo) {
+                                        if (info.presentationTimeUs <= lastVideoPtsUs) {
+                                            info.presentationTimeUs = lastVideoPtsUs + 1000L
+                                        }
+                                        lastVideoPtsUs = info.presentationTimeUs
+                                    } else {
+                                        if (info.presentationTimeUs <= lastAudioPtsUs) {
+                                            info.presentationTimeUs = lastAudioPtsUs + 1000L
+                                        }
+                                        lastAudioPtsUs = info.presentationTimeUs
+                                    }
+                                    outBuf.position(info.offset)
+                                    outBuf.limit(info.offset + info.size)
+                                    runCatching { muxer?.writeSampleData(trackIdx, outBuf, info) }
+                                }
+                            }
+                        }
+                    }
+                }
+                runCatching { codec.releaseOutputBuffer(outIdx, false) }
+                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun stopAndFinalize(reason: String) {
+        if (!stopping.compareAndSet(false, true)) return
+        Thread({
+            cleanupResources(saveFile = true, reason = reason)
+            mainHandler.post {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }, "LunarRecordStopper").start()
+    }
+
+    private fun cleanupResources(saveFile: Boolean, reason: String) {
+        isRecording = false
+        isWaitingForPlayback = false
+        recordingGateOpen = false
+        startedAtMs = 0L
+        outputResolutionLabel = ""
+
+        if (savedStreamVolume >= 0) {
+            val restoreVol = savedStreamVolume
+            savedStreamVolume = -1
+            runCatching {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, restoreVol, 0)
+            }
+        }
+
+        runCatching { videoCodec?.signalEndOfInputStream() }
+        runCatching { audioRecord?.stop() }
+        runCatching { audioThread?.join(1500L) }
+        runCatching { videoDrainThread?.join(2000L) }
+        runCatching { audioDrainThread?.join(2000L) }
+
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+
+        val h = glHandler
+        if (h != null) {
+            val done = AtomicBoolean(false)
+            h.post {
+                runCatching { inputSurfaceTexture?.setOnFrameAvailableListener(null) }
+                runCatching { inputSurface?.release() }
+                runCatching { inputSurfaceTexture?.release() }
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    runCatching {
+                        EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                        if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                        if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
+                        EGL14.eglTerminate(eglDisplay)
+                    }
+                }
+                eglDisplay = EGL14.EGL_NO_DISPLAY
+                eglContext = EGL14.EGL_NO_CONTEXT
+                eglSurface = EGL14.EGL_NO_SURFACE
+                done.set(true)
+            }
+            val deadline = System.currentTimeMillis() + 1500L
+            while (!done.get() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+        }
+        runCatching { glThread?.quitSafely() }
+        glThread = null
+        glHandler = null
+
+        runCatching { encoderInputSurface?.release() }
+        encoderInputSurface = null
+        runCatching { audioRecord?.release() }
+        audioRecord = null
+        runCatching { videoCodec?.stop() }
+        runCatching { videoCodec?.release() }
+        videoCodec = null
+        runCatching { audioCodec?.stop() }
+        runCatching { audioCodec?.release() }
+        audioCodec = null
+        runCatching { mediaProjection?.stop() }
+        mediaProjection = null
+
+        var muxOk = false
+        synchronized(muxerLock) {
+            if (muxerStarted) {
+                runCatching {
+                    muxer?.stop()
+                    muxOk = true
+                }
+            }
+            runCatching { muxer?.release() }
+            muxer = null
+            muxerStarted = false
+        }
+
+        val tmp = tempOutputFile
+        tempOutputFile = null
+        if (saveFile && muxOk && tmp != null && tmp.exists() && tmp.length() > 1024L) {
+            val savedName = exportToDownloads(tmp)
+            runCatching { tmp.delete() }
+            if (savedName != null) {
+                val msg = "$reason\n保存先: Downloads/$savedName"
+                lastSavedEventMessage = msg
+                showToast(msg)
+            } else {
+                lastSavedEventMessage = "録画ファイルの保存に失敗しました"
+                showToast("録画ファイルの保存に失敗しました")
+            }
+        } else {
+            runCatching { tmp?.delete() }
+            if (saveFile) {
+                lastSavedEventMessage = "録画データが短すぎるため保存されませんでした"
+                showToast("録画データが短すぎるため保存されませんでした")
+            }
+        }
+    }
+
+    private fun exportToDownloads(srcFile: File): String? {
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = "${recordTitle}_$ts.mp4"
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return null
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(srcFile).use { input ->
+                        input.copyTo(out)
+                    }
+                }
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                fileName
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!dir.exists()) dir.mkdirs()
+                val dst = File(dir, fileName)
+                FileInputStream(srcFile).use { input ->
+                    FileOutputStream(dst).use { out ->
+                        input.copyTo(out)
+                    }
+                }
+                fileName
+            }
+        }.getOrNull()
+    }
+
+    private fun openRecordingGate() {
+        if (stopping.get() || recordingGateOpen || !isRecording) return
+        recordingGateOpen = true
+        isWaitingForPlayback = false
+        startedAtMs = System.currentTimeMillis()
+        runCatching {
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            videoCodec?.setParameters(params)
+        }
+        showToast("🔴 クリーン録画を開始しました（終了で自動保存）")
+    }
+
+    private fun isHeadsetOrBluetoothConnected(am: AudioManager): Boolean {
+        val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return outputs.any { d ->
+            when (d.type) {
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_USB_HEADSET -> true
+                else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    d.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+        }
+    }
+
+    private fun align16(v: Int): Int = ((v + 8) / 16) * 16
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        CHANNEL_ID,
+                        "Lunar 動画領域録画",
+                        NotificationManager.IMPORTANCE_LOW
+                    )
+                )
+            }
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val stopIntent = Intent(this, FocusVideoRecordService::class.java).apply {
+            action = ACTION_STOP
+            putExtra(EXTRA_STOP_REASON, "通知から録画を停止して保存しました")
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("Lunar Browser 動画録画中")
+            .setContentText(text)
+            .setOngoing(true)
+            .addAction(android.R.drawable.ic_media_pause, "録画停止して保存", stopPi)
+            .build()
+    }
+
+    private fun showToast(msg: String) {
+        mainHandler.post {
+            Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+}
