@@ -2713,6 +2713,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
 
         val topBar = LinearLayout(this).apply {
+            browserTopBar = this
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(AppleMusicSettingsUi.COLOR_BG_ALT)
             setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -6053,7 +6054,6 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         // Top bar: badge + close button
         val topBar = LinearLayout(this).apply {
-            browserTopBar = this
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
