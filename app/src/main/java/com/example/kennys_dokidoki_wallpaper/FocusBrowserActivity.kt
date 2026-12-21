@@ -90,6 +90,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 data class FocusWhitelistEntry(
     val title: String,
@@ -137,6 +146,13 @@ object FocusDetoxStore {
     private const val KEY_HOME_URL = "home_url"
     private const val KEY_WHITELIST_JSON = "whitelist_json"
     private const val KEY_APP_WHITELIST_JSON = "app_whitelist_json"
+    private const val KEY_URL_TIMESTAMPS_JSON = "sync_url_timestamps_json"
+    private const val KEY_DELETED_URLS_JSON = "sync_deleted_urls_json"
+    private const val KEY_APP_TIMESTAMPS_JSON = "sync_app_timestamps_json"
+    private const val KEY_DELETED_APPS_JSON = "sync_deleted_apps_json"
+    private const val KEY_HOME_URL_UPDATED_MS = "sync_home_url_updated_ms"
+    private const val KEY_SYNC_DIRTY = "sync_dirty_flag"
+    private const val KEY_LAST_SYNC_MS = "sync_last_success_ms"
     private const val KEY_NOTIFY_ON_FINISH = "detox_notify_on_finish"
     private const val KEY_DETOX_NOTIFIED = "detox_finish_notified"
     private const val KEY_COOLDOWN_TYPE = "detox_cooldown_audio_type"
@@ -406,9 +422,108 @@ object FocusDetoxStore {
         return prefs(context).getString(KEY_HOME_URL, "").orEmpty().trim()
     }
 
-    fun setHomeUrl(context: Context, url: String) {
+    fun getHomeUrlUpdatedMs(context: Context): Long {
+        return prefs(context).getLong(KEY_HOME_URL_UPDATED_MS, 0L)
+    }
+
+    fun setHomeUrl(context: Context, url: String, syncToCloud: Boolean = true) {
         val clean = url.trim()
-        prefs(context).edit().putString(KEY_HOME_URL, clean).apply()
+        val now = System.currentTimeMillis()
+        prefs(context).edit()
+            .putString(KEY_HOME_URL, clean)
+            .putLong(KEY_HOME_URL_UPDATED_MS, now)
+            .putBoolean(KEY_SYNC_DIRTY, true)
+            .apply()
+        if (syncToCloud) {
+            FocusBrowserCloudSync.schedulePush(context)
+        }
+    }
+
+    internal fun getTimestampMap(context: Context, key: String): MutableMap<String, Long> {
+        val raw = prefs(context).getString(key, "{}").orEmpty()
+        val out = LinkedHashMap<String, Long>()
+        runCatching {
+            val obj = JSONObject(raw)
+            val it = obj.keys()
+            while (it.hasNext()) {
+                val rawKey = it.next()
+                val k = rawKey.trim().lowercase(Locale.US)
+                val v = obj.optLong(rawKey, 0L)
+                if (k.isNotEmpty() && v > 0L) {
+                    out[k] = v
+                }
+            }
+        }
+        return out
+    }
+
+    private fun saveTimestampMap(editor: android.content.SharedPreferences.Editor, key: String, map: Map<String, Long>) {
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            if (k.isNotBlank() && v > 0L) {
+                obj.put(k.trim().lowercase(Locale.US), v)
+            }
+        }
+        editor.putString(key, obj.toString())
+    }
+
+    internal fun isSyncDirty(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SYNC_DIRTY, false)
+
+    internal fun setSyncDirty(context: Context, dirty: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SYNC_DIRTY, dirty).apply()
+    }
+
+    internal fun getLastSyncMs(context: Context): Long =
+        prefs(context).getLong(KEY_LAST_SYNC_MS, 0L)
+
+    internal fun setLastSyncMs(context: Context, ts: Long) {
+        prefs(context).edit().putLong(KEY_LAST_SYNC_MS, ts).apply()
+    }
+
+    internal fun getUrlTimestamps(context: Context): MutableMap<String, Long> =
+        getTimestampMap(context, KEY_URL_TIMESTAMPS_JSON)
+
+    internal fun getDeletedUrls(context: Context): MutableMap<String, Long> =
+        getTimestampMap(context, KEY_DELETED_URLS_JSON)
+
+    internal fun getAppTimestamps(context: Context): MutableMap<String, Long> =
+        getTimestampMap(context, KEY_APP_TIMESTAMPS_JSON)
+
+    internal fun getDeletedApps(context: Context): MutableMap<String, Long> =
+        getTimestampMap(context, KEY_DELETED_APPS_JSON)
+
+    internal fun applyMergedCloudState(
+        context: Context,
+        homeUrl: String,
+        homeUrlUpdatedMs: Long,
+        whitelist: List<FocusWhitelistEntry>,
+        urlTimestamps: Map<String, Long>,
+        deletedUrls: Map<String, Long>,
+        allowedApps: List<FocusAllowedApp>,
+        appTimestamps: Map<String, Long>,
+        deletedApps: Map<String, Long>
+    ) {
+        val appArr = JSONArray()
+        allowedApps.distinctBy { it.packageName.lowercase(Locale.US) }
+            .sortedBy { it.label.lowercase(Locale.US) }
+            .forEach { a ->
+                appArr.put(
+                    JSONObject()
+                        .put("packageName", a.packageName)
+                        .put("label", a.label)
+                )
+            }
+        val editor = prefs(context).edit()
+            .putString(KEY_HOME_URL, homeUrl.trim())
+            .putLong(KEY_HOME_URL_UPDATED_MS, homeUrlUpdatedMs)
+            .putString(KEY_WHITELIST_JSON, serializeWhitelist(whitelist))
+            .putString(KEY_APP_WHITELIST_JSON, appArr.toString())
+        saveTimestampMap(editor, KEY_URL_TIMESTAMPS_JSON, urlTimestamps)
+        saveTimestampMap(editor, KEY_DELETED_URLS_JSON, deletedUrls)
+        saveTimestampMap(editor, KEY_APP_TIMESTAMPS_JSON, appTimestamps)
+        saveTimestampMap(editor, KEY_DELETED_APPS_JSON, deletedApps)
+        editor.apply()
     }
 
     fun getWhitelist(context: Context): List<FocusWhitelistEntry> {
@@ -461,7 +576,7 @@ object FocusDetoxStore {
         return serializeWhitelist(existing)
     }
 
-    fun addWhitelistEntry(context: Context, entry: FocusWhitelistEntry) {
+    fun addWhitelistEntry(context: Context, entry: FocusWhitelistEntry, syncToCloud: Boolean = true) {
         val list = getWhitelist(context).toMutableList()
         val idx = list.indexOfFirst { it.url.equals(entry.url, ignoreCase = true) }
         if (idx >= 0) {
@@ -469,12 +584,42 @@ object FocusDetoxStore {
         } else {
             list.add(entry)
         }
-        prefs(context).edit().putString(KEY_WHITELIST_JSON, serializeWhitelist(list)).apply()
+        val key = entry.url.trim().lowercase(Locale.US)
+        val now = System.currentTimeMillis()
+        val tsMap = getUrlTimestamps(context)
+        val delMap = getDeletedUrls(context)
+        tsMap[key] = now
+        delMap.remove(key)
+        val editor = prefs(context).edit()
+            .putString(KEY_WHITELIST_JSON, serializeWhitelist(list))
+            .putBoolean(KEY_SYNC_DIRTY, true)
+        saveTimestampMap(editor, KEY_URL_TIMESTAMPS_JSON, tsMap)
+        saveTimestampMap(editor, KEY_DELETED_URLS_JSON, delMap)
+        editor.apply()
+        if (syncToCloud) {
+            FocusBrowserCloudSync.schedulePush(context)
+        }
     }
 
-    fun removeWhitelistEntry(context: Context, url: String) {
+    fun removeWhitelistEntry(context: Context, url: String, syncToCloud: Boolean = true) {
         val list = getWhitelist(context).filterNot { it.url.equals(url, ignoreCase = true) }
-        prefs(context).edit().putString(KEY_WHITELIST_JSON, serializeWhitelist(list)).apply()
+        val key = url.trim().lowercase(Locale.US)
+        val now = System.currentTimeMillis()
+        val tsMap = getUrlTimestamps(context)
+        val delMap = getDeletedUrls(context)
+        tsMap.remove(key)
+        if (key.isNotEmpty()) {
+            delMap[key] = now
+        }
+        val editor = prefs(context).edit()
+            .putString(KEY_WHITELIST_JSON, serializeWhitelist(list))
+            .putBoolean(KEY_SYNC_DIRTY, true)
+        saveTimestampMap(editor, KEY_URL_TIMESTAMPS_JSON, tsMap)
+        saveTimestampMap(editor, KEY_DELETED_URLS_JSON, delMap)
+        editor.apply()
+        if (syncToCloud) {
+            FocusBrowserCloudSync.schedulePush(context)
+        }
     }
 
     fun getAllowedApps(context: Context): List<FocusAllowedApp> {
@@ -507,7 +652,7 @@ object FocusDetoxStore {
         prefs(context).edit().putString(KEY_APP_WHITELIST_JSON, arr.toString()).apply()
     }
 
-    fun toggleAllowedApp(context: Context, app: FocusAllowedApp): Boolean {
+    fun toggleAllowedApp(context: Context, app: FocusAllowedApp, syncToCloud: Boolean = true): Boolean {
         val list = getAllowedApps(context).toMutableList()
         val idx = list.indexOfFirst { it.packageName.equals(app.packageName, ignoreCase = true) }
         val added = if (idx >= 0) {
@@ -518,12 +663,43 @@ object FocusDetoxStore {
             true
         }
         saveAllowedApps(context, list)
+        val key = app.packageName.trim().lowercase(Locale.US)
+        val now = System.currentTimeMillis()
+        val tsMap = getAppTimestamps(context)
+        val delMap = getDeletedApps(context)
+        if (added) {
+            tsMap[key] = now
+            delMap.remove(key)
+        } else {
+            tsMap.remove(key)
+            if (key.isNotEmpty()) delMap[key] = now
+        }
+        val editor = prefs(context).edit().putBoolean(KEY_SYNC_DIRTY, true)
+        saveTimestampMap(editor, KEY_APP_TIMESTAMPS_JSON, tsMap)
+        saveTimestampMap(editor, KEY_DELETED_APPS_JSON, delMap)
+        editor.apply()
+        if (syncToCloud) {
+            FocusBrowserCloudSync.schedulePush(context)
+        }
         return added
     }
 
-    fun removeAllowedApp(context: Context, packageName: String) {
+    fun removeAllowedApp(context: Context, packageName: String, syncToCloud: Boolean = true) {
         val list = getAllowedApps(context).filterNot { it.packageName.equals(packageName, ignoreCase = true) }
         saveAllowedApps(context, list)
+        val key = packageName.trim().lowercase(Locale.US)
+        val now = System.currentTimeMillis()
+        val tsMap = getAppTimestamps(context)
+        val delMap = getDeletedApps(context)
+        tsMap.remove(key)
+        if (key.isNotEmpty()) delMap[key] = now
+        val editor = prefs(context).edit().putBoolean(KEY_SYNC_DIRTY, true)
+        saveTimestampMap(editor, KEY_APP_TIMESTAMPS_JSON, tsMap)
+        saveTimestampMap(editor, KEY_DELETED_APPS_JSON, delMap)
+        editor.apply()
+        if (syncToCloud) {
+            FocusBrowserCloudSync.schedulePush(context)
+        }
     }
 
     fun isAppAllowed(context: Context, packageName: String): Boolean {
@@ -675,6 +851,483 @@ class FocusDetoxBootReceiver : BroadcastReceiver() {
                 context.startActivity(FocusBrowserActivity.createLaunchIntent(context))
             }
         }
+    }
+}
+
+/**
+ * Lunar Browser のホワイトリスト URL・ホワイトリストアプリ・ホーム URL を
+ * Google Drive (My digital record/user data/focus_browser_sync.json) 経由で
+ * 複数端末（スマホ・タブレット等）間で自動双方向同期するモジュール。
+ *
+ * - 項目ごとの更新タイムスタンプ＋削除トゥームストーンで LWW マージするため、
+ *   別端末で追加したお気に入り URL やアプリを消さずに統合し、削除も正しく反映される。
+ * - デトックス実行中は設定改ざん防止のためクラウドからの上書き取得をスキップする。
+ */
+object FocusBrowserCloudSync {
+    private const val REMOTE_FILE_NAME = "focus_browser_sync.json"
+    private const val PUSH_DEBOUNCE_MS = 2_500L
+    private const val PULL_MIN_INTERVAL_MS = 15_000L
+    private const val TOMBSTONE_TTL_MS = 90L * 24L * 60L * 60L * 1000L
+
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val syncMutex = Mutex()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var pushJob: Job? = null
+
+    @Volatile
+    private var lastAttemptMs: Long = 0L
+
+    data class SyncResult(
+        val ok: Boolean,
+        val changedLocal: Boolean = false,
+        val urlCount: Int = 0,
+        val appCount: Int = 0,
+        val message: String = ""
+    )
+
+    private data class Snapshot(
+        val homeUrl: String,
+        val homeUrlUpdatedMs: Long,
+        val whitelist: Map<String, Pair<FocusWhitelistEntry, Long>>,
+        val deletedUrls: Map<String, Long>,
+        val allowedApps: Map<String, Pair<FocusAllowedApp, Long>>,
+        val deletedApps: Map<String, Long>
+    )
+
+    fun schedulePush(context: Context) {
+        val app = context.applicationContext
+        pushJob?.cancel()
+        pushJob = bgScope.launch {
+            delay(PUSH_DEBOUNCE_MS)
+            runCatching { syncInternal(app, forcePush = true) }
+        }
+    }
+
+    fun pullAndMergeAsync(
+        context: Context,
+        force: Boolean = false,
+        onComplete: ((SyncResult) -> Unit)? = null
+    ) {
+        val app = context.applicationContext
+        bgScope.launch {
+            val result = runCatching {
+                val now = System.currentTimeMillis()
+                if (!force && !FocusDetoxStore.isSyncDirty(app) && (now - lastAttemptMs) < PULL_MIN_INTERVAL_MS) {
+                    return@runCatching SyncResult(
+                        ok = true,
+                        changedLocal = false,
+                        urlCount = FocusDetoxStore.getWhitelist(app).size,
+                        appCount = FocusDetoxStore.getAllowedApps(app).size,
+                        message = "skipped"
+                    )
+                }
+                syncInternal(app, forcePush = force)
+            }.getOrElse { e ->
+                SyncResult(
+                    ok = false,
+                    message = e.message.orEmpty().ifBlank { "同期エラー" }
+                )
+            }
+            if (onComplete != null) {
+                mainHandler.post { onComplete(result) }
+            }
+        }
+    }
+
+    private suspend fun syncInternal(app: Context, forcePush: Boolean): SyncResult = withContext(Dispatchers.IO) {
+        val (url, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+        if (url.isBlank() || token.isBlank()) {
+            return@withContext SyncResult(ok = false, message = "Google Drive連携が未設定です")
+        }
+        if (FocusDetoxStore.isDetoxActive(app)) {
+            return@withContext SyncResult(ok = false, message = "デトックス中は同期を保留します")
+        }
+
+        syncMutex.withLock {
+            lastAttemptMs = System.currentTimeMillis()
+            val local = loadLocalSnapshot(app)
+            var remote: Snapshot? = null
+            var remoteExists = false
+            var uploaded = false
+            var abortedReason: String? = null
+
+            var merged: Snapshot = local
+            var changedLocal = false
+
+            DriveSessionCache.withValidSession(app, url, token) { session ->
+                val diaryMediaFolderId = session.folderIds[VaultMediaCategory.DIARY].orEmpty()
+                if (diaryMediaFolderId.isBlank()) {
+                    abortedReason = "Drive同期フォルダを特定できませんでした"
+                    return@withValidSession
+                }
+                val remoteInfo = GoogleDriveClient.findUserDataJsonDirect(
+                    accessToken = session.accessToken,
+                    diaryMediaFolderId = diaryMediaFolderId,
+                    fileName = REMOTE_FILE_NAME
+                )
+                if (remoteInfo != null) {
+                    remoteExists = true
+                    val rawText = runCatching {
+                        GoogleDriveClient.downloadFileTextDirect(session.accessToken, remoteInfo.fileId)
+                    }.getOrNull()
+                    if (rawText == null) {
+                        abortedReason = "Driveデータのダウンロードに失敗したため上書きを中止しました"
+                        return@withValidSession
+                    }
+                    val parsedRemote = parseRemoteSnapshot(rawText)
+                    if (parsedRemote == null) {
+                        abortedReason = "Driveデータの解析に失敗したため上書きを中止しました"
+                        return@withValidSession
+                    }
+                    remote = parsedRemote
+                }
+
+                merged = if (remote != null) {
+                    mergeSnapshots(local, remote!!)
+                } else {
+                    pruneTombstones(local)
+                }
+
+                changedLocal = !snapshotsEquivalent(local, merged)
+                if (changedLocal) {
+                    saveLocalSnapshot(app, merged)
+                }
+
+                val hasAnyData = merged.whitelist.isNotEmpty() ||
+                    merged.allowedApps.isNotEmpty() ||
+                    merged.homeUrl.isNotEmpty() ||
+                    merged.deletedUrls.isNotEmpty() ||
+                    merged.deletedApps.isNotEmpty()
+
+                val remoteDiffers = remote != null && !snapshotsEquivalent(remote!!, merged)
+                val shouldUpload = if (!remoteExists) {
+                    hasAnyData
+                } else {
+                    // 既存のDriveファイルがある場合は、必ずマージ後に差分があるときだけ書き戻す
+                    // （空端末からの上書きや無意味な再アップロードを完全に防ぐ）
+                    remoteDiffers
+                }
+
+                if (shouldUpload) {
+                    val jsonText = serializeSnapshot(merged).toString(2)
+                    GoogleDriveClient.upsertUserDataJsonDirect(
+                        accessToken = session.accessToken,
+                        diaryMediaFolderId = diaryMediaFolderId,
+                        fileName = REMOTE_FILE_NAME,
+                        jsonText = jsonText
+                    )
+                    uploaded = true
+                }
+
+                FocusDetoxStore.setSyncDirty(app, false)
+                FocusDetoxStore.setLastSyncMs(app, System.currentTimeMillis())
+            }
+
+            if (abortedReason != null) {
+                return@withContext SyncResult(
+                    ok = false,
+                    changedLocal = false,
+                    urlCount = local.whitelist.size,
+                    appCount = local.allowedApps.size,
+                    message = abortedReason!!
+                )
+            }
+
+            val msg = when {
+                changedLocal && uploaded -> "Driveと双方向同期しました"
+                changedLocal -> "Driveから最新リストを取得しました"
+                uploaded -> "Driveへ保存しました"
+                else -> "最新の状態です"
+            }
+            SyncResult(
+                ok = true,
+                changedLocal = changedLocal,
+                urlCount = merged.whitelist.size,
+                appCount = merged.allowedApps.size,
+                message = msg
+            )
+        }
+    }
+
+    private fun loadLocalSnapshot(app: Context): Snapshot {
+        val homeUrl = FocusDetoxStore.getHomeUrl(app)
+        val homeTsRaw = FocusDetoxStore.getHomeUrlUpdatedMs(app)
+        val homeTs = if (homeTsRaw > 0L) homeTsRaw else if (homeUrl.isNotEmpty()) 1L else 0L
+
+        val urlTsMap = FocusDetoxStore.getUrlTimestamps(app)
+        val delUrlMap = FocusDetoxStore.getDeletedUrls(app)
+        val wlMap = LinkedHashMap<String, Pair<FocusWhitelistEntry, Long>>()
+        FocusDetoxStore.getWhitelist(app).forEach { entry ->
+            val key = entry.url.trim().lowercase(Locale.US)
+            if (key.isNotEmpty()) {
+                val ts = (urlTsMap[key] ?: 1L).coerceAtLeast(1L)
+                wlMap[key] = entry to ts
+            }
+        }
+
+        val appTsMap = FocusDetoxStore.getAppTimestamps(app)
+        val delAppMap = FocusDetoxStore.getDeletedApps(app)
+        val appsMap = LinkedHashMap<String, Pair<FocusAllowedApp, Long>>()
+        FocusDetoxStore.getAllowedApps(app).forEach { allowed ->
+            val key = allowed.packageName.trim().lowercase(Locale.US)
+            if (key.isNotEmpty()) {
+                val ts = (appTsMap[key] ?: 1L).coerceAtLeast(1L)
+                appsMap[key] = allowed to ts
+            }
+        }
+
+        return Snapshot(
+            homeUrl = homeUrl,
+            homeUrlUpdatedMs = homeTs,
+            whitelist = wlMap,
+            deletedUrls = delUrlMap,
+            allowedApps = appsMap,
+            deletedApps = delAppMap
+        )
+    }
+
+    private fun saveLocalSnapshot(app: Context, snapshot: Snapshot) {
+        val wlEntries = snapshot.whitelist.values.map { it.first }
+        val urlTs = LinkedHashMap<String, Long>()
+        snapshot.whitelist.forEach { (k, pair) -> urlTs[k] = pair.second }
+
+        val appEntries = snapshot.allowedApps.values.map { it.first }
+        val appTs = LinkedHashMap<String, Long>()
+        snapshot.allowedApps.forEach { (k, pair) -> appTs[k] = pair.second }
+
+        FocusDetoxStore.applyMergedCloudState(
+            context = app,
+            homeUrl = snapshot.homeUrl,
+            homeUrlUpdatedMs = snapshot.homeUrlUpdatedMs,
+            whitelist = wlEntries,
+            urlTimestamps = urlTs,
+            deletedUrls = snapshot.deletedUrls,
+            allowedApps = appEntries,
+            appTimestamps = appTs,
+            deletedApps = snapshot.deletedApps
+        )
+    }
+
+    private fun parseRemoteSnapshot(rawText: String?): Snapshot? {
+        if (rawText.isNullOrBlank()) return null
+        return runCatching {
+            val root = JSONObject(rawText)
+            val fallbackTs = root.optLong("updated_at_ms", 1L).coerceAtLeast(1L)
+            val homeUrl = root.optString("home_url", "").trim()
+            val homeTsRaw = root.optLong("home_url_updated_at_ms", 0L)
+            val homeTs = if (homeTsRaw > 0L) homeTsRaw else if (homeUrl.isNotEmpty()) fallbackTs else 0L
+
+            val wlMap = LinkedHashMap<String, Pair<FocusWhitelistEntry, Long>>()
+            val wlArr = root.optJSONArray("whitelist")
+            if (wlArr != null) {
+                for (i in 0 until wlArr.length()) {
+                    val o = wlArr.optJSONObject(i) ?: continue
+                    val u = o.optString("url", "").trim()
+                    if (u.isEmpty()) continue
+                    val title = o.optString("title", "").trim().ifEmpty { u }
+                    val mode = FocusWhitelistEntry.normalizeMode(o.optString("matchMode"))
+                    val ts = o.optLong("updated_at_ms", fallbackTs).coerceAtLeast(1L)
+                    wlMap[u.lowercase(Locale.US)] = FocusWhitelistEntry(title, u, mode) to ts
+                }
+            }
+
+            val delUrls = LinkedHashMap<String, Long>()
+            val delUrlsObj = root.optJSONObject("deleted_urls")
+            if (delUrlsObj != null) {
+                val it = delUrlsObj.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    val v = delUrlsObj.optLong(k, 0L)
+                    val norm = k.trim().lowercase(Locale.US)
+                    if (norm.isNotEmpty() && v > 0L) delUrls[norm] = v
+                }
+            }
+
+            val appsMap = LinkedHashMap<String, Pair<FocusAllowedApp, Long>>()
+            val appsArr = root.optJSONArray("allowed_apps")
+            if (appsArr != null) {
+                for (i in 0 until appsArr.length()) {
+                    val o = appsArr.optJSONObject(i) ?: continue
+                    val pkg = o.optString("packageName", "").trim()
+                    if (pkg.isEmpty()) continue
+                    val label = o.optString("label", "").trim().ifEmpty { pkg }
+                    val ts = o.optLong("updated_at_ms", fallbackTs).coerceAtLeast(1L)
+                    appsMap[pkg.lowercase(Locale.US)] = FocusAllowedApp(pkg, label) to ts
+                }
+            }
+
+            val delApps = LinkedHashMap<String, Long>()
+            val delAppsObj = root.optJSONObject("deleted_apps")
+            if (delAppsObj != null) {
+                val it = delAppsObj.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    val v = delAppsObj.optLong(k, 0L)
+                    val norm = k.trim().lowercase(Locale.US)
+                    if (norm.isNotEmpty() && v > 0L) delApps[norm] = v
+                }
+            }
+
+            Snapshot(
+                homeUrl = homeUrl,
+                homeUrlUpdatedMs = homeTs,
+                whitelist = wlMap,
+                deletedUrls = delUrls,
+                allowedApps = appsMap,
+                deletedApps = delApps
+            )
+        }.getOrNull()
+    }
+
+    private fun serializeSnapshot(s: Snapshot): JSONObject {
+        val now = System.currentTimeMillis()
+        val wlArr = JSONArray()
+        s.whitelist.values.forEach { (e, ts) ->
+            wlArr.put(
+                JSONObject().apply {
+                    put("title", e.title)
+                    put("url", e.url)
+                    put("matchMode", FocusWhitelistEntry.normalizeMode(e.matchMode))
+                    put("updated_at_ms", ts)
+                }
+            )
+        }
+        val delUrlsObj = JSONObject()
+        s.deletedUrls.forEach { (k, v) -> delUrlsObj.put(k, v) }
+
+        val appsArr = JSONArray()
+        s.allowedApps.values
+            .sortedBy { it.first.label.lowercase(Locale.US) }
+            .forEach { (a, ts) ->
+                appsArr.put(
+                    JSONObject().apply {
+                        put("packageName", a.packageName)
+                        put("label", a.label)
+                        put("updated_at_ms", ts)
+                    }
+                )
+            }
+        val delAppsObj = JSONObject()
+        s.deletedApps.forEach { (k, v) -> delAppsObj.put(k, v) }
+
+        return JSONObject().apply {
+            put("schema_version", 1)
+            put("updated_at_ms", now)
+            put("updated_by", Build.MODEL.orEmpty().trim().ifBlank { "Android" })
+            put("home_url", s.homeUrl)
+            put("home_url_updated_at_ms", s.homeUrlUpdatedMs)
+            put("whitelist", wlArr)
+            put("deleted_urls", delUrlsObj)
+            put("allowed_apps", appsArr)
+            put("deleted_apps", delAppsObj)
+        }
+    }
+
+    private fun pruneTombstones(s: Snapshot): Snapshot {
+        val cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS
+        return s.copy(
+            deletedUrls = s.deletedUrls.filterValues { it >= cutoff },
+            deletedApps = s.deletedApps.filterValues { it >= cutoff }
+        )
+    }
+
+    private fun mergeSnapshots(local: Snapshot, remote: Snapshot): Snapshot {
+        val cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS
+
+        // Home URL: newer timestamp wins; non-empty wins if other side never set it (ts == 0)
+        val (mergedHome, mergedHomeTs) = when {
+            remote.homeUrlUpdatedMs > local.homeUrlUpdatedMs -> remote.homeUrl to remote.homeUrlUpdatedMs
+            local.homeUrlUpdatedMs > remote.homeUrlUpdatedMs -> local.homeUrl to local.homeUrlUpdatedMs
+            local.homeUrl.isNotEmpty() -> local.homeUrl to local.homeUrlUpdatedMs
+            else -> remote.homeUrl to remote.homeUrlUpdatedMs
+        }
+
+        // URL whitelist + tombstones
+        val allUrlKeys = LinkedHashSet<String>().apply {
+            addAll(local.whitelist.keys)
+            addAll(remote.whitelist.keys)
+            addAll(local.deletedUrls.keys)
+            addAll(remote.deletedUrls.keys)
+        }
+        val mergedWl = LinkedHashMap<String, Pair<FocusWhitelistEntry, Long>>()
+        val mergedDelUrls = LinkedHashMap<String, Long>()
+        for (k in allUrlKeys) {
+            val lItem = local.whitelist[k]
+            val rItem = remote.whitelist[k]
+            val bestItem = when {
+                lItem == null -> rItem
+                rItem == null -> lItem
+                rItem.second > lItem.second -> rItem
+                else -> lItem
+            }
+            val bestDel = maxOf(local.deletedUrls[k] ?: 0L, remote.deletedUrls[k] ?: 0L)
+            val itemTs = bestItem?.second ?: 0L
+            if (bestItem != null && itemTs >= bestDel) {
+                mergedWl[k] = bestItem
+            } else if (bestDel >= cutoff && bestDel > 0L) {
+                mergedDelUrls[k] = bestDel
+            }
+        }
+
+        // Allowed apps + tombstones
+        val allAppKeys = LinkedHashSet<String>().apply {
+            addAll(local.allowedApps.keys)
+            addAll(remote.allowedApps.keys)
+            addAll(local.deletedApps.keys)
+            addAll(remote.deletedApps.keys)
+        }
+        val mergedApps = LinkedHashMap<String, Pair<FocusAllowedApp, Long>>()
+        val mergedDelApps = LinkedHashMap<String, Long>()
+        for (k in allAppKeys) {
+            val lItem = local.allowedApps[k]
+            val rItem = remote.allowedApps[k]
+            val bestItem = when {
+                lItem == null -> rItem
+                rItem == null -> lItem
+                rItem.second > lItem.second -> rItem
+                else -> lItem
+            }
+            val bestDel = maxOf(local.deletedApps[k] ?: 0L, remote.deletedApps[k] ?: 0L)
+            val itemTs = bestItem?.second ?: 0L
+            if (bestItem != null && itemTs >= bestDel) {
+                mergedApps[k] = bestItem
+            } else if (bestDel >= cutoff && bestDel > 0L) {
+                mergedDelApps[k] = bestDel
+            }
+        }
+
+        return Snapshot(
+            homeUrl = mergedHome,
+            homeUrlUpdatedMs = mergedHomeTs,
+            whitelist = mergedWl,
+            deletedUrls = mergedDelUrls,
+            allowedApps = mergedApps,
+            deletedApps = mergedDelApps
+        )
+    }
+
+    private fun snapshotsEquivalent(a: Snapshot, b: Snapshot): Boolean {
+        if (a.homeUrl != b.homeUrl) return false
+        if (a.whitelist.size != b.whitelist.size) return false
+        for ((k, av) in a.whitelist) {
+            val bv = b.whitelist[k] ?: return false
+            if (av.first.title != bv.first.title ||
+                av.first.url != bv.first.url ||
+                FocusWhitelistEntry.normalizeMode(av.first.matchMode) != FocusWhitelistEntry.normalizeMode(bv.first.matchMode)
+            ) {
+                return false
+            }
+        }
+        if (a.allowedApps.size != b.allowedApps.size) return false
+        for ((k, av) in a.allowedApps) {
+            val bv = b.allowedApps[k] ?: return false
+            if (av.first.label != bv.first.label) return false
+        }
+        if (a.deletedUrls != b.deletedUrls) return false
+        if (a.deletedApps != b.deletedApps) return false
+        return true
     }
 }
 
@@ -1843,6 +2496,34 @@ class FocusBrowserActivity : AppCompatActivity() {
         updateDetoxUi()
         handler.removeCallbacks(ticker)
         handler.post(ticker)
+        triggerCloudSync(force = false, showToast = false)
+    }
+
+    private fun triggerCloudSync(
+        force: Boolean,
+        showToast: Boolean,
+        onDone: ((FocusBrowserCloudSync.SyncResult) -> Unit)? = null
+    ) {
+        if (showToast) {
+            Toast.makeText(this, "☁️ Driveと同期中...", Toast.LENGTH_SHORT).show()
+        }
+        FocusBrowserCloudSync.pullAndMergeAsync(this, force = force) { res ->
+            if (isFinishing || isDestroyed) return@pullAndMergeAsync
+            if (res.changedLocal) {
+                updateDetoxUi()
+                updateDrawerDynamicViews()
+                pushStateToOverlay()
+            }
+            if (showToast) {
+                val msg = if (res.ok) {
+                    "☁️ ${res.message}（URL ${res.urlCount}件・アプリ ${res.appCount}件）"
+                } else {
+                    "☁️ 同期できませんでした: ${res.message}"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+            onDone?.invoke(res)
+        }
     }
 
     override fun onPause() {
@@ -3270,6 +3951,13 @@ class FocusBrowserActivity : AppCompatActivity() {
                 )
                 updateDrawerDynamicViews()
                 Toast.makeText(this@FocusBrowserActivity, "★ 追加しました: $t", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun syncWhitelistNow() {
+            handler.post {
+                triggerCloudSync(force = true, showToast = true)
             }
         }
 
@@ -5916,10 +6604,19 @@ class FocusBrowserActivity : AppCompatActivity() {
         AppleMusicSettingsUi.showPopup(
             context = this,
             title = "📱 許可アプリを選択",
-            subtitle = "タップで許可／解除を即時切り替え",
+            subtitle = "タップで許可／解除を即時切り替え（Drive自動同期対応）",
             contentView = root,
             positiveLabel = "完了",
-            negativeLabel = null
+            neutralLabel = "☁️ Drive同期",
+            negativeLabel = null,
+            onNeutral = { dlg ->
+                dlg.dismiss()
+                triggerCloudSync(force = true, showToast = true) { res ->
+                    if (res.ok) {
+                        showAppWhitelistManagerDialog()
+                    }
+                }
+            }
         )
     }
 
@@ -5943,10 +6640,19 @@ class FocusBrowserActivity : AppCompatActivity() {
             AppleMusicSettingsUi.showPopup(
                 context = this,
                 title = "★ ブックマーク／デトックス許可URL",
-                subtitle = "登録したドメインから派生するURLも自動で許可されます",
+                subtitle = "登録したドメインから派生するURLも自動で許可されます（Drive自動同期対応）",
                 contentView = container,
                 positiveLabel = "＋ 手入力追加",
+                neutralLabel = "☁️ Drive同期",
                 negativeLabel = "閉じる",
+                onNeutral = { dlg ->
+                    dlg.dismiss()
+                    triggerCloudSync(force = true, showToast = true) { res ->
+                        if (res.ok && res.urlCount > 0) {
+                            showWhitelistPickerDialog()
+                        }
+                    }
+                },
                 onPositive = { showManualAddWhitelistDialog() }
             )
             return
@@ -5972,14 +6678,30 @@ class FocusBrowserActivity : AppCompatActivity() {
                 dialogRef?.dismiss()
                 navigateToUrl(e.url)
             }
-            AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = idx < entries.lastIndex)
+            AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = true)
         }
+        val syncRow = AppleMusicSettingsUi.actionRow(
+            context = this,
+            title = "☁️ Google Drive と今すぐ同期",
+            subtitle = "他端末のホワイトリストURL・許可アプリ・ホームURLと統合",
+            trailingValue = "同期",
+            accentColor = AppleMusicSettingsUi.COLOR_ACCENT,
+            showChevron = false
+        ) {
+            dialogRef?.dismiss()
+            triggerCloudSync(force = true, showToast = true) { res ->
+                if (res.ok && res.changedLocal) {
+                    showWhitelistPickerDialog()
+                }
+            }
+        }
+        AppleMusicSettingsUi.addCardRow(this, group, syncRow, showDivider = false)
         container.addView(group)
 
         dialogRef = AppleMusicSettingsUi.showPopup(
             context = this,
             title = "★ ブックマーク／許可URL (${entries.size}件)",
-            subtitle = "タップして移動（ドメイン派生URLは自動許可）",
+            subtitle = "タップして移動（ドメイン派生URLは自動許可・Drive自動同期）",
             contentView = container,
             positiveLabel = "＋ 手入力追加",
             neutralLabel = "🗑️ 削除",
