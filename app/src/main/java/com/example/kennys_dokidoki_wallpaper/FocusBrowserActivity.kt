@@ -677,6 +677,24 @@ data class AdBlockLogItem(
     val timestampMs: Long
 )
 
+data class SessionNetLogItem(
+    val timestampMs: Long,
+    val pageHost: String,
+    val reqHost: String,
+    val url: String,
+    val status: String,
+    val reason: String
+)
+
+data class RedirectLogItem(
+    val timestampMs: Long,
+    val eventType: String,
+    val fromUrl: String,
+    val toUrl: String,
+    val hasGesture: Boolean,
+    val blocked: Boolean
+)
+
 data class AdBlockSiteRule(
     val css: List<String>,
     val js: String
@@ -691,6 +709,7 @@ object FocusAdBlockEngine {
     private const val RULES_FILE = "adblock_rules.json"
     private const val KEY_GLOBAL_ENABLED = "ab_global_enabled"
     private const val KEY_COSMETIC_ENABLED = "ab_cosmetic_enabled"
+    private const val KEY_BLOCK_AUTO_REDIRECT = "ab_block_auto_redirect"
     private const val KEY_TOTAL_BLOCKED = "ab_total_blocked"
     private const val KEY_DISABLED_SITES = "ab_disabled_sites_json"
     private const val KEY_CUSTOM_DOMAINS = "ab_custom_domains_json"
@@ -707,6 +726,10 @@ object FocusAdBlockEngine {
 
     @Volatile
     var cosmeticEnabled: Boolean = true
+        private set
+
+    @Volatile
+    var blockAutoRedirect: Boolean = true
         private set
 
     @Volatile
@@ -742,6 +765,8 @@ object FocusAdBlockEngine {
 
     private val pageBlockedCount = AtomicInteger(0)
     private val recentLog = CopyOnWriteArrayList<AdBlockLogItem>()
+    private val sessionNetLog = CopyOnWriteArrayList<SessionNetLogItem>()
+    private val redirectLog = CopyOnWriteArrayList<RedirectLogItem>()
 
     private val BUILTIN_DOMAINS = setOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -822,6 +847,7 @@ object FocusAdBlockEngine {
         val p = prefs(app)
         globalEnabled = p.getBoolean(KEY_GLOBAL_ENABLED, true)
         cosmeticEnabled = p.getBoolean(KEY_COSMETIC_ENABLED, true)
+        blockAutoRedirect = p.getBoolean(KEY_BLOCK_AUTO_REDIRECT, true)
         disabledSiteSet = readStringSet(p.getString(KEY_DISABLED_SITES, "[]"))
         customDomainSet = readStringSet(p.getString(KEY_CUSTOM_DOMAINS, "[]"))
         customSiteCssMap = readSiteCssMap(p.getString(KEY_CUSTOM_SITE_CSS, "{}"))
@@ -955,6 +981,95 @@ object FocusAdBlockEngine {
         synchronized(lock) {
             cosmeticEnabled = enabled
             prefs(context).edit().putBoolean(KEY_COSMETIC_ENABLED, enabled).apply()
+        }
+    }
+
+    fun setBlockAutoRedirect(context: Context, enabled: Boolean) {
+        synchronized(lock) {
+            blockAutoRedirect = enabled
+            prefs(context).edit().putBoolean(KEY_BLOCK_AUTO_REDIRECT, enabled).apply()
+        }
+    }
+
+    fun clearDiagnosticLogs() {
+        sessionNetLog.clear()
+        redirectLog.clear()
+    }
+
+    fun recordRedirectEvent(
+        eventType: String,
+        fromUrl: String,
+        toUrl: String,
+        hasGesture: Boolean,
+        blocked: Boolean
+    ) {
+        redirectLog.add(
+            0,
+            RedirectLogItem(
+                timestampMs = System.currentTimeMillis(),
+                eventType = eventType,
+                fromUrl = fromUrl,
+                toUrl = toUrl,
+                hasGesture = hasGesture,
+                blocked = blocked
+            )
+        )
+        while (redirectLog.size > 60) {
+            redirectLog.removeAt(redirectLog.size - 1)
+        }
+    }
+
+    fun shouldBlockNavigation(
+        context: Context,
+        fromUrl: String,
+        toUrl: String,
+        hasGesture: Boolean,
+        isPopup: Boolean
+    ): Boolean {
+        ensureLoaded(context)
+        val fromHost = normalizeHost(fromUrl)
+        val toHost = normalizeHost(toUrl)
+        if (toHost.isEmpty()) return false
+        val active = isActiveForHost(fromHost)
+        val crossDomain = fromHost.isNotEmpty() &&
+            toHost != fromHost &&
+            !toHost.endsWith(".$fromHost") &&
+            !fromHost.endsWith(".$toHost")
+
+        val isKnownAdHost = matchBlockedDomain(toHost) != null ||
+            keywordList.any { toUrl.lowercase(Locale.US).contains(it) }
+
+        val shouldBlock = active && (
+            isKnownAdHost ||
+                (blockAutoRedirect && crossDomain && (!hasGesture || isPopup))
+            )
+
+        if (crossDomain || isPopup || isKnownAdHost || !hasGesture) {
+            val ev = when {
+                isPopup && shouldBlock -> "POPUP_BLOCKED"
+                isPopup -> "POPUP_ALLOWED"
+                shouldBlock -> "AUTO_REDIRECT_BLOCKED"
+                else -> "NAV_OVERRIDE"
+            }
+            recordRedirectEvent(ev, fromUrl, toUrl, hasGesture, shouldBlock)
+        }
+        return shouldBlock
+    }
+
+    private fun recordSessionNet(pageHost: String, reqHost: String, url: String, status: String, reason: String) {
+        sessionNetLog.add(
+            0,
+            SessionNetLogItem(
+                timestampMs = System.currentTimeMillis(),
+                pageHost = pageHost,
+                reqHost = reqHost,
+                url = url,
+                status = status,
+                reason = reason
+            )
+        )
+        while (sessionNetLog.size > 250) {
+            sessionNetLog.removeAt(sessionNetLog.size - 1)
         }
     }
 
@@ -1094,8 +1209,18 @@ object FocusAdBlockEngine {
                 val kw = keywordList.firstOrNull { lowerUrl.contains(it) }
                 if (kw != null) "URLルール: $kw" else null
             }
-        } ?: return null
+        }
+        if (reason == null) {
+            val isStaticAsset = lowerUrl.endsWith(".png") || lowerUrl.endsWith(".jpg") ||
+                lowerUrl.endsWith(".jpeg") || lowerUrl.endsWith(".webp") ||
+                lowerUrl.endsWith(".woff2") || lowerUrl.endsWith(".woff") || lowerUrl.endsWith(".svg")
+            if (!isStaticAsset) {
+                recordSessionNet(pageHost, reqHost.ifEmpty { "unknown" }, requestUrl, "ALLOW", "")
+            }
+            return null
+        }
 
+        recordSessionNet(pageHost, reqHost.ifEmpty { "unknown" }, requestUrl, "BLOCK", reason)
         pageBlockedCount.incrementAndGet()
         val p = prefs(context)
         p.edit().putLong(KEY_TOTAL_BLOCKED, p.getLong(KEY_TOTAL_BLOCKED, 0L) + 1L).apply()
@@ -1305,6 +1430,109 @@ object FocusAdBlockEngine {
             .put("siteCustomJs", customSiteJsMap[host].orEmpty())
             .put("customDomains", customDomainsArr)
             .put("disabledSites", disabledSitesArr)
+            .put("blockAutoRedirect", blockAutoRedirect)
+            .put("sessionLogCount", sessionNetLog.size)
+            .put("redirectLogCount", redirectLog.size)
+    }
+
+    fun buildDiagnosticReportText(context: Context, currentUrl: String, domSnapshotRaw: String): String {
+        ensureLoaded(context)
+        val curHost = normalizeHost(currentUrl).ifEmpty { currentPageHost }
+        val sb = StringBuilder()
+        sb.appendLine("=== Lunar Shield 広告・リダイレクト解析レポート ===")
+        sb.appendLine("現在URL: ${currentUrl.ifBlank { "(不明)" }}")
+        sb.appendLine("対象ホスト: ${curHost.ifBlank { "(不明)" }}")
+        sb.appendLine("Shield状態: global=$globalEnabled, cosmetic=$cosmeticEnabled, autoRedirectBlock=$blockAutoRedirect, siteDisabled=${isSiteDisabled(curHost)}")
+        sb.appendLine("ページ遮断数: ${pageBlockedCount.get()} / 累計遮断数: ${getTotalBlockedCount(context)}")
+        sb.appendLine()
+
+        sb.appendLine("--- 1. リダイレクト・ポップアップ遷移ログ (${redirectLog.size}件) ---")
+        if (redirectLog.isEmpty()) {
+            sb.appendLine("(記録なし)")
+        } else {
+            redirectLog.take(30).forEach { r ->
+                val flag = if (r.blocked) "BLOCKED" else "ALLOWED"
+                sb.appendLine("[${r.eventType}|$flag|gesture=${r.hasGesture}] ${r.fromUrl.take(90)} -> ${r.toUrl.take(160)}")
+            }
+        }
+        sb.appendLine()
+
+        val allowedItems = sessionNetLog.filter { it.status == "ALLOW" }
+        val allowedHosts = LinkedHashMap<String, Int>()
+        allowedItems.forEach { it ->
+            allowedHosts[it.reqHost] = (allowedHosts[it.reqHost] ?: 0) + 1
+        }
+        sb.appendLine("--- 2. 通過した外部・スクリプト通信ホスト一覧 (${allowedHosts.size}ホスト / 直近${allowedItems.size}件) ---")
+        allowedHosts.entries.sortedByDescending { it.value }.take(40).forEach { (h, cnt) ->
+            sb.appendLine("  - $h (${cnt}回)")
+        }
+        sb.appendLine()
+
+        sb.appendLine("--- 3. 通過した怪しい通信URL（JS・サードパーティ優先 最大50件） ---")
+        allowedItems
+            .filter { item ->
+                val u = item.url.lowercase(Locale.US)
+                val sameHost = item.reqHost == curHost || item.reqHost.endsWith(".$curHost")
+                !sameHost || u.contains(".js") || u.contains("ad") || u.contains("redirect") || u.contains("click")
+            }
+            .distinctBy { it.url }
+            .take(50)
+            .forEach { item ->
+                sb.appendLine("  [ALLOW] (${item.reqHost}) ${item.url.take(180)}")
+            }
+        sb.appendLine()
+
+        val blockedItems = sessionNetLog.filter { it.status == "BLOCK" }
+        sb.appendLine("--- 4. すでにブロック済みの通信 (直近${blockedItems.size}件中 最大25件) ---")
+        blockedItems.distinctBy { it.reqHost + it.reason }.take(25).forEach { item ->
+            sb.appendLine("  [BLOCK] ${item.reqHost} (${item.reason}) ${item.url.take(120)}")
+        }
+        sb.appendLine()
+
+        sb.appendLine("--- 5. ページ内 DOM / Script / iframe / 固定オーバーレイ解析 ---")
+        if (domSnapshotRaw.isBlank() || domSnapshotRaw == "null") {
+            sb.appendLine("(取得なし)")
+        } else {
+            runCatching {
+                val unwrapped = if (domSnapshotRaw.startsWith("\"")) {
+                    JSONObject("{\"v\":$domSnapshotRaw}").getString("v")
+                } else {
+                    domSnapshotRaw
+                }
+                val dom = JSONObject(unwrapped)
+                dom.optJSONArray("metaRefresh")?.let { arr ->
+                    if (arr.length() > 0) {
+                        sb.appendLine("Meta Refresh:")
+                        for (i in 0 until arr.length()) sb.appendLine("  - ${arr.optString(i)}")
+                    }
+                }
+                dom.optJSONArray("scripts")?.let { arr ->
+                    sb.appendLine("外部Script (${arr.length()}件):")
+                    for (i in 0 until minOf(arr.length(), 40)) sb.appendLine("  - ${arr.optString(i).take(180)}")
+                }
+                dom.optJSONArray("suspiciousInline")?.let { arr ->
+                    if (arr.length() > 0) {
+                        sb.appendLine("怪しいインラインJS (${arr.length()}件):")
+                        for (i in 0 until minOf(arr.length(), 12)) sb.appendLine("  - ${arr.optString(i).take(220)}")
+                    }
+                }
+                dom.optJSONArray("iframes")?.let { arr ->
+                    if (arr.length() > 0) {
+                        sb.appendLine("iframe (${arr.length()}件):")
+                        for (i in 0 until minOf(arr.length(), 20)) sb.appendLine("  - ${arr.optString(i).take(180)}")
+                    }
+                }
+                dom.optJSONArray("overlays")?.let { arr ->
+                    if (arr.length() > 0) {
+                        sb.appendLine("画面固定/高z-indexオーバーレイ (${arr.length()}件):")
+                        for (i in 0 until minOf(arr.length(), 20)) sb.appendLine("  - ${arr.optString(i).take(180)}")
+                    }
+                }
+            }.onFailure {
+                sb.appendLine(domSnapshotRaw.take(1500))
+            }
+        }
+        return sb.toString()
     }
 }
 
@@ -1913,6 +2141,27 @@ class FocusBrowserActivity : AppCompatActivity() {
                 ): Boolean {
                     val target = request?.url?.toString().orEmpty()
                     if (target.isEmpty()) return false
+                    val currentLoadedUrl = view?.url.orEmpty()
+                    val hasGesture = request?.hasGesture() == true
+                    if (FocusAdBlockEngine.shouldBlockNavigation(
+                            this@FocusBrowserActivity,
+                            fromUrl = currentLoadedUrl,
+                            toUrl = target,
+                            hasGesture = hasGesture,
+                            isPopup = false
+                        )
+                    ) {
+                        handler.post {
+                            updateAdBlockBadge()
+                            Toast.makeText(
+                                this@FocusBrowserActivity,
+                                "🛡️ 勝手なリダイレクトを阻止しました",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        return true
+                    }
+
                     val detoxActive = FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)
                     if (!detoxActive) {
                         val scheme = request?.url?.scheme?.lowercase(Locale.US).orEmpty()
@@ -2036,8 +2285,24 @@ class FocusBrowserActivity : AppCompatActivity() {
                             request: WebResourceRequest?
                         ): Boolean {
                             val popupUrl = request?.url?.toString().orEmpty()
+                            val fromUrl = if (::webView.isInitialized) webView.url.orEmpty() else ""
                             if (popupUrl.isNotEmpty()) {
-                                navigateToUrl(popupUrl)
+                                if (FocusAdBlockEngine.shouldBlockNavigation(
+                                        this@FocusBrowserActivity,
+                                        fromUrl = fromUrl,
+                                        toUrl = popupUrl,
+                                        hasGesture = request?.hasGesture() == true,
+                                        isPopup = true
+                                    )
+                                ) {
+                                    Toast.makeText(
+                                        this@FocusBrowserActivity,
+                                        "🛡️ 広告ポップアップを阻止しました",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    navigateToUrl(popupUrl)
+                                }
                             }
                             runCatching { v?.destroy() }
                             return true
@@ -3076,6 +3341,81 @@ class FocusBrowserActivity : AppCompatActivity() {
                 if (::webView.isInitialized) injectAdBlockIntoPage(webView, webView.url)
                 pushStateToOverlay()
                 Toast.makeText(this@FocusBrowserActivity, "サイト専用JSを保存・適用しました", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun setAdBlockAutoRedirect(enabled: Boolean) {
+            handler.post {
+                FocusAdBlockEngine.setBlockAutoRedirect(this@FocusBrowserActivity, enabled)
+                pushStateToOverlay()
+                Toast.makeText(
+                    this@FocusBrowserActivity,
+                    if (enabled) "勝手なリダイレクト阻止をONにしました" else "勝手なリダイレクト阻止をOFFにしました",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun clearAdBlockDiagnosticLogs() {
+            handler.post {
+                FocusAdBlockEngine.clearDiagnosticLogs()
+                pushStateToOverlay()
+                Toast.makeText(this@FocusBrowserActivity, "解析ログをリセットしました", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun copyAdBlockDiagnosticReport() {
+            handler.post {
+                val curUrl = if (::webView.isInitialized) webView.url.orEmpty() else ""
+                val domJs = """
+                    (function(){
+                      try{
+                        var meta=Array.from(document.querySelectorAll('meta[http-equiv]'))
+                          .filter(function(m){return /refresh/i.test(m.getAttribute('http-equiv')||'');})
+                          .map(function(m){return m.getAttribute('content')||'';});
+                        var scripts=Array.from(document.querySelectorAll('script[src]')).map(function(s){return s.src;});
+                        var inline=Array.from(document.querySelectorAll('script:not([src])'))
+                          .map(function(s){return (s.textContent||'').replace(/\s+/g,' ').trim();})
+                          .filter(function(t){return t.length>10&&/(location\.|window\.open|setTimeout|atob\(|eval\(|popunder|adserver)/i.test(t);})
+                          .slice(0,12).map(function(t){return t.slice(0,220);});
+                        var iframes=Array.from(document.querySelectorAll('iframe')).map(function(f){return (f.src||'(no-src)')+' #'+(f.id||'')+' .'+(f.className||'');});
+                        var overlays=[];
+                        var all=document.querySelectorAll('div,section,aside,a,iframe');
+                        for(var i=0;i<all.length&&overlays.length<20;i++){
+                          var el=all[i];
+                          var st=getComputedStyle(el);
+                          var z=parseInt(st.zIndex,10)||0;
+                          if((st.position==='fixed'||st.position==='sticky')&&z>=50&&st.display!=='none'){
+                            var r=el.getBoundingClientRect();
+                            if(r.width>40&&r.height>20){
+                              overlays.push(el.tagName.toLowerCase()+(el.id?'#'+el.id:'')+(el.className?'.'+String(el.className).trim().split(/\s+/).slice(0,2).join('.'):'')+' z='+z+' '+Math.round(r.width)+'x'+Math.round(r.height));
+                            }
+                          }
+                        }
+                        return JSON.stringify({metaRefresh:meta,scripts:scripts,suspiciousInline:inline,iframes:iframes,overlays:overlays});
+                      }catch(e){return '{}';}
+                    })();
+                """.trimIndent()
+                if (::webView.isInitialized) {
+                    webView.evaluateJavascript(domJs) { domRaw ->
+                        val report = FocusAdBlockEngine.buildDiagnosticReportText(
+                            this@FocusBrowserActivity,
+                            curUrl,
+                            domRaw.orEmpty()
+                        )
+                        copyText("Lunar Shield 解析レポート", report)
+                    }
+                } else {
+                    val report = FocusAdBlockEngine.buildDiagnosticReportText(
+                        this@FocusBrowserActivity,
+                        curUrl,
+                        ""
+                    )
+                    copyText("Lunar Shield 解析レポート", report)
+                }
             }
         }
 
