@@ -51,7 +51,7 @@ import java.util.concurrent.ConcurrentHashMap
 data class FocusWhitelistEntry(
     val title: String,
     val url: String,
-    val matchMode: String = MATCH_EXACT
+    val matchMode: String = MATCH_DOMAIN
 ) {
     companion object {
         const val MATCH_EXACT = "exact"
@@ -59,9 +59,9 @@ data class FocusWhitelistEntry(
         const val MATCH_DOMAIN = "domain"
 
         fun normalizeMode(raw: String?): String = when (raw?.trim()?.lowercase(Locale.US)) {
-            MATCH_DOMAIN -> MATCH_DOMAIN
+            MATCH_EXACT -> MATCH_EXACT
             MATCH_PREFIX -> MATCH_PREFIX
-            else -> MATCH_EXACT
+            else -> MATCH_DOMAIN
         }
     }
 }
@@ -100,7 +100,8 @@ object FocusDetoxStore {
             editor.putString(KEY_CURRENT_URL, cleanUrl)
         }
         if (whitelistJson.isNotBlank()) {
-            editor.putString(KEY_WHITELIST_JSON, whitelistJson)
+            val merged = mergeWhitelistJsonInternal(context, whitelistJson)
+            editor.putString(KEY_WHITELIST_JSON, merged)
         }
         val endMs = if (detoxMinutes < 0) {
             getEndTimeMs(context)
@@ -176,27 +177,55 @@ object FocusDetoxStore {
             val url = obj.optString("url", "").trim()
             if (url.isEmpty()) continue
             val title = obj.optString("title", "").trim().ifBlank { url }
-            val mode = FocusWhitelistEntry.normalizeMode(obj.optString("matchMode", FocusWhitelistEntry.MATCH_EXACT))
+            val mode = FocusWhitelistEntry.normalizeMode(obj.optString("matchMode", FocusWhitelistEntry.MATCH_DOMAIN))
             out.add(FocusWhitelistEntry(title = title, url = url, matchMode = mode))
         }
         return out
     }
 
+    private fun serializeWhitelist(entries: List<FocusWhitelistEntry>): String {
+        val arr = JSONArray()
+        entries.forEach { e ->
+            arr.put(
+                JSONObject()
+                    .put("title", e.title)
+                    .put("url", e.url)
+                    .put("matchMode", e.matchMode)
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun mergeWhitelistJsonInternal(context: Context, incomingJson: String): String {
+        val existing = getWhitelist(context).toMutableList()
+        val incomingArr = runCatching { JSONArray(incomingJson) }.getOrNull() ?: return serializeWhitelist(existing)
+        for (i in 0 until incomingArr.length()) {
+            val obj = incomingArr.optJSONObject(i) ?: continue
+            val url = obj.optString("url", "").trim()
+            if (url.isEmpty()) continue
+            val title = obj.optString("title", "").trim().ifBlank { url }
+            val mode = FocusWhitelistEntry.normalizeMode(obj.optString("matchMode", FocusWhitelistEntry.MATCH_DOMAIN))
+            if (existing.none { it.url.equals(url, ignoreCase = true) }) {
+                existing.add(FocusWhitelistEntry(title = title, url = url, matchMode = mode))
+            }
+        }
+        return serializeWhitelist(existing)
+    }
+
     fun addWhitelistEntry(context: Context, entry: FocusWhitelistEntry) {
         val current = getWhitelist(context).toMutableList()
-        if (current.none { it.url.equals(entry.url, ignoreCase = true) }) {
+        val existingIdx = current.indexOfFirst { it.url.equals(entry.url, ignoreCase = true) }
+        if (existingIdx >= 0) {
+            current[existingIdx] = entry
+        } else {
             current.add(entry)
-            val arr = JSONArray()
-            current.forEach { e ->
-                arr.put(
-                    JSONObject()
-                        .put("title", e.title)
-                        .put("url", e.url)
-                        .put("matchMode", e.matchMode)
-                )
-            }
-            prefs(context).edit().putString(KEY_WHITELIST_JSON, arr.toString()).apply()
         }
+        prefs(context).edit().putString(KEY_WHITELIST_JSON, serializeWhitelist(current)).apply()
+    }
+
+    fun removeWhitelistEntry(context: Context, url: String) {
+        val current = getWhitelist(context).filterNot { it.url.equals(url, ignoreCase = true) }
+        prefs(context).edit().putString(KEY_WHITELIST_JSON, serializeWhitelist(current)).apply()
     }
 
     fun toStatusJson(context: Context): JSONObject {
@@ -230,7 +259,7 @@ object FocusDetoxStore {
                 targetHost,
                 targetPath,
                 targetUri.query,
-                FocusWhitelistEntry(cur, cur, FocusWhitelistEntry.MATCH_EXACT)
+                FocusWhitelistEntry(cur, cur, FocusWhitelistEntry.MATCH_DOMAIN)
             )
         }
         return entries.any { entry -> matchesEntry(targetHost, targetPath, targetUri.query, entry) }
@@ -669,6 +698,24 @@ class FocusBrowserActivity : AppCompatActivity() {
                         if (FocusDetoxStore.isUrlAllowed(this@FocusBrowserActivity, targetUrl)) {
                             return false
                         }
+                        // 許可済みサイトからのサーバーリダイレクト先（例: google.com -> google.co.jp 等）は派生URLとして自動許可
+                        val isRedirect = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N &&
+                            request?.isRedirect == true
+                        val currentAllowed = FocusDetoxStore.isUrlAllowed(this@FocusBrowserActivity, view?.url)
+                        if (isRedirect && currentAllowed && (scheme == "http" || scheme == "https")) {
+                            val host = runCatching { Uri.parse(targetUrl).host }.getOrNull().orEmpty()
+                            if (host.isNotEmpty()) {
+                                FocusDetoxStore.addWhitelistEntry(
+                                    this@FocusBrowserActivity,
+                                    FocusWhitelistEntry(
+                                        title = "$host (自動派生)",
+                                        url = targetUrl,
+                                        matchMode = FocusWhitelistEntry.MATCH_DOMAIN
+                                    )
+                                )
+                                return false
+                            }
+                        }
                         Toast.makeText(
                             this@FocusBrowserActivity,
                             "デトックス中：許可リスト外のURLはブロックされました",
@@ -899,11 +946,15 @@ class FocusBrowserActivity : AppCompatActivity() {
         val curTitle = webView.title?.trim().orEmpty().ifBlank {
             runCatching { Uri.parse(curUrl).host }.getOrNull().orEmpty().ifBlank { curUrl }
         }
-        val modes = arrayOf("このURL完全固定 (exact)", "配下パス許可 (prefix)", "同一ドメイン許可 (domain)")
+        val modes = arrayOf(
+            "派生URLも自動許可・おすすめ (domain)",
+            "このパス配下を許可 (prefix)",
+            "このURL完全固定 (exact)"
+        )
         val modeKeys = arrayOf(
-            FocusWhitelistEntry.MATCH_EXACT,
+            FocusWhitelistEntry.MATCH_DOMAIN,
             FocusWhitelistEntry.MATCH_PREFIX,
-            FocusWhitelistEntry.MATCH_DOMAIN
+            FocusWhitelistEntry.MATCH_EXACT
         )
         AlertDialog.Builder(this)
             .setTitle("許可リスト／一覧に追加: $curTitle")
@@ -1187,16 +1238,80 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
     }
 
+    private fun showManualAddWhitelistDialog() {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(4))
+        }
+        val titleIn = EditText(this).apply {
+            hint = "表示名（空欄ならドメイン名）"
+            isSingleLine = true
+        }
+        val urlIn = EditText(this).apply {
+            hint = "URL（例: google.com / https://...）"
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        wrap.addView(titleIn)
+        wrap.addView(urlIn)
+
+        AlertDialog.Builder(this)
+            .setTitle("＋ URLを一覧へ追加（派生URL自動許可）")
+            .setView(wrap)
+            .setPositiveButton("追加") { _, _ ->
+                var rawUrl = urlIn.text?.toString()?.trim().orEmpty()
+                if (rawUrl.isEmpty()) return@setPositiveButton
+                if (!rawUrl.startsWith("http://", ignoreCase = true) &&
+                    !rawUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    rawUrl = "https://$rawUrl"
+                }
+                val host = runCatching { Uri.parse(rawUrl).host }.getOrNull().orEmpty()
+                if (host.isEmpty()) {
+                    Toast.makeText(this, "正しいURL形式で入力してください", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val title = titleIn.text?.toString()?.trim().orEmpty().ifBlank { host }
+                FocusDetoxStore.addWhitelistEntry(
+                    this,
+                    FocusWhitelistEntry(title = title, url = rawUrl, matchMode = FocusWhitelistEntry.MATCH_DOMAIN)
+                )
+                Toast.makeText(this, "「$title」を追加しました（配下の派生URLも自動許可）", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun showDeleteWhitelistDialog(entries: List<FocusWhitelistEntry>) {
+        if (entries.isEmpty()) {
+            Toast.makeText(this, "削除できるURLがありません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = entries.map { "${it.title}\n${it.url}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("🗑️ 一覧から削除するURLを選択")
+            .setItems(labels) { _, which ->
+                val target = entries.getOrNull(which) ?: return@setItems
+                FocusDetoxStore.removeWhitelistEntry(this, target.url)
+                Toast.makeText(this, "「${target.title}」を削除しました", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
     private fun showWhitelistPickerDialog() {
         val entries = FocusDetoxStore.getWhitelist(this)
         val detoxActive = FocusDetoxStore.isDetoxActive(this)
         val labels = ArrayList<String>()
+        val headerActions = if (!detoxActive) 3 else 0
         if (!detoxActive) {
-            labels.add("＋ 今のページをこの一覧へ追加")
+            labels.add("＋ 今のページを一覧へ追加（派生URL自動許可）")
+            labels.add("＋ URLを手入力して追加")
+            labels.add("🗑️ 登録済みURLを削除")
         }
         entries.forEach { e ->
             val modeTag = when (e.matchMode) {
-                FocusWhitelistEntry.MATCH_DOMAIN -> "[ドメイン]"
+                FocusWhitelistEntry.MATCH_DOMAIN -> "[派生OK]"
                 FocusWhitelistEntry.MATCH_PREFIX -> "[配下OK]"
                 else -> "[固定]"
             }
@@ -1212,11 +1327,14 @@ class FocusBrowserActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle(if (detoxActive) "🔒 デトックス許可URLリスト" else "★ ブックマーク／デトックス許可一覧")
             .setItems(labels.toTypedArray()) { _, which ->
-                if (!detoxActive && which == 0) {
-                    bookmarkCurrentPage()
-                    return@setItems
+                if (!detoxActive) {
+                    when (which) {
+                        0 -> { bookmarkCurrentPage(); return@setItems }
+                        1 -> { showManualAddWhitelistDialog(); return@setItems }
+                        2 -> { showDeleteWhitelistDialog(entries); return@setItems }
+                    }
                 }
-                val entryIdx = if (!detoxActive) which - 1 else which
+                val entryIdx = which - headerActions
                 val target = entries.getOrNull(entryIdx) ?: return@setItems
                 navigateToUrl(target.url)
             }
