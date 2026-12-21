@@ -107,6 +107,11 @@ private data class DetectedMediaItem(
  * Lunar Browserのブックマーク／デトックス用ホワイトリストと
  * デトックス期間を端末へ永続化するストア。
  */
+data class FocusAllowedApp(
+    val packageName: String,
+    val label: String
+)
+
 object FocusDetoxStore {
     private const val PREFS_NAME = "lunar_focus_detox_prefs"
     private const val KEY_DETOX_ACTIVE = "detox_active"
@@ -116,6 +121,7 @@ object FocusDetoxStore {
     private const val KEY_CURRENT_URL = "current_url"
     private const val KEY_HOME_URL = "home_url"
     private const val KEY_WHITELIST_JSON = "whitelist_json"
+    private const val KEY_APP_WHITELIST_JSON = "app_whitelist_json"
     private const val KEY_NOTIFY_ON_FINISH = "detox_notify_on_finish"
     private const val KEY_DETOX_NOTIFIED = "detox_finish_notified"
     private const val KEY_COOLDOWN_TYPE = "detox_cooldown_audio_type"
@@ -456,6 +462,61 @@ object FocusDetoxStore {
         prefs(context).edit().putString(KEY_WHITELIST_JSON, serializeWhitelist(list)).apply()
     }
 
+    fun getAllowedApps(context: Context): List<FocusAllowedApp> {
+        val raw = prefs(context).getString(KEY_APP_WHITELIST_JSON, "[]").orEmpty()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val pkg = o.optString("packageName").trim()
+                    if (pkg.isEmpty()) continue
+                    val label = o.optString("label").trim().ifEmpty { pkg }
+                    add(FocusAllowedApp(pkg, label))
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveAllowedApps(context: Context, apps: List<FocusAllowedApp>) {
+        val arr = JSONArray()
+        apps.distinctBy { it.packageName.lowercase(Locale.US) }
+            .sortedBy { it.label.lowercase(Locale.US) }
+            .forEach { a ->
+                arr.put(
+                    JSONObject()
+                        .put("packageName", a.packageName)
+                        .put("label", a.label)
+                )
+            }
+        prefs(context).edit().putString(KEY_APP_WHITELIST_JSON, arr.toString()).apply()
+    }
+
+    fun toggleAllowedApp(context: Context, app: FocusAllowedApp): Boolean {
+        val list = getAllowedApps(context).toMutableList()
+        val idx = list.indexOfFirst { it.packageName.equals(app.packageName, ignoreCase = true) }
+        val added = if (idx >= 0) {
+            list.removeAt(idx)
+            false
+        } else {
+            list.add(app)
+            true
+        }
+        saveAllowedApps(context, list)
+        return added
+    }
+
+    fun removeAllowedApp(context: Context, packageName: String) {
+        val list = getAllowedApps(context).filterNot { it.packageName.equals(packageName, ignoreCase = true) }
+        saveAllowedApps(context, list)
+    }
+
+    fun isAppAllowed(context: Context, packageName: String): Boolean {
+        val target = packageName.trim()
+        if (target.isEmpty()) return false
+        return getAllowedApps(context).any { it.packageName.equals(target, ignoreCase = true) }
+    }
+
     fun toStatusJson(context: Context): JSONObject {
         val active = isDetoxActive(context)
         val endMs = if (active) getEndTimeMs(context) else 0L
@@ -632,6 +693,7 @@ class FocusBrowserActivity : AppCompatActivity() {
     private lateinit var forwardBtn: TextView
     private lateinit var reloadBtn: TextView
     private lateinit var mediaBadgeBtn: TextView
+    private lateinit var allowedAppsTopBtn: TextView
     private lateinit var whitelistTopBtn: TextView
     private lateinit var blockBanner: LinearLayout
     private lateinit var blockMessageView: TextView
@@ -1046,12 +1108,27 @@ class FocusBrowserActivity : AppCompatActivity() {
             marginEnd = dp(6)
         })
 
+        allowedAppsTopBtn = navPill(
+            label = "📱 アプリ",
+            fill = AppleMusicSettingsUi.COLOR_CARD,
+            textColor = AppleMusicSettingsUi.COLOR_TEXT_PRIMARY
+        ) {
+            showAllowedAppsDialog()
+        }
+        row2.addView(allowedAppsTopBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+            marginEnd = dp(6)
+        })
+
         whitelistTopBtn = navPill(
             label = "★ 一覧",
             fill = AppleMusicSettingsUi.COLOR_CARD,
             textColor = AppleMusicSettingsUi.COLOR_TEXT_PRIMARY
         ) {
-            showWhitelistPickerDialog()
+            if (!FocusDetoxStore.isDetoxActive(this)) {
+                showWhitelistPickerDialog()
+            } else {
+                Toast.makeText(this, "デトックス中はURLリストを操作できません", Toast.LENGTH_SHORT).show()
+            }
         }
         row2.addView(whitelistTopBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)))
 
@@ -2115,6 +2192,10 @@ class FocusBrowserActivity : AppCompatActivity() {
         @JavascriptInterface
         fun addWhitelist(title: String, url: String, matchMode: String) {
             handler.post {
+                if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) {
+                    Toast.makeText(this@FocusBrowserActivity, "デトックス中は許可URLを追加できません", Toast.LENGTH_SHORT).show()
+                    return@post
+                }
                 val clean = url.trim()
                 if (clean.isEmpty()) return@post
                 val host = runCatching { Uri.parse(clean).host }.getOrNull().orEmpty()
@@ -2131,6 +2212,10 @@ class FocusBrowserActivity : AppCompatActivity() {
         @JavascriptInterface
         fun removeWhitelist(url: String) {
             handler.post {
+                if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) {
+                    Toast.makeText(this@FocusBrowserActivity, "デトックス中は許可URLを削除できません", Toast.LENGTH_SHORT).show()
+                    return@post
+                }
                 FocusDetoxStore.removeWhitelistEntry(this@FocusBrowserActivity, url)
                 updateDrawerDynamicViews()
                 Toast.makeText(this@FocusBrowserActivity, "登録URLを削除しました", Toast.LENGTH_SHORT).show()
@@ -2139,6 +2224,7 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun openDrawer() {
+        if (FocusDetoxStore.isDetoxActive(this)) return
         if (drawerOpen) return
         hideKeyboard(addressInput)
         updateDrawerDynamicViews()
@@ -3075,6 +3161,20 @@ class FocusBrowserActivity : AppCompatActivity() {
             hamburgerBtn.alpha = 0.38f
             hamburgerBtn.background = pillBg(0xFF1F2127.toInt(), 12f, 0xFF323640.toInt())
             hamburgerBtn.setTextColor(0xFF6E7380.toInt())
+
+            if (::whitelistTopBtn.isInitialized) {
+                whitelistTopBtn.isEnabled = false
+                whitelistTopBtn.isClickable = false
+                whitelistTopBtn.alpha = 0.38f
+                whitelistTopBtn.background = pillBg(0xFF1F2127.toInt(), 10f, 0xFF323640.toInt())
+                whitelistTopBtn.setTextColor(0xFF6E7380.toInt())
+            }
+            if (::allowedAppsTopBtn.isInitialized) {
+                val appCount = FocusDetoxStore.getAllowedApps(this).size
+                allowedAppsTopBtn.text = if (appCount > 0) "📱 アプリ ($appCount)" else "📱 アプリ"
+                allowedAppsTopBtn.isEnabled = appCount > 0
+                allowedAppsTopBtn.alpha = if (appCount > 0) 1.0f else 0.45f
+            }
             if (::webView.isInitialized && lockedTitleView.text.isNullOrBlank()) {
                 lockedTitleView.text = "🔒 " + (webView.title?.takeIf { it.isNotBlank() } ?: webView.url.orEmpty())
             }
@@ -3099,6 +3199,20 @@ class FocusBrowserActivity : AppCompatActivity() {
             hamburgerBtn.alpha = 1.0f
             hamburgerBtn.background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 12f, AppleMusicSettingsUi.COLOR_BORDER)
             hamburgerBtn.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+
+            if (::whitelistTopBtn.isInitialized) {
+                whitelistTopBtn.isEnabled = true
+                whitelistTopBtn.isClickable = true
+                whitelistTopBtn.alpha = 1.0f
+                whitelistTopBtn.background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 10f, AppleMusicSettingsUi.COLOR_BORDER)
+                whitelistTopBtn.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            }
+            if (::allowedAppsTopBtn.isInitialized) {
+                val appCount = FocusDetoxStore.getAllowedApps(this).size
+                allowedAppsTopBtn.text = if (appCount > 0) "📱 アプリ ($appCount)" else "📱 アプリ"
+                allowedAppsTopBtn.isEnabled = true
+                allowedAppsTopBtn.alpha = 1.0f
+            }
 
             if (::drawerModeBadge.isInitialized) {
                 drawerModeBadge.text = "フリーブラウズ"
@@ -3474,6 +3588,10 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun showManualAddWhitelistDialog() {
+        if (FocusDetoxStore.isDetoxActive(this)) {
+            Toast.makeText(this, "デトックス中は許可URLを追加できません", Toast.LENGTH_SHORT).show()
+            return
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -3532,6 +3650,10 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun showDeleteWhitelistDialog(entries: List<FocusWhitelistEntry>) {
+        if (FocusDetoxStore.isDetoxActive(this)) {
+            Toast.makeText(this, "デトックス中は許可URLを削除できません", Toast.LENGTH_SHORT).show()
+            return
+        }
         val items = entries.map { e ->
             AppleMenuItem(
                 title = "削除: ${e.title}",
@@ -3552,7 +3674,191 @@ class FocusBrowserActivity : AppCompatActivity() {
         )
     }
 
+    private fun showAllowedAppsDialog() {
+        val detoxActive = FocusDetoxStore.isDetoxActive(this)
+        val apps = FocusDetoxStore.getAllowedApps(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        if (apps.isEmpty()) {
+            container.addView(TextView(this).apply {
+                text = if (detoxActive) {
+                    "ホワイトリストにアプリが登録されていません。"
+                } else {
+                    "まだ許可アプリが登録されていません。
+下の「＋ アプリを追加・管理」からデトックス中に開きたいアプリを選んでください。"
+                }
+                textSize = 13.5f
+                setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+            })
+            AppleMusicSettingsUi.showPopup(
+                context = this,
+                title = "📱 許可アプリ（ホワイトリスト）",
+                subtitle = if (detoxActive) "デトックス中は変更できません" else "デトックス中でもこのUIから開けます",
+                contentView = container,
+                positiveLabel = if (detoxActive) null else "＋ アプリを追加・管理",
+                negativeLabel = "閉じる",
+                onPositive = if (detoxActive) null else { _ -> showAppWhitelistManagerDialog() }
+            )
+            return
+        }
+
+        val group = AppleMusicSettingsUi.cardGroup(this)
+        var dialogRef: androidx.appcompat.app.AppCompatDialog? = null
+
+        apps.forEachIndexed { idx, app ->
+            val row = AppleMusicSettingsUi.actionRow(
+                context = this,
+                title = "📱 ${app.label}",
+                subtitle = app.packageName,
+                trailingValue = "開く",
+                accentColor = AppleMusicSettingsUi.COLOR_TEXT_PRIMARY,
+                showChevron = true
+            ) {
+                dialogRef?.dismiss()
+                launchAllowedApp(app.packageName, app.label)
+            }
+            AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = idx < apps.lastIndex)
+        }
+        container.addView(group)
+
+        dialogRef = AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "📱 許可アプリ (${apps.size}件)",
+            subtitle = if (detoxActive) "タップして起動（デトックス中は編集不可）" else "タップして起動／下で追加・解除",
+            contentView = container,
+            positiveLabel = if (detoxActive) null else "＋ 追加・解除",
+            negativeLabel = "閉じる",
+            onPositive = if (detoxActive) null else { _ -> showAppWhitelistManagerDialog() }
+        )
+    }
+
+    private fun launchAllowedApp(pkg: String, label: String) {
+        val launchIntent = runCatching { packageManager.getLaunchIntentForPackage(pkg) }.getOrNull()
+        if (launchIntent == null) {
+            Toast.makeText(this, "アプリを起動できませんでした: $label", Toast.LENGTH_SHORT).show()
+            return
+        }
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(launchIntent) }
+            .onFailure {
+                Toast.makeText(this, "起動エラー: $label", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    private fun showAppWhitelistManagerDialog() {
+        if (FocusDetoxStore.isDetoxActive(this)) {
+            Toast.makeText(this, "デトックス中は許可アプリを編集できません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val pm = packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val installed = runCatching {
+            pm.queryIntentActivities(mainIntent, 0)
+                .mapNotNull { ri ->
+                    val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+                    if (pkg.isEmpty() || pkg == packageName) return@mapNotNull null
+                    val label = runCatching { ri.loadLabel(pm).toString().trim() }.getOrDefault(pkg)
+                    FocusAllowedApp(pkg, label.ifEmpty { pkg })
+                }
+                .distinctBy { it.packageName.lowercase(Locale.US) }
+                .sortedBy { it.label.lowercase(Locale.US) }
+        }.getOrDefault(emptyList())
+
+        val selectedSet = FocusDetoxStore.getAllowedApps(this)
+            .map { it.packageName.lowercase(Locale.US) }
+            .toMutableSet()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val searchInput = EditText(this).apply {
+            hint = "アプリ名・パッケージ名で検索..."
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            setHintTextColor(AppleMusicSettingsUi.COLOR_TEXT_TERTIARY)
+            textSize = 13.5f
+            isSingleLine = true
+            background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 10f, AppleMusicSettingsUi.COLOR_BORDER)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        root.addView(searchInput)
+
+        val listHolder = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        root.addView(listHolder)
+
+        fun renderList(query: String) {
+            listHolder.removeAllViews()
+            val q = query.trim().lowercase(Locale.US)
+            val filtered = if (q.isEmpty()) installed else installed.filter {
+                it.label.lowercase(Locale.US).contains(q) ||
+                    it.packageName.lowercase(Locale.US).contains(q)
+            }
+            val group = AppleMusicSettingsUi.cardGroup(this)
+            if (filtered.isEmpty()) {
+                listHolder.addView(TextView(this).apply {
+                    text = "該当するアプリが見つかりません"
+                    textSize = 13f
+                    setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+                    setPadding(dp(8), dp(12), dp(8), dp(12))
+                })
+                return
+            }
+            filtered.take(120).forEachIndexed { idx, app ->
+                val isChecked = app.packageName.lowercase(Locale.US) in selectedSet
+                val row = AppleMusicSettingsUi.actionRow(
+                    context = this,
+                    title = (if (isChecked) "✅ " else "⬜ ") + app.label,
+                    subtitle = app.packageName,
+                    trailingValue = if (isChecked) "許可中" else "追加",
+                    accentColor = if (isChecked) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_TEXT_SECONDARY,
+                    showChevron = false
+                ) {
+                    val nowAllowed = FocusDetoxStore.toggleAllowedApp(this, app)
+                    if (nowAllowed) {
+                        selectedSet.add(app.packageName.lowercase(Locale.US))
+                    } else {
+                        selectedSet.remove(app.packageName.lowercase(Locale.US))
+                    }
+                    updateDetoxUi()
+                    renderList(searchInput.text?.toString().orEmpty())
+                }
+                AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = idx < filtered.take(120).lastIndex)
+            }
+            listHolder.addView(group)
+        }
+
+        renderList("")
+        searchInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                renderList(s?.toString().orEmpty())
+            }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "📱 許可アプリを選択",
+            subtitle = "タップで許可／解除を即時切り替え",
+            contentView = root,
+            positiveLabel = "完了",
+            negativeLabel = null
+        )
+    }
+
     private fun showWhitelistPickerDialog() {
+        if (FocusDetoxStore.isDetoxActive(this)) {
+            Toast.makeText(this, "デトックス中はURLリストを操作できません", Toast.LENGTH_SHORT).show()
+            return
+        }
         val entries = FocusDetoxStore.getWhitelist(this)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

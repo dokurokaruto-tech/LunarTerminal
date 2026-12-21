@@ -1273,6 +1273,10 @@ class MusicLockOverlayService : AccessibilityService() {
             }
             return false
         }
+        // ユーザーがホワイトリストに登録したアプリはデトックス中も起動を許可
+        if (FocusDetoxStore.isAppAllowed(this, p)) {
+            return true
+        }
         // 電話・緊急通報・通話UIは安全のため常に許可
         if (p.contains("incallui") || p.contains("dialer") || p.contains("telecom") ||
             p.contains("emergency") || p == "com.android.phone" || p.contains("cellbroadcast")
