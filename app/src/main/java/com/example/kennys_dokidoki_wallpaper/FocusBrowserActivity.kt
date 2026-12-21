@@ -24,6 +24,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.drawable.Drawable
+import android.graphics.Canvas
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.MediaPlayer
@@ -716,6 +718,8 @@ class FocusBrowserActivity : AppCompatActivity() {
     private lateinit var overlayWebView: WebView
     private var overlayOpen = false
     private var loadedCustomUiVersion = -1L
+    private var pendingOverlayMode: String = "drawer"
+    private val appIconDataUrlCache = ConcurrentHashMap<String, String>()
     private var drawerWidthPx = 0
 
     private var mobileUserAgent: String = ""
@@ -1043,7 +1047,14 @@ class FocusBrowserActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 dp(34)
             ).apply { marginEnd = dp(6) }
-            setOnClickListener { showEmergencyUnlockConfirmDialog() }
+            setOnClickListener {
+                val customHtml = FocusDetoxStore.getCustomUiHtml(this@FocusBrowserActivity)
+                if (!customHtml.isNullOrBlank()) {
+                    openOverlayUi(customHtml, "emergency_confirm")
+                } else {
+                    showEmergencyUnlockConfirmDialog()
+                }
+            }
         }
         row1.addView(timerPillView)
 
@@ -1113,7 +1124,12 @@ class FocusBrowserActivity : AppCompatActivity() {
             fill = AppleMusicSettingsUi.COLOR_CARD,
             textColor = AppleMusicSettingsUi.COLOR_TEXT_PRIMARY
         ) {
-            showAllowedAppsDialog()
+            val customHtml = FocusDetoxStore.getCustomUiHtml(this)
+            if (!customHtml.isNullOrBlank()) {
+                openOverlayUi(customHtml, "apps")
+            } else {
+                showAllowedAppsDialog()
+            }
         }
         row2.addView(allowedAppsTopBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
             marginEnd = dp(6)
@@ -1901,9 +1917,10 @@ class FocusBrowserActivity : AppCompatActivity() {
         if (drawerOpen) closeDrawer() else openDrawer()
     }
 
-    private fun openOverlayUi(customHtml: String) {
+    private fun openOverlayUi(customHtml: String, mode: String = "drawer") {
         hideKeyboard(addressInput)
         val ver = FocusDetoxStore.customUiVersion
+        pendingOverlayMode = mode
         overlayOpen = true
         overlayWebView.visibility = View.VISIBLE
         if (loadedCustomUiVersion != ver) {
@@ -1911,13 +1928,15 @@ class FocusBrowserActivity : AppCompatActivity() {
             overlayWebView.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     val st = JSONObject.quote(buildBridgeStateJson())
-                    view?.evaluateJavascript("window.onBrowserOverlayOpen && window.onBrowserOverlayOpen($st);", null)
+                    val m = JSONObject.quote(pendingOverlayMode)
+                    view?.evaluateJavascript("window.onBrowserOverlayOpen && window.onBrowserOverlayOpen($st, $m);", null)
                 }
             }
             overlayWebView.loadDataWithBaseURL("https://lunar.local/", customHtml, "text/html", "UTF-8", null)
         } else {
             val st = JSONObject.quote(buildBridgeStateJson())
-            overlayWebView.evaluateJavascript("window.onBrowserOverlayOpen && window.onBrowserOverlayOpen($st);", null)
+            val m = JSONObject.quote(mode)
+            overlayWebView.evaluateJavascript("window.onBrowserOverlayOpen && window.onBrowserOverlayOpen($st, $m);", null)
         }
     }
 
@@ -1970,6 +1989,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             .put("whitelist", wlArr)
             .put("sniffedMedia", mediaArr)
             .put("cooldown", buildCooldownConfigObject(includeArt = false))
+            .put("allowedAppsCount", FocusDetoxStore.getAllowedApps(this).size)
             .toString()
     }
 
@@ -2221,6 +2241,118 @@ class FocusBrowserActivity : AppCompatActivity() {
                 Toast.makeText(this@FocusBrowserActivity, "登録URLを削除しました", Toast.LENGTH_SHORT).show()
             }
         }
+
+        @JavascriptInterface
+        fun getAllowedAppsJson(): String = buildAllowedAppsJson()
+
+        @JavascriptInterface
+        fun getInstalledAppsJson(): String = buildInstalledAppsJson()
+
+        @JavascriptInterface
+        fun getAppIconDataUrl(pkg: String): String = loadAppIconDataUrl(pkg)
+
+        @JavascriptInterface
+        fun toggleAllowedApp(pkg: String, label: String): Boolean {
+            if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) {
+                handler.post {
+                    Toast.makeText(this@FocusBrowserActivity, "デトックス中は許可アプリを変更できません", Toast.LENGTH_SHORT).show()
+                }
+                return false
+            }
+            val added = FocusDetoxStore.toggleAllowedApp(
+                this@FocusBrowserActivity,
+                FocusAllowedApp(pkg.trim(), label.trim().ifEmpty { pkg.trim() })
+            )
+            handler.post {
+                updateDetoxUi()
+                pushStateToOverlay()
+            }
+            return added
+        }
+
+        @JavascriptInterface
+        fun launchAllowedApp(pkg: String) {
+            handler.post {
+                val cleanPkg = pkg.trim()
+                if (cleanPkg.isEmpty()) return@post
+                if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity) &&
+                    !FocusDetoxStore.isAppAllowed(this@FocusBrowserActivity, cleanPkg)
+                ) {
+                    Toast.makeText(this@FocusBrowserActivity, "許可リスト外のアプリは起動できません", Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+                val label = FocusDetoxStore.getAllowedApps(this@FocusBrowserActivity)
+                    .firstOrNull { it.packageName.equals(cleanPkg, ignoreCase = true) }
+                    ?.label ?: cleanPkg
+                closeOverlayUi()
+                this@FocusBrowserActivity.launchAllowedApp(cleanPkg, label)
+            }
+        }
+    }
+
+    private fun drawableToPngDataUrl(drawable: Drawable?, sizePx: Int = 72): String {
+        if (drawable == null) return ""
+        return runCatching {
+            val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            drawable.setBounds(0, 0, sizePx, sizePx)
+            drawable.draw(canvas)
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 90, out)
+            bmp.recycle()
+            "data:image/png;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        }.getOrDefault("")
+    }
+
+    private fun loadAppIconDataUrl(pkg: String): String {
+        val key = pkg.trim()
+        if (key.isEmpty()) return ""
+        return appIconDataUrlCache.getOrPut(key) {
+            val icon = runCatching { packageManager.getApplicationIcon(key) }.getOrNull()
+            drawableToPngDataUrl(icon, 72)
+        }
+    }
+
+    private fun buildAllowedAppsJson(): String {
+        val arr = JSONArray()
+        FocusDetoxStore.getAllowedApps(this).forEach { app ->
+            arr.put(
+                JSONObject()
+                    .put("packageName", app.packageName)
+                    .put("label", app.label)
+                    .put("iconDataUrl", loadAppIconDataUrl(app.packageName))
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun buildInstalledAppsJson(): String {
+        val pm = packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val allowedSet = FocusDetoxStore.getAllowedApps(this)
+            .map { it.packageName.lowercase(Locale.US) }
+            .toSet()
+        val arr = JSONArray()
+        runCatching {
+            pm.queryIntentActivities(mainIntent, 0)
+                .mapNotNull { ri ->
+                    val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+                    if (pkg.isEmpty() || pkg == packageName) return@mapNotNull null
+                    val label = runCatching { ri.loadLabel(pm).toString().trim() }.getOrDefault(pkg)
+                    FocusAllowedApp(pkg, label.ifEmpty { pkg })
+                }
+                .distinctBy { it.packageName.lowercase(Locale.US) }
+                .sortedBy { it.label.lowercase(Locale.US) }
+                .forEach { app ->
+                    arr.put(
+                        JSONObject()
+                            .put("packageName", app.packageName)
+                            .put("label", app.label)
+                            .put("allowed", app.packageName.lowercase(Locale.US) in allowedSet)
+                    )
+                }
+        }
+        return arr.toString()
     }
 
     private fun openDrawer() {
