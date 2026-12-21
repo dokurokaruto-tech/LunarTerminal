@@ -3,7 +3,15 @@ package com.example.kennys_dokidoki_wallpaper
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.app.DownloadManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Environment
+import android.webkit.URLUtil
+import androidx.core.app.NotificationCompat
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -663,7 +671,16 @@ class LunarScriptRunner(
     }),
     openFocusBrowser: (opts) => callNative("openFocusBrowser", opts || {}),
     getDetoxStatus: () => callNative("getDetoxStatus", {}),
-    stopDetox: () => callNative("stopDetox", {})
+    stopDetox: () => callNative("stopDetox", {}),
+    setFocusBrowserUiHtml: (html) => callNative("setFocusBrowserUiHtml", { html: String(html == null ? "" : html) }),
+    storageGet: (key, defaultValue) => callNative("storageGet", { key: String(key || ""), defaultValue: defaultValue == null ? "" : String(defaultValue) }),
+    storageSet: (key, value) => callNative("storageSet", { key: String(key || ""), value: value == null ? "" : String(value) }),
+    storageRemove: (key) => callNative("storageRemove", { key: String(key || "") }),
+    copyText: (text, label) => callNative("copyText", { text: String(text == null ? "" : text), label: String(label || "LunarScript") }),
+    shareText: (text, title) => callNative("shareText", { text: String(text == null ? "" : text), title: String(title || "共有") }),
+    download: (url, fileName, headers) => callNative("download", { url: String(url || ""), fileName: String(fileName || ""), headers: headers || {} }),
+    openUrl: (url) => callNative("openUrl", { url: String(url || "") }),
+    notify: (title, body) => callNative("notify", { title: String(title || "LunarTerminal"), body: String(body || "") })
   };
 })();
 """.trimIndent()
@@ -916,6 +933,119 @@ ${buildLunarBootstrapJs()}
 
                         "stopDetox" -> {
                             FocusDetoxStore.stopDetox(context)
+                            "true"
+                        }
+
+                        "setFocusBrowserUiHtml" -> {
+                            val html = args.optString("html", "")
+                            FocusDetoxStore.saveCustomUiHtml(context, html)
+                            "true"
+                        }
+
+                        "storageGet" -> {
+                            val key = args.optString("key", "").trim()
+                            val defVal = args.optString("defaultValue", "")
+                            val kv = context.applicationContext.getSharedPreferences("lunar_script_kv_prefs", Context.MODE_PRIVATE)
+                            JSONObject.quote(kv.getString(key, defVal) ?: defVal)
+                        }
+
+                        "storageSet" -> {
+                            val key = args.optString("key", "").trim()
+                            if (key.isEmpty()) throw IllegalArgumentException("key が空です")
+                            val value = args.optString("value", "")
+                            val kv = context.applicationContext.getSharedPreferences("lunar_script_kv_prefs", Context.MODE_PRIVATE)
+                            kv.edit().putString(key, value).apply()
+                            "true"
+                        }
+
+                        "storageRemove" -> {
+                            val key = args.optString("key", "").trim()
+                            val kv = context.applicationContext.getSharedPreferences("lunar_script_kv_prefs", Context.MODE_PRIVATE)
+                            kv.edit().remove(key).apply()
+                            "true"
+                        }
+
+                        "copyText" -> {
+                            val text = args.optString("text", "")
+                            val label = args.optString("label", "LunarScript")
+                            withContext(Dispatchers.Main) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText(label, text))
+                            }
+                            "true"
+                        }
+
+                        "shareText" -> {
+                            val text = args.optString("text", "")
+                            val title = args.optString("title", "共有")
+                            withContext(Dispatchers.Main) {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, text)
+                                }
+                                val chooser = Intent.createChooser(sendIntent, title).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.applicationContext.startActivity(chooser)
+                            }
+                            "true"
+                        }
+
+                        "download" -> {
+                            val url = args.optString("url", "").trim()
+                            if (url.isEmpty()) throw IllegalArgumentException("url が空です")
+                            val customName = args.optString("fileName", "").trim()
+                            val headersObj = args.optJSONObject("headers")
+                            val fileName = customName.ifEmpty {
+                                URLUtil.guessFileName(url, null, null).ifBlank { "lunar_dl_${System.currentTimeMillis()}" }
+                            }
+                            val req = DownloadManager.Request(Uri.parse(url)).apply {
+                                setTitle(fileName)
+                                setDescription("LunarScript ダウンロード")
+                                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                                if (headersObj != null) {
+                                    val keys = headersObj.keys()
+                                    while (keys.hasNext()) {
+                                        val k = keys.next()
+                                        val v = headersObj.optString(k, "")
+                                        if (k.isNotBlank() && v.isNotBlank()) addRequestHeader(k, v)
+                                    }
+                                }
+                            }
+                            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                            val id = dm.enqueue(req)
+                            JSONObject().put("ok", true).put("downloadId", id).put("fileName", fileName).toString()
+                        }
+
+                        "openUrl" -> {
+                            val url = args.optString("url", "").trim()
+                            if (url.isEmpty()) throw IllegalArgumentException("url が空です")
+                            withContext(Dispatchers.Main) {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.applicationContext.startActivity(intent)
+                            }
+                            "true"
+                        }
+
+                        "notify" -> {
+                            val title = args.optString("title", "LunarTerminal")
+                            val body = args.optString("body", "")
+                            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                            val chId = "lunar_script_channel"
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                val ch = NotificationChannel(chId, "Lunar Scripts", NotificationManager.IMPORTANCE_DEFAULT)
+                                nm.createNotificationChannel(ch)
+                            }
+                            val notif = NotificationCompat.Builder(context, chId)
+                                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                                .setContentTitle(title)
+                                .setContentText(body)
+                                .setAutoCancel(true)
+                                .build()
+                            runCatching { nm.notify((System.currentTimeMillis() % 100000L).toInt(), notif) }
                             "true"
                         }
 

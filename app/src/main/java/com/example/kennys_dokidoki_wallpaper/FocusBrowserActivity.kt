@@ -10,7 +10,9 @@ import android.content.Intent
 import android.os.Message
 import android.os.SystemClock
 import android.provider.Settings
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
+import java.io.File
 import androidx.activity.result.contract.ActivityResultContracts
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -56,6 +58,8 @@ import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -382,6 +386,30 @@ object FocusDetoxStore {
         return p.trimEnd('/')
     }
 
+    private const val CUSTOM_UI_FILE = "focus_browser_ui.html"
+
+    @Volatile
+    var customUiVersion: Long = 0L
+        private set
+
+    fun saveCustomUiHtml(context: Context, html: String) {
+        val file = File(context.applicationContext.filesDir, CUSTOM_UI_FILE)
+        runCatching {
+            if (html.isBlank()) {
+                if (file.exists()) file.delete()
+            } else {
+                file.writeText(html, Charsets.UTF_8)
+            }
+            customUiVersion = System.currentTimeMillis()
+        }
+    }
+
+    fun getCustomUiHtml(context: Context): String? {
+        val file = File(context.applicationContext.filesDir, CUSTOM_UI_FILE)
+        if (!file.exists() || file.length() <= 0L) return null
+        return runCatching { file.readText(Charsets.UTF_8) }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
     fun formatRemaining(ms: Long): String {
         val totalSec = (ms / 1000L).coerceAtLeast(0L)
         val hours = totalSec / 3600L
@@ -474,6 +502,9 @@ class FocusBrowserActivity : AppCompatActivity() {
     private lateinit var drawerWhitelistCountLabel: TextView
 
     private var drawerOpen = false
+    private lateinit var overlayWebView: WebView
+    private var overlayOpen = false
+    private var loadedCustomUiVersion = -1L
     private var drawerWidthPx = 0
 
     private var mobileUserAgent: String = ""
@@ -498,6 +529,10 @@ class FocusBrowserActivity : AppCompatActivity() {
     private val ticker = object : Runnable {
         override fun run() {
             updateDetoxUi()
+            if (overlayOpen && ::overlayWebView.isInitialized) {
+                val st = JSONObject.quote(buildBridgeStateJson())
+                overlayWebView.evaluateJavascript("window.onBrowserTick && window.onBrowserTick($st);", null)
+            }
             handler.postDelayed(this, 1000L)
         }
     }
@@ -514,6 +549,14 @@ class FocusBrowserActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 if (customFullscreenView != null) {
                     exitFullscreenVideo()
+                    return
+                }
+                if (overlayOpen) {
+                    if (::overlayWebView.isInitialized) {
+                        overlayWebView.evaluateJavascript("window.onBrowserBackPressed && window.onBrowserBackPressed();", null)
+                    } else {
+                        closeOverlayUi()
+                    }
                     return
                 }
                 if (drawerOpen) {
@@ -578,6 +621,12 @@ class FocusBrowserActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(ticker)
+        if (::overlayWebView.isInitialized) {
+            runCatching {
+                overlayWebView.stopLoading()
+                overlayWebView.destroy()
+            }
+        }
         if (::webView.isInitialized) {
             runCatching {
                 webView.stopLoading()
@@ -1090,6 +1139,20 @@ class FocusBrowserActivity : AppCompatActivity() {
         drawerPanel = buildSidebarDrawer()
         rootFrame.addView(drawerPanel)
 
+        overlayWebView = WebView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            visibility = View.GONE
+            elevation = dp(24).toFloat()
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            addJavascriptInterface(BrowserJsBridge(), "BrowserBridge")
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        rootFrame.addView(overlayWebView)
+
         fullscreenContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
@@ -1542,7 +1605,198 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun toggleDrawer() {
+        if (overlayOpen) {
+            closeOverlayUi()
+            return
+        }
+        val customHtml = FocusDetoxStore.getCustomUiHtml(this)
+        if (!customHtml.isNullOrBlank()) {
+            openOverlayUi(customHtml)
+            return
+        }
         if (drawerOpen) closeDrawer() else openDrawer()
+    }
+
+    private fun openOverlayUi(customHtml: String) {
+        hideKeyboard(addressInput)
+        val ver = FocusDetoxStore.customUiVersion
+        overlayOpen = true
+        overlayWebView.visibility = View.VISIBLE
+        if (loadedCustomUiVersion != ver) {
+            loadedCustomUiVersion = ver
+            overlayWebView.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    val st = JSONObject.quote(buildBridgeStateJson())
+                    view?.evaluateJavascript("window.onBrowserOverlayOpen && window.onBrowserOverlayOpen($st);", null)
+                }
+            }
+            overlayWebView.loadDataWithBaseURL("https://lunar.local/", customHtml, "text/html", "UTF-8", null)
+        } else {
+            val st = JSONObject.quote(buildBridgeStateJson())
+            overlayWebView.evaluateJavascript("window.onBrowserOverlayOpen && window.onBrowserOverlayOpen($st);", null)
+        }
+    }
+
+    private fun closeOverlayUi() {
+        overlayOpen = false
+        if (::overlayWebView.isInitialized) {
+            overlayWebView.visibility = View.GONE
+        }
+    }
+
+    private fun buildBridgeStateJson(): String {
+        val detoxActive = FocusDetoxStore.isDetoxActive(this)
+        val remMs = if (detoxActive) FocusDetoxStore.remainingMs(this) else 0L
+        val wlArr = JSONArray()
+        FocusDetoxStore.getWhitelist(this).forEach { e ->
+            wlArr.put(
+                JSONObject()
+                    .put("title", e.title)
+                    .put("url", e.url)
+                    .put("matchMode", e.matchMode)
+            )
+        }
+        val mediaArr = JSONArray()
+        sniffedMediaUrls.values.forEach { m ->
+            mediaArr.put(
+                JSONObject()
+                    .put("url", m.url)
+                    .put("kind", m.kind)
+                    .put("source", m.source)
+                    .put("detail", m.detail)
+            )
+        }
+        return JSONObject()
+            .put("currentUrl", if (::webView.isInitialized) webView.url.orEmpty() else "")
+            .put("currentTitle", if (::webView.isInitialized) webView.title.orEmpty() else "")
+            .put("desktopMode", desktopMode)
+            .put("detoxActive", detoxActive)
+            .put("remainingMs", remMs)
+            .put("remainingText", FocusDetoxStore.formatRemaining(remMs))
+            .put("whitelist", wlArr)
+            .put("sniffedMedia", mediaArr)
+            .toString()
+    }
+
+    private inner class BrowserJsBridge {
+        @JavascriptInterface
+        fun getStateJson(): String = buildBridgeStateJson()
+
+        @JavascriptInterface
+        fun closeOverlay() {
+            handler.post { closeOverlayUi() }
+        }
+
+        @JavascriptInterface
+        fun navigate(url: String) {
+            handler.post { navigateFromAddressBar(url) }
+        }
+
+        @JavascriptInterface
+        fun goBack() {
+            handler.post { if (::webView.isInitialized && webView.canGoBack()) webView.goBack() }
+        }
+
+        @JavascriptInterface
+        fun goForward() {
+            handler.post { if (::webView.isInitialized && webView.canGoForward()) webView.goForward() }
+        }
+
+        @JavascriptInterface
+        fun reload() {
+            handler.post { if (::webView.isInitialized) webView.reload() }
+        }
+
+        @JavascriptInterface
+        fun closeBrowser() {
+            handler.post {
+                if (!FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) finish()
+            }
+        }
+
+        @JavascriptInterface
+        fun setDesktopMode(enabled: Boolean) {
+            handler.post {
+                if (desktopMode != enabled) toggleDesktopMode()
+            }
+        }
+
+        @JavascriptInterface
+        fun evalInPage(jsCode: String, callbackName: String) {
+            handler.post {
+                if (!::webView.isInitialized) return@post
+                webView.evaluateJavascript(jsCode) { result ->
+                    if (callbackName.isNotBlank() && ::overlayWebView.isInitialized) {
+                        val quoted = JSONObject.quote(result ?: "null")
+                        overlayWebView.evaluateJavascript(
+                            "window[${JSONObject.quote(callbackName)}] && window[${JSONObject.quote(callbackName)}]($quoted);",
+                            null
+                        )
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun download(url: String, fileName: String) {
+            handler.post {
+                val ua = if (::webView.isInitialized) webView.settings.userAgentString else null
+                enqueueDownload(url, ua, null, null)
+            }
+        }
+
+        @JavascriptInterface
+        fun copyText(label: String, text: String) {
+            handler.post { this@FocusBrowserActivity.copyText(label, text) }
+        }
+
+        @JavascriptInterface
+        fun toast(message: String) {
+            handler.post { Toast.makeText(this@FocusBrowserActivity, message, Toast.LENGTH_SHORT).show() }
+        }
+
+        @JavascriptInterface
+        fun startDetoxSeconds(totalSeconds: Long) {
+            handler.post { executeDetoxStart(totalSeconds) }
+        }
+
+        @JavascriptInterface
+        fun stopDetox() {
+            handler.post { triggerDevDetoxUnlock() }
+        }
+
+        @JavascriptInterface
+        fun bookmarkCurrentPage() {
+            handler.post {
+                this@FocusBrowserActivity.bookmarkCurrentPage()
+                updateDrawerDynamicViews()
+            }
+        }
+
+        @JavascriptInterface
+        fun addWhitelist(title: String, url: String, matchMode: String) {
+            handler.post {
+                val clean = url.trim()
+                if (clean.isEmpty()) return@post
+                val host = runCatching { Uri.parse(clean).host }.getOrNull().orEmpty()
+                val t = title.trim().ifEmpty { host.ifEmpty { clean } }
+                FocusDetoxStore.addWhitelistEntry(
+                    this@FocusBrowserActivity,
+                    FocusWhitelistEntry(t, clean, FocusWhitelistEntry.normalizeMode(matchMode))
+                )
+                updateDrawerDynamicViews()
+                Toast.makeText(this@FocusBrowserActivity, "★ 追加しました: $t", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun removeWhitelist(url: String) {
+            handler.post {
+                FocusDetoxStore.removeWhitelistEntry(this@FocusBrowserActivity, url)
+                updateDrawerDynamicViews()
+                Toast.makeText(this@FocusBrowserActivity, "登録URLを削除しました", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun openDrawer() {
@@ -1595,13 +1849,177 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun startDetoxFromWheels() {
-        val totalSec = drawerHourPicker.value * 3600L +
-            drawerMinPicker.value * 60L +
-            drawerSecPicker.value.toLong()
+        val h = drawerHourPicker.value
+        val m = drawerMinPicker.value
+        val s = drawerSecPicker.value
+        val totalSec = h * 3600L + m * 60L + s.toLong()
         if (totalSec <= 0L) {
             Toast.makeText(this, "1秒以上を設定してください", Toast.LENGTH_SHORT).show()
             return
         }
+        showDetoxConfirmDialog(h, m, s, totalSec)
+    }
+
+    private fun showDetoxConfirmDialog(hours: Int, mins: Int, secs: Int, totalSec: Long) {
+        val alreadyActive = FocusDetoxStore.isDetoxActive(this)
+        val endTimeMs = System.currentTimeMillis() + totalSec * 1000L
+        val endTimeText = SimpleDateFormat("M/d HH:mm:ss", Locale.JAPAN).format(Date(endTimeMs))
+
+        val wlCount = FocusDetoxStore.getWhitelist(this).size
+        val wlSummary = if (wlCount > 0) {
+            "${wlCount}件（ドメイン派生URLも自動許可）"
+        } else {
+            "現在表示中のページを自動登録"
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // 誤設定防止のための大きく分かりやすい「時・分・秒」3連ダブルチェックカード
+        val heroCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = pillBg(AppleMusicSettingsUi.COLOR_BG_ALT, 16f, 0x66FA2D48)
+            setPadding(dp(14), dp(16), dp(14), dp(16))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+
+        heroCard.addView(TextView(this).apply {
+            text = "設定されたデトックス時間"
+            textSize = 11.5f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+        })
+
+        val boxesRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+
+        fun unitBox(value: Int, unit: String, highlighted: Boolean): LinearLayout =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                background = pillBg(
+                    if (highlighted) AppleMusicSettingsUi.COLOR_ACCENT_SOFT else AppleMusicSettingsUi.COLOR_CARD,
+                    12f,
+                    if (highlighted) 0x88FA2D48.toInt() else AppleMusicSettingsUi.COLOR_BORDER
+                )
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(4)
+                    marginEnd = dp(4)
+                }
+                addView(TextView(this@FocusBrowserActivity).apply {
+                    text = String.format(Locale.US, "%02d", value)
+                    textSize = 26f
+                    setTextColor(
+                        if (highlighted) AppleMusicSettingsUi.COLOR_ACCENT else AppleMusicSettingsUi.COLOR_TEXT_TERTIARY
+                    )
+                    setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+                    gravity = Gravity.CENTER
+                })
+                addView(TextView(this@FocusBrowserActivity).apply {
+                    text = unit
+                    textSize = 11.5f
+                    setTextColor(
+                        if (highlighted) AppleMusicSettingsUi.COLOR_TEXT_PRIMARY else AppleMusicSettingsUi.COLOR_TEXT_SECONDARY
+                    )
+                    setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+                    gravity = Gravity.CENTER
+                })
+            }
+
+        boxesRow.addView(unitBox(hours, "時間", hours > 0))
+        boxesRow.addView(unitBox(mins, "分", mins > 0))
+        boxesRow.addView(unitBox(secs, "秒", secs > 0))
+        heroCard.addView(boxesRow)
+
+        val readableDuration = buildString {
+            if (hours > 0) append("${hours}時間 ")
+            if (mins > 0) append("${mins}分 ")
+            if (secs > 0 || (hours == 0 && mins == 0)) append("${secs}秒")
+        }.trim()
+
+        heroCard.addView(TextView(this).apply {
+            text = "合計：$readableDuration"
+            textSize = 14f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        })
+        container.addView(heroCard)
+
+        // 終了予定時刻とホワイトリスト件数の確認カード
+        val infoGroup = AppleMusicSettingsUi.cardGroup(this)
+
+        fun infoRow(label: String, value: String, valueColor: Int = AppleMusicSettingsUi.COLOR_TEXT_PRIMARY): LinearLayout =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                addView(TextView(this@FocusBrowserActivity).apply {
+                    text = label
+                    textSize = 13f
+                    setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(TextView(this@FocusBrowserActivity).apply {
+                    text = value
+                    textSize = 13.5f
+                    setTextColor(valueColor)
+                    setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+                })
+            }
+
+        AppleMusicSettingsUi.addCardRow(
+            this,
+            infoGroup,
+            infoRow("終了予定時刻", endTimeText, AppleMusicSettingsUi.COLOR_ACCENT),
+            showDivider = true
+        )
+        AppleMusicSettingsUi.addCardRow(
+            this,
+            infoGroup,
+            infoRow("許可URL", wlSummary),
+            showDivider = false
+        )
+        container.addView(infoGroup)
+
+        container.addView(TextView(this).apply {
+            text = "開始すると終了予定時刻まで他のアプリはロックされ、許可URLのみ閲覧可能になります。"
+            textSize = 12f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            setPadding(dp(4), dp(10), dp(4), 0)
+        })
+
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = if (alreadyActive) "🔒 タイマーを再設定しますか？" else "🔒 本当に開始してよろしいでしょうか？",
+            subtitle = "時間と終了予定時刻をダブルチェックしてください",
+            contentView = container,
+            positiveLabel = if (alreadyActive) "この時間で再設定" else "開始する",
+            negativeLabel = "キャンセル",
+            onPositive = {
+                executeDetoxStart(totalSec)
+            }
+        )
+    }
+
+    private fun executeDetoxStart(totalSec: Long) {
         val currentUrl = webView.url?.trim().orEmpty()
         if (FocusDetoxStore.getWhitelist(this).isEmpty() && currentUrl.startsWith("http")) {
             val title = webView.title?.trim().orEmpty().ifEmpty { currentUrl }
