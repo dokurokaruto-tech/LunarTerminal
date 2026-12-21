@@ -671,6 +671,7 @@ class FocusBrowserActivity : AppCompatActivity() {
     private var nativeCooldownProgressBar: ProgressBar? = null
     private var nativeCooldownElapsedView: TextView? = null
     private var nativeCooldownRemainView: TextView? = null
+    private var nativeCooldownDetoxRemainView: TextView? = null
     private val cooldownTicker = object : Runnable {
         override fun run() {
             val mp = cooldownPlayer
@@ -2600,6 +2601,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         nativeCooldownProgressBar = null
         nativeCooldownElapsedView = null
         nativeCooldownRemainView = null
+        nativeCooldownDetoxRemainView = null
         runCatching { rootFrame.removeView(v) }
     }
 
@@ -2616,6 +2618,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
         nativeCooldownElapsedView?.text = formatTrackTime(posMs)
         nativeCooldownRemainView?.text = "-${formatTrackTime((durMs - posMs).coerceAtLeast(0L))}"
+        nativeCooldownDetoxRemainView?.text = formatDetoxCountdownJapanese(FocusDetoxStore.remainingMs(this))
     }
 
     private fun formatTrackTime(ms: Long): String {
@@ -2623,6 +2626,14 @@ class FocusBrowserActivity : AppCompatActivity() {
         val m = totalSec / 60L
         val s = totalSec % 60L
         return String.format(Locale.US, "%02d:%02d", m, s)
+    }
+
+    private fun formatDetoxCountdownJapanese(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return String.format(Locale.US, "本来の終了まで  %d時間 %02d分 %02d秒", h, m, s)
     }
 
     private fun completeCooldownDetoxUnlock() {
@@ -2809,6 +2820,25 @@ class FocusBrowserActivity : AppCompatActivity() {
             setOnClickListener { cancelCooldownPlayback(silent = true) }
         })
         content.addView(topBar)
+
+        val detoxRemainTv = TextView(this).apply {
+            text = formatDetoxCountdownJapanese(FocusDetoxStore.remainingMs(this@FocusBrowserActivity))
+            textSize = 12.5f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.argb(230, 255, 255, 255))
+            gravity = Gravity.CENTER
+            background = pillBg(Color.argb(34, 255, 255, 255), 99f, Color.argb(50, 255, 255, 255))
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(14)
+            }
+        }
+        nativeCooldownDetoxRemainView = detoxRemainTv
+        content.addView(detoxRemainTv)
 
         // Center square album artwork
         val artStage = FrameLayout(this).apply {
