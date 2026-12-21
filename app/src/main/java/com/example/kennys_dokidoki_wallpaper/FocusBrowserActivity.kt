@@ -35,6 +35,7 @@ import android.graphics.Canvas
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.util.Base64
 import java.io.ByteArrayOutputStream
@@ -154,6 +155,8 @@ object FocusDetoxStore {
     private const val KEY_SYNC_DIRTY = "sync_dirty_flag"
     private const val KEY_LAST_SYNC_MS = "sync_last_success_ms"
     private const val KEY_RECORD_PRESET = "video_record_quality_preset"
+    private const val KEY_RECORD_SAVE_TREE_URI = "video_record_save_tree_uri"
+    private const val KEY_RECORD_SAVE_FOLDER_LABEL = "video_record_save_folder_label"
     private const val KEY_NOTIFY_ON_FINISH = "detox_notify_on_finish"
     private const val KEY_DETOX_NOTIFIED = "detox_finish_notified"
     private const val KEY_COOLDOWN_TYPE = "detox_cooldown_audio_type"
@@ -436,6 +439,31 @@ object FocusDetoxStore {
         FocusVideoRecordService.PRESET_HIGH -> "高画質 HEVC (最大1080p)"
         FocusVideoRecordService.PRESET_ASMR -> "ASMR極小 HEVC (低動き圧縮＋高音質192k)"
         else -> "省容量バランス HEVC (最大720p・おすすめ)"
+    }
+
+    fun getRecordSaveTreeUri(context: Context): String {
+        return prefs(context).getString(KEY_RECORD_SAVE_TREE_URI, "").orEmpty().trim()
+    }
+
+    fun getRecordSaveFolderLabel(context: Context): String {
+        val uri = getRecordSaveTreeUri(context)
+        if (uri.isEmpty()) return "Downloads（標準）"
+        return prefs(context).getString(KEY_RECORD_SAVE_FOLDER_LABEL, "").orEmpty().trim()
+            .ifBlank { "選択済みフォルダ" }
+    }
+
+    fun setRecordSaveFolder(context: Context, treeUri: String, label: String) {
+        prefs(context).edit()
+            .putString(KEY_RECORD_SAVE_TREE_URI, treeUri.trim())
+            .putString(KEY_RECORD_SAVE_FOLDER_LABEL, label.trim())
+            .apply()
+    }
+
+    fun clearRecordSaveFolder(context: Context) {
+        prefs(context).edit()
+            .remove(KEY_RECORD_SAVE_TREE_URI)
+            .remove(KEY_RECORD_SAVE_FOLDER_LABEL)
+            .apply()
     }
 
     fun getHomeUrl(context: Context): String {
@@ -2355,6 +2383,9 @@ class FocusBrowserActivity : AppCompatActivity() {
 
     private var pendingRecordCrop: PendingVideoRecordCrop? = null
     private var recordCleanCssInjected: Boolean = false
+    private var browserTopBar: View? = null
+    private var recordFullscreenMode: Boolean = false
+    private var pendingAutoPlayTap: Boolean = false
     private var recordingFocusActive: Boolean = false
     private var recordingCropTopPx: Int = 0
     private var recordingCropBottomPx: Int = 0
@@ -2381,10 +2412,25 @@ class FocusBrowserActivity : AppCompatActivity() {
         val crop = pendingRecordCrop
         pendingRecordCrop = null
         if (result.resultCode != RESULT_OK || result.data == null || crop == null) {
+            exitRecordingFocusMode()
             Toast.makeText(this, "動画領域の録画をキャンセルしました", Toast.LENGTH_SHORT).show()
             return@registerForActivityResult
         }
         startFocusVideoRecordService(result.resultCode, result.data!!, crop)
+    }
+
+    private val recordFolderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        runCatching {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            contentResolver.takePersistableUriPermission(uri, flags)
+        }
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull().orEmpty()
+        val prettyLabel = docId.substringAfter(':', docId).trim('/').ifBlank { "選択済みフォルダ" }
+        FocusDetoxStore.setRecordSaveFolder(this, uri.toString(), prettyLabel)
+        Toast.makeText(this, "📁 録画の保存先を設定しました: $prettyLabel", Toast.LENGTH_SHORT).show()
     }
 
     private val sniffedMediaUrls = ConcurrentHashMap<String, DetectedMediaItem>()
@@ -4273,6 +4319,77 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun startAutoFullscreenVideoRecord(aspectRatio: Double, isIframe: Boolean) {
+            handler.post {
+                if (!::webView.isInitialized) return@post
+                val safeAspect = if (aspectRatio.isFinite() && aspectRatio in 0.3..3.5) aspectRatio else (16.0 / 9.0)
+                recordFullscreenMode = true
+                pendingAutoPlayTap = true
+
+                // Hide browser chrome & enter immersive fullscreen
+                browserTopBar?.visibility = View.GONE
+                if (::progressBar.isInitialized) progressBar.visibility = View.GONE
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    )
+
+                // Auto-rotate to match video aspect ratio (landscape video -> landscape fullscreen!)
+                requestedOrientation = when {
+                    safeAspect >= 1.15 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    safeAspect <= 0.88 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    else -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                }
+
+                // Wait for rotation & fullscreen relayout to settle, then compute exact centered video crop
+                handler.postDelayed({
+                    if (isFinishing || isDestroyed || !::webView.isInitialized) return@postDelayed
+                    val loc = IntArray(2)
+                    webView.getLocationOnScreen(loc)
+                    val vw = webView.width.coerceAtLeast(128)
+                    val vh = webView.height.coerceAtLeast(128)
+                    val viewAspect = vw.toDouble() / vh.toDouble()
+
+                    val cropW: Int
+                    val cropH: Int
+                    if (viewAspect > safeAspect) {
+                        cropH = vh
+                        cropW = (vh * safeAspect).toInt().coerceIn(64, vw)
+                    } else {
+                        cropW = vw
+                        cropH = (vw / safeAspect).toInt().coerceIn(64, vh)
+                    }
+                    val cropLeft = (loc[0] + (vw - cropW) / 2).coerceAtLeast(0)
+                    val cropTop = (loc[1] + (vh - cropH) / 2).coerceAtLeast(0)
+                    val title = webView.title?.takeIf { it.isNotBlank() }
+                        ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
+
+                    pendingRecordCrop = PendingVideoRecordCrop(
+                        leftPx = cropLeft,
+                        topPx = cropTop,
+                        widthPx = cropW,
+                        heightPx = cropH,
+                        autoStopSilence = true,
+                        lockVolume = false,
+                        title = title
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        ContextCompat.checkSelfPermission(
+                            this@FocusBrowserActivity,
+                            Manifest.permission.RECORD_AUDIO
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    } else {
+                        launchScreenCaptureIntent()
+                    }
+                }, 520L)
+            }
+        }
+
+        @JavascriptInterface
         fun onRecordedVideoEnded() {
             handler.post {
                 if (FocusVideoRecordService.isRecording) {
@@ -4315,10 +4432,45 @@ class FocusBrowserActivity : AppCompatActivity() {
             putExtra(FocusVideoRecordService.EXTRA_LOCK_VOLUME, crop.lockVolume)
             putExtra(FocusVideoRecordService.EXTRA_TITLE, crop.title)
             putExtra(FocusVideoRecordService.EXTRA_QUALITY_PRESET, FocusDetoxStore.getRecordPreset(this@FocusBrowserActivity))
+            putExtra(FocusVideoRecordService.EXTRA_SAVE_TREE_URI, FocusDetoxStore.getRecordSaveTreeUri(this@FocusBrowserActivity))
+            putExtra(FocusVideoRecordService.EXTRA_SAVE_FOLDER_LABEL, FocusDetoxStore.getRecordSaveFolderLabel(this@FocusBrowserActivity))
         }
         ContextCompat.startForegroundService(this, intent)
         enterRecordingFocusMode(crop, screenH)
         updateMediaBadge()
+        if (pendingAutoPlayTap) {
+            pendingAutoPlayTap = false
+            scheduleAutoPlayCenterTaps()
+        }
+    }
+
+    private fun dispatchWebViewCenterTap() {
+        if (!::webView.isInitialized) return
+        val cx = webView.width / 2f
+        val cy = webView.height / 2f
+        if (cx <= 10f || cy <= 10f) return
+        val now = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, cx, cy, 0)
+        val up = MotionEvent.obtain(now, now + 55L, MotionEvent.ACTION_UP, cx, cy, 0)
+        webView.dispatchTouchEvent(down)
+        webView.dispatchTouchEvent(up)
+        down.recycle()
+        up.recycle()
+    }
+
+    private fun scheduleAutoPlayCenterTaps() {
+        // 1st auto-tap after OS dialog fades (starts playback on paused/cross-origin iframe players)
+        handler.postDelayed({
+            if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
+                dispatchWebViewCenterTap()
+            }
+        }, 650L)
+        // 2nd auto-tap only if still silent/waiting (handles players with a cover/poster overlay)
+        handler.postDelayed({
+            if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
+                dispatchWebViewCenterTap()
+            }
+        }, 2400L)
     }
 
     private fun enterRecordingFocusMode(crop: PendingVideoRecordCrop, screenH: Int) {
@@ -4511,13 +4663,69 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingFocusDock = null
         recordingDockStatusView = null
         recordingDockSilenceBtn = null
+        if (recordFullscreenMode) {
+            recordFullscreenMode = false
+            browserTopBar?.visibility = View.VISIBLE
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        }
+        pendingAutoPlayTap = false
         if (::webView.isInitialized && recordCleanCssInjected) {
             recordCleanCssInjected = false
             webView.evaluateJavascript(
-                "(function(){var s=document.getElementById('__lunar_rec_clean_css');if(s)s.remove();document.querySelectorAll('video[data-lunar-had-controls]').forEach(function(v){v.controls=true;v.removeAttribute('data-lunar-had-controls');});})();",
+                "(function(){var s=document.getElementById('__lunar_rec_clean_css');if(s)s.remove();document.querySelectorAll('[data-lunar-rec-target]').forEach(function(el){el.removeAttribute('data-lunar-rec-target');});document.querySelectorAll('video[data-lunar-had-controls]').forEach(function(v){v.controls=true;v.removeAttribute('data-lunar-had-controls');});})();",
                 null
             )
         }
+    }
+
+    private fun showRecordFolderSettingsDialog() {
+        val hasCustom = FocusDetoxStore.getRecordSaveTreeUri(this).isNotEmpty()
+        val currentLabel = FocusDetoxStore.getRecordSaveFolderLabel(this)
+        val group = AppleMusicSettingsUi.cardGroup(this)
+        var dlgRef: androidx.appcompat.app.AppCompatDialog? = null
+
+        val pickRow = AppleMusicSettingsUi.actionRow(
+            context = this,
+            title = "📁 保存先フォルダを選ぶ",
+            subtitle = "現在の保存先: $currentLabel",
+            trailingValue = "選択",
+            accentColor = AppleMusicSettingsUi.COLOR_ACCENT,
+            showChevron = true
+        ) {
+            dlgRef?.dismiss()
+            runCatching {
+                recordFolderPickerLauncher.launch(null)
+            }.onFailure {
+                Toast.makeText(this, "フォルダ選択画面を開けませんでした", Toast.LENGTH_SHORT).show()
+            }
+        }
+        AppleMusicSettingsUi.addCardRow(this, group, pickRow, showDivider = hasCustom)
+
+        if (hasCustom) {
+            val resetRow = AppleMusicSettingsUi.actionRow(
+                context = this,
+                title = "↩️ 標準の保存先（Downloads）に戻す",
+                subtitle = "カスタムフォルダ指定を解除します",
+                trailingValue = "リセット",
+                accentColor = AppleMusicSettingsUi.COLOR_TEXT_SECONDARY,
+                showChevron = false
+            ) {
+                FocusDetoxStore.clearRecordSaveFolder(this)
+                Toast.makeText(this, "保存先を標準（Downloads）に戻しました", Toast.LENGTH_SHORT).show()
+                dlgRef?.dismiss()
+            }
+            AppleMusicSettingsUi.addCardRow(this, group, resetRow, showDivider = false)
+        }
+
+        dlgRef = AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "📁 録画データの保存先フォルダ",
+            subtitle = "エンコード・無音カット後の完成MP4のみ保存し、一時ファイルは自動削除します",
+            contentView = group,
+            positiveLabel = "閉じる",
+            negativeLabel = null
+        )
     }
 
     private fun showRecordPresetPickerDialog() {
@@ -4573,6 +4781,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         val autoJs = """
             (function(){
               var target = null;
+              var isIframe = false;
               var vids = Array.from(document.querySelectorAll('video'));
               for (var i = 0; i < vids.length; i++) {
                 var r = vids[i].getBoundingClientRect();
@@ -4587,24 +4796,37 @@ class FocusBrowserActivity : AppCompatActivity() {
                   if (ir.width >= 160 && ir.height >= 90 && area > bestArea) {
                     bestArea = area;
                     target = ifs[j];
+                    isIframe = true;
                   }
                 }
               }
               if (!target) {
                 return 'NOT_FOUND';
               }
-              try { target.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch(_) {}
 
-              // Hide player UI / seekbars on same-origin players
+              var origRect = target.getBoundingClientRect();
+              var aspect = (origRect.width > 0 && origRect.height > 0) ? (origRect.width / origRect.height) : (16 / 9);
+              if (!isIframe && target.videoWidth > 0 && target.videoHeight > 0) {
+                aspect = target.videoWidth / target.videoHeight;
+              }
+
+              // Expand target into Cinema Fullscreen & hide page/player chrome
               try {
+                document.querySelectorAll('[data-lunar-rec-target]').forEach(function(el){ el.removeAttribute('data-lunar-rec-target'); });
+                target.setAttribute('data-lunar-rec-target', '1');
                 var st = document.getElementById('__lunar_rec_clean_css');
                 if (!st) {
                   st = document.createElement('style');
                   st.id = '__lunar_rec_clean_css';
-                  st.textContent = '.vjs-control-bar,.vjs-big-play-button,.plyr__controls,.jw-controls,.ytp-chrome-bottom,.ytp-chrome-top,.ytp-gradient-bottom,.ytp-gradient-top,[class*="control-bar"],[class*="player-controls"]{opacity:0 !important;pointer-events:none !important;} video::-webkit-media-controls{display:none !important;}';
                   document.documentElement.appendChild(st);
                 }
-                if (target.tagName && target.tagName.toLowerCase() === 'video') {
+                st.textContent =
+                  'html,body{overflow:hidden !important;background:#000 !important;} ' +
+                  '[data-lunar-rec-target="1"]{position:fixed !important;top:0 !important;left:0 !important;right:0 !important;bottom:0 !important;width:100vw !important;height:100vh !important;max-width:none !important;max-height:none !important;min-width:100vw !important;min-height:100vh !important;margin:0 !important;padding:0 !important;border:0 !important;z-index:2147483640 !important;background:#000 !important;object-fit:contain !important;transform:none !important;} ' +
+                  '.vjs-control-bar,.vjs-big-play-button,.plyr__controls,.jw-controls,.ytp-chrome-bottom,.ytp-chrome-top,.ytp-gradient-bottom,.ytp-gradient-top,[class*="control-bar"],[class*="player-controls"]{opacity:0 !important;pointer-events:none !important;} ' +
+                  'video::-webkit-media-controls{display:none !important;}';
+
+                if (!isIframe) {
                   if (target.controls) {
                     target.setAttribute('data-lunar-had-controls', '1');
                     target.controls = false;
@@ -4618,13 +4840,9 @@ class FocusBrowserActivity : AppCompatActivity() {
                 }
               } catch(_) {}
 
-              setTimeout(function() {
-                var rect = target.getBoundingClientRect();
-                var dpr = window.devicePixelRatio || 1;
-                if (window.LunarPageShield && window.LunarPageShield.startVideoAreaRecord) {
-                  window.LunarPageShield.startVideoAreaRecord(rect.left, rect.top, rect.width, rect.height, dpr, true, false);
-                }
-              }, 160);
+              if (window.LunarPageShield && window.LunarPageShield.startAutoFullscreenVideoRecord) {
+                window.LunarPageShield.startAutoFullscreenVideoRecord(aspect, isIframe);
+              }
               return 'OK';
             })();
         """.trimIndent()
@@ -5488,6 +5706,7 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         // Top bar: badge + close button
         val topBar = LinearLayout(this).apply {
+            browserTopBar = this
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -6081,6 +6300,15 @@ class FocusBrowserActivity : AppCompatActivity() {
                     },
                     accentColor = AppleMusicSettingsUi.COLOR_GREEN,
                     onClick = { showRecordPresetPickerDialog() }
+                )
+            )
+            menuItems.add(
+                AppleMenuItem(
+                    title = "📁 録画の保存先フォルダ設定",
+                    subtitle = "現在: ${FocusDetoxStore.getRecordSaveFolderLabel(this)}（一時ファイルは自動削除）",
+                    badge = "FOLDER",
+                    accentColor = AppleMusicSettingsUi.COLOR_BLUE,
+                    onClick = { showRecordFolderSettingsDialog() }
                 )
             )
             menuItems.add(

@@ -37,6 +37,7 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -44,6 +45,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.view.Surface
 import android.widget.Toast
@@ -88,6 +90,8 @@ class FocusVideoRecordService : Service() {
         const val EXTRA_AUTO_HEADSET_VOL = "auto_headset_vol"
         const val EXTRA_TITLE = "title"
         const val EXTRA_QUALITY_PRESET = "quality_preset"
+        const val EXTRA_SAVE_TREE_URI = "save_tree_uri"
+        const val EXTRA_SAVE_FOLDER_LABEL = "save_folder_label"
         const val PRESET_BALANCED = "balanced"
         const val PRESET_HIGH = "high"
         const val PRESET_ASMR = "asmr"
@@ -156,6 +160,8 @@ class FocusVideoRecordService : Service() {
     private var serviceStartedMs = 0L
 
     private var qualityPreset: String = PRESET_BALANCED
+    private var saveTreeUriStr: String = ""
+    private var saveFolderLabel: String = "Downloads"
     private var activeCodecLabel: String = "HEVC"
     private var activeAudioBitrate: Int = 128_000
 
@@ -274,6 +280,16 @@ class FocusVideoRecordService : Service() {
             .take(40)
             .ifBlank { "LunarVideo" }
 
+        saveTreeUriStr = intent.getStringExtra(EXTRA_SAVE_TREE_URI).orEmpty().trim()
+        saveFolderLabel = intent.getStringExtra(EXTRA_SAVE_FOLDER_LABEL).orEmpty().trim().ifBlank { "Downloads" }
+        // Clean up any leftover temp files from an earlier interrupted recording
+        runCatching {
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith("lunar_rec_") && f.name.endsWith(".mp4")) {
+                    f.delete()
+                }
+            }
+        }
         qualityPreset = intent.getStringExtra(EXTRA_QUALITY_PRESET)?.trim()?.lowercase(Locale.US)
             ?.takeIf { it == PRESET_HIGH || it == PRESET_BALANCED || it == PRESET_ASMR }
             ?: PRESET_BALANCED
@@ -994,12 +1010,12 @@ class FocusVideoRecordService : Service() {
             }
 
             val sizeMb = fileToExport.length().toDouble() / (1024.0 * 1024.0)
-            val savedName = exportToDownloads(fileToExport)
+            val savedPath = exportToSaveDestination(fileToExport)
             runCatching { tmp.delete() }
             runCatching { trimmedFile?.delete() }
-            if (savedName != null) {
+            if (savedPath != null) {
                 val infoLine = String.format(Locale.US, "%s %.1fMB%s", activeCodecLabel, sizeMb, trimNote)
-                val msg = "$reason\n($infoLine)\n保存先: Downloads/$savedName"
+                val msg = "$reason\n($infoLine)\n保存先: $savedPath"
                 lastSavedEventMessage = msg
                 showToast(msg)
             } else {
@@ -1013,6 +1029,36 @@ class FocusVideoRecordService : Service() {
                 showToast("録画データが短すぎるため保存されませんでした")
             }
         }
+    }
+
+    private fun exportToSaveDestination(srcFile: File): String? {
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = "${recordTitle}_$ts.mp4"
+        val treeStr = saveTreeUriStr
+        if (treeStr.isNotEmpty()) {
+            val savedCustom = runCatching {
+                val treeUri = Uri.parse(treeStr)
+                val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                val createdUri = DocumentsContract.createDocument(
+                    contentResolver,
+                    parentDocUri,
+                    "video/mp4",
+                    fileName
+                ) ?: return@runCatching null
+                contentResolver.openOutputStream(createdUri)?.use { out ->
+                    FileInputStream(srcFile).use { input ->
+                        input.copyTo(out)
+                    }
+                } ?: return@runCatching null
+                "$saveFolderLabel/$fileName"
+            }.getOrNull()
+            if (savedCustom != null) {
+                return savedCustom
+            }
+        }
+        val fallbackName = exportToDownloads(srcFile)
+        return fallbackName?.let { "Downloads/$it" }
     }
 
     private fun exportToDownloads(srcFile: File): String? {
