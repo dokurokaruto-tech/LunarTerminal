@@ -4458,19 +4458,45 @@ class FocusBrowserActivity : AppCompatActivity() {
         up.recycle()
     }
 
+    private fun dispatchWebViewKey(keyCode: Int) {
+        if (!::webView.isInitialized) return
+        runCatching {
+            val now = SystemClock.uptimeMillis()
+            webView.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            webView.dispatchKeyEvent(KeyEvent(now, now + 30L, KeyEvent.ACTION_UP, keyCode, 0))
+        }
+    }
+
     private fun scheduleAutoPlayCenterTaps() {
-        // 1st auto-tap after OS dialog fades (starts playback on paused/cross-origin iframe players)
+        // 1. まず 0秒(先頭)へ頭出し（同一オリジンはJSで0秒済、iframeも '0' / Home キーで0秒へ戻す）
         handler.postDelayed({
-            if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
+            if (!FocusVideoRecordService.isRecording || !FocusVideoRecordService.isWaitingForPlayback) return@postDelayed
+            if (!FocusVideoRecordService.hasDetectedPlaybackAudio) {
+                // 停止中なら1回だけ中央タップしてフォーカス＆再生開始
+                dispatchWebViewCenterTap()
+                // 再生開始直後に 0 キー＆Home キーで0秒へ頭出し
+                handler.postDelayed({
+                    if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
+                        dispatchWebViewKey(KeyEvent.KEYCODE_0)
+                        dispatchWebViewKey(KeyEvent.KEYCODE_MOVE_HOME)
+                    }
+                }, 450L)
+            } else {
+                // すでに再生中なら余計なタップは一切せず（UIを起こさない）、キー入力だけで0秒へ戻す
+                dispatchWebViewKey(KeyEvent.KEYCODE_0)
+                dispatchWebViewKey(KeyEvent.KEYCODE_MOVE_HOME)
+            }
+        }, 550L)
+
+        // 2. 音声がまだ1度も検知されていない場合のみ、最大1回だけ追加タップ（再生中なら絶対タップしない！）
+        handler.postDelayed({
+            if (FocusVideoRecordService.isRecording &&
+                FocusVideoRecordService.isWaitingForPlayback &&
+                !FocusVideoRecordService.hasDetectedPlaybackAudio
+            ) {
                 dispatchWebViewCenterTap()
             }
-        }, 650L)
-        // 2nd auto-tap only if still silent/waiting (handles players with a cover/poster overlay)
-        handler.postDelayed({
-            if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
-                dispatchWebViewCenterTap()
-            }
-        }, 2400L)
+        }, 2600L)
     }
 
     private fun enterRecordingFocusMode(crop: PendingVideoRecordCrop, screenH: Int) {
@@ -4622,9 +4648,8 @@ class FocusBrowserActivity : AppCompatActivity() {
                     val shield = recordingTouchShieldView
                     if (shield != null && shield.visibility != View.VISIBLE) {
                         shield.visibility = View.VISIBLE
-                        // Auto-hide dock shortly after clean recording starts
-                        handler.removeCallbacks(recordingDockHideRunnable)
-                        handler.postDelayed(recordingDockHideRunnable, 2000L)
+                        // クリーン録画開始と同時にドックを即非表示にして映像への映り込みをゼロにする
+                        setRecordingDockVisible(false)
                     }
                     val sec = FocusVideoRecordService.elapsedSeconds()
                     val mm = sec / 60
@@ -4836,7 +4861,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                       window.LunarPageShield.onRecordedVideoEnded();
                     }
                   }, { once: true });
-                  try { if (target.ended || (target.paused && target.currentTime < 1.5)) { target.currentTime = 0; } target.play(); } catch(_) {}
+                  try { target.currentTime = 0; target.play(); } catch(_) {}
                 }
               } catch(_) {}
 

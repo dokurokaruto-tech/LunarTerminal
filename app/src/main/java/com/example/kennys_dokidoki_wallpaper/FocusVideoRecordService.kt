@@ -45,6 +45,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.view.Surface
@@ -61,6 +64,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlin.math.tanh
@@ -106,6 +110,10 @@ class FocusVideoRecordService : Service() {
 
         @Volatile
         var isWaitingForPlayback: Boolean = false
+            private set
+
+        @Volatile
+        var hasDetectedPlaybackAudio: Boolean = false
             private set
 
         @Volatile
@@ -166,6 +174,9 @@ class FocusVideoRecordService : Service() {
     private var activeAudioBitrate: Int = 128_000
 
     private val lumaSampleBuf: ByteBuffer = ByteBuffer.allocateDirect(4 * 4 * 4).order(ByteOrder.nativeOrder())
+    private val bottomBarSampleBuf: ByteBuffer = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder())
+    @Volatile private var prevBottomBarLuma: Double = -1.0
+    @Volatile private var bottomBarStableSinceMs: Long = 0L
     @Volatile private var lastLumaCheckMs: Long = 0L
     @Volatile private var isCurrentFrameBlack: Boolean = true
     @Volatile private var firstNonBlackPtsUs: Long = -1L
@@ -357,6 +368,9 @@ class FocusVideoRecordService : Service() {
             startTimeNs = System.nanoTime()
             lastLumaCheckMs = 0L
             isCurrentFrameBlack = true
+            prevBottomBarLuma = -1.0
+            bottomBarStableSinceMs = System.currentTimeMillis()
+            hasDetectedPlaybackAudio = false
             firstNonBlackPtsUs = -1L
             lastNonBlackPtsUs = -1L
             firstActiveAudioPtsUs = -1L
@@ -388,7 +402,7 @@ class FocusVideoRecordService : Service() {
                 // No audio track: open gate after 1.5s for dialog fade
                 mainHandler.postDelayed({ openRecordingGate() }, 1500L)
             }
-            showToast("録画待機中 (${outW}×${outH}) — 再生中なら自動で、停止中なら再生後にUIが消えてから開始します")
+            // 映像への映り込み防止のため待機中Toastは出さず、通知とフォーカスドックのみで状態を示す
         } catch (t: Throwable) {
             lastSavedEventMessage = "録画開始エラー: ${t.message}"
             showToast("録画開始に失敗しました: ${t.message}")
@@ -533,9 +547,9 @@ class FocusVideoRecordService : Service() {
                     if (rms > 110.0) {
                         if (!heardSound) {
                             heardSound = true
-                            // If audio was already playing within 900ms of start, wait 1.2s for OS dialog fade;
-                            // otherwise wait 3.6s so player UI / seekbar completely fades out before recording!
-                            val delayMs = if (nowMs - serviceStartedMs <= 900L) 1200L else 3600L
+                            hasDetectedPlaybackAudio = true
+                            // Allow 0:00 preroll & player UI/seekbar fade-out; GPU bottom-bar probe confirms UI vanished
+                            val delayMs = if (nowMs - serviceStartedMs <= 900L) 2000L else 2800L
                             scheduleSmartGateOpen(delayMs)
                         }
                         if (recordingGateOpen && wroteFirstKeyframe && gateBasePtsUs >= 0L) {
@@ -782,6 +796,28 @@ class FocusVideoRecordService : Service() {
                 if (firstNonBlackPtsUs < 0L) firstNonBlackPtsUs = relUs
                 lastNonBlackPtsUs = relUs
             }
+
+            // While waiting for clean start, probe bottom 4% strip (where player seekbar renders)
+            // Note: in OpenGL ES, y=0 is the BOTTOM edge of the video frame.
+            if (!recordingGateOpen && outW >= 32 && outH >= 32) {
+                bottomBarSampleBuf.clear()
+                val bx = (outW / 2 - 8).coerceAtLeast(0)
+                val by = (outH * 0.04f).toInt().coerceIn(2, outH - 2)
+                GLES20.glReadPixels(bx, by, 16, 1, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bottomBarSampleBuf)
+                var barSum = 0.0
+                for (p in 0 until 16) {
+                    val bIdx = p * 4
+                    val r = bottomBarSampleBuf.get(bIdx).toInt() and 0xFF
+                    val g = bottomBarSampleBuf.get(bIdx + 1).toInt() and 0xFF
+                    val b = bottomBarSampleBuf.get(bIdx + 2).toInt() and 0xFF
+                    barSum += 0.299 * r + 0.587 * g + 0.114 * b
+                }
+                val barLuma = barSum / 16.0
+                if (prevBottomBarLuma < 0.0 || abs(barLuma - prevBottomBarLuma) > 3.5) {
+                    bottomBarStableSinceMs = nowMs
+                }
+                prevBottomBarLuma = barLuma
+            }
         }
     }
 
@@ -884,6 +920,7 @@ class FocusVideoRecordService : Service() {
     private fun cleanupResources(saveFile: Boolean, reason: String) {
         isRecording = false
         isWaitingForPlayback = false
+        hasDetectedPlaybackAudio = false
         recordingGateOpen = false
         startedAtMs = 0L
         outputResolutionLabel = ""
@@ -1099,10 +1136,12 @@ class FocusVideoRecordService : Service() {
     }
 
     private fun scheduleSmartGateOpen(initialDelayMs: Long) {
-        val maxBlackWaitDeadlineMs = System.currentTimeMillis() + initialDelayMs + 2_200L
+        val maxWaitDeadlineMs = System.currentTimeMillis() + initialDelayMs + 2_800L
         fun checkAndOpen() {
             if (stopping.get() || recordingGateOpen || !isRecording) return
-            if (isCurrentFrameBlack && System.currentTimeMillis() < maxBlackWaitDeadlineMs) {
+            val now = System.currentTimeMillis()
+            val bottomBarSettled = (now - bottomBarStableSinceMs) >= 750L
+            if ((isCurrentFrameBlack || !bottomBarSettled) && now < maxWaitDeadlineMs) {
                 mainHandler.postDelayed({ checkAndOpen() }, 150L)
             } else {
                 openRecordingGate()
@@ -1220,7 +1259,32 @@ class FocusVideoRecordService : Service() {
             }
             videoCodec?.setParameters(params)
         }
-        showToast("🔴 クリーン録画を開始しました（終了で自動保存）")
+        // 映像へのToast映り込みを物理的にゼロにするため、画面表示は行わず短いバイブ＋通知更新のみ行う
+        vibrateSubtle(40L)
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification("🔴 クリーン録画中 (${outW}×${outH} $activeCodecLabel)"))
+        }
+    }
+
+    private fun vibrateSubtle(durationMs: Long) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator?.vibrate(
+                    VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                val v = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    v?.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
+                } else {
+                    @Suppress("DEPRECATION")
+                    v?.vibrate(durationMs)
+                }
+            }
+        }
     }
 
     private fun isHeadsetOrBluetoothConnected(am: AudioManager): Boolean {
