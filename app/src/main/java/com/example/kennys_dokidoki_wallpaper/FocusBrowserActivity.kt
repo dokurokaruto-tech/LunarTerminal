@@ -5,7 +5,13 @@ import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.os.Message
+import android.os.SystemClock
+import android.provider.Settings
+import android.webkit.ValueCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -86,11 +92,23 @@ object FocusDetoxStore {
     private const val PREFS_NAME = "lunar_focus_detox_prefs"
     private const val KEY_DETOX_ACTIVE = "detox_active"
     private const val KEY_DETOX_END_MS = "detox_end_ms"
+    private const val KEY_DETOX_END_ELAPSED_MS = "detox_end_elapsed_ms"
+    private const val KEY_DETOX_BOOT_COUNT = "detox_boot_count"
     private const val KEY_CURRENT_URL = "current_url"
     private const val KEY_WHITELIST_JSON = "whitelist_json"
 
+    @Volatile
+    private var cachedDetoxActive: Boolean? = null
+
+    @Volatile
+    var isFocusBrowserForeground: Boolean = false
+
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun currentBootCount(context: Context): Int = runCatching {
+        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+    }.getOrDefault(-1)
 
     fun startSession(
         context: Context,
@@ -111,11 +129,20 @@ object FocusDetoxStore {
         val endMs = if (detoxMinutes < 0) {
             getEndTimeMs(context)
         } else if (detoxMinutes > 0) {
-            val calculated = System.currentTimeMillis() + detoxMinutes.toLong() * 60_000L
-            editor.putBoolean(KEY_DETOX_ACTIVE, true).putLong(KEY_DETOX_END_MS, calculated)
+            val durMs = detoxMinutes.toLong() * 60_000L
+            val calculated = System.currentTimeMillis() + durMs
+            val endElapsed = SystemClock.elapsedRealtime() + durMs
+            editor.putBoolean(KEY_DETOX_ACTIVE, true)
+                .putLong(KEY_DETOX_END_MS, calculated)
+                .putLong(KEY_DETOX_END_ELAPSED_MS, endElapsed)
+                .putInt(KEY_DETOX_BOOT_COUNT, currentBootCount(context))
+            cachedDetoxActive = true
             calculated
         } else {
-            editor.putBoolean(KEY_DETOX_ACTIVE, false).putLong(KEY_DETOX_END_MS, 0L)
+            editor.putBoolean(KEY_DETOX_ACTIVE, false)
+                .putLong(KEY_DETOX_END_MS, 0L)
+                .putLong(KEY_DETOX_END_ELAPSED_MS, 0L)
+            cachedDetoxActive = false
             0L
         }
         editor.apply()
@@ -128,11 +155,16 @@ object FocusDetoxStore {
             return 0L
         }
         val clampedSec = totalSeconds.coerceIn(1L, 24L * 3600L)
-        val endMs = System.currentTimeMillis() + clampedSec * 1000L
+        val durMs = clampedSec * 1000L
+        val endMs = System.currentTimeMillis() + durMs
+        val endElapsed = SystemClock.elapsedRealtime() + durMs
         prefs(context).edit()
             .putBoolean(KEY_DETOX_ACTIVE, true)
             .putLong(KEY_DETOX_END_MS, endMs)
+            .putLong(KEY_DETOX_END_ELAPSED_MS, endElapsed)
+            .putInt(KEY_DETOX_BOOT_COUNT, currentBootCount(context))
             .apply()
+        cachedDetoxActive = true
         return endMs
     }
 
@@ -145,32 +177,63 @@ object FocusDetoxStore {
     }
 
     fun stopDetox(context: Context) {
+        cachedDetoxActive = false
         prefs(context).edit()
             .putBoolean(KEY_DETOX_ACTIVE, false)
             .putLong(KEY_DETOX_END_MS, 0L)
+            .putLong(KEY_DETOX_END_ELAPSED_MS, 0L)
             .apply()
     }
 
-    fun isDetoxActive(context: Context): Boolean {
+    /** AccessibilityService の高頻度イベント用・超軽量キャッシュ判定 */
+    fun isDetoxActiveFast(context: Context): Boolean {
+        val cached = cachedDetoxActive
+        if (cached != null) return cached
+        return isDetoxActive(context)
+    }
+
+    /** 同一ブート内は経過時間(elapsedRealtime)で判定し、システム時刻改ざんによる解除を防止 */
+    fun remainingMs(context: Context): Long {
         val p = prefs(context)
-        if (!p.getBoolean(KEY_DETOX_ACTIVE, false)) return false
-        val endMs = p.getLong(KEY_DETOX_END_MS, 0L)
-        if (endMs <= System.currentTimeMillis()) {
-            p.edit().putBoolean(KEY_DETOX_ACTIVE, false).putLong(KEY_DETOX_END_MS, 0L).apply()
-            return false
+        if (!p.getBoolean(KEY_DETOX_ACTIVE, false)) {
+            cachedDetoxActive = false
+            return 0L
         }
-        return true
+        val savedBoot = p.getInt(KEY_DETOX_BOOT_COUNT, -2)
+        val curBoot = currentBootCount(context)
+        val endElapsed = p.getLong(KEY_DETOX_END_ELAPSED_MS, 0L)
+        val endWall = p.getLong(KEY_DETOX_END_MS, 0L)
+
+        val rem = if (savedBoot >= 0 && curBoot == savedBoot && endElapsed > 0L) {
+            endElapsed - SystemClock.elapsedRealtime()
+        } else {
+            // 再起動後は壁時計から残りを算出し、新ブートの elapsedRealtime に再固定する
+            val wallRem = endWall - System.currentTimeMillis()
+            if (wallRem > 0L && curBoot >= 0) {
+                p.edit()
+                    .putLong(KEY_DETOX_END_ELAPSED_MS, SystemClock.elapsedRealtime() + wallRem)
+                    .putInt(KEY_DETOX_BOOT_COUNT, curBoot)
+                    .apply()
+            }
+            wallRem
+        }
+
+        if (rem <= 0L) {
+            stopDetox(context)
+            return 0L
+        }
+        cachedDetoxActive = true
+        return rem
+    }
+
+    fun isDetoxActive(context: Context): Boolean {
+        return remainingMs(context) > 0L
     }
 
     fun getEndTimeMs(context: Context): Long {
-        if (!isDetoxActive(context)) return 0L
-        return prefs(context).getLong(KEY_DETOX_END_MS, 0L)
-    }
-
-    fun remainingMs(context: Context): Long {
-        val end = getEndTimeMs(context)
-        if (end <= 0L) return 0L
-        return (end - System.currentTimeMillis()).coerceAtLeast(0L)
+        val rem = remainingMs(context)
+        if (rem <= 0L) return 0L
+        return System.currentTimeMillis() + rem
     }
 
     fun getCurrentUrl(context: Context): String {
@@ -340,6 +403,27 @@ object FocusDetoxStore {
  * - 通常時は自由なアドレスバーブラウジング＋埋め込み動画/音声強制抽出・PC版切替・JS実行・リンク抽出。
  * - デトックス開始時はホワイトリスト限定（ドメイン派生URL自動許可）＋端末ロックへシームレス切替。
  */
+/**
+ * 端末再起動後にもデトックス期間が残っていれば即座にタイマーを再固定し、
+ * ロック解除状態ならブラウザを前面へ復帰させるレシーバー。
+ */
+class FocusDetoxBootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED
+        ) {
+            return
+        }
+        runCatching {
+            if (FocusDetoxStore.isDetoxActive(context)) {
+                context.startActivity(FocusBrowserActivity.createLaunchIntent(context))
+            }
+        }
+    }
+}
+
 class FocusBrowserActivity : AppCompatActivity() {
 
     companion object {
@@ -394,6 +478,20 @@ class FocusBrowserActivity : AppCompatActivity() {
 
     private var mobileUserAgent: String = ""
     private var desktopMode: Boolean = false
+    private lateinit var fullscreenContainer: FrameLayout
+    private var customFullscreenView: View? = null
+    private var customFullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val cb = pendingFileChooserCallback
+        pendingFileChooserCallback = null
+        if (cb != null) {
+            val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+            cb.onReceiveValue(uris)
+        }
+    }
     private val sniffedMediaUrls = ConcurrentHashMap<String, DetectedMediaItem>()
 
     private val handler = Handler(Looper.getMainLooper())
@@ -414,6 +512,10 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (customFullscreenView != null) {
+                    exitFullscreenVideo()
+                    return
+                }
                 if (drawerOpen) {
                     closeDrawer()
                     return
@@ -462,12 +564,14 @@ class FocusBrowserActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        FocusDetoxStore.isFocusBrowserForeground = true
         updateDetoxUi()
         handler.removeCallbacks(ticker)
         handler.post(ticker)
     }
 
     override fun onPause() {
+        FocusDetoxStore.isFocusBrowserForeground = false
         super.onPause()
         handler.removeCallbacks(ticker)
     }
@@ -777,6 +881,8 @@ class FocusBrowserActivity : AppCompatActivity() {
             settings.displayZoomControls = false
             settings.mediaPlaybackRequiresUserGesture = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.setSupportMultipleWindows(true)
+            settings.javaScriptCanOpenWindowsAutomatically = true
             mobileUserAgent = settings.userAgentString.orEmpty()
 
             setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
@@ -884,6 +990,85 @@ class FocusBrowserActivity : AppCompatActivity() {
                         lockedTitleView.text = "🔒 $title"
                     }
                 }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val tempWebView = WebView(this@FocusBrowserActivity)
+                    tempWebView.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            v: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val popupUrl = request?.url?.toString().orEmpty()
+                            if (popupUrl.isNotEmpty()) {
+                                navigateToUrl(popupUrl)
+                            }
+                            runCatching { v?.destroy() }
+                            return true
+                        }
+                    }
+                    transport.webView = tempWebView
+                    resultMsg.sendToTarget()
+                    return true
+                }
+
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    if (view == null) {
+                        callback?.onCustomViewHidden()
+                        return
+                    }
+                    if (customFullscreenView != null) {
+                        exitFullscreenVideo()
+                    }
+                    customFullscreenView = view
+                    customFullscreenCallback = callback
+                    fullscreenContainer.removeAllViews()
+                    fullscreenContainer.addView(
+                        view,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    )
+                    fullscreenContainer.visibility = View.VISIBLE
+                    @Suppress("DEPRECATION")
+                    window.decorView.systemUiVisibility = (
+                        View.SYSTEM_UI_FLAG_FULLSCREEN or
+                            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        )
+                }
+
+                override fun onHideCustomView() {
+                    exitFullscreenVideo()
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    pendingFileChooserCallback?.onReceiveValue(null)
+                    pendingFileChooserCallback = filePathCallback
+                    val chooserIntent = runCatching { fileChooserParams?.createIntent() }.getOrNull()
+                        ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                    return runCatching {
+                        fileChooserLauncher.launch(chooserIntent)
+                        true
+                    }.getOrElse {
+                        pendingFileChooserCallback?.onReceiveValue(null)
+                        pendingFileChooserCallback = null
+                        false
+                    }
+                }
             }
         }
         mainColumn.addView(webView)
@@ -904,6 +1089,16 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         drawerPanel = buildSidebarDrawer()
         rootFrame.addView(drawerPanel)
+
+        fullscreenContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        rootFrame.addView(fullscreenContainer)
 
         return rootFrame
     }
@@ -1451,6 +1646,17 @@ class FocusBrowserActivity : AppCompatActivity() {
             if (desktopMode) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_TEXT_SECONDARY
         )
         updateDetoxStartButtonLabel()
+    }
+
+    private fun exitFullscreenVideo() {
+        val v = customFullscreenView ?: return
+        customFullscreenView = null
+        fullscreenContainer.removeView(v)
+        fullscreenContainer.visibility = View.GONE
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        runCatching { customFullscreenCallback?.onCustomViewHidden() }
+        customFullscreenCallback = null
     }
 
     private fun hideKeyboard(view: View) {

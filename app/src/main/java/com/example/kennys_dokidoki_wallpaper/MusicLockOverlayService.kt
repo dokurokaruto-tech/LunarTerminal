@@ -349,6 +349,7 @@ class MusicLockOverlayService : AccessibilityService() {
                 }
             }
             syncOverlayVisibility()
+            mainHandler.postDelayed({ runCatching { syncDetoxLock(null) } }, 350L)
         }
     }
 
@@ -1265,7 +1266,13 @@ class MusicLockOverlayService : AccessibilityService() {
         val p = pkg.trim().lowercase()
         val c = cls.trim().lowercase()
         if (p.isEmpty()) return true
-        if (p == packageName.lowercase()) return true
+        if (p == packageName.lowercase()) {
+            // デトックス中は FocusBrowserActivity（およびその上のダイアログ）のみ許可し、他画面への逃避を防ぐ
+            if (FocusDetoxStore.isFocusBrowserForeground || c.contains("focusbrowser")) {
+                return true
+            }
+            return false
+        }
         // 電話・緊急通報・通話UIは安全のため常に許可
         if (p.contains("incallui") || p.contains("dialer") || p.contains("telecom") ||
             p.contains("emergency") || p == "com.android.phone" || p.contains("cellbroadcast")
@@ -1288,6 +1295,10 @@ class MusicLockOverlayService : AccessibilityService() {
     }
 
     private fun syncDetoxLock(event: AccessibilityEvent?) {
+        if (!FocusDetoxStore.isDetoxActiveFast(this)) {
+            if (detoxBlockerView != null) removeDetoxBlocker()
+            return
+        }
         val pm = getSystemService(PowerManager::class.java)
         val km = getSystemService(KeyguardManager::class.java)
         val interactive = pm?.isInteractive == true
