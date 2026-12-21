@@ -43,6 +43,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Switch
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -169,6 +170,7 @@ internal object LunarTerminalUpdater {
     private const val PREFS_NAME = "lunar_terminal_updater_prefs"
     private const val KEY_GAS_TRIGGER_URL = "gas_sync_trigger_url"
     private const val KEY_GAS_PROXY_CONFIRMED_URL = "gas_status_proxy_confirmed_url"
+    private const val KEY_TOAST_ALERTS_ENABLED = "toast_alerts_enabled_v1"
     private const val KEY_CACHED_RELEASE_ETAG = "cached_release_etag"
     private const val KEY_CACHED_RELEASE_JSON = "cached_release_json"
     private const val KEY_CACHED_RUNS_ETAG = "cached_runs_etag"
@@ -277,6 +279,20 @@ internal object LunarTerminalUpdater {
             .getString(KEY_GAS_TRIGGER_URL, "")
             .orEmpty()
             .trim()
+    }
+
+    fun isToastAlertsEnabled(context: Context): Boolean {
+        return context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_TOAST_ALERTS_ENABLED, true)
+    }
+
+    fun setToastAlertsEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TOAST_ALERTS_ENABLED, enabled)
+            .apply()
     }
 
     fun saveGasTriggerUrl(context: Context, url: String) {
@@ -901,48 +917,61 @@ internal object LunarTerminalUpdater {
             clean,
             listOf("format" to "json", "includeStatus" to "1")
         )
-        runCatching {
-            val conn = openHttpFollowingRedirects(targetUrl, acceptHeader = "application/json", readTimeoutMs = 90_000)
-            try {
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                if (code !in 200..299) {
-                    return@runCatching GasBuildTriggerResult(false, "Cloud sync error (HTTP $code)")
-                }
-                val parsed = runCatching { JSONObject(body) }.getOrNull()
-                if (parsed != null) {
-                    val ok = parsed.optBoolean("ok", true)
-                    val msg = parsed.optString("message", "").ifBlank {
-                        parsed.optString("error", "Completed")
+        val maxAttempts = 2
+        var lastError: Throwable? = null
+        for (attempt in 1..maxAttempts) {
+            val attemptRes = runCatching {
+                val conn = openHttpFollowingRedirects(targetUrl, acceptHeader = "application/json", readTimeoutMs = 90_000)
+                try {
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    if (code !in 200..299) {
+                        return@runCatching GasBuildTriggerResult(false, "Cloud sync error (HTTP $code)")
                     }
-                    val count = parsed.optJSONArray("changedFiles")?.length() ?: 0
-                    val supportsProxy = parsed.optBoolean("supportsStatusProxy", false)
-                    if (ok) {
-                        persistGasProxySupport(clean, supportsProxy)
+                    val parsed = runCatching { JSONObject(body) }.getOrNull()
+                    if (parsed != null) {
+                        val ok = parsed.optBoolean("ok", true)
+                        val msg = parsed.optString("message", "").ifBlank {
+                            parsed.optString("error", "Completed")
+                        }
+                        val count = parsed.optJSONArray("changedFiles")?.length() ?: 0
+                        val supportsProxy = parsed.optBoolean("supportsStatusProxy", false)
+                        if (ok) {
+                            persistGasProxySupport(clean, supportsProxy)
+                        }
+                        val snapshot = parsed.optJSONObject("statusSnapshot")
+                            ?.takeIf { it.optBoolean("ok", false) }
+                            ?.let { parseGasStatusSnapshot(it) }
+                        snapshot?.latestRun?.let { persistRunsCache(null, it) }
+                        snapshot?.latestRelease?.let { persistReleaseCache(null, it) }
+                        GasBuildTriggerResult(
+                            ok = ok,
+                            message = msg,
+                            changedCount = count,
+                            supportsStatusProxy = supportsProxy,
+                            statusSnapshot = snapshot
+                        )
+                    } else {
+                        persistGasProxySupport(clean, false)
+                        GasBuildTriggerResult(true, "Sent change check request")
                     }
-                    val snapshot = parsed.optJSONObject("statusSnapshot")
-                        ?.takeIf { it.optBoolean("ok", false) }
-                        ?.let { parseGasStatusSnapshot(it) }
-                    snapshot?.latestRun?.let { persistRunsCache(null, it) }
-                    snapshot?.latestRelease?.let { persistReleaseCache(null, it) }
-                    GasBuildTriggerResult(
-                        ok = ok,
-                        message = msg,
-                        changedCount = count,
-                        supportsStatusProxy = supportsProxy,
-                        statusSnapshot = snapshot
-                    )
-                } else {
-                    persistGasProxySupport(clean, false)
-                    GasBuildTriggerResult(true, "Sent change check request")
+                } finally {
+                    conn.disconnect()
                 }
-            } finally {
-                conn.disconnect()
             }
-        }.getOrElse { err ->
-            GasBuildTriggerResult(false, "Network error: ${err.message ?: "Please check your connection"}")
+            if (attemptRes.isSuccess) {
+                return@withContext attemptRes.getOrThrow()
+            }
+            val err = attemptRes.exceptionOrNull()
+            if (err is CancellationException) throw err
+            lastError = err
+            if (attempt < maxAttempts) {
+                // アプリ切り替え直後の一時的なソケット切断・ネットワーク切替対策で1回だけ自動リトライ
+                delay(1_800L)
+            }
         }
+        GasBuildTriggerResult(false, "Network error: ${lastError?.message ?: "Please check your connection"}")
     }
 
     private val stagingInstallActive = AtomicBoolean(false)
@@ -1059,6 +1088,31 @@ internal object LunarTerminalUpdater {
         }
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * 更新結果をシステム通知＋（トグルON時）画面下部Toastポップアップで確実に知らせる。
+     * Androidの集中モード(DND)や通知オフ設定中でも、ToastがONなら画面下部に表示される。
+     */
+    private fun notifyUpdateOutcome(
+        appContext: Context,
+        title: String,
+        message: String,
+        isError: Boolean = false
+    ) {
+        postUpdateNotification(appContext, title, message)
+        if (isToastAlertsEnabled(appContext)) {
+            val prefix = if (isError) "⚠️ " else ""
+            val text = if (message.isNotBlank()) "$prefix$title
+$message" else "$prefix$title"
+            mainHandler.post {
+                runCatching {
+                    Toast.makeText(appContext.applicationContext, text, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     private fun postUpdateNotification(appContext: Context, title: String, message: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS)
@@ -1127,6 +1181,7 @@ internal object LunarTerminalUpdater {
         val savedGasUrl = getSavedGasTriggerUrl(appContext)
 
         backgroundJob = updaterScope.launch {
+            try {
             updateState {
                 it.copy(
                     busy = true,
@@ -1153,6 +1208,12 @@ internal object LunarTerminalUpdater {
                             step1Detail = "Skipped (Cloud Sync URL not configured)"
                         )
                     }
+                    notifyUpdateOutcome(
+                        appContext,
+                        "Cloud Sync URL 未設定",
+                        "更新画面下部の「Cloud Sync Settings」から GAS URL を設定してください。",
+                        isError = true
+                    )
                 } else {
                     updateState {
                         it.copy(
@@ -1186,6 +1247,13 @@ internal object LunarTerminalUpdater {
                                 step1Detail = summary
                             )
                         }
+                        if (pushedCount > 0) {
+                            notifyUpdateOutcome(
+                                appContext,
+                                "Drive 同期完了",
+                                "${pushedCount} 件の変更を反映し、クラウドビルドを開始しました。"
+                            )
+                        }
                     } else {
                         updateState {
                             it.copy(
@@ -1194,6 +1262,12 @@ internal object LunarTerminalUpdater {
                                 step1Detail = gasRes.message
                             )
                         }
+                        notifyUpdateOutcome(
+                            appContext,
+                            "Drive 同期エラー",
+                            gasRes.message,
+                            isError = true
+                        )
                     }
                     if (pushedCount > 0) {
                         updateState { it.copy(progressLabel = "Waiting for build to start…") }
@@ -1268,10 +1342,26 @@ internal object LunarTerminalUpdater {
                                 buildErrorLog = errLog
                             )
                         }
+                        if (includeDriveSync && pushedCount == 0) {
+                            notifyUpdateOutcome(
+                                appContext,
+                                "前回のビルドが失敗しています",
+                                "結果: ${runInfo.conclusion.ifBlank { runInfo.status }}（更新画面でログをコピーできます）",
+                                isError = true
+                            )
+                        }
                     }
                 }
-            }.onFailure {
+            }.onFailure { err ->
                 updateState { it.copy(step2State = StepState.WAITING, step2Detail = "Could not fetch build status") }
+                if (includeDriveSync) {
+                    notifyUpdateOutcome(
+                        appContext,
+                        "ビルド状況を取得できませんでした",
+                        err.message ?: "ネットワーク接続を確認してください。",
+                        isError = true
+                    )
+                }
             }
 
             // --- Step 3: 最新リリース確認 ---
@@ -1315,19 +1405,23 @@ internal object LunarTerminalUpdater {
                         step3Detail = errMsg
                     )
                 }
+                notifyUpdateOutcome(
+                    appContext,
+                    "更新確認に失敗しました",
+                    errMsg,
+                    isError = true
+                )
                 return@launch
             }
 
             val alreadyNewer = isRemoteNewer(localCode, initialRel.remoteBuildCode)
             if (alreadyNewer && !hasPendingNewerBuild) {
                 applyReadyReleaseState(initialRel)
-                if (includeDriveSync) {
-                    postUpdateNotification(
-                        appContext,
-                        "LunarTerminal Update Available",
-                        "${initialRel.title} is ready to install. Tap to open Update Center."
-                    )
-                }
+                notifyUpdateOutcome(
+                    appContext,
+                    "LunarTerminal 更新あり",
+                    "${initialRel.title} をインストールできます。タップして更新画面を開きます。"
+                )
                 return@launch
             }
 
@@ -1376,6 +1470,11 @@ internal object LunarTerminalUpdater {
                             step3Detail = "Latest published release: ${initialRel.title}"
                         )
                     }
+                    notifyUpdateOutcome(
+                        appContext,
+                        "LunarTerminal は最新です",
+                        "現在インストール済みバージョンが最新 (${initialRel.title}) です。"
+                    )
                 }
                 return@launch
             }
@@ -1470,10 +1569,10 @@ internal object LunarTerminalUpdater {
                 if (foundNewerThanBaseline && latestRel != null) {
                     updateState { it.copy(manualChecking = false) }
                     applyReadyReleaseState(latestRel)
-                    postUpdateNotification(
+                    notifyUpdateOutcome(
                         appContext,
-                        "New LunarTerminal Version Ready",
-                        "${latestRel.title} is ready to install. Tap to open Update Center."
+                        "新しい LunarTerminal の準備完了",
+                        "${latestRel.title} をインストールできます。タップして更新画面を開きます。"
                     )
                     return@launch
                 }
@@ -1515,10 +1614,11 @@ internal object LunarTerminalUpdater {
                             buildErrorLog = errLog
                         )
                     }
-                    postUpdateNotification(
+                    notifyUpdateOutcome(
                         appContext,
-                        "LunarTerminal Build Failed",
-                        "Tap to inspect and copy the error log."
+                        "LunarTerminal ビルド失敗",
+                        "タップしてエラーログを確認・コピーできます。",
+                        isError = true
                     )
                     return@launch
                 }
@@ -1543,6 +1643,39 @@ internal object LunarTerminalUpdater {
                     step2Detail = "Background monitoring stopped (you can check again)",
                     step3State = StepState.WAITING,
                     step3Detail = "No new APK has been published yet"
+                )
+            }
+            notifyUpdateOutcome(
+                appContext,
+                "更新のバックグラウンド監視が終了",
+                "6分の制限時間に達しました。ビルド継続中の可能性があるため、少し置いて再確認してください。",
+                isError = true
+            )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                updateState {
+                    it.copy(
+                        busy = false,
+                        polling = false,
+                        manualChecking = false,
+                        progress = 0,
+                        heroTitle = "Update Check Failed",
+                        heroSubtitle = msg,
+                        progressLabel = "Unexpected error",
+                        primaryLabel = "Check for Updates",
+                        primaryAccent = true,
+                        step1State = if (it.step1State == StepState.RUNNING) StepState.ERROR else it.step1State,
+                        step2State = if (it.step2State == StepState.RUNNING) StepState.ERROR else it.step2State,
+                        step3State = if (it.step3State == StepState.RUNNING) StepState.ERROR else it.step3State
+                    )
+                }
+                notifyUpdateOutcome(
+                    appContext,
+                    "更新確認中に予期しないエラー",
+                    msg,
+                    isError = true
                 )
             }
         }
@@ -2167,6 +2300,58 @@ internal object LunarTerminalUpdater {
         releaseNoteCard.addView(tvReleaseNoteTitle)
         releaseNoteCard.addView(tvReleaseNoteBody)
         body.addView(releaseNoteCard)
+
+        // === 3.5 集中モード対策: 画面下部ポップアップ通知 (Toast) トグル ===
+        val toastToggleCard = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = 16f * dp
+                setColor(COLOR_CARD)
+                setStroke((1 * dp).toInt().coerceAtLeast(1), COLOR_BORDER)
+            }
+            setPadding((16 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (12 * dp).toInt()
+            }
+        }
+        val toastLabelCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (12 * dp).toInt()
+            }
+        }
+        toastLabelCol.addView(TextView(context).apply {
+            text = "画面下部ポップアップ通知 (Toast)"
+            textSize = 13f
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+        })
+        toastLabelCol.addView(TextView(context).apply {
+            text = "集中モードや通知オフ中でも、成功・失敗を画面下部に表示します"
+            textSize = 11.5f
+            setTextColor(COLOR_TEXT_SECONDARY)
+            setPadding(0, (2 * dp).toInt(), 0, 0)
+        })
+        val swToastAlerts = Switch(context).apply {
+            isChecked = isToastAlertsEnabled(context)
+            setOnCheckedChangeListener { _, checked ->
+                setToastAlertsEnabled(context, checked)
+                val msg = if (checked) {
+                    "画面下部ポップアップ通知を ON にしました"
+                } else {
+                    "画面下部ポップアップ通知を OFF にしました"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+        toastToggleCard.addView(toastLabelCol)
+        toastToggleCard.addView(swToastAlerts)
+        toastToggleCard.setOnClickListener { swToastAlerts.isChecked = !swToastAlerts.isChecked }
+        body.addView(toastToggleCard)
 
         // === 4. ひかえめな管理リンク ===
         val footerRow = LinearLayout(context).apply {
