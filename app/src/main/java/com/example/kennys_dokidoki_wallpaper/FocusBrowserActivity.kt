@@ -1547,20 +1547,19 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
         detoxCard.addView(drawerDetoxStopBtn)
 
-        val notifyToggle = AppleMusicSettingsUi.toggleRow(
+        val (notifyToggleRow, _) = AppleMusicSettingsUi.toggleRow(
             context = this,
             title = "🔔 終了時に通知する",
             subtitle = "「デトックスが終わりました」を通知",
-            checked = FocusDetoxStore.isNotifyOnFinishEnabled(this)
+            initialChecked = FocusDetoxStore.isNotifyOnFinishEnabled(this)
         ) { checked ->
             FocusDetoxStore.setNotifyOnFinishEnabled(this, checked)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
         }
-        detoxCard.addView(notifyToggle)
+        notifyToggleRow.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) }
+        detoxCard.addView(notifyToggleRow)
 
         body.addView(detoxCard)
 
