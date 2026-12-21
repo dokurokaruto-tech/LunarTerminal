@@ -1,7 +1,12 @@
 package com.example.kennys_dokidoki_wallpaper
 
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.DownloadManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import androidx.core.app.NotificationCompat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -89,7 +94,7 @@ private data class DetectedMediaItem(
 )
 
 /**
- * Lunar パワーブラウザのブックマーク／デトックス用ホワイトリストと
+ * Lunar Browserのブックマーク／デトックス用ホワイトリストと
  * デトックス期間を端末へ永続化するストア。
  */
 object FocusDetoxStore {
@@ -100,6 +105,11 @@ object FocusDetoxStore {
     private const val KEY_DETOX_BOOT_COUNT = "detox_boot_count"
     private const val KEY_CURRENT_URL = "current_url"
     private const val KEY_WHITELIST_JSON = "whitelist_json"
+    private const val KEY_NOTIFY_ON_FINISH = "detox_notify_on_finish"
+    private const val KEY_DETOX_NOTIFIED = "detox_finish_notified"
+    const val ACTION_DETOX_EXPIRED = "com.example.kennys_dokidoki_wallpaper.ACTION_DETOX_EXPIRED"
+    private const val NOTIF_CHANNEL_ID = "lunar_browser_detox_channel"
+    private const val NOTIF_ID_DETOX_DONE = 26501
 
     @Volatile
     private var cachedDetoxActive: Boolean? = null
@@ -153,6 +163,76 @@ object FocusDetoxStore {
         return endMs
     }
 
+    fun isNotifyOnFinishEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_NOTIFY_ON_FINISH, true)
+
+    fun setNotifyOnFinishEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_NOTIFY_ON_FINISH, enabled).apply()
+    }
+
+    private fun finishAlarmPendingIntent(context: Context): PendingIntent {
+        val intent = Intent(context.applicationContext, FocusDetoxBootReceiver::class.java).apply {
+            action = ACTION_DETOX_EXPIRED
+        }
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+        return PendingIntent.getBroadcast(context.applicationContext, 26502, intent, flags)
+    }
+
+    fun scheduleFinishAlarm(context: Context, triggerAtWallMs: Long) {
+        runCatching {
+            val am = context.applicationContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pi = finishAlarmPendingIntent(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi)
+            } else {
+                am.set(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi)
+            }
+        }
+    }
+
+    fun cancelFinishAlarm(context: Context) {
+        runCatching {
+            val am = context.applicationContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            am.cancel(finishAlarmPendingIntent(context))
+        }
+    }
+
+    fun notifyDetoxFinishedIfEnabled(context: Context) {
+        val p = prefs(context)
+        if (p.getBoolean(KEY_DETOX_NOTIFIED, false)) return
+        p.edit().putBoolean(KEY_DETOX_NOTIFIED, true).apply()
+        if (!isNotifyOnFinishEnabled(context)) return
+        runCatching {
+            val appCtx = context.applicationContext
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    NOTIF_CHANNEL_ID,
+                    "Lunar Browser デトックス通知",
+                    NotificationManager.IMPORTANCE_HIGH
+                )
+                nm.createNotificationChannel(ch)
+            }
+            val openPi = PendingIntent.getActivity(
+                appCtx,
+                26503,
+                FocusBrowserActivity.createLaunchIntent(appCtx),
+                PendingIntent.FLAG_UPDATE_CURRENT or
+                    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            )
+            val notif = NotificationCompat.Builder(appCtx, NOTIF_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                .setContentTitle("Lunar Browser")
+                .setContentText("デトックスが終わりました")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(openPi)
+                .build()
+            nm.notify(NOTIF_ID_DETOX_DONE, notif)
+        }
+    }
+
     fun startDetoxSeconds(context: Context, totalSeconds: Long): Long {
         if (totalSeconds <= 0L) {
             stopDetox(context)
@@ -164,11 +244,13 @@ object FocusDetoxStore {
         val endElapsed = SystemClock.elapsedRealtime() + durMs
         prefs(context).edit()
             .putBoolean(KEY_DETOX_ACTIVE, true)
+            .putBoolean(KEY_DETOX_NOTIFIED, false)
             .putLong(KEY_DETOX_END_MS, endMs)
             .putLong(KEY_DETOX_END_ELAPSED_MS, endElapsed)
             .putInt(KEY_DETOX_BOOT_COUNT, currentBootCount(context))
             .apply()
         cachedDetoxActive = true
+        scheduleFinishAlarm(context, endMs)
         return endMs
     }
 
@@ -182,8 +264,10 @@ object FocusDetoxStore {
 
     fun stopDetox(context: Context) {
         cachedDetoxActive = false
+        cancelFinishAlarm(context)
         prefs(context).edit()
             .putBoolean(KEY_DETOX_ACTIVE, false)
+            .putBoolean(KEY_DETOX_NOTIFIED, true)
             .putLong(KEY_DETOX_END_MS, 0L)
             .putLong(KEY_DETOX_END_ELAPSED_MS, 0L)
             .apply()
@@ -223,6 +307,7 @@ object FocusDetoxStore {
         }
 
         if (rem <= 0L) {
+            notifyDetoxFinishedIfEnabled(context)
             stopDetox(context)
             return 0L
         }
@@ -424,7 +509,7 @@ object FocusDetoxStore {
 }
 
 /**
- * Lunar パワーブラウザ本体（Apple Music スタイル UI）。
+ * Lunar Browser本体（Apple Music スタイル UI）。
  *
  * - 左上ハンバーガー（☰）からスライドインするサイドバーに
  *   デトックス設定（時・分・秒スワイプホイール）、パワーコマンド、ホワイトリスト管理を集約。
@@ -438,6 +523,15 @@ object FocusDetoxStore {
 class FocusDetoxBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
+        if (action == FocusDetoxStore.ACTION_DETOX_EXPIRED) {
+            runCatching {
+                // remainingMs() が 0 以下なら自動で「デトックスが終わりました」通知を発火して終了する
+                if (FocusDetoxStore.remainingMs(context) <= 0L) {
+                    FocusDetoxStore.notifyDetoxFinishedIfEnabled(context)
+                }
+            }
+            return
+        }
         if (action != Intent.ACTION_BOOT_COMPLETED &&
             action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
             action != Intent.ACTION_MY_PACKAGE_REPLACED
@@ -446,6 +540,7 @@ class FocusDetoxBootReceiver : BroadcastReceiver() {
         }
         runCatching {
             if (FocusDetoxStore.isDetoxActive(context)) {
+                FocusDetoxStore.scheduleFinishAlarm(context, FocusDetoxStore.getEndTimeMs(context))
                 context.startActivity(FocusBrowserActivity.createLaunchIntent(context))
             }
         }
@@ -1434,6 +1529,21 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
         detoxCard.addView(drawerDetoxStopBtn)
 
+        val notifyToggle = AppleMusicSettingsUi.toggleRow(
+            context = this,
+            title = "🔔 終了時に通知する",
+            subtitle = "「デトックスが終わりました」を通知",
+            checked = FocusDetoxStore.isNotifyOnFinishEnabled(this)
+        ) { checked ->
+            FocusDetoxStore.setNotifyOnFinishEnabled(this, checked)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        detoxCard.addView(notifyToggle)
+
         body.addView(detoxCard)
 
         // ═══════════════════════════════════════════════════════════════
@@ -1671,6 +1781,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             .put("currentTitle", if (::webView.isInitialized) webView.title.orEmpty() else "")
             .put("desktopMode", desktopMode)
             .put("detoxActive", detoxActive)
+            .put("notifyOnFinish", FocusDetoxStore.isNotifyOnFinishEnabled(this))
             .put("remainingMs", remMs)
             .put("remainingText", FocusDetoxStore.formatRemaining(remMs))
             .put("whitelist", wlArr)
@@ -1763,6 +1874,13 @@ class FocusBrowserActivity : AppCompatActivity() {
         @JavascriptInterface
         fun stopDetox() {
             handler.post { triggerDevDetoxUnlock() }
+        }
+
+        @JavascriptInterface
+        fun setNotifyOnFinish(enabled: Boolean) {
+            handler.post {
+                FocusDetoxStore.setNotifyOnFinishEnabled(this@FocusBrowserActivity, enabled)
+            }
         }
 
         @JavascriptInterface
@@ -2410,7 +2528,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
                 .ifBlank { "lunar_media_${System.currentTimeMillis()}" }
             req.setTitle(fileName)
-            req.setDescription("Lunar パワーブラウザからダウンロード")
+            req.setDescription("Lunar Browserからダウンロード")
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager

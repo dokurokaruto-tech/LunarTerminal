@@ -310,6 +310,7 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="com.example.kennys_dokidoki_wallpaper.ACTION_DETOX_EXPIRED" />
             </intent-filter>
         </receiver>
 
