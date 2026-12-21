@@ -1,6 +1,9 @@
 package com.example.kennys_dokidoki_wallpaper
 
 import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -8,19 +11,27 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -33,7 +44,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class FocusWhitelistEntry(
     val title: String,
@@ -53,9 +66,16 @@ data class FocusWhitelistEntry(
     }
 }
 
+private data class DetectedMediaItem(
+    val url: String,
+    val kind: String,
+    val source: String,
+    val detail: String = ""
+)
+
 /**
- * 集中デトックスブラウザの許可URLリストとデトックス期間を端末へ永続化するストア。
- * SharedPreferences に終了時刻を保存するため、アプリ終了や再起動をまたいでも状態が維持される。
+ * Lunar パワーブラウザのブックマーク／デトックス用ホワイトリストと
+ * デトックス期間を端末へ永続化するストア。
  */
 object FocusDetoxStore {
     private const val PREFS_NAME = "lunar_focus_detox_prefs"
@@ -76,8 +96,12 @@ object FocusDetoxStore {
         val cleanUrl = startUrl.trim()
         val p = prefs(context)
         val editor = p.edit()
-            .putString(KEY_CURRENT_URL, cleanUrl)
-            .putString(KEY_WHITELIST_JSON, whitelistJson)
+        if (cleanUrl.isNotEmpty()) {
+            editor.putString(KEY_CURRENT_URL, cleanUrl)
+        }
+        if (whitelistJson.isNotBlank()) {
+            editor.putString(KEY_WHITELIST_JSON, whitelistJson)
+        }
         val endMs = if (detoxMinutes < 0) {
             getEndTimeMs(context)
         } else if (detoxMinutes > 0) {
@@ -89,6 +113,19 @@ object FocusDetoxStore {
             0L
         }
         editor.apply()
+        return endMs
+    }
+
+    fun startDetoxOnly(context: Context, detoxMinutes: Int): Long {
+        if (detoxMinutes <= 0) {
+            stopDetox(context)
+            return 0L
+        }
+        val endMs = System.currentTimeMillis() + detoxMinutes.toLong() * 60_000L
+        prefs(context).edit()
+            .putBoolean(KEY_DETOX_ACTIVE, true)
+            .putLong(KEY_DETOX_END_MS, endMs)
+            .apply()
         return endMs
     }
 
@@ -145,6 +182,23 @@ object FocusDetoxStore {
         return out
     }
 
+    fun addWhitelistEntry(context: Context, entry: FocusWhitelistEntry) {
+        val current = getWhitelist(context).toMutableList()
+        if (current.none { it.url.equals(entry.url, ignoreCase = true) }) {
+            current.add(entry)
+            val arr = JSONArray()
+            current.forEach { e ->
+                arr.put(
+                    JSONObject()
+                        .put("title", e.title)
+                        .put("url", e.url)
+                        .put("matchMode", e.matchMode)
+                )
+            }
+            prefs(context).edit().putString(KEY_WHITELIST_JSON, arr.toString()).apply()
+        }
+    }
+
     fun toStatusJson(context: Context): JSONObject {
         val active = isDetoxActive(context)
         val endMs = if (active) getEndTimeMs(context) else 0L
@@ -171,9 +225,13 @@ object FocusDetoxStore {
 
         val entries = getWhitelist(context)
         if (entries.isEmpty()) {
-            // 万一ホワイトリスト空でも現在URLと完全一致なら許可
             val cur = getCurrentUrl(context)
-            return cur.isNotEmpty() && matchesEntry(targetHost, targetPath, targetUri.query, FocusWhitelistEntry(cur, cur, FocusWhitelistEntry.MATCH_EXACT))
+            return cur.isNotEmpty() && matchesEntry(
+                targetHost,
+                targetPath,
+                targetUri.query,
+                FocusWhitelistEntry(cur, cur, FocusWhitelistEntry.MATCH_EXACT)
+            )
         }
         return entries.any { entry -> matchesEntry(targetHost, targetPath, targetUri.query, entry) }
     }
@@ -232,13 +290,19 @@ object FocusDetoxStore {
 }
 
 /**
- * 事前登録されたホワイトリスト URL のみを閲覧できる集中専用ブラウザ。
- * デトックス期間中は他アプリ・ホーム画面への離脱をユーザー補助サービス側と連携して抑止する。
+ * 自分専用の多機能パワーブラウザ（Lunar パワーブラウザ）。
+ * 通常時はアドレスバーで自由に閲覧でき、埋め込み動画・音声の強制抽出、PC版表示切替、
+ * 任意JSコマンド実行などの拡張ツールを備える。
+ * デトックスモードをオンにすると、事前登録したホワイトリストURLのみ閲覧可能になり、
+ * 他アプリ・ホーム画面への離脱をユーザー補助サービス連携でロックする。
  */
 class FocusBrowserActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_START_URL = "extra_start_url"
+        private const val DEFAULT_HOME_URL = "https://www.google.com/"
+        private const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
         fun createLaunchIntent(context: Context, url: String? = null): Intent {
             return Intent(context, FocusBrowserActivity::class.java).apply {
@@ -255,23 +319,29 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val sniffedMedia = ConcurrentHashMap<String, DetectedMediaItem>()
+
     private lateinit var topBar: LinearLayout
-    private lateinit var titleView: TextView
+    private lateinit var urlInput: EditText
+    private lateinit var lockedTitleView: TextView
     private lateinit var timerBadge: TextView
-    private lateinit var whitelistBtn: TextView
     private lateinit var actionBtn: TextView
     private lateinit var backBtn: TextView
     private lateinit var forwardBtn: TextView
     private lateinit var reloadBtn: TextView
-    private lateinit var hostLabel: TextView
+    private lateinit var whitelistBtn: TextView
+    private lateinit var toolsBtn: TextView
+    private lateinit var mediaCountBadge: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var webView: WebView
 
-    private var wasDetoxActive = false
+    private var defaultUserAgent: String = ""
+    private var desktopMode: Boolean = false
+    private var wasDetoxActive: Boolean = false
 
     private val tickerRunnable = object : Runnable {
         override fun run() {
-            updateDetoxBar()
+            updateDetoxUi()
             mainHandler.postDelayed(this, 1000L)
         }
     }
@@ -301,18 +371,20 @@ class FocusBrowserActivity : AppCompatActivity() {
         })
 
         wasDetoxActive = FocusDetoxStore.isDetoxActive(this)
-        updateDetoxBar()
+        updateDetoxUi()
 
         val initialUrl = intent?.getStringExtra(EXTRA_START_URL)?.trim().orEmpty()
             .ifBlank { FocusDetoxStore.getCurrentUrl(this) }
-            .ifBlank { FocusDetoxStore.getWhitelist(this).firstOrNull()?.url.orEmpty() }
+            .ifBlank {
+                if (wasDetoxActive) {
+                    FocusDetoxStore.getWhitelist(this).firstOrNull()?.url.orEmpty()
+                } else {
+                    DEFAULT_HOME_URL
+                }
+            }
+            .ifBlank { DEFAULT_HOME_URL }
 
-        if (initialUrl.isNotEmpty()) {
-            loadWhitelistedUrl(initialUrl)
-        } else {
-            Toast.makeText(this, "開ける許可URLが登録されていません", Toast.LENGTH_SHORT).show()
-            finish()
-        }
+        navigateToUrl(initialUrl)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -320,9 +392,9 @@ class FocusBrowserActivity : AppCompatActivity() {
         setIntent(intent)
         val nextUrl = intent.getStringExtra(EXTRA_START_URL)?.trim().orEmpty()
         wasDetoxActive = FocusDetoxStore.isDetoxActive(this)
-        updateDetoxBar()
+        updateDetoxUi()
         if (nextUrl.isNotEmpty() && nextUrl != webView.url) {
-            loadWhitelistedUrl(nextUrl)
+            navigateToUrl(nextUrl)
         }
     }
 
@@ -376,41 +448,75 @@ class FocusBrowserActivity : AppCompatActivity() {
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#161923"))
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(topBar) { v, insets ->
             val topInset = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
-            v.setPadding(dp(12), topInset + dp(8), dp(12), dp(8))
+            v.setPadding(dp(10), topInset + dp(8), dp(10), dp(8))
             insets
         }
 
-        // Row 1: Title + Timer + Whitelist switcher + DEV Unlock / Close
+        // Row 1: Editable URL bar (Normal) OR Locked title (Detox) + Timer + DEV Unlock / Close
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        titleView = TextView(this).apply {
-            text = "Focus Browser"
+        urlInput = EditText(this).apply {
+            hint = "URL または検索ワードを入力..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.parseColor("#F1F5F9"))
+            textSize = 13f
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_GO
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            background = pillBg(Color.parseColor("#0B0E15"), 10, Color.parseColor("#2A3245"))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnEditorActionListener { v, actionId, event ->
+                val isGo = actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_DONE ||
+                    (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                if (isGo) {
+                    val query = v.text?.toString().orEmpty().trim()
+                    if (query.isNotEmpty()) {
+                        navigateFromAddressBar(query)
+                    }
+                    hideKeyboard(v)
+                    v.clearFocus()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        row1.addView(urlInput)
+
+        lockedTitleView = TextView(this).apply {
+            text = "🔒 許可URLのみ閲覧可能"
             setTextColor(Color.parseColor("#F5F7FA"))
-            textSize = 14f
+            textSize = 13f
             setTypeface(null, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(6)
             }
         }
-        row1.addView(titleView)
+        row1.addView(lockedTitleView)
 
         timerBadge = TextView(this).apply {
-            text = "FREE"
-            setTextColor(Color.parseColor("#93C5FD"))
+            text = "🔒 00:00"
+            setTextColor(Color.parseColor("#FCA5A5"))
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
-            background = pillBg(Color.parseColor("#1E293B"), 99, Color.parseColor("#334155"))
+            background = pillBg(Color.parseColor("#450A0A"), 99, Color.parseColor("#EF4444"))
             setPadding(dp(8), dp(4), dp(8), dp(4))
+            visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -420,35 +526,18 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
         row1.addView(timerBadge)
 
-        whitelistBtn = TextView(this).apply {
-            text = "一覧"
+        actionBtn = TextView(this).apply {
+            text = "✕"
             setTextColor(Color.WHITE)
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
-            background = pillBg(Color.parseColor("#2563EB"), 10)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(6)
-            }
-            setOnClickListener { showWhitelistPickerDialog() }
-        }
-        row1.addView(whitelistBtn)
-
-        actionBtn = TextView(this).apply {
-            text = "閉じる"
-            setTextColor(Color.WHITE)
-            textSize = 11f
-            setTypeface(null, Typeface.BOLD)
             background = pillBg(Color.parseColor("#334155"), 10)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener {
                 if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) {
                     FocusDetoxStore.stopDetox(this@FocusBrowserActivity)
                     wasDetoxActive = false
-                    updateDetoxBar()
+                    updateDetoxUi()
                     Toast.makeText(
                         this@FocusBrowserActivity,
                         "【DEV】デトックスロックを解除しました",
@@ -462,7 +551,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         row1.addView(actionBtn)
         topBar.addView(row1)
 
-        // Row 2: Back / Forward / Reload + current host indicator
+        // Row 2: Nav buttons + Whitelist/Bookmarks + Power Tools (Video Extract, JS, Desktop, Detox)
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -474,13 +563,14 @@ class FocusBrowserActivity : AppCompatActivity() {
             }
         }
 
-        fun navButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        fun navButton(label: String, bgHex: String = "#222736", onClick: () -> Unit): TextView = TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 14f
+            setTextColor(Color.parseColor("#F1F5F9"))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
-            background = pillBg(Color.parseColor("#222736"), 8)
-            setPadding(dp(10), dp(3), dp(10), dp(3))
+            background = pillBg(Color.parseColor(bgHex), 8)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -497,17 +587,36 @@ class FocusBrowserActivity : AppCompatActivity() {
         row2.addView(forwardBtn)
         row2.addView(reloadBtn)
 
-        hostLabel = TextView(this).apply {
-            text = "許可URLのみ閲覧可能"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 11f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(4)
-            }
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
-        row2.addView(hostLabel)
+        row2.addView(spacer)
+
+        mediaCountBadge = TextView(this).apply {
+            text = "🎬 0"
+            setTextColor(Color.parseColor("#86EFAC"))
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            background = pillBg(Color.parseColor("#14532D"), 8, Color.parseColor("#22C55E"))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener { runMediaExtractorCommand() }
+        }
+        row2.addView(mediaCountBadge)
+
+        whitelistBtn = navButton("★ 一覧", "#1E3A8A") { showWhitelistPickerDialog() }
+        row2.addView(whitelistBtn)
+
+        toolsBtn = navButton("⚡ ツール", "#7C3AED") { showPowerToolsDialog() }
+        (toolsBtn.layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        row2.addView(toolsBtn)
+
         topBar.addView(row2)
         root.addView(topBar)
 
@@ -539,32 +648,71 @@ class FocusBrowserActivity : AppCompatActivity() {
                 displayZoomControls = false
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                defaultUserAgent = userAgentString
             }
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity) &&
+                    !FocusDetoxStore.isUrlAllowed(this@FocusBrowserActivity, url)
+                ) {
+                    Toast.makeText(this@FocusBrowserActivity, "デトックス中は許可外のダウンロードをブロックします", Toast.LENGTH_SHORT).show()
+                    return@setDownloadListener
+                }
+                enqueueDownload(url, userAgent, contentDisposition, mimeType)
+            }
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val targetUrl = request?.url?.toString().orEmpty()
-                    if (FocusDetoxStore.isUrlAllowed(this@FocusBrowserActivity, targetUrl)) {
+                    val scheme = request?.url?.scheme?.lowercase(Locale.US).orEmpty()
+                    if (FocusDetoxStore.isDetoxActive(this@FocusBrowserActivity)) {
+                        if (FocusDetoxStore.isUrlAllowed(this@FocusBrowserActivity, targetUrl)) {
+                            return false
+                        }
+                        Toast.makeText(
+                            this@FocusBrowserActivity,
+                            "デトックス中：許可リスト外のURLはブロックされました",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return true
+                    }
+                    // 通常モード: http/https はそのまま WebView 内で開く（外部アプリへの意図しない遷移は抑止）
+                    if (scheme == "http" || scheme == "https" || targetUrl.equals("about:blank", ignoreCase = true)) {
                         return false
                     }
-                    Toast.makeText(
-                        this@FocusBrowserActivity,
-                        "許可リスト外のURLはブロックされました",
-                        Toast.LENGTH_SHORT
-                    ).show()
                     return true
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val reqUrl = request?.url?.toString().orEmpty()
+                    if (reqUrl.isNotEmpty()) {
+                        inspectNetworkMediaUrl(reqUrl)
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    sniffedMedia.clear()
+                    updateMediaBadge()
+                    if (!url.isNullOrBlank() && !urlInput.hasFocus()) {
+                        urlInput.setText(url)
+                    }
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (!url.isNullOrBlank()) {
                         FocusDetoxStore.setCurrentUrl(this@FocusBrowserActivity, url)
-                        hostLabel.text = "🔒 " + (runCatching { Uri.parse(url).host }.getOrNull() ?: url)
-                    }
-                    val pageTitle = view?.title?.trim().orEmpty()
-                    if (pageTitle.isNotEmpty()) {
-                        titleView.text = pageTitle
+                        if (!urlInput.hasFocus()) {
+                            urlInput.setText(url)
+                        }
+                        val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty()
+                        val pageTitle = view?.title?.trim().orEmpty()
+                        lockedTitleView.text = if (pageTitle.isNotEmpty()) "🔒 $pageTitle" else "🔒 $host"
                     }
                     updateNavButtons()
                 }
@@ -581,7 +729,9 @@ class FocusBrowserActivity : AppCompatActivity() {
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     val t = title?.trim().orEmpty()
-                    if (t.isNotEmpty()) titleView.text = t
+                    if (t.isNotEmpty()) {
+                        lockedTitleView.text = "🔒 $t"
+                    }
                 }
             }
         }
@@ -593,13 +743,35 @@ class FocusBrowserActivity : AppCompatActivity() {
         return root
     }
 
-    private fun loadWhitelistedUrl(url: String) {
-        if (!FocusDetoxStore.isUrlAllowed(this, url)) {
-            Toast.makeText(this, "許可リスト外のURLは開けません", Toast.LENGTH_SHORT).show()
+    private fun hideKeyboard(view: View) {
+        runCatching {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        }
+    }
+
+    private fun navigateFromAddressBar(rawInput: String) {
+        if (FocusDetoxStore.isDetoxActive(this)) {
+            Toast.makeText(this, "デトックス中はアドレスバー入力はロックされています", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val trimmed = rawInput.trim()
+        val url = when {
+            trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            !trimmed.contains(" ") && trimmed.contains(".") -> "https://$trimmed"
+            else -> "https://www.google.com/search?q=" + URLEncoder.encode(trimmed, "UTF-8")
+        }
+        navigateToUrl(url)
+    }
+
+    private fun navigateToUrl(url: String) {
+        if (FocusDetoxStore.isDetoxActive(this) && !FocusDetoxStore.isUrlAllowed(this, url)) {
+            Toast.makeText(this, "デトックス中：許可リスト外のURLは開けません", Toast.LENGTH_SHORT).show()
             return
         }
         FocusDetoxStore.setCurrentUrl(this, url)
-        hostLabel.text = "🔒 " + (runCatching { Uri.parse(url).host }.getOrNull() ?: url)
+        urlInput.setText(url)
         webView.loadUrl(url)
         updateNavButtons()
     }
@@ -609,51 +781,444 @@ class FocusBrowserActivity : AppCompatActivity() {
         forwardBtn.alpha = if (webView.canGoForward()) 1f else 0.35f
     }
 
-    private fun updateDetoxBar() {
+    private fun updateDetoxUi() {
         val active = FocusDetoxStore.isDetoxActive(this)
         if (wasDetoxActive && !active) {
-            Toast.makeText(this, "デトックス期間が終了しました！お疲れ様でした", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "デトックス期間が終了しました！通常ブラウザへ戻りました", Toast.LENGTH_LONG).show()
         }
         wasDetoxActive = active
 
         if (active) {
             val rem = FocusDetoxStore.formatRemaining(FocusDetoxStore.remainingMs(this))
+            urlInput.visibility = View.GONE
+            lockedTitleView.visibility = View.VISIBLE
+            timerBadge.visibility = View.VISIBLE
             timerBadge.text = "🔒 $rem"
-            timerBadge.setTextColor(Color.parseColor("#FCA5A5"))
-            timerBadge.background = pillBg(Color.parseColor("#450A0A"), 99, Color.parseColor("#EF4444"))
             actionBtn.text = "DEV解除"
             actionBtn.background = pillBg(Color.parseColor("#D97706"), 10)
         } else {
-            timerBadge.text = "FREE"
-            timerBadge.setTextColor(Color.parseColor("#93C5FD"))
-            timerBadge.background = pillBg(Color.parseColor("#1E293B"), 99, Color.parseColor("#334155"))
-            actionBtn.text = "閉じる"
+            urlInput.visibility = View.VISIBLE
+            lockedTitleView.visibility = View.GONE
+            timerBadge.visibility = View.GONE
+            actionBtn.text = "✕"
             actionBtn.background = pillBg(Color.parseColor("#334155"), 10)
+        }
+    }
+
+    // --- Network Media Sniffer (Passive) ---
+
+    private fun inspectNetworkMediaUrl(url: String) {
+        val lower = url.lowercase(Locale.US)
+        if (lower.startsWith("data:") || lower.startsWith("about:")) return
+        val pathOnly = lower.substringBefore('?').substringBefore('#')
+        val kind = when {
+            pathOnly.endsWith(".mp4") || lower.contains("mime=video%2fmp4") || lower.contains("mime=video/mp4") -> "MP4"
+            pathOnly.endsWith(".m3u8") || lower.contains(".m3u8?") -> "HLS (m3u8)"
+            pathOnly.endsWith(".webm") || lower.contains("mime=video%2fwebm") -> "WEBM"
+            pathOnly.endsWith(".mov") || pathOnly.endsWith(".m4v") -> "VIDEO"
+            pathOnly.endsWith(".mpd") -> "DASH (mpd)"
+            pathOnly.endsWith(".mp3") || pathOnly.endsWith(".m4a") || pathOnly.endsWith(".aac") ||
+                pathOnly.endsWith(".ogg") || pathOnly.endsWith(".wav") -> "AUDIO"
+            lower.contains("/videoplayback") && lower.contains("mime=video") -> "STREAM"
+            else -> return
+        }
+        if (sniffedMedia.size >= 40) return
+        val added = sniffedMedia.putIfAbsent(
+            url,
+            DetectedMediaItem(url = url, kind = kind, source = "NET")
+        ) == null
+        if (added) {
+            mainHandler.post { updateMediaBadge() }
+        }
+    }
+
+    private fun updateMediaBadge() {
+        val count = sniffedMedia.size
+        if (count > 0) {
+            mediaCountBadge.visibility = View.VISIBLE
+            mediaCountBadge.text = "🎬 $count"
+        } else {
+            mediaCountBadge.visibility = View.GONE
+        }
+    }
+
+    // --- Power Tools Menu ---
+
+    private fun showPowerToolsDialog() {
+        val detoxActive = FocusDetoxStore.isDetoxActive(this)
+        val items = arrayOf(
+            "🎬 埋め込み動画・音声を強制抽出（検出: ${sniffedMedia.size}件＋DOM解析）",
+            if (desktopMode) "📱 モバイル表示に戻す" else "🖥️ PC版サイト表示に切替",
+            "🧩 任意 JavaScript コマンドを実行",
+            "🔗 ページ内の全リンクを抽出",
+            "★ 今のページをホワイトリスト／一覧へ追加",
+            if (detoxActive) "🔓 [DEV] デトックスロックを解除" else "🔒 このブラウザからデトックスを開始"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("⚡ パワーブラウザ ツール")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> runMediaExtractorCommand()
+                    1 -> toggleDesktopMode()
+                    2 -> showRunJsDialog()
+                    3 -> runExtractLinksCommand()
+                    4 -> bookmarkCurrentPage()
+                    5 -> {
+                        if (detoxActive) {
+                            FocusDetoxStore.stopDetox(this)
+                            wasDetoxActive = false
+                            updateDetoxUi()
+                            Toast.makeText(this, "【DEV】デトックスロックを解除しました", Toast.LENGTH_SHORT).show()
+                        } else {
+                            showQuickDetoxStartDialog()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    private fun toggleDesktopMode() {
+        desktopMode = !desktopMode
+        webView.settings.userAgentString = if (desktopMode) DESKTOP_USER_AGENT else defaultUserAgent
+        webView.reload()
+        Toast.makeText(
+            this,
+            if (desktopMode) "PC版サイト表示に切り替えました" else "モバイル表示に戻しました",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun bookmarkCurrentPage() {
+        val curUrl = webView.url?.trim().orEmpty()
+        if (curUrl.isEmpty() || (!curUrl.startsWith("http://") && !curUrl.startsWith("https://"))) {
+            Toast.makeText(this, "保存できるURLが開かれていません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val curTitle = webView.title?.trim().orEmpty().ifBlank {
+            runCatching { Uri.parse(curUrl).host }.getOrNull().orEmpty().ifBlank { curUrl }
+        }
+        val modes = arrayOf("このURL完全固定 (exact)", "配下パス許可 (prefix)", "同一ドメイン許可 (domain)")
+        val modeKeys = arrayOf(
+            FocusWhitelistEntry.MATCH_EXACT,
+            FocusWhitelistEntry.MATCH_PREFIX,
+            FocusWhitelistEntry.MATCH_DOMAIN
+        )
+        AlertDialog.Builder(this)
+            .setTitle("許可リスト／一覧に追加: $curTitle")
+            .setItems(modes) { _, idx ->
+                FocusDetoxStore.addWhitelistEntry(
+                    this,
+                    FocusWhitelistEntry(title = curTitle, url = curUrl, matchMode = modeKeys[idx])
+                )
+                Toast.makeText(this, "一覧へ追加しました（デトックス時も閲覧可能）", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun showQuickDetoxStartDialog() {
+        val wl = FocusDetoxStore.getWhitelist(this)
+        if (wl.isEmpty()) {
+            Toast.makeText(this, "先に「★ 今のページを一覧へ追加」等で許可URLを1つ以上登録してください", Toast.LENGTH_LONG).show()
+            return
+        }
+        val labels = arrayOf("15分デトックス", "30分デトックス", "60分デトックス", "90分デトックス")
+        val mins = intArrayOf(15, 30, 60, 90)
+        AlertDialog.Builder(this)
+            .setTitle("🔒 デトックスモードを開始")
+            .setItems(labels) { _, which ->
+                val curUrl = webView.url?.trim().orEmpty()
+                FocusDetoxStore.startDetoxOnly(this, mins[which])
+                wasDetoxActive = true
+                updateDetoxUi()
+                if (!FocusDetoxStore.isUrlAllowed(this, curUrl)) {
+                    navigateToUrl(wl.first().url)
+                }
+                Toast.makeText(this, "${mins[which]}分間のデトックスを開始しました", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun runMediaExtractorCommand() {
+        val js = """
+            (function() {
+              try {
+                var out = [];
+                var seen = {};
+                function add(u, kind, detail) {
+                  if (!u || typeof u !== 'string') return;
+                  u = u.trim();
+                  if (!u || seen[u]) return;
+                  seen[u] = true;
+                  out.push({ url: u, kind: kind || 'MEDIA', source: 'DOM', detail: detail || '' });
+                }
+                document.querySelectorAll('video').forEach(function(v) {
+                  var info = (v.videoWidth && v.videoHeight ? (v.videoWidth + 'x' + v.videoHeight) : '') +
+                             (v.duration && isFinite(v.duration) ? (' ' + Math.round(v.duration) + 's') : '');
+                  if (v.currentSrc) add(v.currentSrc, 'VIDEO', info.trim());
+                  if (v.src) add(v.src, 'VIDEO', info.trim());
+                  v.querySelectorAll('source').forEach(function(s) {
+                    if (s.src) add(s.src, s.type || 'VIDEO', info.trim());
+                  });
+                });
+                document.querySelectorAll('audio').forEach(function(a) {
+                  if (a.currentSrc) add(a.currentSrc, 'AUDIO', '');
+                  if (a.src) add(a.src, 'AUDIO', '');
+                  a.querySelectorAll('source').forEach(function(s) {
+                    if (s.src) add(s.src, s.type || 'AUDIO', '');
+                  });
+                });
+                document.querySelectorAll('iframe').forEach(function(f) {
+                  if (f.src && /youtube|vimeo|dailymotion|nicovideo|tiktok|player|embed|video/i.test(f.src)) {
+                    add(f.src, 'IFRAME', '埋め込みプレーヤー');
+                  }
+                });
+                if (window.performance && typeof performance.getEntriesByType === 'function') {
+                  performance.getEntriesByType('resource').forEach(function(r) {
+                    var u = r && r.name ? String(r.name) : '';
+                    if (/\.(mp4|m3u8|webm|mov|m4v|mpd|mp3|m4a|ogg)(\?|$)/i.test(u)) {
+                      add(u, 'RES', '');
+                    }
+                  });
+                }
+                return JSON.stringify(out);
+              } catch (e) {
+                return JSON.stringify([]);
+              }
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(js) { raw ->
+            val combined = LinkedHashMap<String, DetectedMediaItem>()
+            // 1. DOM 検出分
+            runCatching {
+                val decoded = JSONTokenerUnwrap(raw)
+                val arr = JSONArray(decoded)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val u = obj.optString("url", "").trim()
+                    if (u.isEmpty()) continue
+                    combined[u] = DetectedMediaItem(
+                        url = u,
+                        kind = obj.optString("kind", "MEDIA"),
+                        source = obj.optString("source", "DOM"),
+                        detail = obj.optString("detail", "")
+                    )
+                }
+            }
+            // 2. ネットワークスニッファー検出分
+            sniffedMedia.values.forEach { item ->
+                combined.putIfAbsent(item.url, item)
+            }
+
+            val list = combined.values.toList()
+            if (list.isEmpty()) {
+                Toast.makeText(
+                    this,
+                    "埋め込み動画・音声は見つかりませんでした（動画を一度再生してから再実行すると検出しやすくなります）",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@evaluateJavascript
+            }
+
+            val labels = list.map { item ->
+                val shortUrl = if (item.url.length > 72) item.url.take(69) + "..." else item.url
+                val extra = if (item.detail.isNotEmpty()) " (${item.detail})" else ""
+                "[${item.kind}/${item.source}]$extra\n$shortUrl"
+            }.toTypedArray()
+
+            AlertDialog.Builder(this)
+                .setTitle("🎬 検出された動画・メディア (${list.size}件)")
+                .setItems(labels) { _, which ->
+                    val chosen = list.getOrNull(which) ?: return@setItems
+                    showMediaActionDialog(chosen)
+                }
+                .setNegativeButton("閉じる", null)
+                .show()
+        }
+    }
+
+    private fun showMediaActionDialog(item: DetectedMediaItem) {
+        val isBlob = item.url.startsWith("blob:", ignoreCase = true)
+        val isStream = item.url.lowercase(Locale.US).let { it.contains(".m3u8") || it.contains(".mpd") }
+        val actions = if (isBlob) {
+            arrayOf("URLをコピー（blob URL）")
+        } else if (isStream) {
+            arrayOf("URLをコピー（m3u8/mpd ストリーム）", "そのままダウンロードを試行", "このURLをブラウザで直接開く")
+        } else {
+            arrayOf("端末へダウンロード（Downloads）", "URLをコピー", "このURLをブラウザで直接開く")
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("${item.kind} メディア操作")
+            .setItems(actions) { _, which ->
+                when {
+                    isBlob -> copyText("Media URL", item.url)
+                    isStream && which == 0 -> copyText("Stream URL", item.url)
+                    isStream && which == 1 -> enqueueDownload(item.url, webView.settings.userAgentString, null, null)
+                    isStream && which == 2 -> navigateToUrl(item.url)
+                    which == 0 -> enqueueDownload(item.url, webView.settings.userAgentString, null, null)
+                    which == 1 -> copyText("Media URL", item.url)
+                    which == 2 -> navigateToUrl(item.url)
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun enqueueDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
+        try {
+            val uri = Uri.parse(url)
+            val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+            if (scheme != "http" && scheme != "https") {
+                copyText("Media URL", url)
+                Toast.makeText(this, "直接DL非対応のURLのためクリップボードへコピーしました", Toast.LENGTH_LONG).show()
+                return
+            }
+            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                .ifBlank { "lunar_media_${System.currentTimeMillis()}.mp4" }
+            val req = DownloadManager.Request(uri).apply {
+                setTitle(fileName)
+                setDescription("Lunar パワーブラウザからダウンロード")
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+                if (!cookie.isNullOrBlank()) addRequestHeader("Cookie", cookie)
+                if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
+                val referer = webView.url
+                if (!referer.isNullOrBlank()) addRequestHeader("Referer", referer)
+            }
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(req)
+            Toast.makeText(this, "ダウンロードを開始しました: $fileName", Toast.LENGTH_LONG).show()
+        } catch (t: Throwable) {
+            copyText("Media URL", url)
+            Toast.makeText(this, "ダウンロード失敗のためURLをコピーしました: ${t.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showRunJsDialog() {
+        val input = EditText(this).apply {
+            hint = "例: document.title"
+            minLines = 3
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("🧩 JavaScript コマンド実行")
+            .setView(input)
+            .setPositiveButton("実行") { _, _ ->
+                val code = input.text?.toString()?.trim().orEmpty()
+                if (code.isEmpty()) return@setPositiveButton
+                webView.evaluateJavascript(code) { res ->
+                    val out = res ?: "null"
+                    AlertDialog.Builder(this)
+                        .setTitle("実行結果")
+                        .setMessage(out)
+                        .setPositiveButton("コピー") { _, _ -> copyText("JS Result", out) }
+                        .setNegativeButton("閉じる", null)
+                        .show()
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun runExtractLinksCommand() {
+        val js = """
+            (function() {
+              var out = [], seen = {};
+              document.querySelectorAll('a[href]').forEach(function(a) {
+                var h = a.href;
+                if (!h || !/^https?:\/\//i.test(h) || seen[h]) return;
+                seen[h] = true;
+                out.push({ text: (a.innerText || '').trim().slice(0, 50) || h, url: h });
+              });
+              return JSON.stringify(out.slice(0, 60));
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js) { raw ->
+            val items = ArrayList<Pair<String, String>>()
+            runCatching {
+                val arr = JSONArray(JSONTokenerUnwrap(raw))
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    items.add(o.optString("text", "") to o.optString("url", ""))
+                }
+            }
+            if (items.isEmpty()) {
+                Toast.makeText(this, "抽出できるリンクがありませんでした", Toast.LENGTH_SHORT).show()
+                return@evaluateJavascript
+            }
+            val labels = items.map { (t, u) -> "$t\n${u.take(70)}" }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("🔗 ページ内リンク (${items.size}件)")
+                .setItems(labels) { _, which ->
+                    val (_, url) = items[which]
+                    AlertDialog.Builder(this)
+                        .setTitle("リンク操作")
+                        .setItems(arrayOf("このURLを開く", "URLをコピー")) { _, a ->
+                            if (a == 0) navigateToUrl(url) else copyText("Link URL", url)
+                        }
+                        .show()
+                }
+                .setNegativeButton("閉じる", null)
+                .show()
+        }
+    }
+
+    private fun JSONTokenerUnwrap(raw: String?): String {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty() || s == "null") return "[]"
+        return if (s.startsWith("\"") && s.endsWith("\"")) {
+            runCatching { JSONObject("{\"v\":$s}").getString("v") }.getOrDefault("[]")
+        } else {
+            s
+        }
+    }
+
+    private fun copyText(label: String, text: String) {
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText(label, text))
+            Toast.makeText(this, "コピーしました", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun showWhitelistPickerDialog() {
         val entries = FocusDetoxStore.getWhitelist(this)
-        if (entries.isEmpty()) {
-            Toast.makeText(this, "ホワイトリストにURLがありません", Toast.LENGTH_SHORT).show()
-            return
+        val detoxActive = FocusDetoxStore.isDetoxActive(this)
+        val labels = ArrayList<String>()
+        if (!detoxActive) {
+            labels.add("＋ 今のページをこの一覧へ追加")
         }
-        val labels = entries.map { e ->
+        entries.forEach { e ->
             val modeTag = when (e.matchMode) {
                 FocusWhitelistEntry.MATCH_DOMAIN -> "[ドメイン]"
                 FocusWhitelistEntry.MATCH_PREFIX -> "[配下OK]"
                 else -> "[固定]"
             }
             val host = runCatching { Uri.parse(e.url).host }.getOrNull().orEmpty()
-            "$modeTag ${e.title}\n$host"
-        }.toTypedArray()
+            labels.add("$modeTag ${e.title}\n$host")
+        }
+
+        if (labels.isEmpty()) {
+            Toast.makeText(this, "一覧にURLがありません", Toast.LENGTH_SHORT).show()
+            return
+        }
 
         AlertDialog.Builder(this)
-            .setTitle("許可URLリストから移動")
-            .setItems(labels) { _, which ->
-                val target = entries.getOrNull(which) ?: return@setItems
-                titleView.text = target.title
-                loadWhitelistedUrl(target.url)
+            .setTitle(if (detoxActive) "🔒 デトックス許可URLリスト" else "★ ブックマーク／デトックス許可一覧")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (!detoxActive && which == 0) {
+                    bookmarkCurrentPage()
+                    return@setItems
+                }
+                val entryIdx = if (!detoxActive) which - 1 else which
+                val target = entries.getOrNull(entryIdx) ?: return@setItems
+                navigateToUrl(target.url)
             }
             .setNegativeButton("キャンセル", null)
             .show()
