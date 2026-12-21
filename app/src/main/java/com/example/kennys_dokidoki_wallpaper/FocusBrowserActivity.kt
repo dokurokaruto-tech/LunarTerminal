@@ -104,6 +104,7 @@ object FocusDetoxStore {
     private const val KEY_DETOX_END_ELAPSED_MS = "detox_end_elapsed_ms"
     private const val KEY_DETOX_BOOT_COUNT = "detox_boot_count"
     private const val KEY_CURRENT_URL = "current_url"
+    private const val KEY_HOME_URL = "home_url"
     private const val KEY_WHITELIST_JSON = "whitelist_json"
     private const val KEY_NOTIFY_ON_FINISH = "detox_notify_on_finish"
     private const val KEY_DETOX_NOTIFIED = "detox_finish_notified"
@@ -333,6 +334,15 @@ object FocusDetoxStore {
         val clean = url.trim()
         if (clean.isEmpty()) return
         prefs(context).edit().putString(KEY_CURRENT_URL, clean).apply()
+    }
+
+    fun getHomeUrl(context: Context): String {
+        return prefs(context).getString(KEY_HOME_URL, "").orEmpty().trim()
+    }
+
+    fun setHomeUrl(context: Context, url: String) {
+        val clean = url.trim()
+        prefs(context).edit().putString(KEY_HOME_URL, clean).apply()
     }
 
     fun getWhitelist(context: Context): List<FocusWhitelistEntry> {
@@ -676,7 +686,15 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         setContentView(buildUi())
 
+        val savedHomeUrl = FocusDetoxStore.getHomeUrl(this)
+        val detoxNow = FocusDetoxStore.isDetoxActive(this)
+        val usableHomeUrl = if (savedHomeUrl.isNotEmpty() && (!detoxNow || FocusDetoxStore.isUrlAllowed(this, savedHomeUrl))) {
+            savedHomeUrl
+        } else {
+            ""
+        }
         val initialUrl = intent?.getStringExtra(EXTRA_START_URL)?.trim().orEmpty()
+            .ifEmpty { usableHomeUrl }
             .ifEmpty { FocusDetoxStore.getCurrentUrl(this) }
             .ifEmpty { FocusDetoxStore.getWhitelist(this).firstOrNull()?.url.orEmpty() }
             .ifEmpty { DEFAULT_HOME_URL }
@@ -1779,6 +1797,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         return JSONObject()
             .put("currentUrl", if (::webView.isInitialized) webView.url.orEmpty() else "")
             .put("currentTitle", if (::webView.isInitialized) webView.title.orEmpty() else "")
+            .put("homeUrl", FocusDetoxStore.getHomeUrl(this))
             .put("desktopMode", desktopMode)
             .put("detoxActive", detoxActive)
             .put("notifyOnFinish", FocusDetoxStore.isNotifyOnFinishEnabled(this))
@@ -1881,6 +1900,44 @@ class FocusBrowserActivity : AppCompatActivity() {
             handler.post {
                 FocusDetoxStore.setNotifyOnFinishEnabled(this@FocusBrowserActivity, enabled)
             }
+        }
+
+        @JavascriptInterface
+        fun setHomeUrl(url: String) {
+            handler.post {
+                val raw = url.trim()
+                val normalized = when {
+                    raw.isEmpty() -> ""
+                    raw.startsWith("http://", ignoreCase = true) ||
+                        raw.startsWith("https://", ignoreCase = true) -> raw
+                    else -> "https://$raw"
+                }
+                FocusDetoxStore.setHomeUrl(this@FocusBrowserActivity, normalized)
+                val msg = if (normalized.isEmpty()) "ホームURLをデフォルトに戻しました" else "ホームURLを設定しました"
+                Toast.makeText(this@FocusBrowserActivity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun goHome() {
+            handler.post {
+                val target = FocusDetoxStore.getHomeUrl(this@FocusBrowserActivity).ifEmpty { DEFAULT_HOME_URL }
+                navigateToUrl(target)
+            }
+        }
+
+        @JavascriptInterface
+        fun storageGet(key: String, defaultValue: String): String {
+            val kv = applicationContext.getSharedPreferences("lunar_script_kv_prefs", Context.MODE_PRIVATE)
+            return kv.getString(key.trim(), defaultValue) ?: defaultValue
+        }
+
+        @JavascriptInterface
+        fun storageSet(key: String, value: String) {
+            val k = key.trim()
+            if (k.isEmpty()) return
+            val kv = applicationContext.getSharedPreferences("lunar_script_kv_prefs", Context.MODE_PRIVATE)
+            kv.edit().putString(k, value).apply()
         }
 
         @JavascriptInterface
