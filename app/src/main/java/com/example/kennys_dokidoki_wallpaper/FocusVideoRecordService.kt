@@ -79,6 +79,7 @@ class FocusVideoRecordService : Service() {
     companion object {
         const val ACTION_START = "com.example.kennys_dokidoki_wallpaper.ACTION_FOCUS_REC_START"
         const val ACTION_STOP = "com.example.kennys_dokidoki_wallpaper.ACTION_FOCUS_REC_STOP"
+        const val ACTION_PLAYBACK_DETECTED = "com.example.kennys_dokidoki_wallpaper.ACTION_FOCUS_REC_PLAYBACK_DETECTED"
 
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
@@ -117,6 +118,27 @@ class FocusVideoRecordService : Service() {
         @Volatile
         var hasDetectedPlaybackAudio: Boolean = false
             private set
+
+        @Volatile
+        var hasDetectedPlaybackNetwork: Boolean = false
+            private set
+
+        @Volatile
+        var hasDetectedPlaybackVisual: Boolean = false
+            private set
+
+        fun hasConfirmedPlayback(): Boolean =
+            hasDetectedPlaybackAudio || hasDetectedPlaybackNetwork || hasDetectedPlaybackVisual
+
+        fun notifyPlaybackDetected(context: Context) {
+            if (!isRecording || !isWaitingForPlayback) return
+            if (hasDetectedPlaybackNetwork) return
+            hasDetectedPlaybackNetwork = true
+            val intent = Intent(context, FocusVideoRecordService::class.java).apply {
+                action = ACTION_PLAYBACK_DETECTED
+            }
+            runCatching { context.startService(intent) }
+        }
 
         @Volatile
         var startedAtMs: Long = 0L
@@ -189,6 +211,9 @@ class FocusVideoRecordService : Service() {
     @Volatile private var bottomBarStableSinceMs: Long = 0L
     @Volatile private var lastLumaCheckMs: Long = 0L
     @Volatile private var isCurrentFrameBlack: Boolean = true
+    @Volatile private var waitingCenterBaselineLuma: Double = -1.0
+    @Volatile private var waitingCenterChangeStreak: Int = 0
+    @Volatile private var gateScheduleTriggered: Boolean = false
     @Volatile private var firstNonBlackPtsUs: Long = -1L
     @Volatile private var lastNonBlackPtsUs: Long = -1L
     @Volatile private var firstActiveAudioPtsUs: Long = -1L
@@ -237,6 +262,14 @@ class FocusVideoRecordService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_PLAYBACK_DETECTED -> {
+                if (isRecording && !recordingGateOpen && !stopping.get() && !gateScheduleTriggered) {
+                    gateScheduleTriggered = true
+                    // ストリーム読み込み開始を検知：プレーヤーUIがフェードアウトする約1.8秒後にクリーン録画開始
+                    scheduleSmartGateOpen(1800L)
+                }
+                return START_NOT_STICKY
+            }
             ACTION_STOP -> {
                 val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "録画を停止して保存しました"
                 stopAndFinalize(reason)
@@ -385,6 +418,13 @@ class FocusVideoRecordService : Service() {
             prevBottomBarLuma = -1.0
             bottomBarStableSinceMs = System.currentTimeMillis()
             hasDetectedPlaybackAudio = false
+        hasDetectedPlaybackNetwork = false
+        hasDetectedPlaybackVisual = false
+            hasDetectedPlaybackNetwork = false
+            hasDetectedPlaybackVisual = false
+            waitingCenterBaselineLuma = -1.0
+            waitingCenterChangeStreak = 0
+            gateScheduleTriggered = false
             firstNonBlackPtsUs = -1L
             lastNonBlackPtsUs = -1L
             firstActiveAudioPtsUs = -1L
@@ -414,18 +454,15 @@ class FocusVideoRecordService : Service() {
             outputResolutionLabel = "${outW}×${outH} $activeCodecLabel"
             if (immediateStart) {
                 // UIゼロ専用プレーヤー／同一オリジン<video>：冒頭無音でも0秒から即録画開始
+                gateScheduleTriggered = true
                 mainHandler.postDelayed({ openRecordingGate() }, 250L)
             } else if (!expectAudioTrack) {
                 // No audio track: open gate after 1.5s for dialog fade
+                gateScheduleTriggered = true
                 mainHandler.postDelayed({ openRecordingGate() }, 1500L)
-            } else {
-                // 冒頭1〜2分が無音静止画の待機パートでも取りこぼさないよう、最大3.5秒で確実に録画開始
-                mainHandler.postDelayed({
-                    if (!stopping.get() && !recordingGateOpen && isRecording) {
-                        scheduleSmartGateOpen(200L)
-                    }
-                }, 3500L)
             }
+            // ※ 埋め込みiframe時は「ネットワーク動画ストリーム開始」「中央▶ボタン消滅」「音声検知」の
+            //   いずれか1つでも再生を確証した瞬間に録画ゲートを開く（一時停止▶のまま誤録画しない）
             // 映像への映り込み防止のため待機中Toastは出さず、通知とフォーカスドックのみで状態を示す
         } catch (t: Throwable) {
             lastSavedEventMessage = "録画開始エラー: ${t.message}"
@@ -573,8 +610,11 @@ class FocusVideoRecordService : Service() {
                             heardSound = true
                             hasDetectedPlaybackAudio = true
                             // Allow 0:00 preroll & player UI/seekbar fade-out; GPU bottom-bar probe confirms UI vanished
-                            val delayMs = if (nowMs - serviceStartedMs <= 900L) 2000L else 2800L
-                            scheduleSmartGateOpen(delayMs)
+                            if (!gateScheduleTriggered) {
+                                gateScheduleTriggered = true
+                                val delayMs = if (nowMs - serviceStartedMs <= 900L) 1800L else 2200L
+                                scheduleSmartGateOpen(delayMs)
+                            }
                         }
                         if (recordingGateOpen && wroteFirstKeyframe && gateBasePtsUs >= 0L) {
                             val relUs = ((System.nanoTime() - startTimeNs) / 1000L - gateBasePtsUs).coerceAtLeast(0L)
@@ -815,6 +855,25 @@ class FocusVideoRecordService : Service() {
             val avgLuma = sumLuma / 16.0
             val blackNow = avgLuma < 12.0
             isCurrentFrameBlack = blackNow
+
+            // 再生待機中：中央の▶再生ボタンが消えた（または画面が大きく切り替わった）ことをGPUで検知
+            if (!recordingGateOpen && isWaitingForPlayback && (nowMs - serviceStartedMs) >= 450L) {
+                if (waitingCenterBaselineLuma < 0.0) {
+                    waitingCenterBaselineLuma = avgLuma
+                    waitingCenterChangeStreak = 0
+                } else if (abs(avgLuma - waitingCenterBaselineLuma) >= 14.0) {
+                    waitingCenterChangeStreak++
+                    if (waitingCenterChangeStreak >= 2 && !hasDetectedPlaybackVisual) {
+                        hasDetectedPlaybackVisual = true
+                        if (!gateScheduleTriggered) {
+                            gateScheduleTriggered = true
+                            mainHandler.post { scheduleSmartGateOpen(1400L) }
+                        }
+                    }
+                } else {
+                    waitingCenterChangeStreak = 0
+                }
+            }
             if (!blackNow && recordingGateOpen && wroteFirstKeyframe && gateBasePtsUs >= 0L) {
                 val relUs = ((System.nanoTime() - startTimeNs) / 1000L - gateBasePtsUs).coerceAtLeast(0L)
                 if (firstNonBlackPtsUs < 0L) firstNonBlackPtsUs = relUs

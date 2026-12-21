@@ -2605,29 +2605,30 @@ class FocusBrowserActivity : AppCompatActivity() {
                 window.setDecorFitsSystemWindows(!enable)
                 val ctrl = window.insetsController
                 if (enable) {
+                    ctrl?.systemBarsBehavior =
+                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                     ctrl?.hide(
                         android.view.WindowInsets.Type.statusBars() or
                             android.view.WindowInsets.Type.navigationBars()
                     )
-                    ctrl?.systemBarsBehavior =
-                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 } else {
                     ctrl?.show(
                         android.view.WindowInsets.Type.statusBars() or
                             android.view.WindowInsets.Type.navigationBars()
                     )
                 }
-            }
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = if (enable) {
-                (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    or View.SYSTEM_UI_FLAG_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
             } else {
-                View.SYSTEM_UI_FLAG_VISIBLE
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = if (enable) {
+                    (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
+                } else {
+                    View.SYSTEM_UI_FLAG_VISIBLE
+                }
             }
         }
     }
@@ -4554,27 +4555,34 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun scheduleAutoPlayCenterTaps() {
-        // 1. まず 0秒(先頭)へ頭出し（同一オリジンはJSで0秒済、iframeも '0' / Home キーで0秒へ戻す）
-        handler.postDelayed({
-            if (!FocusVideoRecordService.isRecording || !FocusVideoRecordService.isWaitingForPlayback) return@postDelayed
-            if (!FocusVideoRecordService.hasDetectedPlaybackAudio) {
-                // 停止中なら1回だけ中央タップしてフォーカス＆再生開始
-                dispatchWebViewCenterTap()
-                // 再生開始直後に 0 キー＆Home キーで0秒へ頭出し
-                handler.postDelayed({
-                    if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
-                        dispatchWebViewKey(KeyEvent.KEYCODE_0)
-                        dispatchWebViewKey(KeyEvent.KEYCODE_MOVE_HOME)
-                    }
-                }, 450L)
-            } else {
-                // すでに再生中なら余計なタップは一切せず（UIを起こさない）、キー入力だけで0秒へ戻す
-                dispatchWebViewKey(KeyEvent.KEYCODE_0)
-                dispatchWebViewKey(KeyEvent.KEYCODE_MOVE_HOME)
+        // 広告オーバーレイが最初の1〜2タップを横取りするサイト対策：
+        // 「通信ストリーム開始」「中央▶ボタン消滅」「音声検知」のいずれかで再生開始を確証するまで
+        // 最大3回まで中央タップを試し、再生が確証された瞬間に残りのタップを即キャンセルする
+        fun attemptPlayTap(tapIndex: Int) {
+            if (!FocusVideoRecordService.isRecording || !FocusVideoRecordService.isWaitingForPlayback) return
+            if (FocusVideoRecordService.hasConfirmedPlayback()) {
+                // すでに再生開始が確証済みなら余計なタップは絶対にせず、先頭キーだけ送る
+                if (tapIndex == 1) {
+                    dispatchWebViewKey(KeyEvent.KEYCODE_0)
+                    dispatchWebViewKey(KeyEvent.KEYCODE_MOVE_HOME)
+                }
+                return
             }
-        }, 550L)
+            dispatchWebViewCenterTap()
+            handler.postDelayed({
+                if (FocusVideoRecordService.isRecording &&
+                    FocusVideoRecordService.isWaitingForPlayback &&
+                    FocusVideoRecordService.hasConfirmedPlayback()
+                ) {
+                    dispatchWebViewKey(KeyEvent.KEYCODE_0)
+                    dispatchWebViewKey(KeyEvent.KEYCODE_MOVE_HOME)
+                }
+            }, 420L)
+        }
 
-        // 冒頭が無音静止画の待機パートでも誤って一時停止させないよう、2回目の自動タップは行わない
+        handler.postDelayed({ attemptPlayTap(1) }, 550L)
+        handler.postDelayed({ attemptPlayTap(2) }, 1650L)
+        handler.postDelayed({ attemptPlayTap(3) }, 2850L)
     }
 
     private fun enterRecordingFocusMode(crop: PendingVideoRecordCrop, screenH: Int) {
@@ -4722,6 +4730,9 @@ class FocusBrowserActivity : AppCompatActivity() {
     private fun syncRecordingFocusModeUi() {
         if (FocusVideoRecordService.isRecording) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (recordFullscreenMode || cleanRecordPlayerActive) {
+                applyTrueImmersiveFullscreen(true)
+            }
             if (recordingFocusActive) {
                 if (FocusVideoRecordService.isWaitingForPlayback) {
                     // Let user tap Play on the video while waiting
@@ -5164,14 +5175,16 @@ class FocusBrowserActivity : AppCompatActivity() {
                   }, { once: true });
                   try { target.currentTime = 0; target.play(); } catch(_) {}
                 }
-                // Trigger native HTML5 Fullscreen API (same behavior as tapping player's fullscreen button)
-                try {
-                  var fsReq = target.requestFullscreen || target.webkitRequestFullscreen || target.webkitEnterFullscreen;
-                  if (fsReq) {
-                    var fsPromise = fsReq.call(target);
-                    if (fsPromise && fsPromise.catch) { fsPromise.catch(function(){}); }
-                  }
-                } catch(_) {}
+                // 同一オリジン<video>のみHTML5フルスクリーンを併用（iframeは広告タップでフルスクリーンが強制解除されガクンと戻るのを防ぐためネイティブ側完全全画面で固定）
+                if (!isIframe) {
+                  try {
+                    var fsReq = target.requestFullscreen || target.webkitRequestFullscreen || target.webkitEnterFullscreen;
+                    if (fsReq) {
+                      var fsPromise = fsReq.call(target);
+                      if (fsPromise && fsPromise.catch) { fsPromise.catch(function(){}); }
+                    }
+                  } catch(_) {}
+                }
               } catch(_) {}
 
               if (window.LunarPageShield && window.LunarPageShield.startAutoFullscreenVideoRecord) {
@@ -6440,6 +6453,15 @@ class FocusBrowserActivity : AppCompatActivity() {
                 Regex("""\.[0-9]{6,}\.[0-9]{1,3}$""").containsMatchIn(pathOnly)
             )
 
+        val isVideoSegment = !isStaticNonMedia && (
+            pathOnly.endsWith(".ts") ||
+                pathOnly.endsWith(".m4s") ||
+                pathOnly.endsWith(".m4v")
+            )
+        if (isVideoSegment && FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
+            FocusVideoRecordService.notifyPlaybackDetected(this)
+        }
+
         val kind = when {
             lower.contains(".m3u8") -> "HLS動画 (m3u8)"
             lower.contains(".mpd") -> "DASH動画 (mpd)"
@@ -6467,6 +6489,12 @@ class FocusBrowserActivity : AppCompatActivity() {
             referer = referer,
             origin = origin
         )
+        if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
+            val isVideoLike = kind.contains("動画") || kind.contains("HLS") || kind.contains("DASH") || kind.contains("ストリーム")
+            if (isVideoLike) {
+                FocusVideoRecordService.notifyPlaybackDetected(this)
+            }
+        }
         if (sniffedMediaUrls.size != prevSize) {
             handler.post {
                 updateMediaBadge()
