@@ -3686,8 +3686,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                 text = if (detoxActive) {
                     "ホワイトリストにアプリが登録されていません。"
                 } else {
-                    "まだ許可アプリが登録されていません。
-下の「＋ アプリを追加・管理」からデトックス中に開きたいアプリを選んでください。"
+                    "まだ許可アプリが登録されていません。\n下の「＋ アプリを追加・管理」からデトックス中に開きたいアプリを選んでください。"
                 }
                 textSize = 13.5f
                 setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
