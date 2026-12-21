@@ -153,6 +153,7 @@ object FocusDetoxStore {
     private const val KEY_HOME_URL_UPDATED_MS = "sync_home_url_updated_ms"
     private const val KEY_SYNC_DIRTY = "sync_dirty_flag"
     private const val KEY_LAST_SYNC_MS = "sync_last_success_ms"
+    private const val KEY_RECORD_PRESET = "video_record_quality_preset"
     private const val KEY_NOTIFY_ON_FINISH = "detox_notify_on_finish"
     private const val KEY_DETOX_NOTIFIED = "detox_finish_notified"
     private const val KEY_COOLDOWN_TYPE = "detox_cooldown_audio_type"
@@ -416,6 +417,25 @@ object FocusDetoxStore {
         val clean = url.trim()
         if (clean.isEmpty()) return
         prefs(context).edit().putString(KEY_CURRENT_URL, clean).apply()
+    }
+
+    fun getRecordPreset(context: Context): String {
+        val raw = prefs(context).getString(KEY_RECORD_PRESET, FocusVideoRecordService.PRESET_BALANCED).orEmpty()
+        return when (raw) {
+            FocusVideoRecordService.PRESET_HIGH,
+            FocusVideoRecordService.PRESET_ASMR -> raw
+            else -> FocusVideoRecordService.PRESET_BALANCED
+        }
+    }
+
+    fun setRecordPreset(context: Context, preset: String) {
+        prefs(context).edit().putString(KEY_RECORD_PRESET, preset).apply()
+    }
+
+    fun getRecordPresetLabel(preset: String): String = when (preset) {
+        FocusVideoRecordService.PRESET_HIGH -> "高画質 HEVC (最大1080p)"
+        FocusVideoRecordService.PRESET_ASMR -> "ASMR極小 HEVC (低動き圧縮＋高音質192k)"
+        else -> "省容量バランス HEVC (最大720p・おすすめ)"
     }
 
     fun getHomeUrl(context: Context): String {
@@ -4294,6 +4314,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             putExtra(FocusVideoRecordService.EXTRA_AUTO_STOP_SILENCE, crop.autoStopSilence)
             putExtra(FocusVideoRecordService.EXTRA_LOCK_VOLUME, crop.lockVolume)
             putExtra(FocusVideoRecordService.EXTRA_TITLE, crop.title)
+            putExtra(FocusVideoRecordService.EXTRA_QUALITY_PRESET, FocusDetoxStore.getRecordPreset(this@FocusBrowserActivity))
         }
         ContextCompat.startForegroundService(this, intent)
         enterRecordingFocusMode(crop, screenH)
@@ -4499,6 +4520,53 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
     }
 
+    private fun showRecordPresetPickerDialog() {
+        val current = FocusDetoxStore.getRecordPreset(this)
+        val options = listOf(
+            Triple(
+                FocusVideoRecordService.PRESET_BALANCED,
+                "省容量バランス HEVC（おすすめ）",
+                "最大720p / 30fps / 音声128k（1時間 約550〜800MB）"
+            ),
+            Triple(
+                FocusVideoRecordService.PRESET_ASMR,
+                "ASMR・動きが少ない動画特化 HEVC",
+                "最大720p / 20fps / 高音質192k（1時間 約200〜400MB）"
+            ),
+            Triple(
+                FocusVideoRecordService.PRESET_HIGH,
+                "高画質 HEVC",
+                "最大1080p / 30fps / 音声160k（1時間 約1.2〜1.6GB）"
+            )
+        )
+        val group = AppleMusicSettingsUi.cardGroup(this)
+        var dlgRef: androidx.appcompat.app.AppCompatDialog? = null
+        options.forEachIndexed { idx, (key, title, sub) ->
+            val selected = key == current
+            val row = AppleMusicSettingsUi.actionRow(
+                context = this,
+                title = title,
+                subtitle = sub,
+                trailingValue = if (selected) "✅ 使用中" else "選択",
+                accentColor = if (selected) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_TEXT_PRIMARY,
+                showChevron = false
+            ) {
+                FocusDetoxStore.setRecordPreset(this, key)
+                Toast.makeText(this, "録画品質を「$title」に変更しました", Toast.LENGTH_SHORT).show()
+                dlgRef?.dismiss()
+            }
+            AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = idx < options.lastIndex)
+        }
+        dlgRef = AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = "⚙️ 録画品質プリセット",
+            subtitle = "全モードでHEVC自動圧縮＋末尾・先頭の無音／黒画面を無劣化カットします",
+            contentView = group,
+            positiveLabel = "閉じる",
+            negativeLabel = null
+        )
+    }
+
     private fun startOneTapAutoVideoRecord() {
         if (!::webView.isInitialized) return
         recordCleanCssInjected = true
@@ -4542,19 +4610,19 @@ class FocusBrowserActivity : AppCompatActivity() {
                     target.controls = false;
                   }
                   target.addEventListener('ended', function() {
-                    if (window.LunarShieldPage && window.LunarShieldPage.onRecordedVideoEnded) {
-                      window.LunarShieldPage.onRecordedVideoEnded();
+                    if (window.LunarPageShield && window.LunarPageShield.onRecordedVideoEnded) {
+                      window.LunarPageShield.onRecordedVideoEnded();
                     }
                   }, { once: true });
-                  try { target.play(); } catch(_) {}
+                  try { if (target.ended || (target.paused && target.currentTime < 1.5)) { target.currentTime = 0; } target.play(); } catch(_) {}
                 }
               } catch(_) {}
 
               setTimeout(function() {
                 var rect = target.getBoundingClientRect();
                 var dpr = window.devicePixelRatio || 1;
-                if (window.LunarShieldPage && window.LunarShieldPage.startVideoAreaRecord) {
-                  window.LunarShieldPage.startVideoAreaRecord(rect.left, rect.top, rect.width, rect.height, dpr, true, false);
+                if (window.LunarPageShield && window.LunarPageShield.startVideoAreaRecord) {
+                  window.LunarPageShield.startVideoAreaRecord(rect.left, rect.top, rect.width, rect.height, dpr, true, false);
                 }
               }, 160);
               return 'OK';
@@ -4672,8 +4740,8 @@ class FocusBrowserActivity : AppCompatActivity() {
                   var v=(target.tagName&&target.tagName.toLowerCase()==='video')?target:(target.querySelector?target.querySelector('video'):null);
                   if(v){
                     v.addEventListener('ended',function(){
-                      if(window.LunarShieldPage&&window.LunarShieldPage.onRecordedVideoEnded){
-                        window.LunarShieldPage.onRecordedVideoEnded();
+                      if(window.LunarPageShield&&window.LunarPageShield.onRecordedVideoEnded){
+                        window.LunarPageShield.onRecordedVideoEnded();
                       }
                     },{once:true});
                   }
@@ -4681,8 +4749,8 @@ class FocusBrowserActivity : AppCompatActivity() {
                 cleanup();
                 var dpr=window.devicePixelRatio||1;
                 setTimeout(function(){
-                  if(window.LunarShieldPage&&window.LunarShieldPage.startVideoAreaRecord){
-                    window.LunarShieldPage.startVideoAreaRecord(r.left,r.top,r.width,r.height,dpr,autoSilence,lockVol);
+                  if(window.LunarPageShield&&window.LunarPageShield.startVideoAreaRecord){
+                    window.LunarPageShield.startVideoAreaRecord(r.left,r.top,r.width,r.height,dpr,autoSilence,lockVol);
                   }
                 },120);
               };
@@ -5992,13 +6060,27 @@ class FocusBrowserActivity : AppCompatActivity() {
 
             val items = combined.values.toList()
             val menuItems = mutableListOf<AppleMenuItem>()
+            val curPreset = FocusDetoxStore.getRecordPreset(this)
             menuItems.add(
                 AppleMenuItem(
                     title = "🔴 ワンタップ自動録画（おすすめ）",
-                    subtitle = "動画自動検出・アスペクト比クロップ・UI消去後に自動開始＆終了時自動保存",
+                    subtitle = "${FocusDetoxStore.getRecordPresetLabel(curPreset)} / 無音・黒画面自動カット",
                     badge = "AUTO",
                     accentColor = AppleMusicSettingsUi.COLOR_ACCENT,
                     onClick = { startOneTapAutoVideoRecord() }
+                )
+            )
+            menuItems.add(
+                AppleMenuItem(
+                    title = "⚙️ 録画品質プリセット切替",
+                    subtitle = "現在: ${FocusDetoxStore.getRecordPresetLabel(curPreset)}",
+                    badge = when (curPreset) {
+                        FocusVideoRecordService.PRESET_HIGH -> "1080p"
+                        FocusVideoRecordService.PRESET_ASMR -> "ASMR"
+                        else -> "720p"
+                    },
+                    accentColor = AppleMusicSettingsUi.COLOR_GREEN,
+                    onClick = { showRecordPresetPickerDialog() }
                 )
             )
             menuItems.add(

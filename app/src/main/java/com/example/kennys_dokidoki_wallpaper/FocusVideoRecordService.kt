@@ -24,6 +24,7 @@ import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.projection.MediaProjection
@@ -86,6 +87,10 @@ class FocusVideoRecordService : Service() {
         const val EXTRA_LOCK_VOLUME = "lock_volume"
         const val EXTRA_AUTO_HEADSET_VOL = "auto_headset_vol"
         const val EXTRA_TITLE = "title"
+        const val EXTRA_QUALITY_PRESET = "quality_preset"
+        const val PRESET_BALANCED = "balanced"
+        const val PRESET_HIGH = "high"
+        const val PRESET_ASMR = "asmr"
         const val EXTRA_STOP_REASON = "stop_reason"
 
         private const val CHANNEL_ID = "lunar_video_record_channel"
@@ -149,6 +154,19 @@ class FocusVideoRecordService : Service() {
     private var wroteFirstKeyframe = false
     private var gateBasePtsUs = -1L
     private var serviceStartedMs = 0L
+
+    private var qualityPreset: String = PRESET_BALANCED
+    private var activeCodecLabel: String = "HEVC"
+    private var activeAudioBitrate: Int = 128_000
+
+    private val lumaSampleBuf: ByteBuffer = ByteBuffer.allocateDirect(4 * 4 * 4).order(ByteOrder.nativeOrder())
+    @Volatile private var lastLumaCheckMs: Long = 0L
+    @Volatile private var isCurrentFrameBlack: Boolean = true
+    @Volatile private var firstNonBlackPtsUs: Long = -1L
+    @Volatile private var lastNonBlackPtsUs: Long = -1L
+    @Volatile private var firstActiveAudioPtsUs: Long = -1L
+    @Volatile private var lastActiveAudioPtsUs: Long = -1L
+    @Volatile private var stoppedBySilence: Boolean = false
 
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
@@ -256,8 +274,20 @@ class FocusVideoRecordService : Service() {
             .take(40)
             .ifBlank { "LunarVideo" }
 
-        // Compute output dimensions keeping exact video aspect ratio (aligned to 16px for H.264)
-        val maxDim = 1280f
+        qualityPreset = intent.getStringExtra(EXTRA_QUALITY_PRESET)?.trim()?.lowercase(Locale.US)
+            ?.takeIf { it == PRESET_HIGH || it == PRESET_BALANCED || it == PRESET_ASMR }
+            ?: PRESET_BALANCED
+        activeAudioBitrate = when (qualityPreset) {
+            PRESET_ASMR -> 192_000
+            PRESET_HIGH -> 160_000
+            else -> 128_000
+        }
+
+        // Compute output dimensions keeping exact video aspect ratio (aligned to 16px)
+        val maxDim = when (qualityPreset) {
+            PRESET_HIGH -> 1920f
+            else -> 1280f
+        }
         val scale = if (cropW >= cropH) {
             (maxDim / cropW.toFloat()).coerceAtMost(1f)
         } else {
@@ -309,6 +339,13 @@ class FocusVideoRecordService : Service() {
             gateBasePtsUs = -1L
             serviceStartedMs = System.currentTimeMillis()
             startTimeNs = System.nanoTime()
+            lastLumaCheckMs = 0L
+            isCurrentFrameBlack = true
+            firstNonBlackPtsUs = -1L
+            lastNonBlackPtsUs = -1L
+            firstActiveAudioPtsUs = -1L
+            lastActiveAudioPtsUs = -1L
+            stoppedBySilence = false
 
             val hasAudioPerm = ContextCompat.checkSelfPermission(
                 this,
@@ -330,7 +367,7 @@ class FocusVideoRecordService : Service() {
             isRecording = true
             isWaitingForPlayback = true
             startedAtMs = 0L
-            outputResolutionLabel = "${outW}×${outH}"
+            outputResolutionLabel = "${outW}×${outH} $activeCodecLabel"
             if (!expectAudioTrack) {
                 // No audio track: open gate after 1.5s for dialog fade
                 mainHandler.postDelayed({ openRecordingGate() }, 1500L)
@@ -345,18 +382,65 @@ class FocusVideoRecordService : Service() {
     }
 
     private fun setupVideoEncoder(width: Int, height: Int) {
-        val bitrate = (width.toLong() * height.toLong() * 5L).coerceIn(2_000_000L, 6_000_000L).toInt()
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        val pixels = width.toDouble() * height.toDouble()
+        val fps = when (qualityPreset) {
+            PRESET_ASMR -> 20
+            else -> 30
         }
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        encoderInputSurface = codec.createInputSurface()
-        codec.start()
-        videoCodec = codec
+        val iFrameSec = when (qualityPreset) {
+            PRESET_ASMR -> 6
+            PRESET_BALANCED -> 3
+            else -> 2
+        }
+        val hevcBitrate = when (qualityPreset) {
+            PRESET_HIGH -> (pixels * 2.2).toLong().coerceIn(1_500_000L, 4_000_000L).toInt()
+            PRESET_ASMR -> (pixels * 0.65).toLong().coerceIn(450_000L, 1_000_000L).toInt()
+            else -> (pixels * 1.4).toLong().coerceIn(900_000L, 2_200_000L).toInt()
+        }
+        val avcBitrate = when (qualityPreset) {
+            PRESET_HIGH -> (pixels * 4.2).toLong().coerceIn(2_200_000L, 5_500_000L).toInt()
+            PRESET_ASMR -> (pixels * 1.3).toLong().coerceIn(800_000L, 1_800_000L).toInt()
+            else -> (pixels * 2.6).toLong().coerceIn(1_500_000L, 3_500_000L).toInt()
+        }
+
+        fun tryStart(mime: String, bitrate: Int): MediaCodec? = runCatching {
+            val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameSec)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            }
+            val c = MediaCodec.createEncoderByType(mime)
+            try {
+                c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (_: Throwable) {
+                // Retry without explicit VBR mode if encoder rejects it
+                val fallbackFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameSec)
+                }
+                c.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
+            val surf = c.createInputSurface()
+            c.start()
+            encoderInputSurface = surf
+            c
+        }.getOrNull()
+
+        val hevcCodec = tryStart(MediaFormat.MIMETYPE_VIDEO_HEVC, hevcBitrate)
+        if (hevcCodec != null) {
+            activeCodecLabel = "HEVC"
+            videoCodec = hevcCodec
+            return
+        }
+
+        val avcCodec = tryStart(MediaFormat.MIMETYPE_VIDEO_AVC, avcBitrate)
+            ?: throw IllegalStateException("Video encoder initialization failed")
+        activeCodecLabel = "H.264"
+        videoCodec = avcCodec
     }
 
     @SuppressLint("MissingPermission")
@@ -367,7 +451,7 @@ class FocusVideoRecordService : Service() {
             val channelCount = 2
             val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, activeAudioBitrate)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
             }
             val aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
@@ -430,19 +514,25 @@ class FocusVideoRecordService : Service() {
                     val rms = if (samples > 0) sqrt(sumSq / samples) else 0.0
 
                     val nowMs = System.currentTimeMillis()
-                    if (rms > 120.0) {
+                    if (rms > 110.0) {
                         if (!heardSound) {
                             heardSound = true
-                            // If audio was already playing within 800ms of start, wait only 1.2s for OS dialog fade;
-                            // otherwise wait 3.8s so player UI / seekbar completely fades out before recording!
-                            val delayMs = if (nowMs - serviceStartedMs <= 900L) 1200L else 3800L
-                            mainHandler.postDelayed({ openRecordingGate() }, delayMs)
+                            // If audio was already playing within 900ms of start, wait 1.2s for OS dialog fade;
+                            // otherwise wait 3.6s so player UI / seekbar completely fades out before recording!
+                            val delayMs = if (nowMs - serviceStartedMs <= 900L) 1200L else 3600L
+                            scheduleSmartGateOpen(delayMs)
+                        }
+                        if (recordingGateOpen && wroteFirstKeyframe && gateBasePtsUs >= 0L) {
+                            val relUs = ((System.nanoTime() - startTimeNs) / 1000L - gateBasePtsUs).coerceAtLeast(0L)
+                            if (firstActiveAudioPtsUs < 0L) firstActiveAudioPtsUs = relUs
+                            lastActiveAudioPtsUs = relUs
                         }
                         silentSinceMs = 0L
                     } else if (autoStopSilenceLive && heardSound && recordingGateOpen) {
                         if (silentSinceMs == 0L) {
                             silentSinceMs = nowMs
                         } else if (nowMs - silentSinceMs >= 8000L) {
+                            stoppedBySilence = true
                             mainHandler.post {
                                 stopAndFinalize("再生終了（無音）を検知して自動保存しました")
                             }
@@ -650,6 +740,33 @@ class FocusVideoRecordService : Service() {
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(aPosLoc)
         GLES20.glDisableVertexAttribArray(aTexLoc)
+
+        // Lightweight 4x4 center luma probe (64 bytes) for black-screen start/end detection
+        val nowMs = System.currentTimeMillis()
+        val intervalMs = if (!recordingGateOpen) 180L else 500L
+        if (nowMs - lastLumaCheckMs >= intervalMs && outW >= 16 && outH >= 16) {
+            lastLumaCheckMs = nowMs
+            lumaSampleBuf.clear()
+            val cx = (outW / 2 - 2).coerceAtLeast(0)
+            val cy = (outH / 2 - 2).coerceAtLeast(0)
+            GLES20.glReadPixels(cx, cy, 4, 4, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, lumaSampleBuf)
+            var sumLuma = 0.0
+            for (p in 0 until 16) {
+                val base = p * 4
+                val r = lumaSampleBuf.get(base).toInt() and 0xFF
+                val g = lumaSampleBuf.get(base + 1).toInt() and 0xFF
+                val b = lumaSampleBuf.get(base + 2).toInt() and 0xFF
+                sumLuma += 0.299 * r + 0.587 * g + 0.114 * b
+            }
+            val avgLuma = sumLuma / 16.0
+            val blackNow = avgLuma < 12.0
+            isCurrentFrameBlack = blackNow
+            if (!blackNow && recordingGateOpen && wroteFirstKeyframe && gateBasePtsUs >= 0L) {
+                val relUs = ((System.nanoTime() - startTimeNs) / 1000L - gateBasePtsUs).coerceAtLeast(0L)
+                if (firstNonBlackPtsUs < 0L) firstNonBlackPtsUs = relUs
+                lastNonBlackPtsUs = relUs
+            }
+        }
     }
 
     private fun compileShader(type: Int, code: String): Int {
@@ -831,10 +948,58 @@ class FocusVideoRecordService : Service() {
         val tmp = tempOutputFile
         tempOutputFile = null
         if (saveFile && muxOk && tmp != null && tmp.exists() && tmp.length() > 1024L) {
-            val savedName = exportToDownloads(tmp)
+            var fileToExport = tmp
+            var trimmedFile: File? = null
+            var trimNote = ""
+
+            val totalDurUs = lastVideoPtsUs
+            if (totalDurUs > 2_500_000L) {
+                var trimStartUs = 0L
+                val firstContentUs = when {
+                    expectAudioTrack && firstActiveAudioPtsUs >= 0L && firstNonBlackPtsUs >= 0L ->
+                        minOf(firstActiveAudioPtsUs, firstNonBlackPtsUs)
+                    firstNonBlackPtsUs >= 0L -> firstNonBlackPtsUs
+                    expectAudioTrack && firstActiveAudioPtsUs >= 0L -> firstActiveAudioPtsUs
+                    else -> 0L
+                }
+                if (firstContentUs > 800_000L) {
+                    trimStartUs = (firstContentUs - 200_000L).coerceAtLeast(0L)
+                }
+
+                var trimEndUs = totalDurUs
+                if (expectAudioTrack && lastActiveAudioPtsUs > 0L) {
+                    val trailingSilenceUs = totalDurUs - lastActiveAudioPtsUs
+                    if (stoppedBySilence || trailingSilenceUs > 1_800_000L) {
+                        trimEndUs = (lastActiveAudioPtsUs + 350_000L).coerceAtMost(totalDurUs)
+                    } else if (lastNonBlackPtsUs > 0L && (totalDurUs - lastNonBlackPtsUs) > 1_500_000L && trailingSilenceUs > 1_000_000L) {
+                        trimEndUs = (maxOf(lastActiveAudioPtsUs, lastNonBlackPtsUs) + 350_000L).coerceAtMost(totalDurUs)
+                    }
+                } else if (lastNonBlackPtsUs > 0L && (totalDurUs - lastNonBlackPtsUs) > 1_500_000L) {
+                    trimEndUs = (lastNonBlackPtsUs + 350_000L).coerceAtMost(totalDurUs)
+                }
+
+                val cutStartUs = trimStartUs
+                val cutEndUs = (totalDurUs - trimEndUs).coerceAtLeast(0L)
+                if ((cutStartUs > 500_000L || cutEndUs > 1_000_000L) && (trimEndUs - trimStartUs) > 1_500_000L) {
+                    val candidate = File(cacheDir, "lunar_rec_trim_${System.currentTimeMillis()}.mp4")
+                    if (trimMp4Lossless(tmp, candidate, trimStartUs, trimEndUs)) {
+                        trimmedFile = candidate
+                        fileToExport = candidate
+                        val cutTotalSec = (cutStartUs + cutEndUs) / 1_000_000.0
+                        trimNote = String.format(Locale.US, " / 無音・黒画面 %.1f秒を無劣化カット", cutTotalSec)
+                    } else {
+                        runCatching { candidate.delete() }
+                    }
+                }
+            }
+
+            val sizeMb = fileToExport.length().toDouble() / (1024.0 * 1024.0)
+            val savedName = exportToDownloads(fileToExport)
             runCatching { tmp.delete() }
+            runCatching { trimmedFile?.delete() }
             if (savedName != null) {
-                val msg = "$reason\n保存先: Downloads/$savedName"
+                val infoLine = String.format(Locale.US, "%s %.1fMB%s", activeCodecLabel, sizeMb, trimNote)
+                val msg = "$reason\n($infoLine)\n保存先: Downloads/$savedName"
                 lastSavedEventMessage = msg
                 showToast(msg)
             } else {
@@ -885,6 +1050,117 @@ class FocusVideoRecordService : Service() {
                 fileName
             }
         }.getOrNull()
+    }
+
+    private fun scheduleSmartGateOpen(initialDelayMs: Long) {
+        val maxBlackWaitDeadlineMs = System.currentTimeMillis() + initialDelayMs + 2_200L
+        fun checkAndOpen() {
+            if (stopping.get() || recordingGateOpen || !isRecording) return
+            if (isCurrentFrameBlack && System.currentTimeMillis() < maxBlackWaitDeadlineMs) {
+                mainHandler.postDelayed({ checkAndOpen() }, 150L)
+            } else {
+                openRecordingGate()
+            }
+        }
+        mainHandler.postDelayed({ checkAndOpen() }, initialDelayMs)
+    }
+
+    /**
+     * 再エンコードなし（無劣化・高速）で先頭／末尾の無音・黒画面区間をカットして新MP4を生成する。
+     */
+    private fun trimMp4Lossless(srcFile: File, dstFile: File, startUs: Long, endUs: Long): Boolean {
+        val extractor = MediaExtractor()
+        var outMuxer: MediaMuxer? = null
+        var muxStarted = false
+        return try {
+            extractor.setDataSource(srcFile.absolutePath)
+            var srcVideoTrack = -1
+            var srcAudioTrack = -1
+            var dstVideoTrack = -1
+            var dstAudioTrack = -1
+
+            outMuxer = MediaMuxer(dstFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/") && srcVideoTrack < 0) {
+                    srcVideoTrack = i
+                    dstVideoTrack = outMuxer.addTrack(fmt)
+                } else if (mime.startsWith("audio/") && srcAudioTrack < 0) {
+                    srcAudioTrack = i
+                    dstAudioTrack = outMuxer.addTrack(fmt)
+                }
+            }
+            if (srcVideoTrack < 0 || dstVideoTrack < 0) return false
+
+            outMuxer.start()
+            muxStarted = true
+
+            val buf = ByteBuffer.allocateDirect(1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+
+            // 1. Video track (seek to keyframe <= startUs so trimmed MP4 starts cleanly on an I-frame)
+            extractor.selectTrack(srcVideoTrack)
+            extractor.seekTo(startUs.coerceAtLeast(0L), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            var actualStartUs = -1L
+            var lastV = -1L
+            while (true) {
+                val sampleSize = extractor.readSampleData(buf, 0)
+                if (sampleSize < 0) break
+                val pts = extractor.sampleTime
+                if (pts < 0L) break
+                if (pts > endUs) break
+                if (actualStartUs < 0L) actualStartUs = pts
+                var outPts = (pts - actualStartUs).coerceAtLeast(0L)
+                if (outPts <= lastV) outPts = lastV + 1000L
+                lastV = outPts
+                val sampleFlags = extractor.sampleFlags
+                var muxFlags = 0
+                if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    muxFlags = muxFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                }
+                info.set(0, sampleSize, outPts, muxFlags)
+                outMuxer.writeSampleData(dstVideoTrack, buf, info)
+                extractor.advance()
+            }
+            extractor.unselectTrack(srcVideoTrack)
+            if (actualStartUs < 0L) return false
+
+            // 2. Audio track (shifted by the exact same actualStartUs to preserve 100% A/V sync)
+            if (srcAudioTrack >= 0 && dstAudioTrack >= 0) {
+                extractor.selectTrack(srcAudioTrack)
+                extractor.seekTo(actualStartUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                var lastA = -1L
+                while (true) {
+                    val sampleSize = extractor.readSampleData(buf, 0)
+                    if (sampleSize < 0) break
+                    val pts = extractor.sampleTime
+                    if (pts < 0L) break
+                    if (pts < actualStartUs) {
+                        extractor.advance()
+                        continue
+                    }
+                    if (pts > endUs) break
+                    var outPts = (pts - actualStartUs).coerceAtLeast(0L)
+                    if (outPts <= lastA) outPts = lastA + 1000L
+                    lastA = outPts
+                    info.set(0, sampleSize, outPts, 0)
+                    outMuxer.writeSampleData(dstAudioTrack, buf, info)
+                    extractor.advance()
+                }
+                extractor.unselectTrack(srcAudioTrack)
+            }
+
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { extractor.release() }
+            if (muxStarted) {
+                runCatching { outMuxer?.stop() }
+            }
+            runCatching { outMuxer?.release() }
+        } && dstFile.exists() && dstFile.length() > 1024L
     }
 
     private fun openRecordingGate() {
