@@ -673,6 +673,7 @@ class LunarScriptRunner(
     getDetoxStatus: () => callNative("getDetoxStatus", {}),
     stopDetox: () => callNative("stopDetox", {}),
     setFocusBrowserUiHtml: (html) => callNative("setFocusBrowserUiHtml", { html: String(html == null ? "" : html) }),
+    setFocusBrowserAdblockRules: (json) => callNative("setFocusBrowserAdblockRules", { json: String(json == null ? "" : json) }),
     storageGet: (key, defaultValue) => callNative("storageGet", { key: String(key || ""), defaultValue: defaultValue == null ? "" : String(defaultValue) }),
     storageSet: (key, value) => callNative("storageSet", { key: String(key || ""), value: value == null ? "" : String(value) }),
     storageRemove: (key) => callNative("storageRemove", { key: String(key || "") }),
@@ -939,6 +940,12 @@ ${buildLunarBootstrapJs()}
                         "setFocusBrowserUiHtml" -> {
                             val html = args.optString("html", "")
                             FocusDetoxStore.saveCustomUiHtml(context, html)
+                            "true"
+                        }
+
+                        "setFocusBrowserAdblockRules" -> {
+                            val json = args.optString("json", "")
+                            FocusAdBlockEngine.saveRemoteRulesJson(context, json)
                             "true"
                         }
 

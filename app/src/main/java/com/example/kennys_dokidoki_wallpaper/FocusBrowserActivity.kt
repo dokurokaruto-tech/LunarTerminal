@@ -32,6 +32,11 @@ import android.media.MediaPlayer
 import android.provider.OpenableColumns
 import android.util.Base64
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.CopyOnWriteArrayList
+import java.io.ByteArrayInputStream
+import android.webkit.ServiceWorkerController
+import android.webkit.ServiceWorkerClient
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -665,6 +670,644 @@ class FocusDetoxBootReceiver : BroadcastReceiver() {
     }
 }
 
+data class AdBlockLogItem(
+    val host: String,
+    val url: String,
+    val reason: String,
+    val timestampMs: Long
+)
+
+data class AdBlockSiteRule(
+    val css: List<String>,
+    val js: String
+)
+
+/**
+ * Lunar Shield: 4層アドブロックエンジン（ネットワーク遮断・汎用CSS・サイト特化JS/CSS・要素ピッカー）
+ * Googleドライブの `scripts/adblock_rules.json` と端末内のカスタム設定を統合して動作する。
+ */
+object FocusAdBlockEngine {
+    private const val PREFS_NAME = "lunar_adblock_prefs"
+    private const val RULES_FILE = "adblock_rules.json"
+    private const val KEY_GLOBAL_ENABLED = "ab_global_enabled"
+    private const val KEY_COSMETIC_ENABLED = "ab_cosmetic_enabled"
+    private const val KEY_TOTAL_BLOCKED = "ab_total_blocked"
+    private const val KEY_DISABLED_SITES = "ab_disabled_sites_json"
+    private const val KEY_CUSTOM_DOMAINS = "ab_custom_domains_json"
+    private const val KEY_CUSTOM_SITE_CSS = "ab_custom_site_css_json"
+    private const val KEY_CUSTOM_SITE_JS = "ab_custom_site_js_json"
+
+    private val lock = Any()
+    @Volatile
+    private var initialized = false
+
+    @Volatile
+    var globalEnabled: Boolean = true
+        private set
+
+    @Volatile
+    var cosmeticEnabled: Boolean = true
+        private set
+
+    @Volatile
+    var remoteRulesVersion: String = "builtin"
+        private set
+
+    @Volatile
+    private var domainSet: Set<String> = emptySet()
+
+    @Volatile
+    private var keywordList: List<String> = emptyList()
+
+    @Volatile
+    private var cosmeticList: List<String> = emptyList()
+
+    @Volatile
+    private var remoteSiteRules: Map<String, AdBlockSiteRule> = emptyMap()
+
+    @Volatile
+    private var disabledSiteSet: Set<String> = emptySet()
+
+    @Volatile
+    private var customDomainSet: Set<String> = emptySet()
+
+    @Volatile
+    private var customSiteCssMap: Map<String, List<String>> = emptyMap()
+
+    @Volatile
+    private var customSiteJsMap: Map<String, String> = emptyMap()
+
+    @Volatile
+    var currentPageHost: String = ""
+
+    private val pageBlockedCount = AtomicInteger(0)
+    private val recentLog = CopyOnWriteArrayList<AdBlockLogItem>()
+
+    private val BUILTIN_DOMAINS = setOf(
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "adservice.google.com", "adservice.google.co.jp", "pagead2.googlesyndication.com",
+        "tpc.googlesyndication.com", "googletagservices.com", "google-analytics.com",
+        "googletagmanager.com", "fundingchoicesmessages.google.com",
+        "adnxs.com", "adsrvr.org", "advertising.com", "amazon-adsystem.com",
+        "criteo.com", "criteo.net", "outbrain.com", "taboola.com", "teads.tv",
+        "rubiconproject.com", "pubmatic.com", "openx.net", "casalemedia.com",
+        "smartadserver.com", "indexww.com", "sharethrough.com", "triplelift.com",
+        "popads.net", "popcash.net", "propellerads.com", "exoclick.com",
+        "juicyads.com", "trafficjunky.net", "adsterra.com", "clickadu.com",
+        "yads.c.yimg.jp", "yads.yahoo.co.jp", "microad.jp", "microad.net",
+        "geniee.jp", "gsspcln.jp", "gssprt.jp", "i-mobile.co.jp",
+        "nend.net", "fluct.jp", "adingo.jp", "ad-stir.com", "zucks.net",
+        "zucks.co.jp", "a8.net", "valuecommerce.com", "accesstrade.net",
+        "ad.dmm.com", "ad.gunosy.com", "ad.smartnews.com", "logly.co.jp",
+        "popin.cc", "taxel.jp", "uzou.jp", "fout.jp", "amoad.com",
+        "im-apps.net", "ladsp.com", "socdm.com", "impact-ad.jp",
+        "connect.facebook.net", "pixel.facebook.com", "ads-twitter.com",
+        "analytics.tiktok.com", "ads.tiktok.com", "bat.bing.com"
+    )
+
+    private val BUILTIN_KEYWORDS = listOf(
+        "/pagead/", "/adserver/", "/adservice/", "doubleclick.net/gampad",
+        "googlesyndication.com/pagead", "/popunder", "/interstitial_ad",
+        "adsbygoogle.js", "/api/stats/ads", "youtube.com/pagead/"
+    )
+
+    private val BUILTIN_COSMETIC = listOf(
+        "ins.adsbygoogle", "[id^='div-gpt-ad']", "[id^='google_ads_iframe']",
+        "iframe[src*='doubleclick.net']", "iframe[src*='googlesyndication.com']",
+        "iframe[src*='ad-stir.com']", "iframe[src*='i-mobile.co.jp']",
+        "iframe[src*='microad.']", "iframe[src*='nend.net']", "iframe[src*='zucks.net']",
+        ".adsbygoogle", ".google-auto-placed", ".ad-overlay", ".ad-sticky",
+        ".fixed-ad", ".bottom-ad", ".sp-overlay-ad", "#gn_interstitial_outer_area",
+        "#imobile_adspotdiv", ".nend_wrapper", ".fluct_ad_container",
+        ".logly-lift-ad", ".OUTBRAIN", "[data-ad-slot]", "[data-google-query-id]"
+    )
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun normalizeHost(raw: String?): String {
+        val trimmed = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val parsed = if (trimmed.contains("://")) {
+            runCatching { Uri.parse(trimmed).host }.getOrNull().orEmpty()
+        } else {
+            trimmed.substringBefore('/').substringBefore(':')
+        }
+        return parsed.lowercase(Locale.US).removePrefix("www.")
+    }
+
+    fun ensureLoaded(context: Context) {
+        if (initialized) return
+        synchronized(lock) {
+            if (initialized) return
+            reloadLocked(context.applicationContext)
+            initialized = true
+        }
+    }
+
+    fun saveRemoteRulesJson(context: Context, jsonText: String) {
+        val app = context.applicationContext
+        if (jsonText.isBlank()) return
+        runCatching {
+            JSONObject(jsonText) // validate JSON
+            File(app.filesDir, RULES_FILE).writeText(jsonText, Charsets.UTF_8)
+        }
+        synchronized(lock) {
+            reloadLocked(app)
+            initialized = true
+        }
+    }
+
+    private fun reloadLocked(app: Context) {
+        val p = prefs(app)
+        globalEnabled = p.getBoolean(KEY_GLOBAL_ENABLED, true)
+        cosmeticEnabled = p.getBoolean(KEY_COSMETIC_ENABLED, true)
+        disabledSiteSet = readStringSet(p.getString(KEY_DISABLED_SITES, "[]"))
+        customDomainSet = readStringSet(p.getString(KEY_CUSTOM_DOMAINS, "[]"))
+        customSiteCssMap = readSiteCssMap(p.getString(KEY_CUSTOM_SITE_CSS, "{}"))
+        customSiteJsMap = readSiteJsMap(p.getString(KEY_CUSTOM_SITE_JS, "{}"))
+
+        val mergedDomains = HashSet<String>(BUILTIN_DOMAINS)
+        val mergedKeywords = ArrayList<String>(BUILTIN_KEYWORDS)
+        val mergedCosmetic = LinkedHashSet<String>(BUILTIN_COSMETIC)
+        val parsedSites = HashMap<String, AdBlockSiteRule>()
+        var ver = "builtin"
+
+        val remoteFile = File(app.filesDir, RULES_FILE)
+        if (remoteFile.exists()) {
+            runCatching {
+                val root = JSONObject(remoteFile.readText(Charsets.UTF_8))
+                ver = root.optString("version", "drive")
+                root.optJSONArray("domains")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val d = normalizeHost(arr.optString(i))
+                        if (d.isNotEmpty()) mergedDomains.add(d)
+                    }
+                }
+                root.optJSONArray("urlKeywords")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val k = arr.optString(i).trim().lowercase(Locale.US)
+                        if (k.isNotEmpty() && k !in mergedKeywords) mergedKeywords.add(k)
+                    }
+                }
+                root.optJSONArray("cosmeticCss")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotEmpty()) mergedCosmetic.add(s)
+                    }
+                }
+                root.optJSONObject("siteRules")?.let { obj ->
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val hostKey = normalizeHost(keys.next())
+                        if (hostKey.isEmpty()) continue
+                        val entry = obj.optJSONObject(hostKey) ?: continue
+                        val css = buildList {
+                            entry.optJSONArray("css")?.let { cArr ->
+                                for (i in 0 until cArr.length()) {
+                                    val s = cArr.optString(i).trim()
+                                    if (s.isNotEmpty()) add(s)
+                                }
+                            }
+                        }
+                        val js = entry.optString("js", "")
+                        parsedSites[hostKey] = AdBlockSiteRule(css, js)
+                    }
+                }
+            }
+        }
+        mergedDomains.addAll(customDomainSet)
+        domainSet = mergedDomains
+        keywordList = mergedKeywords
+        cosmeticList = mergedCosmetic.toList()
+        remoteSiteRules = parsedSites
+        remoteRulesVersion = ver
+    }
+
+    private fun readStringSet(raw: String?): Set<String> = runCatching {
+        val arr = JSONArray(raw ?: "[]")
+        buildSet {
+            for (i in 0 until arr.length()) {
+                val s = normalizeHost(arr.optString(i))
+                if (s.isNotEmpty()) add(s)
+            }
+        }
+    }.getOrDefault(emptySet())
+
+    private fun readSiteCssMap(raw: String?): Map<String, List<String>> = runCatching {
+        val obj = JSONObject(raw ?: "{}")
+        buildMap {
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = normalizeHost(keys.next())
+                if (k.isEmpty()) continue
+                val arr = obj.optJSONArray(k) ?: continue
+                val list = buildList {
+                    for (i in 0 until arr.length()) {
+                        val sel = arr.optString(i).trim()
+                        if (sel.isNotEmpty()) add(sel)
+                    }
+                }
+                if (list.isNotEmpty()) put(k, list)
+            }
+        }
+    }.getOrDefault(emptyMap())
+
+    private fun readSiteJsMap(raw: String?): Map<String, String> = runCatching {
+        val obj = JSONObject(raw ?: "{}")
+        buildMap {
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = normalizeHost(keys.next())
+                val v = obj.optString(k, "")
+                if (k.isNotEmpty() && v.isNotBlank()) put(k, v)
+            }
+        }
+    }.getOrDefault(emptyMap())
+
+    fun resetPageStats(pageUrl: String?) {
+        currentPageHost = normalizeHost(pageUrl)
+        pageBlockedCount.set(0)
+        recentLog.clear()
+    }
+
+    fun getPageBlockedCount(): Int = pageBlockedCount.get()
+
+    fun getTotalBlockedCount(context: Context): Long =
+        prefs(context).getLong(KEY_TOTAL_BLOCKED, 0L)
+
+    fun isSiteDisabled(host: String): Boolean {
+        val h = normalizeHost(host)
+        return h.isNotEmpty() && h in disabledSiteSet
+    }
+
+    fun isActiveForHost(host: String): Boolean =
+        globalEnabled && !isSiteDisabled(host)
+
+    fun setGlobalEnabled(context: Context, enabled: Boolean) {
+        synchronized(lock) {
+            globalEnabled = enabled
+            prefs(context).edit().putBoolean(KEY_GLOBAL_ENABLED, enabled).apply()
+        }
+    }
+
+    fun setCosmeticEnabled(context: Context, enabled: Boolean) {
+        synchronized(lock) {
+            cosmeticEnabled = enabled
+            prefs(context).edit().putBoolean(KEY_COSMETIC_ENABLED, enabled).apply()
+        }
+    }
+
+    fun toggleSiteDisabled(context: Context, host: String): Boolean {
+        val h = normalizeHost(host)
+        if (h.isEmpty()) return false
+        synchronized(lock) {
+            val next = disabledSiteSet.toMutableSet()
+            val nowDisabled = if (h in next) {
+                next.remove(h)
+                false
+            } else {
+                next.add(h)
+                true
+            }
+            disabledSiteSet = next
+            val arr = JSONArray()
+            next.sorted().forEach { arr.put(it) }
+            prefs(context).edit().putString(KEY_DISABLED_SITES, arr.toString()).apply()
+            return nowDisabled
+        }
+    }
+
+    fun addCustomBlockedDomain(context: Context, domain: String): Boolean {
+        val d = normalizeHost(domain)
+        if (d.isEmpty()) return false
+        synchronized(lock) {
+            val next = customDomainSet.toMutableSet()
+            next.add(d)
+            customDomainSet = next
+            val arr = JSONArray()
+            next.sorted().forEach { arr.put(it) }
+            prefs(context).edit().putString(KEY_CUSTOM_DOMAINS, arr.toString()).apply()
+            val all = domainSet.toMutableSet()
+            all.add(d)
+            domainSet = all
+            return true
+        }
+    }
+
+    fun removeCustomBlockedDomain(context: Context, domain: String) {
+        val d = normalizeHost(domain)
+        if (d.isEmpty()) return
+        synchronized(lock) {
+            val next = customDomainSet.toMutableSet()
+            next.remove(d)
+            customDomainSet = next
+            val arr = JSONArray()
+            next.sorted().forEach { arr.put(it) }
+            prefs(context).edit().putString(KEY_CUSTOM_DOMAINS, arr.toString()).apply()
+            reloadLocked(context.applicationContext)
+        }
+    }
+
+    fun addSiteCssSelector(context: Context, host: String, selector: String): Boolean {
+        val h = normalizeHost(host)
+        val sel = selector.trim()
+        if (h.isEmpty() || sel.isEmpty()) return false
+        synchronized(lock) {
+            val next = customSiteCssMap.toMutableMap()
+            val cur = next[h].orEmpty().toMutableList()
+            if (sel !in cur) cur.add(sel)
+            next[h] = cur
+            customSiteCssMap = next
+            saveSiteCssMapLocked(context, next)
+            return true
+        }
+    }
+
+    fun removeSiteCssSelector(context: Context, host: String, selector: String) {
+        val h = normalizeHost(host)
+        val sel = selector.trim()
+        if (h.isEmpty() || sel.isEmpty()) return
+        synchronized(lock) {
+            val next = customSiteCssMap.toMutableMap()
+            val cur = next[h].orEmpty().filterNot { it == sel }
+            if (cur.isEmpty()) next.remove(h) else next[h] = cur
+            customSiteCssMap = next
+            saveSiteCssMapLocked(context, next)
+        }
+    }
+
+    private fun saveSiteCssMapLocked(context: Context, map: Map<String, List<String>>) {
+        val obj = JSONObject()
+        map.forEach { (k, list) ->
+            val arr = JSONArray()
+            list.forEach { arr.put(it) }
+            obj.put(k, arr)
+        }
+        prefs(context).edit().putString(KEY_CUSTOM_SITE_CSS, obj.toString()).apply()
+    }
+
+    fun setSiteCustomJs(context: Context, host: String, js: String) {
+        val h = normalizeHost(host)
+        if (h.isEmpty()) return
+        synchronized(lock) {
+            val next = customSiteJsMap.toMutableMap()
+            if (js.isBlank()) next.remove(h) else next[h] = js
+            customSiteJsMap = next
+            val obj = JSONObject()
+            next.forEach { (k, v) -> obj.put(k, v) }
+            prefs(context).edit().putString(KEY_CUSTOM_SITE_JS, obj.toString()).apply()
+        }
+    }
+
+    private fun matchBlockedDomain(reqHost: String): String? {
+        if (reqHost.isEmpty()) return null
+        val set = domainSet
+        var cursor = reqHost
+        while (cursor.isNotEmpty()) {
+            if (cursor in set) return cursor
+            val dot = cursor.indexOf('.')
+            if (dot < 0) break
+            cursor = cursor.substring(dot + 1)
+        }
+        return null
+    }
+
+    fun shouldBlockRequest(
+        context: Context,
+        requestUrl: String,
+        isForMainFrame: Boolean
+    ): WebResourceResponse? {
+        ensureLoaded(context)
+        if (!globalEnabled || isForMainFrame) return null
+        val pageHost = currentPageHost
+        if (pageHost.isNotEmpty() && isSiteDisabled(pageHost)) return null
+
+        val lowerUrl = requestUrl.lowercase(Locale.US)
+        if (!lowerUrl.startsWith("http://") && !lowerUrl.startsWith("https://")) return null
+
+        val reqHost = runCatching { Uri.parse(requestUrl).host?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
+        val matchedDomain = matchBlockedDomain(reqHost)
+        val reason = when {
+            matchedDomain != null -> "ドメイン: $matchedDomain"
+            else -> {
+                val kw = keywordList.firstOrNull { lowerUrl.contains(it) }
+                if (kw != null) "URLルール: $kw" else null
+            }
+        } ?: return null
+
+        pageBlockedCount.incrementAndGet()
+        val p = prefs(context)
+        p.edit().putLong(KEY_TOTAL_BLOCKED, p.getLong(KEY_TOTAL_BLOCKED, 0L) + 1L).apply()
+        recentLog.add(0, AdBlockLogItem(reqHost.ifEmpty { "unknown" }, requestUrl, reason, System.currentTimeMillis()))
+        while (recentLog.size > 60) {
+            recentLog.removeAt(recentLog.size - 1)
+        }
+        return WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            200,
+            "Blocked by Lunar Shield",
+            mapOf("X-Lunar-Shield" to "blocked"),
+            ByteArrayInputStream(ByteArray(0))
+        )
+    }
+
+    private fun matchingRemoteSiteRules(host: String): List<AdBlockSiteRule> {
+        val h = normalizeHost(host)
+        if (h.isEmpty()) return emptyList()
+        val out = ArrayList<AdBlockSiteRule>()
+        remoteSiteRules.forEach { (ruleHost, rule) ->
+            if (h == ruleHost || h.endsWith(".$ruleHost")) {
+                out.add(rule)
+            }
+        }
+        return out
+    }
+
+    fun buildInjectionJsForHost(context: Context, pageUrl: String?): String? {
+        ensureLoaded(context)
+        val host = normalizeHost(pageUrl)
+        if (!isActiveForHost(host)) return null
+
+        val selectors = LinkedHashSet<String>()
+        if (cosmeticEnabled) {
+            selectors.addAll(cosmeticList)
+        }
+        val siteScripts = ArrayList<String>()
+        matchingRemoteSiteRules(host).forEach { r ->
+            if (cosmeticEnabled) selectors.addAll(r.css)
+            if (r.js.isNotBlank()) siteScripts.add(r.js)
+        }
+        customSiteCssMap[host]?.let { selectors.addAll(it) }
+        customSiteJsMap[host]?.takeIf { it.isNotBlank() }?.let { siteScripts.add(it) }
+
+        val cssText = if (selectors.isNotEmpty()) {
+            selectors.joinToString(",") + "{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;max-height:0!important;overflow:hidden!important;pointer-events:none!important;}"
+        } else {
+            ""
+        }
+
+        val sb = StringBuilder()
+        sb.append("(function(){try{")
+        if (cssText.isNotEmpty()) {
+            val quotedCss = JSONObject.quote(cssText)
+            sb.append(
+                """
+                var sid='__lunar_shield_css';
+                var st=document.getElementById(sid);
+                if(!st){st=document.createElement('style');st.id=sid;(document.head||document.documentElement).appendChild(st);}
+                st.textContent=$quotedCss;
+                """.trimIndent()
+            )
+        }
+        siteScripts.forEach { script ->
+            sb.append("\ntry{\n").append(script).append("\n}catch(_e){}\n")
+        }
+        sb.append("}catch(_err){}})();")
+        return sb.toString()
+    }
+
+    fun buildElementPickerJs(host: String): String {
+        val quotedHost = JSONObject.quote(normalizeHost(host))
+        return """
+            (function(){
+              if(window.__lunarPickerCleanup){window.__lunarPickerCleanup();return;}
+              var HOST=$quotedHost;
+              var curEl=null;
+              var hl=document.createElement('div');
+              hl.id='__lunar_picker_hl';
+              hl.style.cssText='position:fixed;pointer-events:none;z-index:2147483645;border:3px solid #fa2d48;background:rgba(250,45,72,0.20);border-radius:6px;transition:all 0.1s ease;display:none;box-sizing:border-box;';
+              document.documentElement.appendChild(hl);
+
+              var bar=document.createElement('div');
+              bar.id='__lunar_picker_bar';
+              bar.style.cssText='position:fixed;left:10px;right:10px;bottom:14px;z-index:2147483647;background:rgba(16,18,24,0.96);color:#fff;border:1px solid rgba(250,45,72,0.6);border-radius:16px;padding:12px;font-family:-apple-system,sans-serif;box-shadow:0 14px 36px rgba(0,0,0,0.65);';
+              bar.innerHTML=''
+                + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
+                + '<span style="font-size:12px;font-weight:800;color:#ff6b82;">🎯 要素ピッカー（消したい広告をタップ）</span>'
+                + '<button id="__lp_exit" style="background:rgba(255,255,255,0.14);color:#fff;border:none;border-radius:8px;padding:4px 10px;font-size:12px;font-weight:700;">✕ 終了</button>'
+                + '</div>'
+                + '<div id="__lp_sel" style="font-size:11px;font-family:monospace;color:#b8c0d4;background:rgba(255,255,255,0.06);padding:6px 8px;border-radius:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:9px;">広告やバナーをタップしてください</div>'
+                + '<div style="display:flex;gap:8px;">'
+                + '<button id="__lp_parent" style="flex:1;background:rgba(255,255,255,0.12);color:#fff;border:none;border-radius:10px;padding:10px;font-size:12.5px;font-weight:700;">⬆ 親要素へ</button>'
+                + '<button id="__lp_block" style="flex:2;background:#fa2d48;color:#fff;border:none;border-radius:10px;padding:10px;font-size:12.5px;font-weight:800;">🗑️ この要素を永久ブロック</button>'
+                + '</div>';
+              document.documentElement.appendChild(bar);
+
+              function escIdent(s){return String(s).replace(/([ #;?%&,.+*~\':"!^$\[\]()=>|\/@])/g,'\\$1');}
+              function makeSelector(el){
+                if(!el||el.nodeType!==1)return '';
+                if(el.id&&!/^[0-9]/.test(el.id)&&el.id.length<48)return '#'+escIdent(el.id);
+                var parts=[];
+                var node=el;
+                for(var depth=0;depth<4&&node&&node.nodeType===1&&node!==document.body&&node!==document.documentElement;depth++){
+                  var tag=node.tagName.toLowerCase();
+                  if(node.id&&!/^[0-9]/.test(node.id)&&node.id.length<48){parts.unshift('#'+escIdent(node.id));break;}
+                  var cls=Array.from(node.classList||[]).filter(function(c){return c&&c.length<36&&!/^active$|^show$|^open$/.test(c);}).slice(0,2);
+                  if(cls.length>0){
+                    parts.unshift(tag+'.'+cls.map(escIdent).join('.'));
+                  }else{
+                    var idx=1,sib=node;
+                    while((sib=sib.previousElementSibling))if(sib.tagName===node.tagName)idx++;
+                    parts.unshift(tag+':nth-of-type('+idx+')');
+                  }
+                  node=node.parentElement;
+                }
+                return parts.join(' > ');
+              }
+
+              function selectEl(el){
+                if(!el||el===document.body||el===document.documentElement||bar.contains(el)||el===hl)return;
+                curEl=el;
+                var r=el.getBoundingClientRect();
+                hl.style.display='block';
+                hl.style.left=r.left+'px';
+                hl.style.top=r.top+'px';
+                hl.style.width=Math.max(r.width,12)+'px';
+                hl.style.height=Math.max(r.height,12)+'px';
+                document.getElementById('__lp_sel').textContent=makeSelector(el)||el.tagName.toLowerCase();
+              }
+
+              function onTap(e){
+                if(bar.contains(e.target))return;
+                e.preventDefault();
+                e.stopPropagation();
+                selectEl(e.target);
+              }
+              document.addEventListener('click',onTap,true);
+
+              document.getElementById('__lp_parent').onclick=function(e){
+                e.stopPropagation();
+                if(curEl&&curEl.parentElement)selectEl(curEl.parentElement);
+              };
+              document.getElementById('__lp_block').onclick=function(e){
+                e.stopPropagation();
+                if(!curEl)return;
+                var sel=makeSelector(curEl);
+                if(!sel)return;
+                curEl.style.setProperty('display','none','important');
+                hl.style.display='none';
+                curEl=null;
+                document.getElementById('__lp_sel').textContent='✅ ブロック保存済み: '+sel;
+                if(window.LunarPageShield&&window.LunarPageShield.addPickerSelector){
+                  window.LunarPageShield.addPickerSelector(HOST,sel);
+                }
+              };
+              function cleanup(){
+                document.removeEventListener('click',onTap,true);
+                hl.remove();
+                bar.remove();
+                delete window.__lunarPickerCleanup;
+              }
+              document.getElementById('__lp_exit').onclick=function(e){e.stopPropagation();cleanup();};
+              window.__lunarPickerCleanup=cleanup;
+            })();
+        """.trimIndent()
+    }
+
+    fun buildStatusJson(context: Context, pageUrl: String?): JSONObject {
+        ensureLoaded(context)
+        val host = normalizeHost(pageUrl).ifEmpty { currentPageHost }
+        val logArr = JSONArray()
+        recentLog.take(40).forEach { item ->
+            logArr.put(
+                JSONObject()
+                    .put("host", item.host)
+                    .put("url", item.url)
+                    .put("reason", item.reason)
+                    .put("ts", item.timestampMs)
+            )
+        }
+        val siteCssArr = JSONArray()
+        customSiteCssMap[host].orEmpty().forEach { siteCssArr.put(it) }
+        val remoteSiteCssArr = JSONArray()
+        matchingRemoteSiteRules(host).forEach { r -> r.css.forEach { remoteSiteCssArr.put(it) } }
+        val customDomainsArr = JSONArray()
+        customDomainSet.sorted().forEach { customDomainsArr.put(it) }
+        val disabledSitesArr = JSONArray()
+        disabledSiteSet.sorted().forEach { disabledSitesArr.put(it) }
+
+        return JSONObject()
+            .put("globalEnabled", globalEnabled)
+            .put("cosmeticEnabled", cosmeticEnabled)
+            .put("host", host)
+            .put("siteDisabled", isSiteDisabled(host))
+            .put("activeForSite", isActiveForHost(host))
+            .put("pageBlocked", pageBlockedCount.get())
+            .put("totalBlocked", getTotalBlockedCount(context))
+            .put("domainRuleCount", domainSet.size)
+            .put("cosmeticRuleCount", cosmeticList.size)
+            .put("rulesVersion", remoteRulesVersion)
+            .put("recentLog", logArr)
+            .put("siteCustomCss", siteCssArr)
+            .put("siteRemoteCss", remoteSiteCssArr)
+            .put("siteCustomJs", customSiteJsMap[host].orEmpty())
+            .put("customDomains", customDomainsArr)
+            .put("disabledSites", disabledSitesArr)
+    }
+}
+
 class FocusBrowserActivity : AppCompatActivity() {
 
     companion object {
@@ -694,6 +1337,7 @@ class FocusBrowserActivity : AppCompatActivity() {
     private lateinit var backBtn: TextView
     private lateinit var forwardBtn: TextView
     private lateinit var reloadBtn: TextView
+    private lateinit var adblockTopBtn: TextView
     private lateinit var mediaBadgeBtn: TextView
     private lateinit var allowedAppsTopBtn: TextView
     private lateinit var whitelistTopBtn: TextView
@@ -797,6 +1441,23 @@ class FocusBrowserActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        FocusAdBlockEngine.ensureLoaded(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching {
+                ServiceWorkerController.getInstance().setServiceWorkerClient(object : ServiceWorkerClient() {
+                    override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                        val u = request.url?.toString().orEmpty()
+                        if (u.isNotEmpty()) {
+                            FocusAdBlockEngine.shouldBlockRequest(this@FocusBrowserActivity, u, false)?.let {
+                                handler.post { updateAdBlockBadge() }
+                                return it
+                            }
+                        }
+                        return null
+                    }
+                })
+            }
+        }
 
         window?.apply {
             statusBarColor = AppleMusicSettingsUi.COLOR_BG_ALT
@@ -1108,6 +1769,30 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         row2.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
+        adblockTopBtn = navPill(
+            label = "🛡️ 0",
+            fill = AppleMusicSettingsUi.COLOR_CARD,
+            textColor = AppleMusicSettingsUi.COLOR_GREEN
+        ) {
+            val customHtml = FocusDetoxStore.getCustomUiHtml(this)
+            if (!customHtml.isNullOrBlank()) {
+                openOverlayUi(customHtml, "adblock")
+            } else {
+                val curHost = FocusAdBlockEngine.normalizeHost(webView.url)
+                val nowDisabled = FocusAdBlockEngine.toggleSiteDisabled(this, curHost)
+                updateAdBlockBadge()
+                Toast.makeText(
+                    this,
+                    if (nowDisabled) "このサイトの広告ブロックをOFFにしました" else "このサイトの広告ブロックをONにしました",
+                    Toast.LENGTH_SHORT
+                ).show()
+                webView.reload()
+            }
+        }
+        row2.addView(adblockTopBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+            marginEnd = dp(6)
+        })
+
         mediaBadgeBtn = navPill(
             label = "🎬 0",
             fill = AppleMusicSettingsUi.COLOR_CARD,
@@ -1220,6 +1905,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                 enqueueDownload(url, userAgent, contentDisposition, mimeType)
             }
 
+            addJavascriptInterface(PageShieldJsBridge(), "LunarPageShield")
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
@@ -1273,6 +1959,11 @@ class FocusBrowserActivity : AppCompatActivity() {
                 ): WebResourceResponse? {
                     val reqUrl = request?.url?.toString().orEmpty()
                     if (reqUrl.isNotEmpty()) {
+                        val isMain = request?.isForMainFrame == true
+                        FocusAdBlockEngine.shouldBlockRequest(this@FocusBrowserActivity, reqUrl, isMain)?.let { blocked ->
+                            handler.post { updateAdBlockBadge() }
+                            return blocked
+                        }
                         inspectNetworkMediaUrl(reqUrl)
                     }
                     return super.shouldInterceptRequest(view, request)
@@ -1280,6 +1971,8 @@ class FocusBrowserActivity : AppCompatActivity() {
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    FocusAdBlockEngine.resetPageStats(url)
+                    updateAdBlockBadge()
                     sniffedMediaUrls.clear()
                     updateMediaBadge()
                     if (!url.isNullOrBlank()) {
@@ -1291,8 +1984,15 @@ class FocusBrowserActivity : AppCompatActivity() {
                     updateNavButtons()
                 }
 
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    super.onPageCommitVisible(view, url)
+                    injectAdBlockIntoPage(view, url)
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    injectAdBlockIntoPage(view, url)
+                    updateAdBlockBadge()
                     if (!url.isNullOrBlank()) {
                         FocusDetoxStore.setCurrentUrl(this@FocusBrowserActivity, url)
                         if (!addressInput.hasFocus()) {
@@ -1990,6 +2690,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             .put("sniffedMedia", mediaArr)
             .put("cooldown", buildCooldownConfigObject(includeArt = false))
             .put("allowedAppsCount", FocusDetoxStore.getAllowedApps(this).size)
+            .put("adblock", FocusAdBlockEngine.buildStatusJson(this, if (::webView.isInitialized) webView.url else ""))
             .toString()
     }
 
@@ -2287,6 +2988,140 @@ class FocusBrowserActivity : AppCompatActivity() {
                 closeOverlayUi()
                 this@FocusBrowserActivity.launchAllowedApp(cleanPkg, label)
             }
+        }
+
+        @JavascriptInterface
+        fun getAdBlockStatusJson(): String {
+            val curUrl = if (::webView.isInitialized) webView.url else ""
+            return FocusAdBlockEngine.buildStatusJson(this@FocusBrowserActivity, curUrl).toString()
+        }
+
+        @JavascriptInterface
+        fun setAdBlockGlobalEnabled(enabled: Boolean) {
+            handler.post {
+                FocusAdBlockEngine.setGlobalEnabled(this@FocusBrowserActivity, enabled)
+                updateAdBlockBadge()
+                pushStateToOverlay()
+                if (::webView.isInitialized) webView.reload()
+            }
+        }
+
+        @JavascriptInterface
+        fun setAdBlockCosmeticEnabled(enabled: Boolean) {
+            handler.post {
+                FocusAdBlockEngine.setCosmeticEnabled(this@FocusBrowserActivity, enabled)
+                pushStateToOverlay()
+                if (::webView.isInitialized) webView.reload()
+            }
+        }
+
+        @JavascriptInterface
+        fun toggleAdBlockSite(host: String) {
+            handler.post {
+                val nowDisabled = FocusAdBlockEngine.toggleSiteDisabled(this@FocusBrowserActivity, host)
+                updateAdBlockBadge()
+                pushStateToOverlay()
+                Toast.makeText(
+                    this@FocusBrowserActivity,
+                    if (nowDisabled) "このサイトの広告ブロックをOFFにしました" else "このサイトの広告ブロックをONにしました",
+                    Toast.LENGTH_SHORT
+                ).show()
+                if (::webView.isInitialized) webView.reload()
+            }
+        }
+
+        @JavascriptInterface
+        fun addAdBlockDomain(domain: String) {
+            handler.post {
+                if (FocusAdBlockEngine.addCustomBlockedDomain(this@FocusBrowserActivity, domain)) {
+                    pushStateToOverlay()
+                    Toast.makeText(this@FocusBrowserActivity, "ブロックドメインを追加しました: $domain", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun removeAdBlockDomain(domain: String) {
+            handler.post {
+                FocusAdBlockEngine.removeCustomBlockedDomain(this@FocusBrowserActivity, domain)
+                pushStateToOverlay()
+                Toast.makeText(this@FocusBrowserActivity, "ドメインを削除しました: $domain", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun addAdBlockSiteCss(host: String, selector: String) {
+            handler.post {
+                if (FocusAdBlockEngine.addSiteCssSelector(this@FocusBrowserActivity, host, selector)) {
+                    if (::webView.isInitialized) injectAdBlockIntoPage(webView, webView.url)
+                    pushStateToOverlay()
+                    Toast.makeText(this@FocusBrowserActivity, "CSSブロックを追加しました", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun removeAdBlockSiteCss(host: String, selector: String) {
+            handler.post {
+                FocusAdBlockEngine.removeSiteCssSelector(this@FocusBrowserActivity, host, selector)
+                pushStateToOverlay()
+                if (::webView.isInitialized) webView.reload()
+            }
+        }
+
+        @JavascriptInterface
+        fun saveAdBlockSiteJs(host: String, jsCode: String) {
+            handler.post {
+                FocusAdBlockEngine.setSiteCustomJs(this@FocusBrowserActivity, host, jsCode)
+                if (::webView.isInitialized) injectAdBlockIntoPage(webView, webView.url)
+                pushStateToOverlay()
+                Toast.makeText(this@FocusBrowserActivity, "サイト専用JSを保存・適用しました", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun startElementPicker() {
+            handler.post {
+                closeOverlayUi()
+                if (::webView.isInitialized) {
+                    val pickerJs = FocusAdBlockEngine.buildElementPickerJs(webView.url.orEmpty())
+                    webView.evaluateJavascript(pickerJs, null)
+                }
+            }
+        }
+    }
+
+    private inner class PageShieldJsBridge {
+        @JavascriptInterface
+        fun addPickerSelector(host: String, selector: String) {
+            handler.post {
+                if (FocusAdBlockEngine.addSiteCssSelector(this@FocusBrowserActivity, host, selector)) {
+                    if (::webView.isInitialized) injectAdBlockIntoPage(webView, webView.url)
+                    Toast.makeText(this@FocusBrowserActivity, "🛡️ 要素を永久ブロックしました", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun injectAdBlockIntoPage(view: WebView?, url: String?) {
+        val target = view ?: return
+        val js = FocusAdBlockEngine.buildInjectionJsForHost(this, url) ?: return
+        target.evaluateJavascript(js, null)
+    }
+
+    private fun updateAdBlockBadge() {
+        if (!::adblockTopBtn.isInitialized) return
+        val host = if (::webView.isInitialized) FocusAdBlockEngine.normalizeHost(webView.url) else FocusAdBlockEngine.currentPageHost
+        val active = FocusAdBlockEngine.isActiveForHost(host)
+        val count = FocusAdBlockEngine.getPageBlockedCount()
+        if (active) {
+            adblockTopBtn.text = "🛡️ $count"
+            adblockTopBtn.setTextColor(if (count > 0) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            adblockTopBtn.alpha = 1.0f
+        } else {
+            adblockTopBtn.text = "🛡️ OFF"
+            adblockTopBtn.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_TERTIARY)
+            adblockTopBtn.alpha = 0.55f
         }
     }
 
