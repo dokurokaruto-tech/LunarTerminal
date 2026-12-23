@@ -2390,11 +2390,9 @@ class FocusBrowserActivity : AppCompatActivity() {
     private var pendingAutoPlayTap: Boolean = false
     private var cleanRecordPlayerActive: Boolean = false
     private var pendingCleanPlayerPlayback: Boolean = false
-    private var pendingCleanIframePlayback: Boolean = false
     private var cleanRecordContainer: FrameLayout? = null
     private var cleanRecordVideoView: android.widget.VideoView? = null
     private var cleanRecordMediaPlayer: android.media.MediaPlayer? = null
-    private var cleanRecordWebView: WebView? = null
 
     private fun isRecordingSessionActive(): Boolean =
         FocusVideoRecordService.isRecording ||
@@ -3112,6 +3110,16 @@ class FocusBrowserActivity : AppCompatActivity() {
                             return blocked
                         }
                         inspectNetworkMediaRequest(reqUrl, request?.requestHeaders, isServiceWorker = false)
+                        if (!isMain && request?.method.equals("GET", ignoreCase = true)) {
+                            val secDest = request?.requestHeaders?.entries
+                                ?.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }
+                                ?.value.orEmpty()
+                            if (secDest.equals("iframe", ignoreCase = true)) {
+                                tryInjectIframeRecorderHelper(reqUrl, request?.requestHeaders)?.let { injected ->
+                                    return injected
+                                }
+                            }
+                        }
                     }
                     return super.shouldInterceptRequest(view, request)
                 }
@@ -4463,6 +4471,15 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun onCleanIframeReady() {
+            handler.post {
+                if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
+                    FocusVideoRecordService.notifyCleanReady(this@FocusBrowserActivity)
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun onRecordedVideoEnded() {
             handler.post {
                 if (FocusVideoRecordService.isRecording) {
@@ -4534,11 +4551,18 @@ class FocusBrowserActivity : AppCompatActivity() {
                     }
                 }
             }, 420L)
-        } else if (pendingCleanIframePlayback) {
-            pendingCleanIframePlayback = false
-            triggerCleanIframePlayAndMaxQuality()
         } else if (pendingAutoPlayTap) {
             pendingAutoPlayTap = false
+            // 方法2：iframe内に仕込んだ制御スクリプトへ録画開始合図（最高画質選択＋再生後UI消去）を送出
+            if (::webView.isInitialized) {
+                val notifyIframeJs = "(function(){try{document.querySelectorAll('iframe').forEach(function(f){try{f.contentWindow&&f.contentWindow.postMessage({type:'__LUNAR_IFRAME_REC_START__'},'*');}catch(_){}});}catch(_){}})();"
+                webView.evaluateJavascript(notifyIframeJs, null)
+                handler.postDelayed({
+                    if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback && ::webView.isInitialized) {
+                        webView.evaluateJavascript(notifyIframeJs, null)
+                    }
+                }, 450L)
+            }
             scheduleAutoPlayCenterTaps()
         }
     }
@@ -4819,7 +4843,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         if (::webView.isInitialized && recordCleanCssInjected) {
             recordCleanCssInjected = false
             webView.evaluateJavascript(
-                "(function(){var s=document.getElementById('__lunar_rec_clean_css');if(s)s.remove();document.querySelectorAll('[data-lunar-rec-target]').forEach(function(el){el.removeAttribute('data-lunar-rec-target');});document.querySelectorAll('video[data-lunar-had-controls]').forEach(function(v){v.controls=true;v.removeAttribute('data-lunar-had-controls');});})();",
+                "(function(){var s=document.getElementById('__lunar_rec_clean_css');if(s)s.remove();document.querySelectorAll('[data-lunar-rec-target]').forEach(function(el){el.removeAttribute('data-lunar-rec-target');});document.querySelectorAll('video[data-lunar-had-controls]').forEach(function(v){v.controls=true;v.removeAttribute('data-lunar-had-controls');});document.querySelectorAll('iframe').forEach(function(f){try{f.contentWindow&&f.contentWindow.postMessage({type:'__LUNAR_IFRAME_REC_STOP__'},'*');}catch(_){}});})();",
                 null
             )
         }
@@ -4946,20 +4970,10 @@ class FocusBrowserActivity : AppCompatActivity() {
     private fun teardownCleanRecordPlayer() {
         cleanRecordPlayerActive = false
         pendingCleanPlayerPlayback = false
-        pendingCleanIframePlayback = false
         runCatching { cleanRecordMediaPlayer?.stop() }
         cleanRecordMediaPlayer = null
         runCatching { cleanRecordVideoView?.stopPlayback() }
         cleanRecordVideoView = null
-        cleanRecordWebView?.let { cwv ->
-            runCatching {
-                cwv.stopLoading()
-                cwv.loadUrl("about:blank")
-                cwv.removeAllViews()
-                cwv.destroy()
-            }
-        }
-        cleanRecordWebView = null
         if (::rootFrame.isInitialized) {
             cleanRecordContainer?.let { rootFrame.removeView(it) }
         }
@@ -5119,455 +5133,323 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
     }
 
-    private inner class CleanIframeBridge {
-        @JavascriptInterface
-        fun onCleanVideoReady() {
-            handler.post {
-                if (cleanRecordPlayerActive && FocusVideoRecordService.isRecording) {
-                    FocusVideoRecordService.notifyCleanReady(this@FocusBrowserActivity)
-                }
-            }
-        }
+    private fun buildInjectedIframeAgentScriptTag(): String {
+        val js = """
+            (function(){
+              if (window.__lunarIframeAgentLoaded) return;
+              window.__lunarIframeAgentLoaded = true;
+              var active = false;
+              var timerId = null;
 
-        @JavascriptInterface
-        fun onCleanVideoEnded() {
-            handler.post {
-                if (FocusVideoRecordService.isRecording) {
-                    FocusVideoRecordService.requestStop(
-                        this@FocusBrowserActivity,
-                        "専用クリーンプレーヤーの再生終了を検知して自動保存しました"
-                    )
-                }
-            }
-        }
-    }
+              function parseResNum(label) {
+                if (!label) return 0;
+                var s = String(label).toLowerCase();
+                if (s.indexOf('auto') >= 0 || s.indexOf('自動') >= 0) return -1;
+                var m = s.match(/(\d{3,4})\s*p?/);
+                return m ? parseInt(m[1], 10) : 0;
+              }
 
-    private fun buildCleanIframeControllerJs(startNow: Boolean): String {
-        val startFlag = if (startNow) "true" else "false"
-        return """
-            (function() {
-              try {
-                // 1. 再生開始前はプレーヤーのサムネ・▶再生ボタンを隠さず全面表示のみ整える
-                //    （※再生前に opacity:0 / pointer-events:none にするとタップや初期化が死んで真っ黒になるため）
-                var baseSt = document.getElementById('__lunar_clean_iframe_base_css');
-                if (!baseSt) {
-                  baseSt = document.createElement('style');
-                  baseSt.id = '__lunar_clean_iframe_base_css';
-                  (document.head || document.documentElement).appendChild(baseSt);
-                }
-                baseSt.textContent =
-                  'html,body{margin:0 !important;padding:0 !important;width:100vw !important;height:100vh !important;overflow:hidden !important;background:#000 !important;}';
-
-                // 2. 利用可能な最大画質（1080p > 720p > ...）を自動選択
-                function parseResNum(label) {
-                  if (!label) return 0;
-                  var s = String(label).toLowerCase();
-                  if (s.indexOf('auto') >= 0 || s.indexOf('自動') >= 0) return -1;
-                  var m = s.match(/(\d{3,4})\s*p?/);
-                  return m ? parseInt(m[1], 10) : 0;
-                }
-
-                function selectMaxQuality() {
-                  var applied = false;
-                  // (A) JWPlayer / AbyssPlayer API
-                  try {
-                    if (typeof window.jwplayer === 'function') {
-                      var p = window.jwplayer();
-                      if (p && typeof p.getQualityLevels === 'function') {
-                        var levels = p.getQualityLevels() || [];
-                        var bestIdx = -1;
-                        var bestScore = 0;
-                        for (var i = 0; i < levels.length; i++) {
-                          var lv = levels[i] || {};
-                          var sc = Math.max(Number(lv.height || 0), parseResNum(lv.label || ''));
-                          if (sc > bestScore) {
-                            bestScore = sc;
-                            bestIdx = i;
-                          }
+              function selectMaxQuality() {
+                var applied = false;
+                try {
+                  if (typeof window.jwplayer === 'function') {
+                    var p = window.jwplayer();
+                    if (p && typeof p.getQualityLevels === 'function') {
+                      var levels = p.getQualityLevels() || [];
+                      var bestIdx = -1, bestScore = 0;
+                      for (var i = 0; i < levels.length; i++) {
+                        var lv = levels[i] || {};
+                        var sc = Math.max(Number(lv.height || 0), parseResNum(lv.label || ''));
+                        if (sc > bestScore) { bestScore = sc; bestIdx = i; }
+                      }
+                      if (bestIdx >= 0 && typeof p.setCurrentQuality === 'function') {
+                        if (typeof p.getCurrentQuality !== 'function' || p.getCurrentQuality() !== bestIdx) {
+                          p.setCurrentQuality(bestIdx);
+                          applied = true;
                         }
-                        if (bestIdx >= 0 && typeof p.setCurrentQuality === 'function') {
-                          if (typeof p.getCurrentQuality !== 'function' || p.getCurrentQuality() !== bestIdx) {
-                            p.setCurrentQuality(bestIdx);
-                            applied = true;
-                          }
-                        }
-                        if (!window.__lunarJwQualityHooked && typeof p.on === 'function') {
-                          window.__lunarJwQualityHooked = true;
-                          p.on('levels', function() { setTimeout(selectMaxQuality, 80); });
-                          p.on('play', function() { setTimeout(selectMaxQuality, 150); });
-                        }
+                      }
+                      if (!window.__lunarJwQHook && typeof p.on === 'function') {
+                        window.__lunarJwQHook = true;
+                        p.on('levels', function(){ if (active) setTimeout(selectMaxQuality, 80); });
+                        p.on('play', function(){ if (active) setTimeout(selectMaxQuality, 150); });
                       }
                     }
-                  } catch(_) {}
-
-                  // (B) HLS.js / Plyr / Video.js グローバル
-                  try {
-                    if (window.hls && window.hls.levels && window.hls.levels.length > 1) {
-                      var hBest = -1, hMax = 0;
-                      for (var k = 0; k < window.hls.levels.length; k++) {
-                        var hh = Number(window.hls.levels[k].height || 0);
-                        if (hh > hMax) { hMax = hh; hBest = k; }
-                      }
-                      if (hBest >= 0) { window.hls.currentLevel = hBest; applied = true; }
-                    }
-                  } catch(_) {}
-
-                  try {
-                    if (window.player && typeof window.player.quality !== 'undefined' && window.player.config && window.player.config.quality && window.player.config.quality.options) {
-                      var opts = window.player.config.quality.options.filter(function(q){ return Number(q) > 0; });
-                      if (opts.length > 0) {
-                        var maxQ = Math.max.apply(null, opts);
-                        if (window.player.quality !== maxQ) { window.player.quality = maxQ; applied = true; }
-                      }
-                    }
-                  } catch(_) {}
-
-                  // (C) DOM 上の画質メニュー項目（数値解像度ラベルを持つボタン・メニュー）
-                  if (!applied && !window.__lunarDomQualityDone) {
-                    try {
-                      var qEls = Array.from(document.querySelectorAll('[data-quality],[class*="quality"] button,[class*="quality"] li,[class*="jw-settings-content-item"],[role="menuitemradio"],[role="menuitem"]'));
-                      var bestEl = null, bestP = 0;
-                      for (var j = 0; j < qEls.length; j++) {
-                        var el = qEls[j];
-                        var txt = (el.getAttribute('data-quality') || el.textContent || '').trim();
-                        var pVal = parseResNum(txt);
-                        if (pVal >= 360 && pVal <= 2160 && pVal > bestP) {
-                          bestP = pVal;
-                          bestEl = el;
-                        }
-                      }
-                      if (bestEl && bestP >= 720) {
-                        window.__lunarDomQualityDone = true;
-                        bestEl.click();
-                        applied = true;
-                      }
-                    } catch(_) {}
                   }
-                  return applied;
-                }
+                } catch(_) {}
 
-                // 3. 再生確証後のみ呼ぶ：プレーヤーUIを完全非表示化し<video>を全画面固定
-                function applyCleanUiHide() {
-                  var st = document.getElementById('__lunar_clean_iframe_css');
-                  if (!st) {
-                    st = document.createElement('style');
-                    st.id = '__lunar_clean_iframe_css';
-                    (document.head || document.documentElement).appendChild(st);
+                try {
+                  if (window.hls && window.hls.levels && window.hls.levels.length > 1) {
+                    var hBest = -1, hMax = 0;
+                    for (var k = 0; k < window.hls.levels.length; k++) {
+                      var hh = Number(window.hls.levels[k].height || 0);
+                      if (hh > hMax) { hMax = hh; hBest = k; }
+                    }
+                    if (hBest >= 0 && window.hls.currentLevel !== hBest) {
+                      window.hls.currentLevel = hBest;
+                      applied = true;
+                    }
                   }
-                  st.textContent =
-                    'video{position:fixed !important;top:0 !important;left:0 !important;width:100vw !important;height:100vh !important;object-fit:contain !important;background:#000 !important;z-index:2147483600 !important;} ' +
-                    'video::-webkit-media-controls,video::-webkit-media-controls-enclosure{display:none !important;opacity:0 !important;} ' +
-                    '.jw-controls,.jw-controls-backdrop,.jw-display,.jw-title,.jw-captions,.jw-settings-menu,.jw-rightclick,.jw-dock,.jw-logo,.jw-marquee,.jw-tooltip,.jw-nextup-container,.jw-preview,' +
-                    '.vjs-control-bar,.vjs-big-play-button,.vjs-loading-spinner,.vjs-poster,.vjs-modal-dialog,' +
-                    '.plyr__controls,.plyr__control--overlaid,.plyr__poster,' +
-                    '[class*="control-bar"],[class*="player-controls"],[class*="jw-control"],[class*="abyss-control"],[class*="watermark"],[class*="overlay-ad"],[class*="vast"]{opacity:0 !important;pointer-events:none !important;}';
+                } catch(_) {}
 
+                try {
+                  if (window.player && typeof window.player.quality !== 'undefined' && window.player.config && window.player.config.quality && window.player.config.quality.options) {
+                    var opts = window.player.config.quality.options.filter(function(q){ return Number(q) > 0; });
+                    if (opts.length > 0) {
+                      var maxQ = Math.max.apply(null, opts);
+                      if (window.player.quality !== maxQ) { window.player.quality = maxQ; applied = true; }
+                    }
+                  }
+                } catch(_) {}
+
+                if (!applied && !window.__lunarDomQDone) {
+                  try {
+                    var qEls = Array.from(document.querySelectorAll('[data-quality],[class*="quality"] button,[class*="quality"] li,[class*="jw-settings-content-item"],[role="menuitemradio"],[role="menuitem"]'));
+                    var bestEl = null, bestP = 0;
+                    for (var j = 0; j < qEls.length; j++) {
+                      var el = qEls[j];
+                      var txt = (el.getAttribute('data-quality') || el.textContent || '').trim();
+                      var pVal = parseResNum(txt);
+                      if (pVal >= 360 && pVal <= 2160 && pVal > bestP) { bestP = pVal; bestEl = el; }
+                    }
+                    if (bestEl && bestP >= 720) {
+                      window.__lunarDomQDone = true;
+                      bestEl.click();
+                      applied = true;
+                    }
+                  } catch(_) {}
+                }
+                return applied;
+              }
+
+              function applyCleanUiHide() {
+                var st = document.getElementById('__lunar_in_iframe_clean_css');
+                if (!st) {
+                  st = document.createElement('style');
+                  st.id = '__lunar_in_iframe_clean_css';
+                  (document.head || document.documentElement).appendChild(st);
+                }
+                st.textContent =
+                  'video{position:fixed !important;top:0 !important;left:0 !important;width:100vw !important;height:100vh !important;object-fit:contain !important;background:#000 !important;z-index:2147483600 !important;} ' +
+                  'video::-webkit-media-controls,video::-webkit-media-controls-enclosure{display:none !important;opacity:0 !important;} ' +
+                  '.jw-controls,.jw-controls-backdrop,.jw-display,.jw-title,.jw-captions,.jw-settings-menu,.jw-rightclick,.jw-dock,.jw-logo,.jw-marquee,.jw-tooltip,.jw-nextup-container,.jw-preview,' +
+                  '.vjs-control-bar,.vjs-big-play-button,.vjs-loading-spinner,.vjs-poster,.vjs-modal-dialog,' +
+                  '.plyr__controls,.plyr__control--overlaid,.plyr__poster,' +
+                  '[class*="control-bar"],[class*="player-controls"],[class*="jw-control"],[class*="abyss-control"],[class*="watermark"],[class*="overlay-ad"],[class*="vast"]{opacity:0 !important;pointer-events:none !important;}';
+
+                var v = document.querySelector('video');
+                if (!v) return;
+                try { v.controls = false; } catch(_) {}
+                var all = document.body ? document.body.querySelectorAll('*') : [];
+                for (var i = 0; i < all.length; i++) {
+                  var el = all[i];
+                  if (el === v || el.contains(v) || v.contains(el)) continue;
+                  var tag = el.tagName;
+                  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'SOURCE' || tag === 'TRACK') continue;
+                  el.setAttribute('data-lunar-hidden', '1');
+                  el.style.setProperty('opacity', '0', 'important');
+                  el.style.setProperty('visibility', 'hidden', 'important');
+                  el.style.setProperty('pointer-events', 'none', 'important');
+                }
+              }
+
+              function restoreCleanUi() {
+                active = false;
+                if (timerId) { clearInterval(timerId); timerId = null; }
+                var st = document.getElementById('__lunar_in_iframe_clean_css');
+                if (st) st.remove();
+                document.querySelectorAll('[data-lunar-hidden="1"]').forEach(function(el) {
+                  el.removeAttribute('data-lunar-hidden');
+                  el.style.removeProperty('opacity');
+                  el.style.removeProperty('visibility');
+                  el.style.removeProperty('pointer-events');
+                });
+              }
+
+              function tryTriggerPlay() {
+                try { if (typeof window.jwplayer === 'function' && window.jwplayer().play) window.jwplayer().play(true); } catch(_) {}
+                try {
+                  var btns = document.querySelectorAll('.jw-display-icon-container,.jw-icon-display,.vjs-big-play-button,.plyr__control--overlaid,[aria-label*="Play"],[aria-label*="再生"]');
+                  for (var i = 0; i < btns.length; i++) {
+                    var r = btns[i].getBoundingClientRect();
+                    if (r.width >= 20 && r.height >= 20) { btns[i].click(); break; }
+                  }
+                } catch(_) {}
+                try {
                   var v = document.querySelector('video');
-                  if (!v) return;
-                  try { v.controls = false; } catch(_) {}
-                  var all = document.body ? document.body.querySelectorAll('*') : [];
-                  for (var i = 0; i < all.length; i++) {
-                    var el = all[i];
-                    if (el === v || el.contains(v) || v.contains(el)) continue;
-                    var tag = el.tagName;
-                    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'SOURCE' || tag === 'TRACK') continue;
-                    el.style.setProperty('opacity', '0', 'important');
-                    el.style.setProperty('visibility', 'hidden', 'important');
-                    el.style.setProperty('pointer-events', 'none', 'important');
+                  if (v && v.paused) {
+                    v.muted = false;
+                    var pr = v.play();
+                    if (pr && pr.catch) pr.catch(function(){});
                   }
-                }
+                } catch(_) {}
+              }
 
-                // 再生ボタン自動クリック補助（再生開始前のみ）
-                function tryTriggerPlay() {
-                  try {
-                    if (typeof window.jwplayer === 'function' && window.jwplayer().play) {
-                      window.jwplayer().play(true);
+              function startCleanRecordFlow() {
+                if (active) return;
+                active = true;
+                window.__lunarDomQDone = false;
+                var qualitySwitchedAt = 0;
+                var readyNotified = false;
+                var playAttempts = 0;
+
+                if (selectMaxQuality()) qualitySwitchedAt = Date.now();
+                timerId = setInterval(function() {
+                  if (!active || readyNotified) {
+                    if (timerId) { clearInterval(timerId); timerId = null; }
+                    return;
+                  }
+                  if (selectMaxQuality()) qualitySwitchedAt = Date.now();
+                  var v = document.querySelector('video');
+                  if (v) {
+                    if (!v.__lunarEndedHook) {
+                      v.__lunarEndedHook = true;
+                      v.addEventListener('ended', function() {
+                        try { window.parent.postMessage({ type: '__LUNAR_IFRAME_REC_ENDED__' }, '*'); } catch(_) {}
+                      }, { once: true });
                     }
-                  } catch(_) {}
-                  try {
-                    var playBtns = document.querySelectorAll('.jw-display-icon-container,.jw-icon-display,.vjs-big-play-button,.plyr__control--overlaid,[aria-label*="Play"],[aria-label*="再生"],button[class*="play"]');
-                    for (var b = 0; b < playBtns.length; b++) {
-                      var r = playBtns[b].getBoundingClientRect();
-                      if (r.width >= 20 && r.height >= 20) {
-                        playBtns[b].click();
-                        break;
-                      }
-                    }
-                  } catch(_) {}
-                  try {
-                    var v = document.querySelector('video');
-                    if (v && v.paused) {
-                      v.muted = false;
-                      var pr = v.play();
-                      if (pr && pr.catch) pr.catch(function(){});
-                    }
-                  } catch(_) {}
-                }
-
-                selectMaxQuality();
-
-                if ($startFlag && !window.__lunarCleanRecLoop) {
-                  window.__lunarCleanRecLoop = true;
-                  var qualitySwitchedAt = 0;
-                  var readyNotified = false;
-                  var playAttempts = 0;
-
-                  var timer = setInterval(function() {
-                    if (readyNotified) { clearInterval(timer); return; }
-                    var v = document.querySelector('video');
-                    var switched = selectMaxQuality();
-                    if (switched) qualitySwitchedAt = Date.now();
-
-                    if (v) {
-                      if (!v.__lunarEndedHooked) {
-                        v.__lunarEndedHooked = true;
-                        v.addEventListener('ended', function() {
-                          if (window.LunarCleanRec && window.LunarCleanRec.onCleanVideoEnded) {
-                            window.LunarCleanRec.onCleanVideoEnded();
-                          }
-                        }, { once: true });
-                      }
-                      if (v.paused && playAttempts < 4) {
-                        playAttempts++;
-                        tryTriggerPlay();
-                      }
-                      // 実際に映像フレームがデコードされ再生が進行したときだけUI非表示→0秒シーク→録画開始
-                      var isActuallyPlaying = !v.paused && v.readyState >= 2 && v.videoWidth > 0 && v.currentTime > 0.05;
-                      var settledAfterQuality = (qualitySwitchedAt === 0) || (Date.now() - qualitySwitchedAt >= 1200);
-                      if (isActuallyPlaying && settledAfterQuality) {
-                        readyNotified = true;
-                        clearInterval(timer);
-                        applyCleanUiHide();
-                        try { v.currentTime = 0; } catch(_) {}
-                        try {
-                          var p2 = v.play();
-                          if (p2 && p2.catch) p2.catch(function(){});
-                        } catch(_) {}
-                        setTimeout(function() {
-                          applyCleanUiHide();
-                          if (window.LunarCleanRec && window.LunarCleanRec.onCleanVideoReady) {
-                            window.LunarCleanRec.onCleanVideoReady();
-                          }
-                        }, 220);
-                      }
-                    } else if (playAttempts < 3) {
+                    if (v.paused && playAttempts < 3) {
                       playAttempts++;
                       tryTriggerPlay();
                     }
-                  }, 350);
+                    var isPlaying = !v.paused && v.readyState >= 2 && v.videoWidth > 0 && v.currentTime > 0.05;
+                    var settled = (qualitySwitchedAt === 0) || (Date.now() - qualitySwitchedAt >= 1200);
+                    if (isPlaying && settled) {
+                      readyNotified = true;
+                      if (timerId) { clearInterval(timerId); timerId = null; }
+                      applyCleanUiHide();
+                      try { v.currentTime = 0; } catch(_) {}
+                      try { var p2 = v.play(); if (p2 && p2.catch) p2.catch(function(){}); } catch(_) {}
+                      setTimeout(function() {
+                        if (!active) return;
+                        applyCleanUiHide();
+                        try { window.parent.postMessage({ type: '__LUNAR_IFRAME_REC_READY__' }, '*'); } catch(_) {}
+                      }, 220);
+                    }
+                  }
+                }, 350);
+              }
+
+              window.addEventListener('message', function(ev) {
+                var d = ev && ev.data;
+                if (!d || typeof d !== 'object') return;
+                if (d.type === '__LUNAR_IFRAME_REC_START__') {
+                  startCleanRecordFlow();
+                } else if (d.type === '__LUNAR_IFRAME_REC_STOP__') {
+                  restoreCleanUi();
                 }
-              } catch(_) {}
+              });
             })();
         """.trimIndent()
+        return "<script id="__lunar_iframe_agent">$js</script>"
     }
 
-    private fun triggerCleanIframePlayAndMaxQuality() {
-        val cwv = cleanRecordWebView ?: return
-        cwv.evaluateJavascript(buildCleanIframeControllerJs(startNow = true), null)
-        // ユーザー操作必須の埋め込みプレーヤー向けに中央タップを最大2回だけ送出（UIは表示中なので▶ボタンに当たる）
-        fun tapCenterIfWaiting() {
-            if (!cleanRecordPlayerActive || !FocusVideoRecordService.isRecording || !FocusVideoRecordService.isWaitingForPlayback) return
-            if (FocusVideoRecordService.hasConfirmedPlayback()) return
-            val w = cwv.width
-            val h = cwv.height
-            if (w > 20 && h > 20) {
-                val now = SystemClock.uptimeMillis()
-                val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, w / 2f, h / 2f, 0)
-                val up = MotionEvent.obtain(now, now + 55L, MotionEvent.ACTION_UP, w / 2f, h / 2f, 0)
-                cwv.dispatchTouchEvent(down)
-                cwv.dispatchTouchEvent(up)
-                down.recycle()
-                up.recycle()
-            }
-        }
-        handler.postDelayed({ tapCenterIfWaiting() }, 550L)
-        handler.postDelayed({ tapCenterIfWaiting() }, 1600L)
-    }
-
-    private fun startCleanIframePlayerVideoRecord(
-        iframeUrl: String,
-        refererUrl: String,
-        aspectRatio: Double
-    ) {
-        if (!::rootFrame.isInitialized || !::webView.isInitialized) {
-            startWebViewAutoVideoRecord()
-            return
-        }
-        teardownCleanRecordPlayer()
-        // 親ページ側の動画を停止して音声二重再生を防ぐ
-        webView.evaluateJavascript(
-            "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(_){}})();",
-            null
+    private fun tryInjectIframeRecorderHelper(
+        reqUrl: String,
+        reqHeaders: Map<String, String>?
+    ): WebResourceResponse? {
+        if (!reqUrl.startsWith("http://") && !reqUrl.startsWith("https://")) return null
+        val lower = reqUrl.lowercase(Locale.US)
+        val reqHost = FocusAdBlockEngine.normalizeHost(reqUrl)
+        val mainHost = FocusAdBlockEngine.normalizeHost(FocusDetoxStore.getCurrentUrl(this))
+        if (reqHost.isBlank() || reqHost == mainHost) return null
+        val skipHosts = listOf(
+            "google.com", "gstatic.com", "googleapis.com", "googlesyndication", "doubleclick",
+            "recaptcha", "hcaptcha", "turnstile", "challenges.cloudflare",
+            "facebook.com", "twitter.com", "x.com", "stripe.com", "paypal.com"
         )
+        if (skipHosts.any { lower.contains(it) }) return null
 
-        val safeAspect = if (aspectRatio.isFinite() && aspectRatio in 0.3..3.5) aspectRatio else (16.0 / 9.0)
-        cleanRecordPlayerActive = true
-        recordFullscreenMode = true
-        pendingCleanIframePlayback = true
-        browserTopBar?.visibility = View.GONE
-        if (::progressBar.isInitialized) progressBar.visibility = View.GONE
-        applyTrueImmersiveFullscreen(true)
-
-        requestedOrientation = when {
-            safeAspect >= 1.15 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            safeAspect <= 0.88 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            else -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
-        }
-
-        val container = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        val cwv = WebView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            setBackgroundColor(Color.BLACK)
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.databaseEnabled = true
-            settings.loadWithOverviewMode = true
-            settings.useWideViewPort = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            settings.setSupportMultipleWindows(false)
-            settings.javaScriptCanOpenWindowsAutomatically = false
-            val ua = runCatching { webView.settings.userAgentString }.getOrNull().orEmpty()
-            if (ua.isNotBlank()) settings.userAgentString = ua
-            runCatching {
-                CookieManager.getInstance().setAcceptCookie(true)
-                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        return runCatching {
+            val conn = (URL(reqUrl).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 3500
+                readTimeout = 4500
+                setRequestProperty("Accept-Encoding", "gzip")
+                val ua = reqHeaders?.entries?.firstOrNull { it.key.equals("User-Agent", true) }?.value
+                    ?: mobileUserAgent
+                if (ua.isNotBlank()) setRequestProperty("User-Agent", ua)
+                val ref = reqHeaders?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value
+                    ?: FocusDetoxStore.getCurrentUrl(this@FocusBrowserActivity)
+                if (ref.isNotBlank()) setRequestProperty("Referer", ref)
+                val accept = reqHeaders?.entries?.firstOrNull { it.key.equals("Accept", true) }?.value
+                    ?: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                setRequestProperty("Accept", accept)
+                reqHeaders?.entries?.firstOrNull { it.key.equals("Accept-Language", true) }?.value?.let {
+                    setRequestProperty("Accept-Language", it)
+                }
+                val cookie = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull().orEmpty()
+                if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie)
             }
-            addJavascriptInterface(CleanIframeBridge(), "LunarCleanRec")
-        }
+            try {
+                val code = conn.responseCode
+                if (code != 200) return@runCatching null
+                val rawCt = conn.contentType.orEmpty()
+                if (!rawCt.lowercase(Locale.US).contains("text/html")) return@runCatching null
 
-        var handled = false
-        val fallbackToWebView = {
-            if (!handled) {
-                handled = true
-                teardownCleanRecordPlayer()
-                startWebViewAutoVideoRecord()
-            }
-        }
+                // Set-Cookie を WebView の CookieManager へ同期してセッション維持
+                val setCookies = conn.headerFields["Set-Cookie"] ?: conn.headerFields["set-cookie"]
+                if (!setCookies.isNullOrEmpty()) {
+                    val cm = CookieManager.getInstance()
+                    setCookies.forEach { c -> runCatching { cm.setCookie(reqUrl, c) } }
+                }
 
-        cwv.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                // 録画専用iframe WebViewでは広告リダイレクト・外部遷移をすべて遮断
-                val target = request?.url?.toString().orEmpty()
-                val iframeHost = FocusAdBlockEngine.normalizeHost(iframeUrl)
-                val targetHost = FocusAdBlockEngine.normalizeHost(target)
-                return targetHost != iframeHost
-            }
-
-            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                val reqUrl = request?.url?.toString().orEmpty()
-                if (reqUrl.isNotEmpty()) {
-                    val isMain = request?.isForMainFrame == true
-                    FocusAdBlockEngine.shouldBlockRequest(this@FocusBrowserActivity, reqUrl, isMain)?.let { blocked ->
-                        return blocked
+                val isGzip = conn.contentEncoding.orEmpty().equals("gzip", ignoreCase = true)
+                val rawStream = if (isGzip) java.util.zip.GZIPInputStream(conn.inputStream) else conn.inputStream
+                val bytes = rawStream.use { input ->
+                    val bos = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        total += r
+                        if (total > 2_000_000) return@runCatching null
+                        bos.write(buf, 0, r)
                     }
-                    inspectNetworkMediaRequest(reqUrl, request?.requestHeaders, isServiceWorker = false)
+                    bos.toByteArray()
                 }
-                return super.shouldInterceptRequest(view, request)
-            }
+                val charsetMatch = Regex("charset=([^;\s]+)", RegexOption.IGNORE_CASE).find(rawCt)
+                val charsetName = charsetMatch?.groupValues?.getOrNull(1)?.trim()?.trim('"', ''') ?: "UTF-8"
+                val charset = runCatching { java.nio.charset.Charset.forName(charsetName) }.getOrDefault(Charsets.UTF_8)
+                val html = String(bytes, charset)
+                if (html.isBlank()) return@runCatching null
 
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                if (!cleanRecordPlayerActive || isFinishing || isDestroyed) return
-                // 再生前レイアウト整形と最大画質予約のみ注入（UIはまだ隠さない）
-                view?.evaluateJavascript(buildCleanIframeControllerJs(startNow = false), null)
-                if (!handled) {
-                    handled = true
-                    handler.postDelayed({
-                        if (isFinishing || isDestroyed || !cleanRecordPlayerActive) return@postDelayed
-                        // 直開き禁止サイト（空ページ／要素ゼロ）だった場合は通常WebView録画へ自動フォールバック
-                        view?.evaluateJavascript(
-                            """(function(){var hasEl=!!document.querySelector('video,canvas,iframe,[class*="jw"],[class*="player"],[id*="player"]');var txt=(document.body&&document.body.innerText||'').trim();var blocked=/sandbox|embed only|direct access|not allowed|forbidden/i.test(txt)&&!document.querySelector('video');return (hasEl&&!blocked)?'OK':'BLOCKED';})();"""
-                        ) { checkRaw ->
-                            if (isFinishing || isDestroyed || !cleanRecordPlayerActive) return@evaluateJavascript
-                            if (checkRaw != null && checkRaw.contains("BLOCKED")) {
-                                teardownCleanRecordPlayer()
-                                startWebViewAutoVideoRecord()
-                                return@evaluateJavascript
-                            }
-                            applyTrueImmersiveFullscreen(true)
-                            val loc = IntArray(2)
-                            container.getLocationOnScreen(loc)
-                            val cw = container.width.coerceAtLeast(128)
-                            val ch = container.height.coerceAtLeast(128)
-                            val containerAspect = cw.toDouble() / ch.toDouble()
-                            val cropW: Int
-                            val cropH: Int
-                            if (containerAspect > safeAspect) {
-                                cropH = ch
-                                cropW = (ch * safeAspect).toInt().coerceIn(64, cw)
-                            } else {
-                                cropW = cw
-                                cropH = (cw / safeAspect).toInt().coerceIn(64, ch)
-                            }
-                            val cropLeft = (loc[0] + (cw - cropW) / 2).coerceAtLeast(0)
-                            val cropTop = (loc[1] + (ch - cropH) / 2).coerceAtLeast(0)
-                            val title = webView.title?.takeIf { it.isNotBlank() }
-                                ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
-
-                            pendingRecordCrop = PendingVideoRecordCrop(
-                                leftPx = cropLeft,
-                                topPx = cropTop,
-                                widthPx = cropW,
-                                heightPx = cropH,
-                                autoStopSilence = true,
-                                lockVolume = false,
-                                title = title,
-                                immediateStart = false,
-                                disableLeadingTrim = true
-                            )
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                                ContextCompat.checkSelfPermission(
-                                    this@FocusBrowserActivity,
-                                    Manifest.permission.RECORD_AUDIO
-                                ) != PackageManager.PERMISSION_GRANTED
-                            ) {
-                                recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            } else {
-                                launchScreenCaptureIntent()
-                            }
-                        }
-                    }, 750L)
+                val tag = buildInjectedIframeAgentScriptTag()
+                val injectedHtml = when {
+                    html.contains("</head>", ignoreCase = true) ->
+                        html.replaceFirst(Regex("</head>", RegexOption.IGNORE_CASE), Regex.escapeReplacement("$tag</head>"))
+                    html.contains("</body>", ignoreCase = true) ->
+                        html.replaceFirst(Regex("</body>", RegexOption.IGNORE_CASE), Regex.escapeReplacement("$tag</body>"))
+                    else -> html + tag
                 }
-            }
 
-            override fun onReceivedError(
-                view: WebView?,
-                request: WebResourceRequest?,
-                error: android.webkit.WebResourceError?
-            ) {
-                super.onReceivedError(view, request, error)
-                if (request?.isForMainFrame == true) {
-                    handler.post { fallbackToWebView() }
+                val outHeaders = LinkedHashMap<String, String>()
+                conn.headerFields.forEach { (k, vals) ->
+                    if (k.isNullOrBlank() || vals.isNullOrEmpty()) return@forEach
+                    val kl = k.lowercase(Locale.US)
+                    if (kl == "content-length" ||
+                        kl == "content-encoding" ||
+                        kl == "transfer-encoding" ||
+                        kl == "content-security-policy" ||
+                        kl == "content-security-policy-report-only" ||
+                        kl == "set-cookie"
+                    ) return@forEach
+                    outHeaders[k] = vals.joinToString(", ")
                 }
+                val outBytes = injectedHtml.toByteArray(charset)
+                WebResourceResponse(
+                    "text/html",
+                    charset.name(),
+                    200,
+                    "OK",
+                    outHeaders,
+                    ByteArrayInputStream(outBytes)
+                )
+            } finally {
+                runCatching { conn.disconnect() }
             }
-        }
-
-        container.addView(cwv)
-        rootFrame.addView(container)
-        cleanRecordContainer = container
-        cleanRecordWebView = cwv
-
-        // 8秒以内に読み込み完了しなければ通常WebView録画へフォールバック
-        handler.postDelayed({
-            if (!handled && cleanRecordPlayerActive && pendingRecordCrop == null && !FocusVideoRecordService.isRecording) {
-                fallbackToWebView()
-            }
-        }, 8000L)
-
-        val headers = HashMap<String, String>()
-        if (refererUrl.isNotBlank()) headers["Referer"] = refererUrl
-        cwv.loadUrl(iframeUrl, headers)
+        }.getOrNull()
     }
 
     private fun startOneTapAutoVideoRecord() {
@@ -5577,48 +5459,9 @@ class FocusBrowserActivity : AppCompatActivity() {
             startCleanPlayerVideoRecord(cleanStream)
             return
         }
-        // 直接再生できる m3u8/mp4 が無い場合、動画 iframe（AbyssPlayer 等）を検出して専用クリーン WebView で直開き
-        val detectIframeJs = """
-            (function(){
-              var vids = Array.from(document.querySelectorAll('video'));
-              for (var i = 0; i < vids.length; i++) {
-                var r = vids[i].getBoundingClientRect();
-                if (r.width >= 140 && r.height >= 80) {
-                  return JSON.stringify({ hasDirectVideo: true });
-                }
-              }
-              var ifs = Array.from(document.querySelectorAll('iframe'));
-              var best = null, bestArea = 0;
-              for (var j = 0; j < ifs.length; j++) {
-                var src = (ifs[j].src || ifs[j].getAttribute('data-src') || '').trim();
-                if (!src || !/^https?:\/\//i.test(src)) continue;
-                var ir = ifs[j].getBoundingClientRect();
-                var area = ir.width * ir.height;
-                if (ir.width >= 160 && ir.height >= 90 && area > bestArea) {
-                  bestArea = area;
-                  best = { src: src, aspect: (ir.height > 0 ? ir.width / ir.height : (16 / 9)) };
-                }
-              }
-              if (best) return JSON.stringify(best);
-              return JSON.stringify({});
-            })();
-        """.trimIndent()
-        val pageUrl = webView.url.orEmpty()
-        webView.evaluateJavascript(detectIframeJs) { raw ->
-            val iframeInfo = runCatching {
-                val decoded = org.json.JSONTokener(raw ?: "{}").nextValue()
-                val jsonStr = if (decoded is String) decoded else decoded.toString()
-                JSONObject(jsonStr)
-            }.getOrNull()
-            val iframeSrc = iframeInfo?.optString("src").orEmpty().trim()
-            val hasDirectVideo = iframeInfo?.optBoolean("hasDirectVideo", false) == true
-            if (!hasDirectVideo && iframeSrc.startsWith("http")) {
-                val aspect = iframeInfo?.optDouble("aspect", 16.0 / 9.0) ?: (16.0 / 9.0)
-                startCleanIframePlayerVideoRecord(iframeSrc, pageUrl, aspect)
-            } else {
-                startWebViewAutoVideoRecord()
-            }
-        }
+        // iframe直開きはAbyssPlayer等の盗難防止ロックで黒画面になるため、
+        // 元ページのiframeのまま（方法2: iframe内エージェント連携 / 失敗時は方法1へ自動フォールバック）で録画する
+        startWebViewAutoVideoRecord()
     }
 
     private fun startWebViewAutoVideoRecord() {
@@ -5696,6 +5539,22 @@ class FocusBrowserActivity : AppCompatActivity() {
                 }
               } catch(_) {}
 
+              if (isIframe && !window.__lunarIframeMsgBridgeBound) {
+                window.__lunarIframeMsgBridgeBound = true;
+                window.addEventListener('message', function(ev) {
+                  var d = ev && ev.data;
+                  if (!d || typeof d !== 'object') return;
+                  if (d.type === '__LUNAR_IFRAME_REC_READY__') {
+                    if (window.LunarPageShield && window.LunarPageShield.onCleanIframeReady) {
+                      window.LunarPageShield.onCleanIframeReady();
+                    }
+                  } else if (d.type === '__LUNAR_IFRAME_REC_ENDED__') {
+                    if (window.LunarPageShield && window.LunarPageShield.onRecordedVideoEnded) {
+                      window.LunarPageShield.onRecordedVideoEnded();
+                    }
+                  }
+                });
+              }
               if (window.LunarPageShield && window.LunarPageShield.startAutoFullscreenVideoRecord) {
                 window.LunarPageShield.startAutoFullscreenVideoRecord(aspect, isIframe);
               }
