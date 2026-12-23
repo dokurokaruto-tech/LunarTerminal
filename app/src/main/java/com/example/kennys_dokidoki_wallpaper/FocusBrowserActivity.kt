@@ -5147,21 +5147,16 @@ class FocusBrowserActivity : AppCompatActivity() {
         return """
             (function() {
               try {
-                // 1. プレーヤーUIを完全非表示にするCSS（<video>本体だけは全画面表示）
-                var st = document.getElementById('__lunar_clean_iframe_css');
-                if (!st) {
-                  st = document.createElement('style');
-                  st.id = '__lunar_clean_iframe_css';
-                  (document.head || document.documentElement).appendChild(st);
+                // 1. 再生開始前はプレーヤーのサムネ・▶再生ボタンを隠さず全面表示のみ整える
+                //    （※再生前に opacity:0 / pointer-events:none にするとタップや初期化が死んで真っ黒になるため）
+                var baseSt = document.getElementById('__lunar_clean_iframe_base_css');
+                if (!baseSt) {
+                  baseSt = document.createElement('style');
+                  baseSt.id = '__lunar_clean_iframe_base_css';
+                  (document.head || document.documentElement).appendChild(baseSt);
                 }
-                st.textContent =
-                  'html,body{margin:0 !important;padding:0 !important;width:100vw !important;height:100vh !important;overflow:hidden !important;background:#000 !important;} ' +
-                  'video{position:fixed !important;top:0 !important;left:0 !important;width:100vw !important;height:100vh !important;object-fit:contain !important;background:#000 !important;z-index:2147483600 !important;} ' +
-                  'video::-webkit-media-controls,video::-webkit-media-controls-enclosure{display:none !important;opacity:0 !important;} ' +
-                  '.jw-controls,.jw-controls-backdrop,.jw-display,.jw-title,.jw-captions,.jw-settings-menu,.jw-rightclick,.jw-dock,.jw-logo,.jw-marquee,.jw-tooltip,.jw-nextup-container,.jw-preview,' +
-                  '.vjs-control-bar,.vjs-big-play-button,.vjs-loading-spinner,.vjs-poster,.vjs-modal-dialog,' +
-                  '.plyr__controls,.plyr__control--overlaid,.plyr__poster,' +
-                  '[class*="control-bar"],[class*="player-controls"],[class*="jw-control"],[class*="abyss-control"],[class*="watermark"],[class*="overlay-ad"],[class*="vast"]{opacity:0 !important;pointer-events:none !important;}';
+                baseSt.textContent =
+                  'html,body{margin:0 !important;padding:0 !important;width:100vw !important;height:100vh !important;overflow:hidden !important;background:#000 !important;}';
 
                 // 2. 利用可能な最大画質（1080p > 720p > ...）を自動選択
                 function parseResNum(label) {
@@ -5251,8 +5246,22 @@ class FocusBrowserActivity : AppCompatActivity() {
                   return applied;
                 }
 
-                // 3. <video>以外の全オーバーレイ要素を強制非表示化（クラス名難読化プレイヤー対策）
-                function hideNonVideoOverlays() {
+                // 3. 再生確証後のみ呼ぶ：プレーヤーUIを完全非表示化し<video>を全画面固定
+                function applyCleanUiHide() {
+                  var st = document.getElementById('__lunar_clean_iframe_css');
+                  if (!st) {
+                    st = document.createElement('style');
+                    st.id = '__lunar_clean_iframe_css';
+                    (document.head || document.documentElement).appendChild(st);
+                  }
+                  st.textContent =
+                    'video{position:fixed !important;top:0 !important;left:0 !important;width:100vw !important;height:100vh !important;object-fit:contain !important;background:#000 !important;z-index:2147483600 !important;} ' +
+                    'video::-webkit-media-controls,video::-webkit-media-controls-enclosure{display:none !important;opacity:0 !important;} ' +
+                    '.jw-controls,.jw-controls-backdrop,.jw-display,.jw-title,.jw-captions,.jw-settings-menu,.jw-rightclick,.jw-dock,.jw-logo,.jw-marquee,.jw-tooltip,.jw-nextup-container,.jw-preview,' +
+                    '.vjs-control-bar,.vjs-big-play-button,.vjs-loading-spinner,.vjs-poster,.vjs-modal-dialog,' +
+                    '.plyr__controls,.plyr__control--overlaid,.plyr__poster,' +
+                    '[class*="control-bar"],[class*="player-controls"],[class*="jw-control"],[class*="abyss-control"],[class*="watermark"],[class*="overlay-ad"],[class*="vast"]{opacity:0 !important;pointer-events:none !important;}';
+
                   var v = document.querySelector('video');
                   if (!v) return;
                   try { v.controls = false; } catch(_) {}
@@ -5268,8 +5277,34 @@ class FocusBrowserActivity : AppCompatActivity() {
                   }
                 }
 
+                // 再生ボタン自動クリック補助（再生開始前のみ）
+                function tryTriggerPlay() {
+                  try {
+                    if (typeof window.jwplayer === 'function' && window.jwplayer().play) {
+                      window.jwplayer().play(true);
+                    }
+                  } catch(_) {}
+                  try {
+                    var playBtns = document.querySelectorAll('.jw-display-icon-container,.jw-icon-display,.vjs-big-play-button,.plyr__control--overlaid,[aria-label*="Play"],[aria-label*="再生"],button[class*="play"]');
+                    for (var b = 0; b < playBtns.length; b++) {
+                      var r = playBtns[b].getBoundingClientRect();
+                      if (r.width >= 20 && r.height >= 20) {
+                        playBtns[b].click();
+                        break;
+                      }
+                    }
+                  } catch(_) {}
+                  try {
+                    var v = document.querySelector('video');
+                    if (v && v.paused) {
+                      v.muted = false;
+                      var pr = v.play();
+                      if (pr && pr.catch) pr.catch(function(){});
+                    }
+                  } catch(_) {}
+                }
+
                 selectMaxQuality();
-                hideNonVideoOverlays();
 
                 if ($startFlag && !window.__lunarCleanRecLoop) {
                   window.__lunarCleanRecLoop = true;
@@ -5282,7 +5317,6 @@ class FocusBrowserActivity : AppCompatActivity() {
                     var v = document.querySelector('video');
                     var switched = selectMaxQuality();
                     if (switched) qualitySwitchedAt = Date.now();
-                    hideNonVideoOverlays();
 
                     if (v) {
                       if (!v.__lunarEndedHooked) {
@@ -5293,46 +5327,34 @@ class FocusBrowserActivity : AppCompatActivity() {
                           }
                         }, { once: true });
                       }
-                      if (v.paused && playAttempts < 6) {
+                      if (v.paused && playAttempts < 4) {
                         playAttempts++;
-                        try { v.muted = false; } catch(_) {}
-                        try {
-                          if (typeof window.jwplayer === 'function' && window.jwplayer().play) {
-                            window.jwplayer().play(true);
-                          }
-                        } catch(_) {}
-                        try {
-                          var pr = v.play();
-                          if (pr && pr.catch) pr.catch(function(){});
-                        } catch(_) {}
+                        tryTriggerPlay();
                       }
+                      // 実際に映像フレームがデコードされ再生が進行したときだけUI非表示→0秒シーク→録画開始
+                      var isActuallyPlaying = !v.paused && v.readyState >= 2 && v.videoWidth > 0 && v.currentTime > 0.05;
                       var settledAfterQuality = (qualitySwitchedAt === 0) || (Date.now() - qualitySwitchedAt >= 1200);
-                      if (!v.paused && v.readyState >= 2 && v.videoWidth > 0 && settledAfterQuality) {
+                      if (isActuallyPlaying && settledAfterQuality) {
                         readyNotified = true;
                         clearInterval(timer);
+                        applyCleanUiHide();
                         try { v.currentTime = 0; } catch(_) {}
-                        hideNonVideoOverlays();
+                        try {
+                          var p2 = v.play();
+                          if (p2 && p2.catch) p2.catch(function(){});
+                        } catch(_) {}
                         setTimeout(function() {
-                          hideNonVideoOverlays();
+                          applyCleanUiHide();
                           if (window.LunarCleanRec && window.LunarCleanRec.onCleanVideoReady) {
                             window.LunarCleanRec.onCleanVideoReady();
                           }
-                        }, 180);
+                        }, 220);
                       }
+                    } else if (playAttempts < 3) {
+                      playAttempts++;
+                      tryTriggerPlay();
                     }
-                  }, 300);
-
-                  // 安全弁：最大12秒待っても未通知ならクリーンUI適用済み状態で開始を通知
-                  setTimeout(function() {
-                    if (!readyNotified) {
-                      readyNotified = true;
-                      clearInterval(timer);
-                      hideNonVideoOverlays();
-                      if (window.LunarCleanRec && window.LunarCleanRec.onCleanVideoReady) {
-                        window.LunarCleanRec.onCleanVideoReady();
-                      }
-                    }
-                  }, 12000);
+                  }, 350);
                 }
               } catch(_) {}
             })();
@@ -5342,21 +5364,24 @@ class FocusBrowserActivity : AppCompatActivity() {
     private fun triggerCleanIframePlayAndMaxQuality() {
         val cwv = cleanRecordWebView ?: return
         cwv.evaluateJavascript(buildCleanIframeControllerJs(startNow = true), null)
-        // もしユーザー操作が必要なプレイヤー向けに中央タップも1回だけ補助送出
-        handler.postDelayed({
-            if (!cleanRecordPlayerActive || !FocusVideoRecordService.isRecording || !FocusVideoRecordService.isWaitingForPlayback) return@postDelayed
+        // ユーザー操作必須の埋め込みプレーヤー向けに中央タップを最大2回だけ送出（UIは表示中なので▶ボタンに当たる）
+        fun tapCenterIfWaiting() {
+            if (!cleanRecordPlayerActive || !FocusVideoRecordService.isRecording || !FocusVideoRecordService.isWaitingForPlayback) return
+            if (FocusVideoRecordService.hasConfirmedPlayback()) return
             val w = cwv.width
             val h = cwv.height
             if (w > 20 && h > 20) {
                 val now = SystemClock.uptimeMillis()
                 val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, w / 2f, h / 2f, 0)
-                val up = MotionEvent.obtain(now, now + 50L, MotionEvent.ACTION_UP, w / 2f, h / 2f, 0)
+                val up = MotionEvent.obtain(now, now + 55L, MotionEvent.ACTION_UP, w / 2f, h / 2f, 0)
                 cwv.dispatchTouchEvent(down)
                 cwv.dispatchTouchEvent(up)
                 down.recycle()
                 up.recycle()
             }
-        }, 650L)
+        }
+        handler.postDelayed({ tapCenterIfWaiting() }, 550L)
+        handler.postDelayed({ tapCenterIfWaiting() }, 1600L)
     }
 
     private fun startCleanIframePlayerVideoRecord(
@@ -5454,54 +5479,65 @@ class FocusBrowserActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (!cleanRecordPlayerActive || isFinishing || isDestroyed) return
-                // UI非表示CSSと最大画質選択を即注入
+                // 再生前レイアウト整形と最大画質予約のみ注入（UIはまだ隠さない）
                 view?.evaluateJavascript(buildCleanIframeControllerJs(startNow = false), null)
                 if (!handled) {
                     handled = true
                     handler.postDelayed({
                         if (isFinishing || isDestroyed || !cleanRecordPlayerActive) return@postDelayed
-                        applyTrueImmersiveFullscreen(true)
-                        val loc = IntArray(2)
-                        container.getLocationOnScreen(loc)
-                        val cw = container.width.coerceAtLeast(128)
-                        val ch = container.height.coerceAtLeast(128)
-                        val containerAspect = cw.toDouble() / ch.toDouble()
-                        val cropW: Int
-                        val cropH: Int
-                        if (containerAspect > safeAspect) {
-                            cropH = ch
-                            cropW = (ch * safeAspect).toInt().coerceIn(64, cw)
-                        } else {
-                            cropW = cw
-                            cropH = (cw / safeAspect).toInt().coerceIn(64, ch)
-                        }
-                        val cropLeft = (loc[0] + (cw - cropW) / 2).coerceAtLeast(0)
-                        val cropTop = (loc[1] + (ch - cropH) / 2).coerceAtLeast(0)
-                        val title = webView.title?.takeIf { it.isNotBlank() }
-                            ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
+                        // 直開き禁止サイト（空ページ／要素ゼロ）だった場合は通常WebView録画へ自動フォールバック
+                        view?.evaluateJavascript(
+                            """(function(){var hasEl=!!document.querySelector('video,canvas,iframe,[class*="jw"],[class*="player"],[id*="player"]');var txt=(document.body&&document.body.innerText||'').trim();var blocked=/sandbox|embed only|direct access|not allowed|forbidden/i.test(txt)&&!document.querySelector('video');return (hasEl&&!blocked)?'OK':'BLOCKED';})();"""
+                        ) { checkRaw ->
+                            if (isFinishing || isDestroyed || !cleanRecordPlayerActive) return@evaluateJavascript
+                            if (checkRaw != null && checkRaw.contains("BLOCKED")) {
+                                teardownCleanRecordPlayer()
+                                startWebViewAutoVideoRecord()
+                                return@evaluateJavascript
+                            }
+                            applyTrueImmersiveFullscreen(true)
+                            val loc = IntArray(2)
+                            container.getLocationOnScreen(loc)
+                            val cw = container.width.coerceAtLeast(128)
+                            val ch = container.height.coerceAtLeast(128)
+                            val containerAspect = cw.toDouble() / ch.toDouble()
+                            val cropW: Int
+                            val cropH: Int
+                            if (containerAspect > safeAspect) {
+                                cropH = ch
+                                cropW = (ch * safeAspect).toInt().coerceIn(64, cw)
+                            } else {
+                                cropW = cw
+                                cropH = (cw / safeAspect).toInt().coerceIn(64, ch)
+                            }
+                            val cropLeft = (loc[0] + (cw - cropW) / 2).coerceAtLeast(0)
+                            val cropTop = (loc[1] + (ch - cropH) / 2).coerceAtLeast(0)
+                            val title = webView.title?.takeIf { it.isNotBlank() }
+                                ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
 
-                        pendingRecordCrop = PendingVideoRecordCrop(
-                            leftPx = cropLeft,
-                            topPx = cropTop,
-                            widthPx = cropW,
-                            heightPx = cropH,
-                            autoStopSilence = true,
-                            lockVolume = false,
-                            title = title,
-                            immediateStart = false,
-                            disableLeadingTrim = true
-                        )
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                            ContextCompat.checkSelfPermission(
-                                this@FocusBrowserActivity,
-                                Manifest.permission.RECORD_AUDIO
-                            ) != PackageManager.PERMISSION_GRANTED
-                        ) {
-                            recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        } else {
-                            launchScreenCaptureIntent()
+                            pendingRecordCrop = PendingVideoRecordCrop(
+                                leftPx = cropLeft,
+                                topPx = cropTop,
+                                widthPx = cropW,
+                                heightPx = cropH,
+                                autoStopSilence = true,
+                                lockVolume = false,
+                                title = title,
+                                immediateStart = false,
+                                disableLeadingTrim = true
+                            )
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                ContextCompat.checkSelfPermission(
+                                    this@FocusBrowserActivity,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                launchScreenCaptureIntent()
+                            }
                         }
-                    }, 520L)
+                    }, 750L)
                 }
             }
 
