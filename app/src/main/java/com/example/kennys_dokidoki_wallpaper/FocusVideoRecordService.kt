@@ -80,6 +80,7 @@ class FocusVideoRecordService : Service() {
         const val ACTION_START = "com.example.kennys_dokidoki_wallpaper.ACTION_FOCUS_REC_START"
         const val ACTION_STOP = "com.example.kennys_dokidoki_wallpaper.ACTION_FOCUS_REC_STOP"
         const val ACTION_PLAYBACK_DETECTED = "com.example.kennys_dokidoki_wallpaper.ACTION_FOCUS_REC_PLAYBACK_DETECTED"
+        const val ACTION_CLEAN_READY = "com.example.kennys_dokidoki_wallpaper.ACTION_FOCUS_REC_CLEAN_READY"
 
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
@@ -130,12 +131,24 @@ class FocusVideoRecordService : Service() {
         fun hasConfirmedPlayback(): Boolean =
             hasDetectedPlaybackAudio || hasDetectedPlaybackNetwork || hasDetectedPlaybackVisual
 
+        @Volatile
+        var onRecordingGateOpening: (() -> Unit)? = null
+
         fun notifyPlaybackDetected(context: Context) {
             if (!isRecording || !isWaitingForPlayback) return
             if (hasDetectedPlaybackNetwork) return
             hasDetectedPlaybackNetwork = true
             val intent = Intent(context, FocusVideoRecordService::class.java).apply {
                 action = ACTION_PLAYBACK_DETECTED
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun notifyCleanReady(context: Context) {
+            if (!isRecording || !isWaitingForPlayback) return
+            hasDetectedPlaybackNetwork = true
+            val intent = Intent(context, FocusVideoRecordService::class.java).apply {
+                action = ACTION_CLEAN_READY
             }
             runCatching { context.startService(intent) }
         }
@@ -214,6 +227,7 @@ class FocusVideoRecordService : Service() {
     @Volatile private var waitingCenterBaselineLuma: Double = -1.0
     @Volatile private var waitingCenterChangeStreak: Int = 0
     @Volatile private var gateScheduleTriggered: Boolean = false
+    @Volatile private var gateOpeningScheduled: Boolean = false
     @Volatile private var firstNonBlackPtsUs: Long = -1L
     @Volatile private var lastNonBlackPtsUs: Long = -1L
     @Volatile private var firstActiveAudioPtsUs: Long = -1L
@@ -262,11 +276,19 @@ class FocusVideoRecordService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_CLEAN_READY -> {
+                if (isRecording && !recordingGateOpen && !stopping.get()) {
+                    gateScheduleTriggered = true
+                    // 専用クリーンWebView側で最高画質適用・UI完全消去・0秒シーク完了済み：即座にゲート開放
+                    mainHandler.postDelayed({ openRecordingGate() }, 180L)
+                }
+                return START_NOT_STICKY
+            }
             ACTION_PLAYBACK_DETECTED -> {
                 if (isRecording && !recordingGateOpen && !stopping.get() && !gateScheduleTriggered) {
                     gateScheduleTriggered = true
-                    // ストリーム読み込み開始を検知：プレーヤーUIがフェードアウトする約1.8秒後にクリーン録画開始
-                    scheduleSmartGateOpen(1800L)
+                    // ストリーム読み込み開始を検知：プレーヤーUIがフェードアウトする約2.8秒後にクリーン録画開始
+                    scheduleSmartGateOpen(2800L)
                 }
                 return START_NOT_STICKY
             }
@@ -425,6 +447,7 @@ class FocusVideoRecordService : Service() {
             waitingCenterBaselineLuma = -1.0
             waitingCenterChangeStreak = 0
             gateScheduleTriggered = false
+            gateOpeningScheduled = false
             firstNonBlackPtsUs = -1L
             lastNonBlackPtsUs = -1L
             firstActiveAudioPtsUs = -1L
@@ -453,9 +476,9 @@ class FocusVideoRecordService : Service() {
             startedAtMs = 0L
             outputResolutionLabel = "${outW}×${outH} $activeCodecLabel"
             if (immediateStart) {
-                // UIゼロ専用プレーヤー／同一オリジン<video>：冒頭無音でも0秒から即録画開始
+                // UIゼロ専用プレーヤー／同一オリジン<video>：冒頭無音でも0秒から即録画開始（UI消去描画待ち込み）
                 gateScheduleTriggered = true
-                mainHandler.postDelayed({ openRecordingGate() }, 250L)
+                mainHandler.postDelayed({ openRecordingGate() }, 450L)
             } else if (!expectAudioTrack) {
                 // No audio track: open gate after 1.5s for dialog fade
                 gateScheduleTriggered = true
@@ -612,7 +635,7 @@ class FocusVideoRecordService : Service() {
                             // Allow 0:00 preroll & player UI/seekbar fade-out; GPU bottom-bar probe confirms UI vanished
                             if (!gateScheduleTriggered) {
                                 gateScheduleTriggered = true
-                                val delayMs = if (nowMs - serviceStartedMs <= 900L) 1800L else 2200L
+                                val delayMs = if (nowMs - serviceStartedMs <= 900L) 2600L else 2800L
                                 scheduleSmartGateOpen(delayMs)
                             }
                         }
@@ -867,7 +890,7 @@ class FocusVideoRecordService : Service() {
                         hasDetectedPlaybackVisual = true
                         if (!gateScheduleTriggered) {
                             gateScheduleTriggered = true
-                            mainHandler.post { scheduleSmartGateOpen(1400L) }
+                            mainHandler.post { scheduleSmartGateOpen(2400L) }
                         }
                     }
                 } else {
@@ -1020,6 +1043,7 @@ class FocusVideoRecordService : Service() {
         isWaitingForPlayback = false
         hasDetectedPlaybackAudio = false
         recordingGateOpen = false
+        gateOpeningScheduled = false
         startedAtMs = 0L
         outputResolutionLabel = ""
 
@@ -1450,6 +1474,8 @@ class FocusVideoRecordService : Service() {
 
     private fun scheduleSmartGateOpen(initialDelayMs: Long) {
         val maxWaitDeadlineMs = System.currentTimeMillis() + initialDelayMs + 2_800L
+        // 再生開始直前の静止UIを「安定済み」と誤判定しないよう、待機開始時点で基準をリセット
+        bottomBarStableSinceMs = System.currentTimeMillis() + initialDelayMs
         fun checkAndOpen() {
             if (stopping.get() || recordingGateOpen || !isRecording) return
             val now = System.currentTimeMillis()
@@ -1609,22 +1635,29 @@ class FocusVideoRecordService : Service() {
     }
 
     private fun openRecordingGate() {
-        if (stopping.get() || recordingGateOpen || !isRecording) return
-        recordingGateOpen = true
-        isWaitingForPlayback = false
-        startedAtMs = System.currentTimeMillis()
-        runCatching {
-            val params = Bundle().apply {
-                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+        if (stopping.get() || recordingGateOpen || gateOpeningScheduled || !isRecording) return
+        gateOpeningScheduled = true
+        // 録画フレーム取得開始の直前に Activity 側ドック（赤停止バー等）を即座に非表示化させる
+        runCatching { onRecordingGateOpening?.invoke() }
+        // SurfaceFlinger の再描画完了（約8フレーム分）を待ってからゲートを開き、UI映り込みを物理的に0にする
+        mainHandler.postDelayed({
+            if (stopping.get() || recordingGateOpen || !isRecording) return@postDelayed
+            recordingGateOpen = true
+            isWaitingForPlayback = false
+            startedAtMs = System.currentTimeMillis()
+            runCatching {
+                val params = Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                }
+                videoCodec?.setParameters(params)
             }
-            videoCodec?.setParameters(params)
-        }
-        // 映像へのToast映り込みを物理的にゼロにするため、画面表示は行わず短いバイブ＋通知更新のみ行う
-        vibrateSubtle(40L)
-        runCatching {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(NOTIF_ID, buildNotification("🔴 クリーン録画中 (${outW}×${outH} $activeCodecLabel)"))
-        }
+            // 映像へのToast映り込みを物理的にゼロにするため、画面表示は行わず短いバイブ＋通知更新のみ行う
+            vibrateSubtle(40L)
+            runCatching {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIF_ID, buildNotification("🔴 クリーン録画中 (${outW}×${outH} $activeCodecLabel)"))
+            }
+        }, 140L)
     }
 
     private fun vibrateSubtle(durationMs: Long) {
