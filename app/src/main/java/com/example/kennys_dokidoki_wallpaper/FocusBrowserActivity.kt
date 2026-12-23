@@ -5340,7 +5340,7 @@ class FocusBrowserActivity : AppCompatActivity() {
               });
             })();
         """.trimIndent()
-        return "<script id="__lunar_iframe_agent">$js</script>"
+        return "<script id='__lunar_iframe_agent'>$js</script>"
     }
 
     private fun tryInjectIframeRecorderHelper(
@@ -5360,7 +5360,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         if (skipHosts.any { lower.contains(it) }) return null
 
         return runCatching {
-            val conn = (URL(reqUrl).openConnection() as java.net.HttpURLConnection).apply {
+            val conn = (java.net.URL(reqUrl).openConnection() as java.net.HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = true
                 connectTimeout = 3500
@@ -5409,9 +5409,9 @@ class FocusBrowserActivity : AppCompatActivity() {
                     }
                     bos.toByteArray()
                 }
-                val charsetMatch = Regex("charset=([^;\s]+)", RegexOption.IGNORE_CASE).find(rawCt)
-                val charsetName = charsetMatch?.groupValues?.getOrNull(1)?.trim()?.trim('"', ''') ?: "UTF-8"
-                val charset = runCatching { java.nio.charset.Charset.forName(charsetName) }.getOrDefault(Charsets.UTF_8)
+                val charsetMatch = Regex("""charset=([^;\s]+)""", RegexOption.IGNORE_CASE).find(rawCt)
+                val charsetName = charsetMatch?.groupValues?.getOrNull(1)?.trim()?.trim('"', '\'') ?: "UTF-8"
+                val charset = runCatching { java.nio.charset.Charset.forName(charsetName) }.getOrDefault(java.nio.charset.StandardCharsets.UTF_8)
                 val html = String(bytes, charset)
                 if (html.isBlank()) return@runCatching null
 
