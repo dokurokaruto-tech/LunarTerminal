@@ -44,6 +44,7 @@
     vividBg: document.getElementById("vividBg"),
     fallbackStage: document.getElementById("fallbackStage"),
     fallbackArt: document.getElementById("fallbackArt"),
+    stageWrap: document.getElementById("stageWrap"),
     live2dCanvas: document.getElementById("live2dCanvas"),
     stageTapLayer: document.getElementById("stageTapLayer"),
     btnPrevChar: document.getElementById("btnPrevChar"),
@@ -188,6 +189,13 @@
     toastHideAtMs: 0,
     swipeStartY: null,
     swipeStartX: null,
+    lastFitRendererW: 0,
+    lastFitRendererH: 0,
+    lastObservedInnerW: 0,
+    lastObservedInnerH: 0,
+    relayoutRafId: 0,
+    relayoutTimers: [],
+    stageResizeObserver: null,
   };
 
   function hideToast() {
@@ -218,6 +226,9 @@
     }
     if (typeof insets.bottom === "number") {
       document.documentElement.style.setProperty("--inset-bottom", `${Math.max(8, insets.bottom)}px`);
+    }
+    if (state.pixiApp && state.model && typeof scheduleViewportRelayout === "function") {
+      scheduleViewportRelayout();
     }
   }
 
@@ -793,16 +804,19 @@
       return null;
     }
     try {
+      const initDims = getStageViewportSize();
       state.pixiApp = new window.PIXI.Application({
         view: els.live2dCanvas,
+        width: initDims.w,
+        height: initDims.h,
         autoStart: true,
         transparent: true,
         backgroundAlpha: 0,
         antialias: true,
         preserveDrawingBuffer: false,
         resolution: Math.min(window.devicePixelRatio || 1, 2),
-        resizeTo: window,
       });
+      syncPixiRendererSize();
       if (!state.tickerBound && state.pixiApp && state.pixiApp.ticker) {
         state.tickerBound = true;
         state.pixiApp.ticker.add(onPixiTick);
@@ -975,14 +989,97 @@
     els.layoutDock.classList.add("hidden");
   }
 
+  function getStageViewportSize() {
+    const wrap = els.stageWrap;
+    let w = 0;
+    let h = 0;
+    if (wrap && typeof wrap.getBoundingClientRect === "function") {
+      const rect = wrap.getBoundingClientRect();
+      if (rect.width >= 1 && rect.height >= 1) {
+        w = Math.round(rect.width);
+        h = Math.round(rect.height);
+      }
+    }
+    if (w <= 0 || h <= 0) {
+      w = Math.round(window.innerWidth || document.documentElement.clientWidth || 360);
+      h = Math.round(window.innerHeight || document.documentElement.clientHeight || 720);
+    }
+    return { w: Math.max(1, w), h: Math.max(1, h) };
+  }
+
+  function syncPixiRendererSize() {
+    const app = state.pixiApp;
+    if (!app || !app.renderer) return null;
+    const { w: targetW, h: targetH } = getStageViewportSize();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const curRes = app.renderer.resolution || 1;
+    const curW = Math.round(app.renderer.width / curRes);
+    const curH = Math.round(app.renderer.height / curRes);
+    const resChanged = Math.abs(curRes - dpr) > 0.01;
+    if (resChanged) {
+      try { app.renderer.resolution = dpr; } catch (_) {}
+    }
+    if (curW !== targetW || curH !== targetH || resChanged) {
+      try {
+        app.renderer.resize(targetW, targetH);
+      } catch (_) {}
+    }
+    const sw = app.renderer.width / (app.renderer.resolution || 1);
+    const sh = app.renderer.height / (app.renderer.resolution || 1);
+    state.lastFitRendererW = app.renderer.width;
+    state.lastFitRendererH = app.renderer.height;
+    state.lastObservedInnerW = Math.round(window.innerWidth || document.documentElement.clientWidth || 0);
+    state.lastObservedInnerH = Math.round(window.innerHeight || document.documentElement.clientHeight || 0);
+    return { sw, sh };
+  }
+
+  function applyActiveStageLayout() {
+    if (state.bg && typeof state.bg.resize === "function") {
+      try { state.bg.resize(); } catch (_) {}
+    }
+    if (!state.pixiApp) return;
+    syncPixiRendererSize();
+    if (state.model) {
+      if (state.studio.active) {
+        studioApplyFraming();
+      } else {
+        fitModel();
+      }
+    }
+  }
+
+  function scheduleViewportRelayout() {
+    applyActiveStageLayout();
+    if (state.relayoutRafId) {
+      cancelAnimationFrame(state.relayoutRafId);
+      state.relayoutRafId = 0;
+    }
+    if (state.relayoutTimers && state.relayoutTimers.length) {
+      for (const id of state.relayoutTimers) clearTimeout(id);
+      state.relayoutTimers.length = 0;
+    }
+    state.relayoutRafId = requestAnimationFrame(() => {
+      state.relayoutRafId = 0;
+      applyActiveStageLayout();
+    });
+    for (const delayMs of [120, 320]) {
+      const tId = setTimeout(() => {
+        applyActiveStageLayout();
+      }, delayMs);
+      state.relayoutTimers.push(tId);
+    }
+  }
+
   function fitModel() {
     const app = state.pixiApp;
     const model = state.model;
     if (!app || !model) return;
+    const dims = syncPixiRendererSize();
+    if (!dims) return;
     model.scale.set(1);
     model.anchor.set(0.5, 0.5);
-    const sw = app.renderer.width / app.renderer.resolution;
-    const sh = app.renderer.height / app.renderer.resolution;
+    const sw = dims.sw;
+    const sh = dims.sh;
     const baseW = model.width || (model.internalModel ? model.internalModel.width : 800) || 1;
     const baseH = model.height || (model.internalModel ? model.internalModel.height : 1000) || 1;
     const topSafe = 74;
@@ -997,6 +1094,11 @@
       sw * (0.5 + offsetXNorm),
       topSafe + availH * 0.52 + sh * offsetYNorm
     );
+    try {
+      if (app.stage && app.renderer && (!app.ticker || !app.ticker.started)) {
+        app.renderer.render(app.stage);
+      }
+    } catch (_) {}
   }
 
   function ensureRuleConfigMaps() {
@@ -1217,6 +1319,17 @@
   function onPixiTick() {
     if (state.toastHideAtMs && Date.now() >= state.toastHideAtMs) {
       hideToast();
+    }
+    if (state.pixiApp && state.pixiApp.renderer && state.model) {
+      const vw = Math.round(window.innerWidth || document.documentElement.clientWidth || 0);
+      const vh = Math.round(window.innerHeight || document.documentElement.clientHeight || 0);
+      if (
+        (vw > 0 && vh > 0 && (vw !== state.lastObservedInnerW || vh !== state.lastObservedInnerH)) ||
+        state.pixiApp.renderer.width !== state.lastFitRendererW ||
+        state.pixiApp.renderer.height !== state.lastFitRendererH
+      ) {
+        applyActiveStageLayout();
+      }
     }
     if (state.studio.active && !state.studio.frozen && state.model) {
       const dt = state.pixiApp && state.pixiApp.ticker ? Math.min(state.pixiApp.ticker.deltaMS / 1000, 0.25) : 0.016;
@@ -2115,10 +2228,12 @@
     const app = state.pixiApp;
     const model = state.model;
     if (!app || !model || !state.studio.active) return;
+    const dims = syncPixiRendererSize();
+    if (!dims) return;
     model.scale.set(1);
     model.anchor.set(0.5, 0.5);
-    const sw = app.renderer.width / app.renderer.resolution;
-    const sh = app.renderer.height / app.renderer.resolution;
+    const sw = dims.sw;
+    const sh = dims.sh;
     const baseW = model.width || (model.internalModel ? model.internalModel.width : 800) || 1;
     const baseH = model.height || (model.internalModel ? model.internalModel.height : 1000) || 1;
     const zoomMul = Math.max(0.6, Math.min(2.8, state.studio.zoom / 100));
@@ -2864,7 +2979,19 @@
       });
     }
 
-    window.addEventListener("resize", fitModel);
+    window.addEventListener("resize", scheduleViewportRelayout);
+    window.addEventListener("orientationchange", scheduleViewportRelayout);
+    if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+      window.visualViewport.addEventListener("resize", scheduleViewportRelayout);
+    }
+    if (typeof ResizeObserver === "function" && els.stageWrap && !state.stageResizeObserver) {
+      try {
+        state.stageResizeObserver = new ResizeObserver(() => {
+          scheduleViewportRelayout();
+        });
+        state.stageResizeObserver.observe(els.stageWrap);
+      } catch (_) {}
+    }
   }
 
   // Native callbacks expected by MenuThemeActivity

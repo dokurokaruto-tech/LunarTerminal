@@ -2402,6 +2402,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             cleanRecordPlayerActive ||
             pendingRecordCrop != null
     private var recordingFocusActive: Boolean = false
+    private var recordingServiceStartPendingUntilMs: Long = 0L
     private var recordingCropTopPx: Int = 0
     private var recordingCropBottomPx: Int = 0
     private var recordingTopReservePx: Int = 0
@@ -4598,6 +4599,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                 setRecordingDockVisible(false)
             }
         }
+        recordingServiceStartPendingUntilMs = SystemClock.uptimeMillis() + 3500L
         ContextCompat.startForegroundService(this, intent)
         enterRecordingFocusMode(crop, screenH)
         updateMediaBadge()
@@ -5160,7 +5162,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                 FocusVideoRecordService.setUiOverlayVisible(false)
             }
             recordingFocusDock?.visibility = if (visible) View.VISIBLE else View.GONE
-            if (visible) {
+            if (visible && (FocusVideoRecordService.isRecording || FocusVideoRecordService.isFinalizing)) {
                 syncRecordingFocusModeUi()
             }
             return
@@ -5192,6 +5194,7 @@ class FocusBrowserActivity : AppCompatActivity() {
 
     private fun syncRecordingFocusModeUi() {
         if (FocusVideoRecordService.isRecording) {
+            recordingServiceStartPendingUntilMs = 0L
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             if (recordFullscreenMode || cleanRecordPlayerActive) {
                 applyTrueImmersiveFullscreen(true)
@@ -5259,9 +5262,10 @@ class FocusBrowserActivity : AppCompatActivity() {
                 if (!recordingDockVisible) setRecordingDockVisible(true)
             }
         } else {
-            if (recordingFocusActive) {
+            val stillStarting = SystemClock.uptimeMillis() < recordingServiceStartPendingUntilMs
+            if (recordingFocusActive && !stillStarting) {
                 exitRecordingFocusMode()
-            } else {
+            } else if (!recordingFocusActive) {
                 window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
         }
@@ -5273,6 +5277,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         applyRecordingTopSafeInset(0)
         handler.postDelayed({ refreshSavedVideoStatus(force = true) }, 1200L)
         recordingFocusActive = false
+        recordingServiceStartPendingUntilMs = 0L
         recordingDockVisible = false
         recordingDockStrictlyOutsideCrop = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
