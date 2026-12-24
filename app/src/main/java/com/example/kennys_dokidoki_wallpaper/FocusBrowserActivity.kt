@@ -2422,6 +2422,7 @@ class FocusBrowserActivity : AppCompatActivity() {
     private var recordingDockLayoutMode: RecordingDockLayoutMode = RecordingDockLayoutMode.OVERLAY_AUTO_HIDE
     private var recordingDockVerticalProgress: Boolean = false
     private var recordingDockThumbSizeDp: Int = 12
+    private var targetRecordingOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var recordingTouchShieldView: View? = null
     private var recordingFocusDock: LinearLayout? = null
     private var recordingDockStatusView: TextView? = null
@@ -3192,7 +3193,20 @@ class FocusBrowserActivity : AppCompatActivity() {
                             val secDest = request?.requestHeaders?.entries
                                 ?.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }
                                 ?.value.orEmpty()
-                            if (secDest.equals("iframe", ignoreCase = true)) {
+                            val acceptHeader = request?.requestHeaders?.entries
+                                ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+                                ?.value.orEmpty()
+                            val cleanPath = reqUrl.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+                            val isStaticAsset = cleanPath.endsWith(".js") || cleanPath.endsWith(".css") ||
+                                cleanPath.endsWith(".png") || cleanPath.endsWith(".jpg") || cleanPath.endsWith(".jpeg") ||
+                                cleanPath.endsWith(".gif") || cleanPath.endsWith(".webp") || cleanPath.endsWith(".svg") ||
+                                cleanPath.endsWith(".ico") || cleanPath.endsWith(".woff") || cleanPath.endsWith(".woff2") ||
+                                cleanPath.endsWith(".ttf") || cleanPath.endsWith(".mp4") || cleanPath.endsWith(".m3u8") ||
+                                cleanPath.endsWith(".ts") || cleanPath.endsWith(".mpd") || cleanPath.endsWith(".json") ||
+                                cleanPath.endsWith(".xml") || cleanPath.endsWith(".wasm")
+                            val looksLikeIframeDoc = secDest.equals("iframe", ignoreCase = true) ||
+                                (!isStaticAsset && acceptHeader.contains("text/html", ignoreCase = true))
+                            if (looksLikeIframeDoc) {
                                 tryInjectIframeRecorderHelper(reqUrl, request?.requestHeaders)?.let { injected ->
                                     return injected
                                 }
@@ -4495,68 +4509,97 @@ class FocusBrowserActivity : AppCompatActivity() {
                 applyTrueImmersiveFullscreen(true)
 
                 // Auto-rotate to match video aspect ratio (landscape video -> landscape fullscreen!)
-                requestedOrientation = when {
-                    safeAspect >= 1.15 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    safeAspect <= 0.88 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                val wantLandscape = safeAspect >= 1.05
+                val wantPortrait = safeAspect <= 0.85
+                val desiredOrient = when {
+                    wantLandscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    wantPortrait -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     else -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
                 }
+                targetRecordingOrientation = desiredOrient
+                requestedOrientation = desiredOrient
 
-                // 回転・フルスクリーン確定後、端末スクリーン全体（最大画質）を使ってクロップ領域を確定する
-                handler.postDelayed({
-                    if (isFinishing || isDestroyed || !::webView.isInitialized) return@postDelayed
-                    applyTrueImmersiveFullscreen(true)
-                    applyRecordingTopSafeInset(0)
-                    handler.postDelayed({
-                        if (isFinishing || isDestroyed || !::webView.isInitialized) return@postDelayed
+                // スマホ縦→横回転は端末によって完了まで0.5〜1.2秒かかるため、実際に向きが確定するまで待ってからクロップ算出する
+                applyRecordingTopSafeInset(0)
+                var waitAttempts = 0
+                val finalizeAfterRotation = object : Runnable {
+                    override fun run() {
+                        if (isFinishing || isDestroyed || !::webView.isInitialized) return
                         applyTrueImmersiveFullscreen(true)
                         val targetHostView: View = if (customFullscreenView != null && fullscreenContainer.visibility == View.VISIBLE) {
                             fullscreenContainer
                         } else {
                             webView
                         }
-                        val loc = IntArray(2)
-                        targetHostView.getLocationOnScreen(loc)
                         val vw = targetHostView.width.coerceAtLeast(128)
                         val vh = targetHostView.height.coerceAtLeast(128)
-                        val viewAspect = vw.toDouble() / vh.toDouble()
-
-                        val cropW: Int
-                        val cropH: Int
-                        if (viewAspect > safeAspect) {
-                            cropH = vh
-                            cropW = (vh * safeAspect).toInt().coerceIn(64, vw)
-                        } else {
-                            cropW = vw
-                            cropH = (vw / safeAspect).toInt().coerceIn(64, vh)
+                        val orientReady = when {
+                            wantLandscape -> vw > vh
+                            wantPortrait -> vh > vw
+                            else -> true
                         }
-                        val cropLeft = (loc[0] + (vw - cropW) / 2).coerceAtLeast(0)
-                        val cropTop = (loc[1] + (vh - cropH) / 2).coerceAtLeast(0)
-                        val title = webView.title?.takeIf { it.isNotBlank() }
-                            ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
-
-                        pendingRecordCrop = PendingVideoRecordCrop(
-                            leftPx = cropLeft,
-                            topPx = cropTop,
-                            widthPx = cropW,
-                            heightPx = cropH,
-                            autoStopSilence = isIframe,
-                            lockVolume = false,
-                            title = title,
-                            immediateStart = !isIframe,
-                            disableLeadingTrim = true
-                        )
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                            ContextCompat.checkSelfPermission(
-                                this@FocusBrowserActivity,
-                                Manifest.permission.RECORD_AUDIO
-                            ) != PackageManager.PERMISSION_GRANTED
-                        ) {
-                            recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        } else {
-                            launchScreenCaptureIntent()
+                        if (!orientReady && waitAttempts < 14) {
+                            waitAttempts++
+                            if (waitAttempts == 3) {
+                                requestedOrientation = desiredOrient
+                            }
+                            handler.postDelayed(this, 100L)
+                            return
                         }
-                    }, 260L)
-                }, 320L)
+                        // 向き確定後、レイアウトが安定するよう180msだけ待って最終クロップ座標を確定
+                        handler.postDelayed({
+                            if (isFinishing || isDestroyed || !::webView.isInitialized) return@postDelayed
+                            applyTrueImmersiveFullscreen(true)
+                            val hostView: View = if (customFullscreenView != null && fullscreenContainer.visibility == View.VISIBLE) {
+                                fullscreenContainer
+                            } else {
+                                webView
+                            }
+                            val loc = IntArray(2)
+                            hostView.getLocationOnScreen(loc)
+                            val fw = hostView.width.coerceAtLeast(128)
+                            val fh = hostView.height.coerceAtLeast(128)
+                            val viewAspect = fw.toDouble() / fh.toDouble()
+
+                            val cropW: Int
+                            val cropH: Int
+                            if (viewAspect > safeAspect) {
+                                cropH = fh
+                                cropW = (fh * safeAspect).toInt().coerceIn(64, fw)
+                            } else {
+                                cropW = fw
+                                cropH = (fw / safeAspect).toInt().coerceIn(64, fh)
+                            }
+                            val cropLeft = (loc[0] + (fw - cropW) / 2).coerceAtLeast(0)
+                            val cropTop = (loc[1] + (fh - cropH) / 2).coerceAtLeast(0)
+                            val title = webView.title?.takeIf { it.isNotBlank() }
+                                ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
+
+                            pendingRecordCrop = PendingVideoRecordCrop(
+                                leftPx = cropLeft,
+                                topPx = cropTop,
+                                widthPx = cropW,
+                                heightPx = cropH,
+                                autoStopSilence = isIframe,
+                                lockVolume = false,
+                                title = title,
+                                immediateStart = !isIframe,
+                                disableLeadingTrim = true
+                            )
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                ContextCompat.checkSelfPermission(
+                                    this@FocusBrowserActivity,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                launchScreenCaptureIntent()
+                            }
+                        }, 180L)
+                    }
+                }
+                handler.postDelayed(finalizeAfterRotation, 280L)
             }
         }
 
@@ -4856,7 +4899,11 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingFocusActive = true
         recordingCropTopPx = crop.topPx
         recordingCropBottomPx = (crop.topPx + crop.heightPx).coerceAtMost(screenH)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        requestedOrientation = if (targetRecordingOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+            targetRecordingOrientation
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        }
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (recordFullscreenMode || customFullscreenView != null || cleanRecordPlayerActive) {
             applyTrueImmersiveFullscreen(true)
@@ -5265,8 +5312,8 @@ class FocusBrowserActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 ).apply {
                     gravity = if (isRight) Gravity.END else Gravity.START
-                    topMargin = dp(8)
-                    bottomMargin = dp(8)
+                    topMargin = dp(18)
+                    bottomMargin = dp(10)
                 }
             }
 
@@ -5791,6 +5838,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingDockLayoutMode = RecordingDockLayoutMode.OVERLAY_AUTO_HIDE
         recordingDockVerticalProgress = false
         recordingDockThumbSizeDp = 12
+        targetRecordingOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (::rootFrame.isInitialized) {
@@ -6317,14 +6365,80 @@ class FocusBrowserActivity : AppCompatActivity() {
                 return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
               }
 
+              var hookedDurationSec = 0;
+              var hookedAspect = 0;
               var lastReportedDur = 0;
+              var lastReportedAspect = 0;
+
+              function considerDuration(val) {
+                var n = Number(val || 0);
+                if (isFinite(n) && n > 1 && n < 86400) {
+                  if (n > hookedDurationSec) hookedDurationSec = n;
+                }
+              }
+
+              // MediaSource.duration セッターをフック（AbyssPlayer等のMSEプレイヤーでも総尺を確実に捕捉）
+              try {
+                if (window.MediaSource && window.MediaSource.prototype) {
+                  var msDesc = Object.getOwnPropertyDescriptor(window.MediaSource.prototype, 'duration');
+                  if (msDesc && typeof msDesc.set === 'function') {
+                    Object.defineProperty(window.MediaSource.prototype, 'duration', {
+                      configurable: true,
+                      get: function() { return msDesc.get.call(this); },
+                      set: function(v) {
+                        considerDuration(v);
+                        return msDesc.set.call(this, v);
+                      }
+                    });
+                  }
+                }
+              } catch(_) {}
+
+              // Shadow DOM内も含めてvideo要素を探索
+              function collectAllVideos(root, out) {
+                if (!root) return;
+                try {
+                  var vs = root.querySelectorAll ? root.querySelectorAll('video') : [];
+                  for (var i = 0; i < vs.length; i++) out.push(vs[i]);
+                  var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                  for (var j = 0; j < all.length; j++) {
+                    if (all[j].shadowRoot) collectAllVideos(all[j].shadowRoot, out);
+                  }
+                } catch(_) {}
+              }
+
+              // HTMLMediaElementイベントのキャプチャでclosed Shadow DOM外のvideoも捕捉
+              try {
+                ['loadedmetadata', 'durationchange', 'canplay'].forEach(function(evName) {
+                  document.addEventListener(evName, function(ev) {
+                    var t = ev && ev.target;
+                    if (t && t.tagName === 'VIDEO') {
+                      considerDuration(t.duration);
+                      if (t.videoWidth > 0 && t.videoHeight > 0) {
+                        hookedAspect = t.videoWidth / t.videoHeight;
+                      }
+                      reportIframeDuration(false);
+                    }
+                  }, true);
+                });
+              } catch(_) {}
+
               function reportIframeDuration(forceSend) {
                 try {
-                  var d = 0;
-                  var vids = document.querySelectorAll('video');
+                  var d = hookedDurationSec;
+                  var vids = [];
+                  collectAllVideos(document, vids);
                   for (var vi = 0; vi < vids.length; vi++) {
-                    var vd = vids[vi].duration;
+                    var v = vids[vi];
+                    var vd = v.duration;
                     if (isFinite(vd) && vd > 1 && vd < 86400) d = Math.max(d, vd);
+                    else if (v.seekable && v.seekable.length > 0) {
+                      var se = v.seekable.end(v.seekable.length - 1);
+                      if (isFinite(se) && se > 1 && se < 86400) d = Math.max(d, se);
+                    }
+                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+                      hookedAspect = v.videoWidth / v.videoHeight;
+                    }
                   }
                   if (typeof window.jwplayer === 'function') {
                     var p = window.jwplayer();
@@ -6333,8 +6447,10 @@ class FocusBrowserActivity : AppCompatActivity() {
                       if (isFinite(jd) && jd > 1 && jd < 86400) d = Math.max(d, jd);
                     }
                   }
-                  if (window.player && typeof window.player.duration === 'number') {
-                    var pd = Number(window.player.duration || 0);
+                  if (window.player) {
+                    var pd = typeof window.player.duration === 'function'
+                      ? Number(window.player.duration() || 0)
+                      : Number(window.player.duration || 0);
                     if (isFinite(pd) && pd > 1 && pd < 86400) d = Math.max(d, pd);
                   }
                   if (window.videojs && typeof window.videojs.getAllPlayers === 'function') {
@@ -6345,9 +6461,21 @@ class FocusBrowserActivity : AppCompatActivity() {
                     }
                   }
                   if (d <= 1) {
-                    var durEls = document.querySelectorAll('.jw-text-duration,.vjs-duration-display,.plyr__time--duration,[class*="duration"],[class*="total-time"]');
+                    var sliders = document.querySelectorAll('[role="slider"][aria-valuemax],input[type="range"][max]');
+                    for (var si = 0; si < sliders.length; si++) {
+                      var smax = parseFloat(sliders[si].getAttribute('aria-valuemax') || sliders[si].getAttribute('max') || '0');
+                      if (isFinite(smax) && smax >= 30 && smax < 86400 && smax !== 100) {
+                        d = Math.max(d, smax);
+                      }
+                    }
+                  }
+                  if (d <= 1) {
+                    var durEls = document.querySelectorAll('.jw-text-duration,.vjs-duration-display,.plyr__time--duration,[class*="duration"],[class*="total-time"],[class*="time"]');
                     for (var di = 0; di < durEls.length; di++) {
-                      var sec = parseTimeTextSec(durEls[di].textContent || '');
+                      var txt = String(durEls[di].textContent || '');
+                      var parts = txt.split('/');
+                      var targetTxt = parts.length >= 2 ? parts[parts.length - 1] : txt;
+                      var sec = parseTimeTextSec(targetTxt);
                       if (sec > 1 && sec < 86400) d = Math.max(d, sec);
                     }
                   }
@@ -6355,9 +6483,13 @@ class FocusBrowserActivity : AppCompatActivity() {
                     lastReportedDur = d;
                     postToHost({ type: '__LUNAR_IFRAME_VIDEO_DURATION__', durationSec: d });
                   }
+                  if (hookedAspect > 0.25 && (forceSend || Math.abs(hookedAspect - lastReportedAspect) >= 0.05)) {
+                    lastReportedAspect = hookedAspect;
+                    postToHost({ type: '__LUNAR_IFRAME_VIDEO_ASPECT__', aspectRatio: hookedAspect });
+                  }
                 } catch(_) {}
               }
-              setInterval(function(){ reportIframeDuration(false); }, 1800);
+              setInterval(function(){ reportIframeDuration(false); }, 1500);
 
               function startCleanRecordFlow() {
                 if (active) return;
@@ -6555,6 +6687,11 @@ class FocusBrowserActivity : AppCompatActivity() {
                     if (window.LunarPageShield && window.LunarPageShield.onEmbeddedVideoDuration) {
                       window.LunarPageShield.onEmbeddedVideoDuration(Number(d.durationSec || 0));
                     }
+                  } else if (d.type === '__LUNAR_IFRAME_VIDEO_ASPECT__') {
+                    var ar = Number(d.aspectRatio || 0);
+                    if (isFinite(ar) && ar >= 0.3 && ar <= 3.5) {
+                      window.__lunarIframeVideoAspect = ar;
+                    }
                   } else if (d.type === '__LUNAR_IFRAME_REC_ENDED__') {
                     if (window.LunarPageShield && window.LunarPageShield.onRecordedVideoEnded) {
                       window.LunarPageShield.onRecordedVideoEnded();
@@ -6662,9 +6799,20 @@ class FocusBrowserActivity : AppCompatActivity() {
               }
 
               var origRect = target.getBoundingClientRect();
-              var aspect = (origRect.width > 0 && origRect.height > 0) ? (origRect.width / origRect.height) : (16 / 9);
+              var boxAspect = (origRect.width > 0 && origRect.height > 0) ? (origRect.width / origRect.height) : (16 / 9);
+              var aspect = boxAspect;
               if (!isIframe && target.videoWidth > 0 && target.videoHeight > 0) {
                 aspect = target.videoWidth / target.videoHeight;
+              } else if (isIframe) {
+                // スマホ縦画面の狭いiframe枠はCSS高さ固定で縦長・正方形に見えやすいため、
+                // iframe内<video>の実アスペクト比が未取得なら標準16:9（横向き）を優先する
+                if (window.__lunarIframeVideoAspect && isFinite(window.__lunarIframeVideoAspect)) {
+                  aspect = window.__lunarIframeVideoAspect;
+                } else if (boxAspect < 1.2) {
+                  aspect = 16 / 9;
+                }
+              } else if (window.innerHeight > window.innerWidth && boxAspect < 1.15) {
+                aspect = 16 / 9;
               }
 
               // Expand target into Cinema Fullscreen & hide page/player chrome
@@ -6733,6 +6881,11 @@ class FocusBrowserActivity : AppCompatActivity() {
                   } else if (d.type === '__LUNAR_IFRAME_VIDEO_DURATION__') {
                     if (window.LunarPageShield && window.LunarPageShield.onEmbeddedVideoDuration) {
                       window.LunarPageShield.onEmbeddedVideoDuration(Number(d.durationSec || 0));
+                    }
+                  } else if (d.type === '__LUNAR_IFRAME_VIDEO_ASPECT__') {
+                    var ar = Number(d.aspectRatio || 0);
+                    if (isFinite(ar) && ar >= 0.3 && ar <= 3.5) {
+                      window.__lunarIframeVideoAspect = ar;
                     }
                   } else if (d.type === '__LUNAR_IFRAME_REC_ENDED__') {
                     if (window.LunarPageShield && window.LunarPageShield.onRecordedVideoEnded) {
