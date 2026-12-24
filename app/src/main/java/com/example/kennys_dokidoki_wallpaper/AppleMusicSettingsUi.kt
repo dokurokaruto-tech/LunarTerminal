@@ -46,6 +46,7 @@ internal data class AppleMenuItem(
     val badge: String? = null,
     val destructive: Boolean = false,
     val accentColor: Int? = null,
+    val icon: android.graphics.drawable.Drawable? = null,
     val onClick: () -> Unit
 )
 
@@ -289,7 +290,8 @@ internal object AppleMusicSettingsUi {
         context: Context,
         title: String,
         subtitle: String? = null,
-        scrollable: Boolean = true
+        scrollable: Boolean = true,
+        titleIcon: android.graphics.drawable.Drawable? = null
     ): PopupScaffold {
         val wrapped = wrapContext(context)
         val dialog = AppCompatDialog(wrapped, R.style.ThemeOverlay_Kennys_ApplePopup)
@@ -305,6 +307,16 @@ internal object AppleMusicSettingsUi {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(wrapped, 18), dp(wrapped, 16), dp(wrapped, 14), dp(wrapped, 12))
+        }
+
+        if (titleIcon != null) {
+            header.addView(android.widget.ImageView(wrapped).apply {
+                setImageDrawable(titleIcon)
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(wrapped, 20), dp(wrapped, 20)).apply {
+                    marginEnd = dp(wrapped, 10)
+                }
+            })
         }
 
         val titleCol = LinearLayout(wrapped).apply {
@@ -405,10 +417,11 @@ internal object AppleMusicSettingsUi {
         neutralLabel: String? = null,
         destructive: Boolean = false,
         autoDismissPositive: Boolean = true,
+        titleIcon: android.graphics.drawable.Drawable? = null,
         onNeutral: ((Dialog) -> Unit)? = null,
         onPositive: ((Dialog) -> Unit)? = null
     ): AppCompatDialog {
-        val scaffold = createPopupScaffold(context, title, subtitle, scrollable = true)
+        val scaffold = createPopupScaffold(context, title, subtitle, scrollable = true, titleIcon = titleIcon)
         applyAppleThemeToViewTree(contentView)
         scaffold.body.addView(contentView)
 
@@ -677,9 +690,10 @@ internal object AppleMusicSettingsUi {
         context: Context,
         title: String,
         items: List<AppleMenuItem>,
-        subtitle: String? = null
+        subtitle: String? = null,
+        titleIcon: android.graphics.drawable.Drawable? = null
     ): AppCompatDialog {
-        val scaffold = createPopupScaffold(context, title, subtitle)
+        val scaffold = createPopupScaffold(context, title, subtitle, titleIcon = titleIcon)
         val group = cardGroup(context)
         items.forEachIndexed { idx, item ->
             val row = LinearLayout(context).apply {
@@ -690,6 +704,15 @@ internal object AppleMusicSettingsUi {
                     scaffold.dialog.dismiss()
                     item.onClick()
                 }
+            }
+            if (item.icon != null) {
+                row.addView(android.widget.ImageView(context).apply {
+                    setImageDrawable(item.icon)
+                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                    layoutParams = LinearLayout.LayoutParams(dp(context, 20), dp(context, 20)).apply {
+                        marginEnd = dp(context, 12)
+                    }
+                })
             }
             val textCol = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -782,12 +805,23 @@ internal object AppleMusicSettingsUi {
         trailingValue: String? = null,
         accentColor: Int? = null,
         showChevron: Boolean = true,
+        icon: android.graphics.drawable.Drawable? = null,
         onClick: () -> Unit
     ): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(context, 14), dp(context, 13), dp(context, 14), dp(context, 13))
         setOnClickListener { onClick() }
+
+        if (icon != null) {
+            addView(android.widget.ImageView(context).apply {
+                setImageDrawable(icon)
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(context, 20), dp(context, 20)).apply {
+                    marginEnd = dp(context, 12)
+                }
+            })
+        }
 
         val textCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL

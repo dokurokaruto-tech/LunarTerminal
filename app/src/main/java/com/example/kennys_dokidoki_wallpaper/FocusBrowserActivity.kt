@@ -2404,16 +2404,19 @@ class FocusBrowserActivity : AppCompatActivity() {
     private var recordingFocusActive: Boolean = false
     private var recordingCropTopPx: Int = 0
     private var recordingCropBottomPx: Int = 0
+    private var recordingTopReservePx: Int = 0
+    private var recordingDockStrictlyOutsideCrop: Boolean = false
     private var recordingTouchShieldView: View? = null
     private var recordingFocusDock: LinearLayout? = null
     private var recordingDockStatusView: TextView? = null
+    private var recordingDockMetaView: TextView? = null
+    private var recordingDockElapsedLabel: TextView? = null
+    private var recordingDockTotalLabel: TextView? = null
+    private var recordingDockProgressTrack: FrameLayout? = null
+    private var recordingDockProgressFill: View? = null
+    private var recordingDockProgressThumb: View? = null
     private var recordingDockSilenceBtn: TextView? = null
     private var recordingDockVisible: Boolean = false
-    private val recordingDockHideRunnable = Runnable {
-        if (FocusVideoRecordService.isRecording && !FocusVideoRecordService.isWaitingForPlayback) {
-            setRecordingDockVisible(false)
-        }
-    }
 
     private val recordAudioPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -2445,7 +2448,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull().orEmpty()
         val prettyLabel = docId.substringAfter(':', docId).trim('/').ifBlank { "選択済みフォルダ" }
         FocusDetoxStore.setRecordSaveFolder(this, uri.toString(), prettyLabel)
-        Toast.makeText(this, "📁 録画の保存先を設定しました: $prettyLabel", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "録画の保存先を設定しました: $prettyLabel", Toast.LENGTH_SHORT).show()
     }
 
     private val sniffedMediaUrls = ConcurrentHashMap<String, DetectedMediaItem>()
@@ -2529,10 +2532,10 @@ class FocusBrowserActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (FocusVideoRecordService.isRecording) {
-                    showRecordingFocusDockTemporarily()
+                    if (recordingFocusActive) setRecordingDockVisible(true)
                     Toast.makeText(
                         this@FocusBrowserActivity,
-                        "🔒 録画フォーカスモード中です。「録画停止」から終了してください",
+                        "録画フォーカスモード中です。「停止して保存」から終了してください",
                         Toast.LENGTH_SHORT
                     ).show()
                     return
@@ -4456,57 +4459,62 @@ class FocusBrowserActivity : AppCompatActivity() {
                     else -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
                 }
 
-                // Wait for rotation & true fullscreen relayout to settle, then compute exact centered video crop
+                // 回転・フルスクリーン確定後に上部UI専用スペース（録画枠の外側）を確保し、その下でクロップ領域を確定する
                 handler.postDelayed({
                     if (isFinishing || isDestroyed || !::webView.isInitialized) return@postDelayed
                     applyTrueImmersiveFullscreen(true)
-                    val targetHostView: View = if (customFullscreenView != null && fullscreenContainer.visibility == View.VISIBLE) {
-                        fullscreenContainer
-                    } else {
-                        webView
-                    }
-                    val loc = IntArray(2)
-                    targetHostView.getLocationOnScreen(loc)
-                    val vw = targetHostView.width.coerceAtLeast(128)
-                    val vh = targetHostView.height.coerceAtLeast(128)
-                    val viewAspect = vw.toDouble() / vh.toDouble()
+                    applyRecordingTopSafeInset(computeRecordingTopReservePx())
+                    handler.postDelayed({
+                        if (isFinishing || isDestroyed || !::webView.isInitialized) return@postDelayed
+                        applyTrueImmersiveFullscreen(true)
+                        val targetHostView: View = if (customFullscreenView != null && fullscreenContainer.visibility == View.VISIBLE) {
+                            fullscreenContainer
+                        } else {
+                            webView
+                        }
+                        val loc = IntArray(2)
+                        targetHostView.getLocationOnScreen(loc)
+                        val vw = targetHostView.width.coerceAtLeast(128)
+                        val vh = targetHostView.height.coerceAtLeast(128)
+                        val viewAspect = vw.toDouble() / vh.toDouble()
 
-                    val cropW: Int
-                    val cropH: Int
-                    if (viewAspect > safeAspect) {
-                        cropH = vh
-                        cropW = (vh * safeAspect).toInt().coerceIn(64, vw)
-                    } else {
-                        cropW = vw
-                        cropH = (vw / safeAspect).toInt().coerceIn(64, vh)
-                    }
-                    val cropLeft = (loc[0] + (vw - cropW) / 2).coerceAtLeast(0)
-                    val cropTop = (loc[1] + (vh - cropH) / 2).coerceAtLeast(0)
-                    val title = webView.title?.takeIf { it.isNotBlank() }
-                        ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
+                        val cropW: Int
+                        val cropH: Int
+                        if (viewAspect > safeAspect) {
+                            cropH = vh
+                            cropW = (vh * safeAspect).toInt().coerceIn(64, vw)
+                        } else {
+                            cropW = vw
+                            cropH = (vw / safeAspect).toInt().coerceIn(64, vh)
+                        }
+                        val cropLeft = (loc[0] + (vw - cropW) / 2).coerceAtLeast(0)
+                        val cropTop = (loc[1] + (vh - cropH) / 2).coerceAtLeast(recordingTopReservePx)
+                        val title = webView.title?.takeIf { it.isNotBlank() }
+                            ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
 
-                    pendingRecordCrop = PendingVideoRecordCrop(
-                        leftPx = cropLeft,
-                        topPx = cropTop,
-                        widthPx = cropW,
-                        heightPx = cropH,
-                        autoStopSilence = isIframe,
-                        lockVolume = false,
-                        title = title,
-                        immediateStart = !isIframe,
-                        disableLeadingTrim = true
-                    )
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                        ContextCompat.checkSelfPermission(
-                            this@FocusBrowserActivity,
-                            Manifest.permission.RECORD_AUDIO
-                        ) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    } else {
-                        launchScreenCaptureIntent()
-                    }
-                }, 520L)
+                        pendingRecordCrop = PendingVideoRecordCrop(
+                            leftPx = cropLeft,
+                            topPx = cropTop,
+                            widthPx = cropW,
+                            heightPx = cropH,
+                            autoStopSilence = isIframe,
+                            lockVolume = false,
+                            title = title,
+                            immediateStart = !isIframe,
+                            disableLeadingTrim = true
+                        )
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                            ContextCompat.checkSelfPermission(
+                                this@FocusBrowserActivity,
+                                Manifest.permission.RECORD_AUDIO
+                            ) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            launchScreenCaptureIntent()
+                        }
+                    }, 260L)
+                }, 320L)
             }
         }
 
@@ -4665,6 +4673,113 @@ class FocusBrowserActivity : AppCompatActivity() {
         handler.postDelayed({ attemptPlayTap(3) }, 3300L)
     }
 
+    private enum class SvgIcon(val paths: List<String>, val isRecDot: Boolean = false, val isStopSquare: Boolean = false) {
+        REC_DOT(emptyList(), isRecDot = true),
+        STOP_SQUARE(emptyList(), isStopSquare = true),
+        CLOCK_WAIT(listOf("M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0 -20Z", "M12 6v6l4 2")),
+        LOCK(listOf("M7 11V7a5 5 0 0 1 10 0v4", "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1 -2 2H5a2 2 0 0 1 -2 -2v-7a2 2 0 0 1 2 -2Z")),
+        BELL(listOf("M18 8A6 6 0 0 0 6 8c0 7 -3 9 -3 9h18s-3 -2 -3 -9", "M13.73 21a2 2 0 0 1 -3.46 0")),
+        BELL_OFF(listOf("M13.73 21a2 2 0 0 1 -3.46 0", "M18.63 13A17.89 17.89 0 0 1 18 8", "M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7 -3 9 -3 9h14", "M18 8a6 6 0 0 0 -9.33 -5", "M2 2l20 20")),
+        EYE_OFF(listOf("M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0 -11 -8 -11 -8a18.45 18.45 0 0 1 5.06 -5.94", "M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1 -2.16 3.19", "M14.12 14.12a3 3 0 1 1 -4.24 -4.24", "M2 2l20 20")),
+        SAVE_DISK(listOf("M19 21H5a2 2 0 0 1 -2 -2V5a2 2 0 0 1 2 -2h11l5 5v11a2 2 0 0 1 -2 2Z", "M17 21v-8H7v8", "M7 3v5h8")),
+        CHECK_CIRCLE(listOf("M22 11.08V12a10 10 0 1 1 -5.93 -9.14", "M22 4L12 14.01l-3 -3")),
+        ALERT_TRIANGLE(listOf("M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71 -3L13.71 3.86a2 2 0 0 0 -3.42 0Z", "M12 9v4", "M12 17h0.01")),
+        CIRCLE_EMPTY(listOf("M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0 -20Z")),
+        SEARCH(listOf("M11 3a8 8 0 1 0 0 16a8 8 0 1 0 0 -16Z", "M21 21l-4.35 -4.35")),
+        FILM(listOf("M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2H4a2 2 0 0 1 -2 -2V6a2 2 0 0 1 2 -2Z", "M7 4v16", "M17 4v16", "M2 12h20", "M2 8h5", "M2 16h5", "M17 8h5", "M17 16h5")),
+        SLIDERS(listOf("M4 21v-7", "M4 10V3", "M12 21v-9", "M12 8V3", "M20 21v-5", "M20 12V3", "M1 14h6", "M9 8h6", "M17 16h6")),
+        FOLDER(listOf("M22 19a2 2 0 0 1 -2 2H4a2 2 0 0 1 -2 -2V5a2 2 0 0 1 2 -2h5l2 3h9a2 2 0 0 1 2 2Z")),
+        CROSSHAIR(listOf("M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0 -20Z", "M22 12h-4", "M6 12H2", "M12 6V2", "M12 22v-4")),
+        DOWNLOAD(listOf("M21 15v4a2 2 0 0 1 -2 2H5a2 2 0 0 1 -2 -2v-4", "M7 10l5 5l5 -5", "M12 15V3")),
+        ROTATE_CCW(listOf("M1 4v6h6", "M3.51 15a9 9 0 1 0 2.13 -9.36L1 10"))
+    }
+
+    private class LunarSvgIconDrawable(
+        private val icon: SvgIcon,
+        private val tintColor: Int,
+        private val sizePx: Int,
+        private val strokeWidthPx: Float
+    ) : android.graphics.drawable.Drawable() {
+        private val strokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = tintColor
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = strokeWidthPx
+            strokeCap = android.graphics.Paint.Cap.ROUND
+            strokeJoin = android.graphics.Paint.Join.ROUND
+        }
+        private val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = tintColor
+            style = android.graphics.Paint.Style.FILL
+        }
+        private val parsedPaths: List<android.graphics.Path> = icon.paths.mapNotNull { d ->
+            runCatching { androidx.core.graphics.PathParser.createPathFromPathData(d) }.getOrNull()
+        }
+
+        override fun getIntrinsicWidth(): Int = sizePx
+        override fun getIntrinsicHeight(): Int = sizePx
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val w = b.width().coerceAtLeast(1).toFloat()
+            val h = b.height().coerceAtLeast(1).toFloat()
+            val scale = kotlin.math.min(w, h) / 24f
+            canvas.save()
+            canvas.translate(b.left + (w - 24f * scale) / 2f, b.top + (h - 24f * scale) / 2f)
+            canvas.scale(scale, scale)
+            when {
+                icon.isRecDot -> {
+                    val prevAlpha = strokePaint.alpha
+                    strokePaint.strokeWidth = 1.8f
+                    strokePaint.alpha = (prevAlpha * 0.45f).toInt().coerceIn(40, 255)
+                    canvas.drawCircle(12f, 12f, 9f, strokePaint)
+                    strokePaint.alpha = prevAlpha
+                    canvas.drawCircle(12f, 12f, 5.2f, fillPaint)
+                }
+                icon.isStopSquare -> {
+                    canvas.drawRoundRect(5.5f, 5.5f, 18.5f, 18.5f, 2.8f, 2.8f, fillPaint)
+                }
+                else -> {
+                    strokePaint.strokeWidth = (strokeWidthPx / scale).coerceIn(1.5f, 2.6f)
+                    parsedPaths.forEach { p -> canvas.drawPath(p, strokePaint) }
+                }
+            }
+            canvas.restore()
+        }
+
+        override fun setAlpha(alpha: Int) {
+            strokePaint.alpha = alpha
+            fillPaint.alpha = alpha
+        }
+
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+            strokePaint.colorFilter = colorFilter
+            fillPaint.colorFilter = colorFilter
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+    }
+
+    private fun createSvgDrawable(icon: SvgIcon, color: Int, sizeDp: Int = 16, strokeWidthDp: Float = 1.9f): android.graphics.drawable.Drawable {
+        val sz = dp(sizeDp)
+        val sw = strokeWidthDp * resources.displayMetrics.density
+        return LunarSvgIconDrawable(icon, color, sz, sw).apply {
+            setBounds(0, 0, sz, sz)
+        }
+    }
+
+    private fun setTextViewLeadingSvg(tv: TextView?, icon: SvgIcon?, color: Int, sizeDp: Int = 14, gapDp: Int = 6) {
+        if (tv == null) return
+        if (icon == null) {
+            tv.setCompoundDrawables(null, null, null, null)
+            tv.compoundDrawablePadding = 0
+            return
+        }
+        val d = createSvgDrawable(icon, color, sizeDp = sizeDp)
+        tv.setCompoundDrawables(d, null, null, null)
+        tv.compoundDrawablePadding = dp(gapDp)
+    }
+
     private fun enterRecordingFocusMode(crop: PendingVideoRecordCrop, screenH: Int) {
         recordingFocusActive = true
         recordingCropTopPx = crop.topPx
@@ -4684,19 +4799,15 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingTouchShieldView?.let { rootFrame.removeView(it) }
         recordingFocusDock?.let { rootFrame.removeView(it) }
 
-        // Transparent touch shield: inactive while waiting for Play tap, active once clean recording begins
-        // Prevents accidental scroll or player seekbar wake-up; tapping toggles the out-of-crop control dock!
+        // Transparent touch shield: inactive while waiting for Play tap, active once clean recording begins.
+        // Tapping toggles the control dock manually (stays visible until the user taps again).
         val shield = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             isClickable = true
             isFocusable = false
             visibility = View.GONE
             setOnClickListener {
-                if (recordingDockVisible) {
-                    setRecordingDockVisible(false)
-                } else {
-                    showRecordingFocusDockTemporarily()
-                }
+                setRecordingDockVisible(!recordingDockVisible)
             }
         }
         recordingTouchShieldView = shield
@@ -4708,91 +4819,232 @@ class FocusBrowserActivity : AppCompatActivity() {
             )
         )
 
-        // Place minimal dock strictly OUTSIDE the cropped video area so it NEVER enters the recording
+        // 上部専用スペース（録画枠の完全外側）にドックを配置する。
+        // 物理的にクロップ枠と重ならない場合は、UIを出しっぱなしにしても録画を一時停止せずシークバーをリアルタイム進行できる。
+        val spaceAbove = recordingCropTopPx
         val spaceBelow = screenH - recordingCropBottomPx
-        val placeAtBottom = spaceBelow >= dp(104) || spaceBelow >= recordingCropTopPx
+        val hasTopSpace = spaceAbove >= dp(80)
+        val hasBottomSpace = spaceBelow >= dp(96)
+        val placeAtTop = hasTopSpace || !hasBottomSpace
+        recordingDockStrictlyOutsideCrop = (placeAtTop && hasTopSpace) || (!placeAtTop && hasBottomSpace)
+
         val dock = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
             background = GradientDrawable().apply {
-                setColor(0xEB12141B.toInt())
-                cornerRadius = dp(18).toFloat()
-                setStroke(dp(1), 0x66FA2D48)
+                setColor(0xF012141B.toInt())
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), 0x77FA2D48)
             }
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
             elevation = dp(16).toFloat()
+            isClickable = true
         }
 
+        // Row 1: ステータス表示（左）＋ 進捗％＆残り時間（右）
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val statusTv = TextView(this).apply {
-            text = "⏳ 再生待機中 — 動画を再生してください（回転ロック中）"
+            text = "再生待機中 — 動画を再生してください"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
             setTextColor(0xFFFFD166.toInt())
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextViewLeadingSvg(this, SvgIcon.CLOCK_WAIT, 0xFFFFD166.toInt(), sizeDp = 14, gapDp = 6)
         }
         recordingDockStatusView = statusTv
-        dock.addView(statusTv, LinearLayout.LayoutParams(
+        headerRow.addView(statusTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
+
+        val metaTv = TextView(this).apply {
+            text = "ロック中"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(0xFFE2E8F0.toInt())
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
+            setTextViewLeadingSvg(this, SvgIcon.LOCK, 0xFFE2E8F0.toInt(), sizeDp = 12, gapDp = 4)
+        }
+        recordingDockMetaView = metaTv
+        headerRow.addView(metaTv, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        dock.addView(headerRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(8) })
+        ).apply { bottomMargin = dp(5) })
 
+        // Row 2: 視覚的シークバー（経過時間 [====●------] 総尺）
+        val seekRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val elapsedLbl = TextView(this).apply {
+            text = "00:00"
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xFFFF8FA0.toInt())
+        }
+        recordingDockElapsedLabel = elapsedLbl
+        seekRow.addView(elapsedLbl, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginEnd = dp(8) })
+
+        val trackFrame = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        val trackBg = View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(0xFF2B3040.toInt())
+                cornerRadius = dp(4).toFloat()
+            }
+        }
+        trackFrame.addView(trackBg, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(6),
+            Gravity.CENTER_VERTICAL
+        ))
+
+        val fillView = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0xFFFA2D48.toInt(), 0xFFFF758F.toInt())
+            ).apply {
+                cornerRadius = dp(4).toFloat()
+            }
+        }
+        recordingDockProgressFill = fillView
+        trackFrame.addView(fillView, FrameLayout.LayoutParams(
+            0,
+            dp(6),
+            Gravity.CENTER_VERTICAL or Gravity.START
+        ))
+
+        val thumbView = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.WHITE)
+                setStroke(dp(2), 0xFFFA2D48.toInt())
+            }
+            elevation = dp(2).toFloat()
+        }
+        recordingDockProgressThumb = thumbView
+        trackFrame.addView(thumbView, FrameLayout.LayoutParams(
+            dp(12),
+            dp(12),
+            Gravity.CENTER_VERTICAL or Gravity.START
+        ))
+        recordingDockProgressTrack = trackFrame
+        seekRow.addView(trackFrame, LinearLayout.LayoutParams(0, dp(16), 1f))
+
+        val totalLbl = TextView(this).apply {
+            text = "--:--"
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xFF9CA3AF.toInt())
+        }
+        recordingDockTotalLabel = totalLbl
+        seekRow.addView(totalLbl, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) })
+
+        dock.addView(seekRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(6) })
+
+        // Row 3: 操作ボタン行（無音停止 / UIを隠す / 停止して保存）
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
         val silenceBtn = TextView(this).apply {
-            text = if (FocusVideoRecordService.autoStopSilenceLive) "🔕 無音停止: ON" else "🔔 無音停止: OFF"
+            val initOn = FocusVideoRecordService.autoStopSilenceLive
+            text = if (initOn) "無音停止: ON" else "無音停止: OFF"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = pillBg(0xFF232734.toInt(), 10f, 0xFF3A4154.toInt())
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setTextViewLeadingSvg(this, if (initOn) SvgIcon.BELL_OFF else SvgIcon.BELL, 0xFFE2E8F0.toInt(), sizeDp = 13, gapDp = 5)
+            setOnClickListener {
+                val next = !FocusVideoRecordService.autoStopSilenceLive
+                FocusVideoRecordService.autoStopSilenceLive = next
+                text = if (next) "無音停止: ON" else "無音停止: OFF"
+                setTextViewLeadingSvg(this, if (next) SvgIcon.BELL_OFF else SvgIcon.BELL, 0xFFE2E8F0.toInt(), sizeDp = 13, gapDp = 5)
+            }
+        }
+        recordingDockSilenceBtn = silenceBtn
+        btnRow.addView(silenceBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f).apply {
+            marginEnd = dp(6)
+        })
+
+        val hideBtn = TextView(this).apply {
+            text = "UIを隠す"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(0xFFE2E8F0.toInt())
+            gravity = Gravity.CENTER
+            background = pillBg(0xFF1F2430.toInt(), 10f, 0xFF3A4154.toInt())
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setTextViewLeadingSvg(this, SvgIcon.EYE_OFF, 0xFFCBD5E1.toInt(), sizeDp = 13, gapDp = 5)
+            setOnClickListener {
+                setRecordingDockVisible(false)
+            }
+        }
+        btnRow.addView(hideBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f).apply {
+            marginEnd = dp(6)
+        })
+
+        val stopBtn = TextView(this).apply {
+            text = "停止して保存"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            background = pillBg(0xFF232734.toInt(), 12f, 0xFF3A4154.toInt())
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            setOnClickListener {
-                val next = !FocusVideoRecordService.autoStopSilenceLive
-                FocusVideoRecordService.autoStopSilenceLive = next
-                text = if (next) "🔕 無音停止: ON" else "🔔 無音停止: OFF"
-                showRecordingFocusDockTemporarily()
-            }
-        }
-        recordingDockSilenceBtn = silenceBtn
-        btnRow.addView(silenceBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = dp(8)
-        })
-
-        val stopBtn = TextView(this).apply {
-            text = "⏹ 録画停止して保存"
-            textSize = 12.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = pillBg(0xFFFA2D48.toInt(), 12f, 0xFFFF6B82.toInt())
-            setPadding(dp(14), dp(9), dp(14), dp(9))
+            background = pillBg(0xFFFA2D48.toInt(), 10f, 0xFFFF6B82.toInt())
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setTextViewLeadingSvg(this, SvgIcon.STOP_SQUARE, Color.WHITE, sizeDp = 13, gapDp = 5)
             setOnClickListener {
                 FocusVideoRecordService.requestStop(this@FocusBrowserActivity, "録画を停止して保存しました")
                 updateMediaBadge()
             }
         }
-        btnRow.addView(stopBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
+        btnRow.addView(stopBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f))
         dock.addView(btnRow)
 
+        val dockHeight = if (placeAtTop && hasTopSpace) {
+            (spaceAbove - dp(8)).coerceAtLeast(dp(72))
+        } else {
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        }
         val dockLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
+            dockHeight
         ).apply {
-            gravity = if (placeAtBottom) Gravity.BOTTOM else Gravity.TOP
-            marginStart = dp(12)
-            marginEnd = dp(12)
-            if (placeAtBottom) {
-                bottomMargin = dp(20)
+            gravity = if (placeAtTop) Gravity.TOP else Gravity.BOTTOM
+            marginStart = dp(10)
+            marginEnd = dp(10)
+            if (placeAtTop) {
+                topMargin = dp(4)
             } else {
-                topMargin = dp(12)
+                bottomMargin = dp(12)
             }
         }
         recordingFocusDock = dock
         rootFrame.addView(dock, dockLp)
         if (crop.immediateStart) {
-            // 即時録画モード時は最初からドックを非表示＆タッチシールド有効にして冒頭映り込みを物理的に0にする
-            // （停止したいときは画面タップまたは通知からいつでも操作可能）
             shield.visibility = View.VISIBLE
             setRecordingDockVisible(false)
         } else {
@@ -4800,18 +5052,127 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
     }
 
+    private fun computeRecordingTopReservePx(): Int {
+        val dm = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        val screenH = dm.heightPixels.coerceAtLeast(320)
+        return dp(112).coerceAtMost((screenH * 0.22f).toInt().coerceAtLeast(dp(84)))
+    }
+
+    private fun applyRecordingTopSafeInset(topPx: Int) {
+        recordingTopReservePx = topPx.coerceAtLeast(0)
+        if (::rootFrame.isInitialized) {
+            rootFrame.setBackgroundColor(
+                if (recordingTopReservePx > 0) Color.BLACK else AppleMusicSettingsUi.COLOR_BG
+            )
+        }
+        if (::webView.isInitialized) {
+            (webView.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+                if (lp.topMargin != recordingTopReservePx) {
+                    lp.topMargin = recordingTopReservePx
+                    webView.layoutParams = lp
+                    webView.requestLayout()
+                }
+            }
+        }
+        if (::fullscreenContainer.isInitialized) {
+            (fullscreenContainer.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+                if (lp.topMargin != recordingTopReservePx) {
+                    lp.topMargin = recordingTopReservePx
+                    fullscreenContainer.layoutParams = lp
+                    fullscreenContainer.requestLayout()
+                }
+            }
+        }
+        cleanRecordContainer?.let { c ->
+            (c.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+                if (lp.topMargin != recordingTopReservePx) {
+                    lp.topMargin = recordingTopReservePx
+                    c.layoutParams = lp
+                    c.requestLayout()
+                }
+            }
+        }
+    }
+
+    private fun formatRecordClock(totalSeconds: Long): String {
+        val s = totalSeconds.coerceAtLeast(0L)
+        val h = s / 3600L
+        val m = (s % 3600L) / 60L
+        val sec = s % 60L
+        return if (h > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, sec)
+        } else {
+            String.format(Locale.US, "%02d:%02d", m, sec)
+        }
+    }
+
+    private fun updateRecordingSeekBarUi(elapsedSec: Long, totalDurationMs: Long) {
+        val track = recordingDockProgressTrack ?: return
+        val fill = recordingDockProgressFill ?: return
+        val thumb = recordingDockProgressThumb ?: return
+
+        val hasTotal = totalDurationMs > 1_000L
+        val totalSec = if (hasTotal) (totalDurationMs / 1000L).coerceAtLeast(1L) else 0L
+        val ratio = if (hasTotal) {
+            (elapsedSec.toFloat() / totalSec.toFloat()).coerceIn(0f, 1f)
+        } else {
+            // 総尺未取得時も録画が進んでいることが視覚的に分かるよう60秒周期でスムーズに進行表示
+            val cycle = ((elapsedSec % 60L).toFloat() / 60f)
+            (0.08f + cycle * 0.92f).coerceIn(0.08f, 1f)
+        }
+
+        recordingDockElapsedLabel?.text = formatRecordClock(elapsedSec)
+        recordingDockTotalLabel?.text = if (hasTotal) formatRecordClock(totalSec) else "--:--"
+
+        val applyGeometry = {
+            val tw = track.width
+            if (tw > 0) {
+                val thumbSize = dp(12)
+                val fillW = (tw * ratio).toInt().coerceIn(0, tw)
+                val fillLp = fill.layoutParams
+                if (fillLp.width != fillW) {
+                    fillLp.width = fillW
+                    fill.layoutParams = fillLp
+                }
+                val thumbX = (fillW - thumbSize / 2).coerceIn(0, (tw - thumbSize).coerceAtLeast(0))
+                val thumbLp = thumb.layoutParams as? FrameLayout.LayoutParams
+                if (thumbLp != null && thumbLp.marginStart != thumbX) {
+                    thumbLp.marginStart = thumbX
+                    thumb.layoutParams = thumbLp
+                }
+            }
+        }
+        if (track.width > 0) {
+            applyGeometry()
+        } else {
+            track.post { applyGeometry() }
+        }
+    }
+
     private fun setRecordingDockVisible(visible: Boolean) {
         recordingDockVisible = visible
-        handler.removeCallbacks(recordingDockHideRunnable)
         val activeRec = FocusVideoRecordService.isRecording && !FocusVideoRecordService.isWaitingForPlayback
+        if (recordingDockStrictlyOutsideCrop) {
+            // 上部専用エリア（クロップ枠の完全外側）に収まっているため、録画を止めずに即座に表示・非表示を切り替える
+            if (FocusVideoRecordService.uiOverlaySuppressingCapture) {
+                FocusVideoRecordService.setUiOverlayVisible(false)
+            }
+            recordingFocusDock?.visibility = if (visible) View.VISIBLE else View.GONE
+            if (visible) {
+                syncRecordingFocusModeUi()
+            }
+            return
+        }
+        // 万が一手動領域選択などでドックがクロップ領域と重なる場合のみ、安全装置としてフレーム取り込みを一時停止
         if (visible) {
             if (activeRec) {
-                // 録画中にドックを表示する場合は、表示の直前に録画フレーム取り込みを一時停止し
-                // 赤い停止UIが映像に1フレームも混入しないようにする
                 FocusVideoRecordService.setUiOverlayVisible(true)
                 handler.postDelayed({
                     if (recordingDockVisible) {
                         recordingFocusDock?.visibility = View.VISIBLE
+                        syncRecordingFocusModeUi()
                     }
                 }, 70L)
             } else {
@@ -4820,21 +5181,12 @@ class FocusBrowserActivity : AppCompatActivity() {
         } else {
             recordingFocusDock?.visibility = View.GONE
             if (FocusVideoRecordService.uiOverlaySuppressingCapture) {
-                // SurfaceFlingerからドックが完全に消えてから録画フレーム取り込みを再開
                 handler.postDelayed({
                     if (!recordingDockVisible) {
                         FocusVideoRecordService.setUiOverlayVisible(false)
                     }
                 }, 180L)
             }
-        }
-    }
-
-    private fun showRecordingFocusDockTemporarily() {
-        if (!recordingFocusActive) return
-        setRecordingDockVisible(true)
-        if (!FocusVideoRecordService.isWaitingForPlayback) {
-            handler.postDelayed(recordingDockHideRunnable, 5000L)
         }
     }
 
@@ -4848,37 +5200,62 @@ class FocusBrowserActivity : AppCompatActivity() {
                 if (FocusVideoRecordService.isWaitingForPlayback) {
                     // Let user tap Play on the video while waiting
                     recordingTouchShieldView?.visibility = View.GONE
-                    recordingDockStatusView?.text = "⏳ 再生待機中 — 動画を再生するとUI消去後に自動開始（回転ロック中）"
+                    recordingDockStatusView?.text = "再生待機中 — 動画を再生すると自動開始"
                     recordingDockStatusView?.setTextColor(0xFFFFD166.toInt())
+                    setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.CLOCK_WAIT, 0xFFFFD166.toInt(), sizeDp = 14, gapDp = 6)
+                    recordingDockMetaView?.text = "回転ロック中"
+                    recordingDockMetaView?.setTextColor(0xFFFFD166.toInt())
+                    setTextViewLeadingSvg(recordingDockMetaView, SvgIcon.LOCK, 0xFFFFD166.toInt(), sizeDp = 12, gapDp = 4)
+                    updateRecordingSeekBarUi(0L, embeddedVideoDurationMs)
                     if (!recordingDockVisible) setRecordingDockVisible(true)
                 } else {
-                    // Clean recording active: lock screen touches & auto-hide dock so video stays spotless
+                    // クリーン録画開始時：タッチシールドを有効化し、最初はドックを隠す（タップで開閉トグル）
                     val shield = recordingTouchShieldView
                     if (shield != null && shield.visibility != View.VISIBLE) {
                         shield.visibility = View.VISIBLE
-                        // クリーン録画開始と同時にドックを即非表示にして映像への映り込みをゼロにする
                         setRecordingDockVisible(false)
                     }
                     val sec = FocusVideoRecordService.elapsedSeconds()
-                    val mm = sec / 60
-                    val ss = sec % 60
                     val res = FocusVideoRecordService.outputResolutionLabel
-                    recordingDockStatusView?.text = String.format(
-                        Locale.US,
-                        "🔴 録画フォーカス中 %02d:%02d (%s) ・ 🔒 回転＆誤操作ロック",
-                        mm, ss, res
-                    )
+                    val totalMs = embeddedVideoDurationMs
+                    if (totalMs > 1_000L) {
+                        val totalSec = (totalMs / 1000L).coerceAtLeast(1L)
+                        val pct = ((sec.toDouble() / totalSec.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                        val remainSec = (totalSec - sec).coerceAtLeast(0L)
+                        recordingDockStatusView?.text = "録画中 ${formatRecordClock(sec)} / ${formatRecordClock(totalSec)}"
+                        recordingDockMetaView?.text = "${pct}% ・ 残り ${formatRecordClock(remainSec)}"
+                        recordingDockMetaView?.setTextColor(0xFFE2E8F0.toInt())
+                        setTextViewLeadingSvg(recordingDockMetaView, null, 0)
+                    } else {
+                        recordingDockStatusView?.text = "録画中 ${formatRecordClock(sec)}"
+                        recordingDockMetaView?.text = "$res ・ ロック中"
+                        recordingDockMetaView?.setTextColor(0xFFCBD5E1.toInt())
+                        setTextViewLeadingSvg(recordingDockMetaView, SvgIcon.LOCK, 0xFFCBD5E1.toInt(), sizeDp = 12, gapDp = 4)
+                    }
                     recordingDockStatusView?.setTextColor(0xFFFF6B82.toInt())
+                    setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.REC_DOT, 0xFFFA2D48.toInt(), sizeDp = 15, gapDp = 6)
+                    updateRecordingSeekBarUi(sec, totalMs)
                 }
-                recordingDockSilenceBtn?.text =
-                    if (FocusVideoRecordService.autoStopSilenceLive) "🔕 無音停止: ON" else "🔔 無音停止: OFF"
+                val silenceOn = FocusVideoRecordService.autoStopSilenceLive
+                recordingDockSilenceBtn?.text = if (silenceOn) "無音停止: ON" else "無音停止: OFF"
+                setTextViewLeadingSvg(
+                    recordingDockSilenceBtn,
+                    if (silenceOn) SvgIcon.BELL_OFF else SvgIcon.BELL,
+                    0xFFE2E8F0.toInt(),
+                    sizeDp = 13,
+                    gapDp = 5
+                )
             }
         } else if (FocusVideoRecordService.isFinalizing) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             if (recordingFocusActive) {
                 val stage = FocusVideoRecordService.finalizingStageLabel.ifBlank { "保存処理中..." }
-                recordingDockStatusView?.text = "💾 $stage（アプリを閉じずにお待ちください）"
+                recordingDockStatusView?.text = stage
                 recordingDockStatusView?.setTextColor(0xFF4ADE80.toInt())
+                setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.SAVE_DISK, 0xFF4ADE80.toInt(), sizeDp = 14, gapDp = 6)
+                recordingDockMetaView?.text = "アプリを閉じずにお待ちください"
+                recordingDockMetaView?.setTextColor(0xFF86EFAC.toInt())
+                setTextViewLeadingSvg(recordingDockMetaView, null, 0)
                 if (!recordingDockVisible) setRecordingDockVisible(true)
             }
         } else {
@@ -4893,10 +5270,11 @@ class FocusBrowserActivity : AppCompatActivity() {
     private fun exitRecordingFocusMode() {
         FocusVideoRecordService.onRecordingGateOpening = null
         teardownCleanRecordPlayer()
+        applyRecordingTopSafeInset(0)
         handler.postDelayed({ refreshSavedVideoStatus(force = true) }, 1200L)
         recordingFocusActive = false
         recordingDockVisible = false
-        handler.removeCallbacks(recordingDockHideRunnable)
+        recordingDockStrictlyOutsideCrop = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (::rootFrame.isInitialized) {
@@ -4906,6 +5284,12 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingTouchShieldView = null
         recordingFocusDock = null
         recordingDockStatusView = null
+        recordingDockMetaView = null
+        recordingDockElapsedLabel = null
+        recordingDockTotalLabel = null
+        recordingDockProgressTrack = null
+        recordingDockProgressFill = null
+        recordingDockProgressThumb = null
         recordingDockSilenceBtn = null
         if (customFullscreenView != null) {
             exitFullscreenVideo()
@@ -4939,11 +5323,12 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         val pickRow = AppleMusicSettingsUi.actionRow(
             context = this,
-            title = "📁 保存先フォルダを選ぶ",
+            title = "保存先フォルダを選ぶ",
             subtitle = "現在の保存先: $currentLabel",
             trailingValue = "選択",
             accentColor = AppleMusicSettingsUi.COLOR_ACCENT,
-            showChevron = true
+            showChevron = true,
+            icon = createSvgDrawable(SvgIcon.FOLDER, AppleMusicSettingsUi.COLOR_ACCENT, sizeDp = 18)
         ) {
             dlgRef?.dismiss()
             runCatching {
@@ -4957,11 +5342,12 @@ class FocusBrowserActivity : AppCompatActivity() {
         if (hasCustom) {
             val resetRow = AppleMusicSettingsUi.actionRow(
                 context = this,
-                title = "↩️ 標準の保存先（Downloads）に戻す",
+                title = "標準の保存先（Downloads）に戻す",
                 subtitle = "カスタムフォルダ指定を解除します",
                 trailingValue = "リセット",
                 accentColor = AppleMusicSettingsUi.COLOR_TEXT_SECONDARY,
-                showChevron = false
+                showChevron = false,
+                icon = createSvgDrawable(SvgIcon.ROTATE_CCW, AppleMusicSettingsUi.COLOR_TEXT_SECONDARY, sizeDp = 18)
             ) {
                 FocusDetoxStore.clearRecordSaveFolder(this)
                 Toast.makeText(this, "保存先を標準（Downloads）に戻しました", Toast.LENGTH_SHORT).show()
@@ -4972,11 +5358,12 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         dlgRef = AppleMusicSettingsUi.showPopup(
             context = this,
-            title = "📁 録画データの保存先フォルダ",
+            title = "録画データの保存先フォルダ",
             subtitle = "エンコード・無音カット後の完成MP4のみ保存し、一時ファイルは自動削除します",
             contentView = group,
             positiveLabel = "閉じる",
-            negativeLabel = null
+            negativeLabel = null,
+            titleIcon = createSvgDrawable(SvgIcon.FOLDER, AppleMusicSettingsUi.COLOR_BLUE, sizeDp = 20)
         )
     }
 
@@ -5007,9 +5394,10 @@ class FocusBrowserActivity : AppCompatActivity() {
                 context = this,
                 title = title,
                 subtitle = sub,
-                trailingValue = if (selected) "✅ 使用中" else "選択",
+                trailingValue = if (selected) "使用中" else "選択",
                 accentColor = if (selected) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_TEXT_PRIMARY,
-                showChevron = false
+                showChevron = false,
+                icon = if (selected) createSvgDrawable(SvgIcon.CHECK_CIRCLE, AppleMusicSettingsUi.COLOR_GREEN, sizeDp = 18) else createSvgDrawable(SvgIcon.SLIDERS, AppleMusicSettingsUi.COLOR_TEXT_SECONDARY, sizeDp = 18)
             ) {
                 FocusDetoxStore.setRecordPreset(this, key)
                 Toast.makeText(this, "録画品質を「$title」に変更しました", Toast.LENGTH_SHORT).show()
@@ -5019,11 +5407,12 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
         dlgRef = AppleMusicSettingsUi.showPopup(
             context = this,
-            title = "⚙️ 録画品質プリセット",
+            title = "録画品質プリセット",
             subtitle = "全モードでHEVC自動圧縮＋末尾・先頭の無音／黒画面を無劣化カットします",
             contentView = group,
             positiveLabel = "閉じる",
-            negativeLabel = null
+            negativeLabel = null,
+            titleIcon = createSvgDrawable(SvgIcon.SLIDERS, AppleMusicSettingsUi.COLOR_GREEN, sizeDp = 20)
         )
     }
 
@@ -5143,6 +5532,10 @@ class FocusBrowserActivity : AppCompatActivity() {
             } else {
                 16.0 / 9.0
             }
+            val mpDur = runCatching { mp.duration.toLong() }.getOrDefault(0L)
+            if (mpDur > 1_000L) {
+                embeddedVideoDurationMs = mpDur
+            }
             // Hold at 0.00s until MediaProjection permission is granted
             runCatching { mp.seekTo(0) }
 
@@ -5156,22 +5549,26 @@ class FocusBrowserActivity : AppCompatActivity() {
             handler.postDelayed({
                 if (isFinishing || isDestroyed || !cleanRecordPlayerActive) return@postDelayed
                 applyTrueImmersiveFullscreen(true)
-                val loc = IntArray(2)
-                container.getLocationOnScreen(loc)
-                val cw = container.width.coerceAtLeast(128)
-                val ch = container.height.coerceAtLeast(128)
-                val containerAspect = cw.toDouble() / ch.toDouble()
-                val cropW: Int
-                val cropH: Int
-                if (containerAspect > safeAspect) {
-                    cropH = ch
-                    cropW = (ch * safeAspect).toInt().coerceIn(64, cw)
-                } else {
-                    cropW = cw
-                    cropH = (cw / safeAspect).toInt().coerceIn(64, ch)
-                }
-                val cropLeft = (loc[0] + (cw - cropW) / 2).coerceAtLeast(0)
-                val cropTop = (loc[1] + (ch - cropH) / 2).coerceAtLeast(0)
+                applyRecordingTopSafeInset(computeRecordingTopReservePx())
+                handler.postDelayed({
+                    if (isFinishing || isDestroyed || !cleanRecordPlayerActive) return@postDelayed
+                    applyTrueImmersiveFullscreen(true)
+                    val loc = IntArray(2)
+                    container.getLocationOnScreen(loc)
+                    val cw = container.width.coerceAtLeast(128)
+                    val ch = container.height.coerceAtLeast(128)
+                    val containerAspect = cw.toDouble() / ch.toDouble()
+                    val cropW: Int
+                    val cropH: Int
+                    if (containerAspect > safeAspect) {
+                        cropH = ch
+                        cropW = (ch * safeAspect).toInt().coerceIn(64, cw)
+                    } else {
+                        cropW = cw
+                        cropH = (cw / safeAspect).toInt().coerceIn(64, ch)
+                    }
+                    val cropLeft = (loc[0] + (cw - cropW) / 2).coerceAtLeast(0)
+                    val cropTop = (loc[1] + (ch - cropH) / 2).coerceAtLeast(recordingTopReservePx)
                 val title = webView.title?.takeIf { it.isNotBlank() }
                     ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
 
@@ -5192,11 +5589,12 @@ class FocusBrowserActivity : AppCompatActivity() {
                         Manifest.permission.RECORD_AUDIO
                     ) != PackageManager.PERMISSION_GRANTED
                 ) {
-                    recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                } else {
-                    launchScreenCaptureIntent()
-                }
-            }, 480L)
+                        recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    } else {
+                        launchScreenCaptureIntent()
+                    }
+                }, 260L)
+            }, 300L)
         }
 
         val headers = LinkedHashMap<String, String>()
@@ -5626,6 +6024,16 @@ class FocusBrowserActivity : AppCompatActivity() {
                     target.setAttribute('data-lunar-had-controls', '1');
                     target.controls = false;
                   }
+                  var reportDur = function() {
+                    try {
+                      if (target.duration && isFinite(target.duration) && target.duration > 1 && window.LunarPageShield && window.LunarPageShield.onEmbeddedVideoDuration) {
+                        window.LunarPageShield.onEmbeddedVideoDuration(Number(target.duration));
+                      }
+                    } catch(_) {}
+                  };
+                  reportDur();
+                  target.addEventListener('loadedmetadata', reportDur);
+                  target.addEventListener('durationchange', reportDur);
                   target.addEventListener('ended', function() {
                     if (window.LunarPageShield && window.LunarPageShield.onRecordedVideoEnded) {
                       window.LunarPageShield.onRecordedVideoEnded();
@@ -5695,10 +6103,13 @@ class FocusBrowserActivity : AppCompatActivity() {
               var bar=document.createElement('div');
               bar.id='__lunar_rec_bar';
               bar.style.cssText='position:fixed;left:10px;right:10px;bottom:14px;z-index:2147483647;background:rgba(16,18,24,0.96);color:#fff;border:1px solid rgba(250,45,72,0.7);border-radius:16px;padding:12px;font-family:-apple-system,sans-serif;box-shadow:0 14px 36px rgba(0,0,0,0.65);';
+              var svgRec='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" style="vertical-align:-2px;margin-right:5px;"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" opacity="0.45"/><circle cx="12" cy="12" r="5" fill="currentColor"/></svg>';
+              var svgClose='<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" style="vertical-align:-2px;margin-right:4px;"><path d="M18 6L6 18M6 6l12 12"/></svg>';
+              var svgUp='<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
               bar.innerHTML=''
                 + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
-                + '<span style="font-size:12px;font-weight:800;color:#ff6b82;">🔴 録画する動画エリアをタップ</span>'
-                + '<button id="__lr_exit" style="background:rgba(255,255,255,0.14);color:#fff;border:none;border-radius:8px;padding:4px 10px;font-size:12px;font-weight:700;">✕ 終了</button>'
+                + '<span style="font-size:12px;font-weight:800;color:#ff6b82;display:inline-flex;align-items:center;">'+svgRec+'録画する動画エリアをタップ</span>'
+                + '<button id="__lr_exit" style="background:rgba(255,255,255,0.14);color:#fff;border:none;border-radius:8px;padding:4px 10px;font-size:12px;font-weight:700;display:inline-flex;align-items:center;">'+svgClose+'終了</button>'
                 + '</div>'
                 + '<div id="__lr_info" style="font-size:11.5px;font-family:monospace;color:#c8d0e0;background:rgba(255,255,255,0.06);padding:6px 8px;border-radius:8px;margin-bottom:8px;">動画または埋め込みプレーヤーをタップしてください</div>'
                 + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#e5e7eb;margin-bottom:6px;">'
@@ -5710,8 +6121,8 @@ class FocusBrowserActivity : AppCompatActivity() {
                 + '<span>録画中だけ音量を80%に固定（終了時復帰・イヤホン推奨）</span>'
                 + '</label>'
                 + '<div style="display:flex;gap:8px;">'
-                + '<button id="__lr_parent" style="flex:1;background:rgba(255,255,255,0.12);color:#fff;border:none;border-radius:10px;padding:10px;font-size:12.5px;font-weight:700;">⬆ 親要素へ</button>'
-                + '<button id="__lr_start" style="flex:2;background:#fa2d48;color:#fff;border:none;border-radius:10px;padding:10px;font-size:12.5px;font-weight:800;">🔴 この動画領域を録画開始</button>'
+                + '<button id="__lr_parent" style="flex:1;background:rgba(255,255,255,0.12);color:#fff;border:none;border-radius:10px;padding:10px;font-size:12.5px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;">'+svgUp+'親要素へ</button>'
+                + '<button id="__lr_start" style="flex:2;background:#fa2d48;color:#fff;border:none;border-radius:10px;padding:10px;font-size:12.5px;font-weight:800;display:inline-flex;align-items:center;justify-content:center;">'+svgRec+'この動画領域を録画開始</button>'
                 + '</div>';
               document.documentElement.appendChild(bar);
 
@@ -6984,16 +7395,18 @@ class FocusBrowserActivity : AppCompatActivity() {
         if (!::mediaBadgeBtn.isInitialized) return
         if (FocusVideoRecordService.isRecording) {
             if (FocusVideoRecordService.isWaitingForPlayback) {
-                mediaBadgeBtn.text = "⏳ 待機中"
+                mediaBadgeBtn.text = "待機中"
                 mediaBadgeBtn.background = pillBg(AppleMusicSettingsUi.COLOR_AMBER, 10f, 0xFFFFD166.toInt())
                 mediaBadgeBtn.setTextColor(Color.BLACK)
+                setTextViewLeadingSvg(mediaBadgeBtn, SvgIcon.CLOCK_WAIT, Color.BLACK, sizeDp = 13, gapDp = 4)
             } else {
                 val sec = FocusVideoRecordService.elapsedSeconds()
                 val mm = sec / 60
                 val ss = sec % 60
-                mediaBadgeBtn.text = String.format(Locale.US, "⏹ %02d:%02d", mm, ss)
+                mediaBadgeBtn.text = String.format(Locale.US, "%02d:%02d", mm, ss)
                 mediaBadgeBtn.background = pillBg(0xFFFA2D48.toInt(), 10f, 0xFFFF6B82.toInt())
                 mediaBadgeBtn.setTextColor(Color.WHITE)
+                setTextViewLeadingSvg(mediaBadgeBtn, SvgIcon.STOP_SQUARE, Color.WHITE, sizeDp = 12, gapDp = 4)
             }
             return
         }
@@ -7001,23 +7414,27 @@ class FocusBrowserActivity : AppCompatActivity() {
         val savedRes = lastSavedCheckResult
         when (savedRes?.status) {
             SavedCheckStatus.SAVED_FULL -> {
-                mediaBadgeBtn.text = "✅ $count"
+                mediaBadgeBtn.text = "$count"
                 mediaBadgeBtn.background = pillBg(0x2834C759, 10f, 0x8834C759.toInt())
                 mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_GREEN)
+                setTextViewLeadingSvg(mediaBadgeBtn, SvgIcon.CHECK_CIRCLE, AppleMusicSettingsUi.COLOR_GREEN, sizeDp = 13, gapDp = 4)
             }
             SavedCheckStatus.SAVED_PARTIAL -> {
-                mediaBadgeBtn.text = "⚠️ $count"
+                mediaBadgeBtn.text = "$count"
                 mediaBadgeBtn.background = pillBg(0x28F59E0B, 10f, 0x88F59E0B.toInt())
                 mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_AMBER)
+                setTextViewLeadingSvg(mediaBadgeBtn, SvgIcon.ALERT_TRIANGLE, AppleMusicSettingsUi.COLOR_AMBER, sizeDp = 13, gapDp = 4)
             }
             else -> {
-                mediaBadgeBtn.text = "🎬 $count"
+                mediaBadgeBtn.text = "$count"
                 if (count > 0) {
                     mediaBadgeBtn.background = pillBg(AppleMusicSettingsUi.COLOR_ACCENT_SOFT, 10f, 0x66FA2D48)
                     mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
+                    setTextViewLeadingSvg(mediaBadgeBtn, SvgIcon.FILM, AppleMusicSettingsUi.COLOR_ACCENT, sizeDp = 13, gapDp = 4)
                 } else {
                     mediaBadgeBtn.background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 10f, AppleMusicSettingsUi.COLOR_BORDER)
                     mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+                    setTextViewLeadingSvg(mediaBadgeBtn, SvgIcon.FILM, AppleMusicSettingsUi.COLOR_TEXT_SECONDARY, sizeDp = 13, gapDp = 4)
                 }
             }
         }
@@ -7340,11 +7757,16 @@ class FocusBrowserActivity : AppCompatActivity() {
             val tag = if (isFull) "完全版" else "短尺/テスト?"
             val row = AppleMusicSettingsUi.actionRow(
                 context = this,
-                title = "${if (isFull) "✅" else "⚠️"} ${formatDurationCompact(m.durationMs)} ($tag) / $mb",
+                title = "${formatDurationCompact(m.durationMs)} ($tag) / $mb",
                 subtitle = "[${m.locationLabel}] ${m.displayName}",
                 trailingValue = "再生",
                 accentColor = if (isFull) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_AMBER,
-                showChevron = false
+                showChevron = false,
+                icon = createSvgDrawable(
+                    if (isFull) SvgIcon.CHECK_CIRCLE else SvgIcon.ALERT_TRIANGLE,
+                    if (isFull) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_AMBER,
+                    sizeDp = 18
+                )
             ) {
                 runCatching {
                     val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -7360,9 +7782,14 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
 
         val statusTitle = when (result.status) {
-            SavedCheckStatus.SAVED_FULL -> "✅ 保存済み（完全版あり）"
-            SavedCheckStatus.SAVED_PARTIAL -> "⚠️ 短尺・テスト動画のみ（本編未保存の可能性）"
-            else -> "⚪ 未保存"
+            SavedCheckStatus.SAVED_FULL -> "保存済み（完全版あり）"
+            SavedCheckStatus.SAVED_PARTIAL -> "短尺・テスト動画のみ（本編未保存の可能性）"
+            else -> "未保存"
+        }
+        val statusIcon = when (result.status) {
+            SavedCheckStatus.SAVED_FULL -> createSvgDrawable(SvgIcon.CHECK_CIRCLE, AppleMusicSettingsUi.COLOR_GREEN, sizeDp = 20)
+            SavedCheckStatus.SAVED_PARTIAL -> createSvgDrawable(SvgIcon.ALERT_TRIANGLE, AppleMusicSettingsUi.COLOR_AMBER, sizeDp = 20)
+            else -> createSvgDrawable(SvgIcon.CIRCLE_EMPTY, AppleMusicSettingsUi.COLOR_TEXT_SECONDARY, sizeDp = 20)
         }
         AppleMusicSettingsUi.showPopup(
             context = this,
@@ -7371,6 +7798,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             contentView = group,
             positiveLabel = "再チェック",
             negativeLabel = "閉じる",
+            titleIcon = statusIcon,
             onPositive = { dlg ->
                 dlg.dismiss()
                 refreshSavedVideoStatus(force = true) { updated ->
@@ -7388,29 +7816,32 @@ class FocusBrowserActivity : AppCompatActivity() {
                 val best = res.matches.firstOrNull()
                 val mb = if (best != null) String.format(Locale.US, "%.1fMB", best.sizeBytes.toDouble() / (1024.0 * 1024.0)) else ""
                 AppleMenuItem(
-                    title = "✅ 保存済み（完全版 ${formatDurationCompact(best?.durationMs ?: 0L)}）",
+                    title = "保存済み（完全版 ${formatDurationCompact(best?.durationMs ?: 0L)}）",
                     subtitle = "${res.matches.size}件一致 ($mb$pageDurSuffix) ・ タップで詳細＆再チェック",
                     badge = "SAVED",
                     accentColor = AppleMusicSettingsUi.COLOR_GREEN,
+                    icon = createSvgDrawable(SvgIcon.CHECK_CIRCLE, AppleMusicSettingsUi.COLOR_GREEN, sizeDp = 18),
                     onClick = { showSavedVideoDetailsDialog(res) }
                 )
             }
             SavedCheckStatus.SAVED_PARTIAL -> {
                 val best = res.matches.firstOrNull()
                 AppleMenuItem(
-                    title = "⚠️ 短尺/テストのみ（${formatDurationCompact(best?.durationMs ?: 0L)}）",
+                    title = "短尺/テストのみ（${formatDurationCompact(best?.durationMs ?: 0L)}）",
                     subtitle = "本編が未保存の可能性があります (${res.matches.size}件$pageDurSuffix) ・ タップで詳細",
                     badge = "SHORT",
                     accentColor = AppleMusicSettingsUi.COLOR_AMBER,
+                    icon = createSvgDrawable(SvgIcon.ALERT_TRIANGLE, AppleMusicSettingsUi.COLOR_AMBER, sizeDp = 18),
                     onClick = { showSavedVideoDetailsDialog(res) }
                 )
             }
             SavedCheckStatus.NOT_SAVED -> {
                 AppleMenuItem(
-                    title = "⚪ 未保存（この動画はまだ保存されていません）",
+                    title = "未保存（この動画はまだ保存されていません）",
                     subtitle = "タイトル一致ファイルなし$pageDurSuffix ・ タップで再チェック",
                     badge = "NEW",
                     accentColor = AppleMusicSettingsUi.COLOR_TEXT_SECONDARY,
+                    icon = createSvgDrawable(SvgIcon.CIRCLE_EMPTY, AppleMusicSettingsUi.COLOR_TEXT_SECONDARY, sizeDp = 18),
                     onClick = {
                         refreshSavedVideoStatus(force = true) { updated ->
                             showSavedVideoDetailsDialog(updated)
@@ -7420,10 +7851,11 @@ class FocusBrowserActivity : AppCompatActivity() {
             }
             else -> {
                 AppleMenuItem(
-                    title = "🔍 保存済みチェックを実行中...",
+                    title = "保存済みチェックを実行中...",
                     subtitle = "保存先と動画の尺を照合しています ・ タップで詳細",
                     badge = "CHECK",
                     accentColor = AppleMusicSettingsUi.COLOR_BLUE,
+                    icon = createSvgDrawable(SvgIcon.SEARCH, AppleMusicSettingsUi.COLOR_BLUE, sizeDp = 18),
                     onClick = {
                         refreshSavedVideoStatus(force = true) { updated ->
                             showSavedVideoDetailsDialog(updated)
@@ -7520,16 +7952,17 @@ class FocusBrowserActivity : AppCompatActivity() {
             menuItems.add(buildSavedStatusMenuItem(lastSavedCheckResult))
             menuItems.add(
                 AppleMenuItem(
-                    title = "🔴 ワンタップ自動録画（おすすめ）",
+                    title = "ワンタップ自動録画（おすすめ）",
                     subtitle = "${FocusDetoxStore.getRecordPresetLabel(curPreset)} / 無音・黒画面自動カット",
                     badge = "AUTO",
                     accentColor = AppleMusicSettingsUi.COLOR_ACCENT,
+                    icon = createSvgDrawable(SvgIcon.REC_DOT, AppleMusicSettingsUi.COLOR_ACCENT, sizeDp = 18),
                     onClick = { startOneTapAutoVideoRecord() }
                 )
             )
             menuItems.add(
                 AppleMenuItem(
-                    title = "⚙️ 録画品質プリセット切替",
+                    title = "録画品質プリセット切替",
                     subtitle = "現在: ${FocusDetoxStore.getRecordPresetLabel(curPreset)}",
                     badge = when (curPreset) {
                         FocusVideoRecordService.PRESET_HIGH -> "1080p"
@@ -7537,24 +7970,27 @@ class FocusBrowserActivity : AppCompatActivity() {
                         else -> "720p"
                     },
                     accentColor = AppleMusicSettingsUi.COLOR_GREEN,
+                    icon = createSvgDrawable(SvgIcon.SLIDERS, AppleMusicSettingsUi.COLOR_GREEN, sizeDp = 18),
                     onClick = { showRecordPresetPickerDialog() }
                 )
             )
             menuItems.add(
                 AppleMenuItem(
-                    title = "📁 録画の保存先フォルダ設定",
+                    title = "録画の保存先フォルダ設定",
                     subtitle = "現在: ${FocusDetoxStore.getRecordSaveFolderLabel(this)}（一時ファイルは自動削除）",
                     badge = "FOLDER",
                     accentColor = AppleMusicSettingsUi.COLOR_BLUE,
+                    icon = createSvgDrawable(SvgIcon.FOLDER, AppleMusicSettingsUi.COLOR_BLUE, sizeDp = 18),
                     onClick = { showRecordFolderSettingsDialog() }
                 )
             )
             menuItems.add(
                 AppleMenuItem(
-                    title = "🎯 録画エリアを手動調整して開始",
+                    title = "録画エリアを手動調整して開始",
                     subtitle = "赤枠で動画領域や音量固定を手動指定",
                     badge = "MANUAL",
                     accentColor = AppleMusicSettingsUi.COLOR_BLUE,
+                    icon = createSvgDrawable(SvgIcon.CROSSHAIR, AppleMusicSettingsUi.COLOR_BLUE, sizeDp = 18),
                     onClick = { startVideoRecordPicker() }
                 )
             )
@@ -7578,9 +8014,10 @@ class FocusBrowserActivity : AppCompatActivity() {
             }
             AppleMusicSettingsUi.showMenuPopup(
                 context = this,
-                title = "🎬 メディア抽出・録画 (${items.size}件)",
+                title = "メディア抽出・録画 (${items.size}件)",
                 subtitle = "動画エリアを録画保存、または検出URLをダウンロード",
-                items = menuItems
+                items = menuItems,
+                titleIcon = createSvgDrawable(SvgIcon.FILM, AppleMusicSettingsUi.COLOR_ACCENT, sizeDp = 20)
             )
         }
     }
@@ -7596,7 +8033,8 @@ class FocusBrowserActivity : AppCompatActivity() {
             }
             actions.add(
                 AppleMenuItem(
-                    title = "⬇️ 端末にダウンロード保存",
+                    title = "端末にダウンロード保存",
+                    icon = createSvgDrawable(SvgIcon.DOWNLOAD, AppleMusicSettingsUi.COLOR_ACCENT, sizeDp = 18),
                     subtitle = if (item.referer.isNotBlank()) {
                         "Downloads へ Cookie・Referer 付きで保存"
                     } else {
