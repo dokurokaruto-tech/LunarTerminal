@@ -2450,6 +2450,42 @@ class FocusBrowserActivity : AppCompatActivity() {
 
     private val sniffedMediaUrls = ConcurrentHashMap<String, DetectedMediaItem>()
 
+    private enum class SavedCheckStatus {
+        UNKNOWN,
+        CHECKING,
+        NOT_SAVED,
+        SAVED_PARTIAL,
+        SAVED_FULL
+    }
+
+    private data class SavedVideoMatch(
+        val displayName: String,
+        val locationLabel: String,
+        val durationMs: Long,
+        val sizeBytes: Long,
+        val uriStr: String
+    )
+
+    private data class SavedCheckResult(
+        val status: SavedCheckStatus,
+        val matches: List<SavedVideoMatch>,
+        val pageDurationMs: Long,
+        val checkedAtMs: Long,
+        val pageTitle: String
+    )
+
+    @Volatile
+    private var embeddedVideoDurationMs: Long = 0L
+
+    @Volatile
+    private var lastSavedCheckKey: String = ""
+
+    @Volatile
+    private var lastSavedCheckResult: SavedCheckResult? = null
+
+    @Volatile
+    private var savedCheckInFlight: Boolean = false
+
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
@@ -3129,6 +3165,9 @@ class FocusBrowserActivity : AppCompatActivity() {
                     FocusAdBlockEngine.resetPageStats(url)
                     updateAdBlockBadge()
                     sniffedMediaUrls.clear()
+                    embeddedVideoDurationMs = 0L
+                    lastSavedCheckKey = ""
+                    lastSavedCheckResult = null
                     updateMediaBadge()
                     if (!url.isNullOrBlank()) {
                         FocusDetoxStore.setCurrentUrl(this@FocusBrowserActivity, url)
@@ -3146,6 +3185,7 @@ class FocusBrowserActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    handler.postDelayed({ refreshSavedVideoStatus(force = false) }, 650L)
                     injectAdBlockIntoPage(view, url)
                     updateAdBlockBadge()
                     if (!url.isNullOrBlank()) {
@@ -4471,6 +4511,23 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun onEmbeddedVideoDuration(durationSec: Double) {
+            if (!durationSec.isFinite() || durationSec <= 1.0) return
+            val durMs = (durationSec * 1000.0).toLong()
+            handler.post {
+                if (durMs > embeddedVideoDurationMs) {
+                    embeddedVideoDurationMs = durMs
+                    val prev = lastSavedCheckResult
+                    if (prev != null && prev.status != SavedCheckStatus.CHECKING) {
+                        val updatedStatus = classifySavedStatus(prev.matches, durMs)
+                        lastSavedCheckResult = prev.copy(status = updatedStatus, pageDurationMs = durMs)
+                        updateMediaBadge()
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun onCleanIframeReady() {
             handler.post {
                 if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
@@ -4812,6 +4869,7 @@ class FocusBrowserActivity : AppCompatActivity() {
     private fun exitRecordingFocusMode() {
         FocusVideoRecordService.onRecordingGateOpening = null
         teardownCleanRecordPlayer()
+        handler.postDelayed({ refreshSavedVideoStatus(force = true) }, 1200L)
         recordingFocusActive = false
         recordingDockVisible = false
         handler.removeCallbacks(recordingDockHideRunnable)
@@ -5284,6 +5342,27 @@ class FocusBrowserActivity : AppCompatActivity() {
                 } catch(_) {}
               }
 
+              var lastReportedDur = 0;
+              function reportIframeDuration() {
+                try {
+                  var d = 0;
+                  var v = document.querySelector('video');
+                  if (v && isFinite(v.duration) && v.duration > 1) d = Math.max(d, v.duration);
+                  if (typeof window.jwplayer === 'function') {
+                    var p = window.jwplayer();
+                    if (p && typeof p.getDuration === 'function') {
+                      var jd = Number(p.getDuration() || 0);
+                      if (isFinite(jd) && jd > 1) d = Math.max(d, jd);
+                    }
+                  }
+                  if (d > 1 && Math.abs(d - lastReportedDur) >= 1) {
+                    lastReportedDur = d;
+                    window.parent.postMessage({ type: '__LUNAR_IFRAME_VIDEO_DURATION__', durationSec: d }, '*');
+                  }
+                } catch(_) {}
+              }
+              setInterval(reportIframeDuration, 1800);
+
               function startCleanRecordFlow() {
                 if (active) return;
                 active = true;
@@ -5547,6 +5626,10 @@ class FocusBrowserActivity : AppCompatActivity() {
                   if (d.type === '__LUNAR_IFRAME_REC_READY__') {
                     if (window.LunarPageShield && window.LunarPageShield.onCleanIframeReady) {
                       window.LunarPageShield.onCleanIframeReady();
+                    }
+                  } else if (d.type === '__LUNAR_IFRAME_VIDEO_DURATION__') {
+                    if (window.LunarPageShield && window.LunarPageShield.onEmbeddedVideoDuration) {
+                      window.LunarPageShield.onEmbeddedVideoDuration(Number(d.durationSec || 0));
                     }
                   } else if (d.type === '__LUNAR_IFRAME_REC_ENDED__') {
                     if (window.LunarPageShield && window.LunarPageShield.onRecordedVideoEnded) {
@@ -6888,13 +6971,28 @@ class FocusBrowserActivity : AppCompatActivity() {
             return
         }
         val count = sniffedMediaUrls.size
-        mediaBadgeBtn.text = "🎬 $count"
-        if (count > 0) {
-            mediaBadgeBtn.background = pillBg(AppleMusicSettingsUi.COLOR_ACCENT_SOFT, 10f, 0x66FA2D48)
-            mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
-        } else {
-            mediaBadgeBtn.background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 10f, AppleMusicSettingsUi.COLOR_BORDER)
-            mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+        val savedRes = lastSavedCheckResult
+        when (savedRes?.status) {
+            SavedCheckStatus.SAVED_FULL -> {
+                mediaBadgeBtn.text = "✅ $count"
+                mediaBadgeBtn.background = pillBg(0x2834C759, 10f, 0x8834C759.toInt())
+                mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_GREEN)
+            }
+            SavedCheckStatus.SAVED_PARTIAL -> {
+                mediaBadgeBtn.text = "⚠️ $count"
+                mediaBadgeBtn.background = pillBg(0x28F59E0B, 10f, 0x88F59E0B.toInt())
+                mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_AMBER)
+            }
+            else -> {
+                mediaBadgeBtn.text = "🎬 $count"
+                if (count > 0) {
+                    mediaBadgeBtn.background = pillBg(AppleMusicSettingsUi.COLOR_ACCENT_SOFT, 10f, 0x66FA2D48)
+                    mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
+                } else {
+                    mediaBadgeBtn.background = pillBg(AppleMusicSettingsUi.COLOR_CARD, 10f, AppleMusicSettingsUi.COLOR_BORDER)
+                    mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+                }
+            }
         }
     }
 
@@ -6933,6 +7031,382 @@ class FocusBrowserActivity : AppCompatActivity() {
         ).show()
     }
 
+    private fun formatDurationCompact(ms: Long): String {
+        if (ms <= 0L) return "不明"
+        val totalSec = ms / 1000L
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return if (h > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%02d:%02d", m, s)
+        }
+    }
+
+    private fun normalizeTitleForSavedMatch(raw: String): String {
+        var s = raw.trim()
+        s = s.replace(Regex("""\.(mp4|mkv|webm|mov)$""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""_\d{8}_\d{6}(_rescue)?$""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""[\\/:*?"<>|\r\n_\-\s]+"""), "")
+        return s.lowercase(Locale.US)
+    }
+
+    private fun isSavedNameMatchingTitle(fileDisplayName: String, normPageTitle: String): Boolean {
+        if (normPageTitle.length < 4) return false
+        val normFile = normalizeTitleForSavedMatch(fileDisplayName)
+        if (normFile.length < 4) return false
+        if (normFile == normPageTitle) return true
+        // 旧v1.0.296以前で40文字カットされた保存済みファイルも検知できるよう前方一致を許可
+        val prefixLen = minOf(normFile.length, normPageTitle.length)
+        if (prefixLen >= 10 && (normPageTitle.startsWith(normFile) || normFile.startsWith(normPageTitle))) {
+            return true
+        }
+        if (normPageTitle.length >= 12 && normFile.contains(normPageTitle)) return true
+        if (normFile.length >= 16 && normPageTitle.contains(normFile)) return true
+        return false
+    }
+
+    private fun classifySavedStatus(matches: List<SavedVideoMatch>, pageDurationMs: Long): SavedCheckStatus {
+        if (matches.isEmpty()) return SavedCheckStatus.NOT_SAVED
+        val longest = matches.maxOfOrNull { it.durationMs } ?: 0L
+        if (pageDurationMs > 1_000L) {
+            // 本編の長さが分かっている場合は 80% 以上保存されていれば完全版、未満なら短尺／テスト動画扱い
+            return if (longest >= (pageDurationMs * 0.80).toLong()) {
+                SavedCheckStatus.SAVED_FULL
+            } else {
+                SavedCheckStatus.SAVED_PARTIAL
+            }
+        }
+        // 本編の長さがまだ不明な場合：3分未満はテスト録画の可能性が高いため警告表示
+        return if (longest in 1L..179_999L) {
+            SavedCheckStatus.SAVED_PARTIAL
+        } else {
+            SavedCheckStatus.SAVED_FULL
+        }
+    }
+
+    private fun probeVideoDurationMs(uri: Uri): Long {
+        val mmr = android.media.MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(this, uri)
+            mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
+    private fun refreshSavedVideoStatus(force: Boolean = false, onDone: ((SavedCheckResult) -> Unit)? = null) {
+        if (!::webView.isInitialized) return
+        val rawTitle = webView.title?.trim().orEmpty()
+        val normTitle = normalizeTitleForSavedMatch(rawTitle)
+        val treeUriStr = FocusDetoxStore.getRecordSaveTreeUri(this).trim()
+        val folderLabel = FocusDetoxStore.getRecordSaveFolderLabel(this).ifBlank { "Downloads" }
+        val key = "$normTitle|$treeUriStr"
+
+        if (!force && key == lastSavedCheckKey) {
+            val cached = lastSavedCheckResult
+            if (cached != null && cached.status != SavedCheckStatus.CHECKING &&
+                (System.currentTimeMillis() - cached.checkedAtMs) < 30_000L
+            ) {
+                onDone?.invoke(cached)
+                return
+            }
+        }
+        if (normTitle.length < 4) {
+            val emptyRes = SavedCheckResult(
+                status = SavedCheckStatus.NOT_SAVED,
+                matches = emptyList(),
+                pageDurationMs = embeddedVideoDurationMs,
+                checkedAtMs = System.currentTimeMillis(),
+                pageTitle = rawTitle
+            )
+            lastSavedCheckKey = key
+            lastSavedCheckResult = emptyRes
+            updateMediaBadge()
+            onDone?.invoke(emptyRes)
+            return
+        }
+        if (savedCheckInFlight && !force) return
+        savedCheckInFlight = true
+        lastSavedCheckKey = key
+        val pageDurSnapshot = embeddedVideoDurationMs
+
+        Thread {
+            val found = ArrayList<SavedVideoMatch>()
+            val seenNames = HashSet<String>()
+            val videoExtRegex = Regex("""\.(mp4|mkv|webm|mov)$""", RegexOption.IGNORE_CASE)
+
+            // 1. カスタム保存先フォルダ（SAF）を検索
+            if (treeUriStr.isNotEmpty()) {
+                runCatching {
+                    val treeUri = Uri.parse(treeUriStr)
+                    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
+                    val proj = arrayOf(
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_SIZE
+                    )
+                    contentResolver.query(childrenUri, proj, null, null, null)?.use { c ->
+                        val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                        val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                        while (c.moveToNext()) {
+                            val docId = if (idIdx >= 0) c.getString(idIdx).orEmpty() else continue
+                            val name = if (nameIdx >= 0) c.getString(nameIdx).orEmpty() else continue
+                            if (!videoExtRegex.containsMatchIn(name)) continue
+                            if (!isSavedNameMatchingTitle(name, normTitle)) continue
+                            val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L
+                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                            val dur = probeVideoDurationMs(docUri)
+                            seenNames.add(name.lowercase(Locale.US))
+                            found.add(
+                                SavedVideoMatch(
+                                    displayName = name,
+                                    locationLabel = folderLabel,
+                                    durationMs = dur,
+                                    sizeBytes = size,
+                                    uriStr = docUri.toString()
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Downloads（MediaStore.Downloads）を検索
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    val proj = arrayOf(
+                        android.provider.MediaStore.Downloads._ID,
+                        android.provider.MediaStore.Downloads.DISPLAY_NAME,
+                        android.provider.MediaStore.Downloads.SIZE
+                    )
+                    contentResolver.query(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        proj,
+                        null,
+                        null,
+                        "${android.provider.MediaStore.Downloads.DATE_ADDED} DESC"
+                    )?.use { c ->
+                        val idIdx = c.getColumnIndex(android.provider.MediaStore.Downloads._ID)
+                        val nameIdx = c.getColumnIndex(android.provider.MediaStore.Downloads.DISPLAY_NAME)
+                        val sizeIdx = c.getColumnIndex(android.provider.MediaStore.Downloads.SIZE)
+                        var scanned = 0
+                        while (c.moveToNext() && scanned < 400) {
+                            scanned++
+                            val id = if (idIdx >= 0) c.getLong(idIdx) else continue
+                            val name = if (nameIdx >= 0) c.getString(nameIdx).orEmpty() else continue
+                            if (seenNames.contains(name.lowercase(Locale.US))) continue
+                            if (!videoExtRegex.containsMatchIn(name)) continue
+                            if (!isSavedNameMatchingTitle(name, normTitle)) continue
+                            val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L
+                            val itemUri = Uri.withAppendedPath(
+                                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                id.toString()
+                            )
+                            val dur = probeVideoDurationMs(itemUri)
+                            seenNames.add(name.lowercase(Locale.US))
+                            found.add(
+                                SavedVideoMatch(
+                                    displayName = name,
+                                    locationLabel = "Downloads",
+                                    durationMs = dur,
+                                    sizeBytes = size,
+                                    uriStr = itemUri.toString()
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. 端末全体の動画（MediaStore.Video.Media）からも補助検出（別フォルダへ移動済みの完全版も拾う）
+            runCatching {
+                val proj = arrayOf(
+                    android.provider.MediaStore.Video.Media._ID,
+                    android.provider.MediaStore.Video.Media.DISPLAY_NAME,
+                    android.provider.MediaStore.Video.Media.SIZE,
+                    android.provider.MediaStore.Video.Media.DURATION
+                )
+                contentResolver.query(
+                    android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    proj,
+                    null,
+                    null,
+                    "${android.provider.MediaStore.Video.Media.DATE_ADDED} DESC"
+                )?.use { c ->
+                    val idIdx = c.getColumnIndex(android.provider.MediaStore.Video.Media._ID)
+                    val nameIdx = c.getColumnIndex(android.provider.MediaStore.Video.Media.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(android.provider.MediaStore.Video.Media.SIZE)
+                    val durIdx = c.getColumnIndex(android.provider.MediaStore.Video.Media.DURATION)
+                    var scanned = 0
+                    while (c.moveToNext() && scanned < 600) {
+                        scanned++
+                        val id = if (idIdx >= 0) c.getLong(idIdx) else continue
+                        val name = if (nameIdx >= 0) c.getString(nameIdx).orEmpty() else continue
+                        if (seenNames.contains(name.lowercase(Locale.US))) continue
+                        if (!isSavedNameMatchingTitle(name, normTitle)) continue
+                        val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L
+                        val itemUri = Uri.withAppendedPath(
+                            android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                            id.toString()
+                        )
+                        val dur = (if (durIdx >= 0 && !c.isNull(durIdx)) c.getLong(durIdx) else 0L).let {
+                            if (it > 0L) it else probeVideoDurationMs(itemUri)
+                        }
+                        seenNames.add(name.lowercase(Locale.US))
+                        found.add(
+                            SavedVideoMatch(
+                                displayName = name,
+                                locationLabel = "動画ライブラリ",
+                                durationMs = dur,
+                                sizeBytes = size,
+                                uriStr = itemUri.toString()
+                            )
+                        )
+                    }
+                }
+            }
+
+            val sorted = found.sortedByDescending { it.durationMs }
+            val latestPageDur = maxOf(pageDurSnapshot, embeddedVideoDurationMs)
+            val result = SavedCheckResult(
+                status = classifySavedStatus(sorted, latestPageDur),
+                matches = sorted,
+                pageDurationMs = latestPageDur,
+                checkedAtMs = System.currentTimeMillis(),
+                pageTitle = rawTitle
+            )
+            handler.post {
+                savedCheckInFlight = false
+                lastSavedCheckResult = result
+                updateMediaBadge()
+                onDone?.invoke(result)
+            }
+        }.start()
+    }
+
+    private fun showSavedVideoDetailsDialog(result: SavedCheckResult) {
+        val group = AppleMusicSettingsUi.cardGroup(this)
+        val pageDurText = if (result.pageDurationMs > 0L) formatDurationCompact(result.pageDurationMs) else "未取得（再生すると精度UP）"
+        val headerRow = AppleMusicSettingsUi.actionRow(
+            context = this,
+            title = "現在のページ本編尺",
+            subtitle = "判定対象タイトル: ${result.pageTitle.ifBlank { "(タイトルなし)" }}",
+            trailingValue = pageDurText,
+            accentColor = AppleMusicSettingsUi.COLOR_BLUE,
+            showChevron = false
+        ) {}
+        AppleMusicSettingsUi.addCardRow(this, group, headerRow, showDivider = result.matches.isNotEmpty())
+
+        result.matches.forEachIndexed { idx, m ->
+            val mb = String.format(Locale.US, "%.1fMB", m.sizeBytes.toDouble() / (1024.0 * 1024.0))
+            val isFull = if (result.pageDurationMs > 1_000L) {
+                m.durationMs >= (result.pageDurationMs * 0.80).toLong()
+            } else {
+                m.durationMs >= 180_000L
+            }
+            val tag = if (isFull) "完全版" else "短尺/テスト?"
+            val row = AppleMusicSettingsUi.actionRow(
+                context = this,
+                title = "${if (isFull) "✅" else "⚠️"} ${formatDurationCompact(m.durationMs)} ($tag) / $mb",
+                subtitle = "[${m.locationLabel}] ${m.displayName}",
+                trailingValue = "再生",
+                accentColor = if (isFull) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_AMBER,
+                showChevron = false
+            ) {
+                runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(Uri.parse(m.uriStr), "video/*")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(intent)
+                }.onFailure {
+                    Toast.makeText(this, "再生アプリを開けませんでした", Toast.LENGTH_SHORT).show()
+                }
+            }
+            AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = idx < result.matches.lastIndex)
+        }
+
+        val statusTitle = when (result.status) {
+            SavedCheckStatus.SAVED_FULL -> "✅ 保存済み（完全版あり）"
+            SavedCheckStatus.SAVED_PARTIAL -> "⚠️ 短尺・テスト動画のみ（本編未保存の可能性）"
+            else -> "⚪ 未保存"
+        }
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = statusTitle,
+            subtitle = "同じタイトルで保存されている動画を尺の長い順に表示しています",
+            contentView = group,
+            positiveLabel = "再チェック",
+            negativeLabel = "閉じる",
+            onPositive = { dlg ->
+                dlg.dismiss()
+                refreshSavedVideoStatus(force = true) { updated ->
+                    showSavedVideoDetailsDialog(updated)
+                }
+            }
+        )
+    }
+
+    private fun buildSavedStatusMenuItem(res: SavedCheckResult?): AppleMenuItem {
+        val pageDur = res?.pageDurationMs ?: embeddedVideoDurationMs
+        val pageDurSuffix = if (pageDur > 0L) " / 本編 ${formatDurationCompact(pageDur)}" else ""
+        return when (res?.status) {
+            SavedCheckStatus.SAVED_FULL -> {
+                val best = res.matches.firstOrNull()
+                val mb = if (best != null) String.format(Locale.US, "%.1fMB", best.sizeBytes.toDouble() / (1024.0 * 1024.0)) else ""
+                AppleMenuItem(
+                    title = "✅ 保存済み（完全版 ${formatDurationCompact(best?.durationMs ?: 0L)}）",
+                    subtitle = "${res.matches.size}件一致 ($mb$pageDurSuffix) ・ タップで詳細＆再チェック",
+                    badge = "SAVED",
+                    accentColor = AppleMusicSettingsUi.COLOR_GREEN,
+                    onClick = { showSavedVideoDetailsDialog(res) }
+                )
+            }
+            SavedCheckStatus.SAVED_PARTIAL -> {
+                val best = res.matches.firstOrNull()
+                AppleMenuItem(
+                    title = "⚠️ 短尺/テストのみ（${formatDurationCompact(best?.durationMs ?: 0L)}）",
+                    subtitle = "本編が未保存の可能性があります (${res.matches.size}件$pageDurSuffix) ・ タップで詳細",
+                    badge = "SHORT",
+                    accentColor = AppleMusicSettingsUi.COLOR_AMBER,
+                    onClick = { showSavedVideoDetailsDialog(res) }
+                )
+            }
+            SavedCheckStatus.NOT_SAVED -> {
+                AppleMenuItem(
+                    title = "⚪ 未保存（この動画はまだ保存されていません）",
+                    subtitle = "タイトル一致ファイルなし$pageDurSuffix ・ タップで再チェック",
+                    badge = "NEW",
+                    accentColor = AppleMusicSettingsUi.COLOR_TEXT_SECONDARY,
+                    onClick = {
+                        refreshSavedVideoStatus(force = true) { updated ->
+                            showSavedVideoDetailsDialog(updated)
+                        }
+                    }
+                )
+            }
+            else -> {
+                AppleMenuItem(
+                    title = "🔍 保存済みチェックを実行中...",
+                    subtitle = "保存先と動画の尺を照合しています ・ タップで詳細",
+                    badge = "CHECK",
+                    accentColor = AppleMusicSettingsUi.COLOR_BLUE,
+                    onClick = {
+                        refreshSavedVideoStatus(force = true) { updated ->
+                            showSavedVideoDetailsDialog(updated)
+                        }
+                    }
+                )
+            }
+        }
+    }
+
     /**
      * 埋め込み動画・音声強制抽出コマンド。
      */
@@ -6948,7 +7422,9 @@ class FocusBrowserActivity : AppCompatActivity() {
                     seen[u] = true;
                     results.push({ url: u, kind: kind, detail: detail || '' });
                 }
+                var maxDur = 0;
                 document.querySelectorAll('video').forEach(function(v, idx) {
+                    if (isFinite(v.duration) && v.duration > maxDur) maxDur = v.duration;
                     if (v.currentSrc) add(v.currentSrc, 'video', 'video#' + (idx+1) + ' currentSrc');
                     if (v.src) add(v.src, 'video', 'video#' + (idx+1) + ' src');
                     v.querySelectorAll('source').forEach(function(s) {
@@ -6980,10 +7456,14 @@ class FocusBrowserActivity : AppCompatActivity() {
                         });
                     }
                 } catch (e) {}
+                if (maxDur > 1 && window.LunarPageShield && window.LunarPageShield.onEmbeddedVideoDuration) {
+                    window.LunarPageShield.onEmbeddedVideoDuration(maxDur);
+                }
                 return JSON.stringify(results);
             })();
         """.trimIndent()
 
+        refreshSavedVideoStatus(force = true)
         webView.evaluateJavascript(js) { rawResult ->
             val combined = LinkedHashMap<String, DetectedMediaItem>()
             runCatching {
@@ -7010,6 +7490,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             val items = combined.values.toList()
             val menuItems = mutableListOf<AppleMenuItem>()
             val curPreset = FocusDetoxStore.getRecordPreset(this)
+            menuItems.add(buildSavedStatusMenuItem(lastSavedCheckResult))
             menuItems.add(
                 AppleMenuItem(
                     title = "🔴 ワンタップ自動録画（おすすめ）",

@@ -354,11 +354,7 @@ class FocusVideoRecordService : Service() {
                 showToast("⚠️ 端末音量が0のため音声が録音されません。1目盛り以上上げてください")
             }
         }
-        recordTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
-            .replace(Regex("""[\\/:*?"<>|\r\n]+"""), "_")
-            .trim()
-            .take(40)
-            .ifBlank { "LunarVideo" }
+        recordTitle = sanitizeFullRecordTitle(intent.getStringExtra(EXTRA_TITLE).orEmpty())
 
         saveTreeUriStr = intent.getStringExtra(EXTRA_SAVE_TREE_URI).orEmpty().trim()
         saveFolderLabel = intent.getStringExtra(EXTRA_SAVE_FOLDER_LABEL).orEmpty().trim().ifBlank { "Downloads" }
@@ -1658,6 +1654,32 @@ class FocusVideoRecordService : Service() {
                 nm.notify(NOTIF_ID, buildNotification("🔴 クリーン録画中 (${outW}×${outH} $activeCodecLabel)"))
             }
         }, 140L)
+    }
+
+    private fun sanitizeFullRecordTitle(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("""[\\/:*?"<>|\r\n]+"""), "_")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .trimEnd('.', ' ')
+        if (cleaned.isBlank()) return "LunarVideo"
+        // Android / SAF ファイル名上限(255 UTF-8 bytes)からタイムスタンプ拡張子分(_yyyyMMdd_HHmmss.mp4 = 20 bytes)を除き
+        // 安全マージンを残した 220 UTF-8 bytes まで動画タイトルを丸ごと保存する
+        val maxBytes = 220
+        if (cleaned.toByteArray(Charsets.UTF_8).size <= maxBytes) return cleaned
+        val sb = StringBuilder()
+        var used = 0
+        var i = 0
+        while (i < cleaned.length) {
+            val cp = cleaned.codePointAt(i)
+            val chStr = String(Character.toChars(cp))
+            val chBytes = chStr.toByteArray(Charsets.UTF_8).size
+            if (used + chBytes > maxBytes) break
+            sb.append(chStr)
+            used += chBytes
+            i += Character.charCount(cp)
+        }
+        return sb.toString().trim().trimEnd('.', ' ').ifBlank { "LunarVideo" }
     }
 
     private fun vibrateSubtle(durationMs: Long) {
