@@ -2405,10 +2405,23 @@ class FocusBrowserActivity : AppCompatActivity() {
     private var recordingServiceStartPendingUntilMs: Long = 0L
     @Volatile
     private var lastBlockedPopupDuringRecordMs: Long = 0L
+    private enum class RecordingDockLayoutMode {
+        FULL_TOP,
+        FULL_BOTTOM,
+        SLIM_TOP,
+        SLIM_BOTTOM,
+        SIDE_RIGHT,
+        SIDE_LEFT,
+        OVERLAY_AUTO_HIDE
+    }
+
     private var recordingCropTopPx: Int = 0
     private var recordingCropBottomPx: Int = 0
     private var recordingTopReservePx: Int = 0
     private var recordingDockStrictlyOutsideCrop: Boolean = false
+    private var recordingDockLayoutMode: RecordingDockLayoutMode = RecordingDockLayoutMode.OVERLAY_AUTO_HIDE
+    private var recordingDockVerticalProgress: Boolean = false
+    private var recordingDockThumbSizeDp: Int = 12
     private var recordingTouchShieldView: View? = null
     private var recordingFocusDock: LinearLayout? = null
     private var recordingDockStatusView: TextView? = null
@@ -4636,12 +4649,16 @@ class FocusBrowserActivity : AppCompatActivity() {
         FocusVideoRecordService.onRecordingGateOpening = {
             handler.post {
                 recordingTouchShieldView?.visibility = View.VISIBLE
-                setRecordingDockVisible(false)
+                if (recordingDockStrictlyOutsideCrop) {
+                    setRecordingDockVisible(true)
+                } else {
+                    setRecordingDockVisible(false)
+                }
             }
         }
         recordingServiceStartPendingUntilMs = SystemClock.uptimeMillis() + 3500L
         ContextCompat.startForegroundService(this, intent)
-        enterRecordingFocusMode(crop, screenH)
+        enterRecordingFocusMode(crop, screenW, screenH)
         updateMediaBadge()
         if (pendingCleanPlayerPlayback) {
             pendingCleanPlayerPlayback = false
@@ -4835,7 +4852,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         tv.compoundDrawablePadding = dp(gapDp)
     }
 
-    private fun enterRecordingFocusMode(crop: PendingVideoRecordCrop, screenH: Int) {
+    private fun enterRecordingFocusMode(crop: PendingVideoRecordCrop, screenW: Int, screenH: Int) {
         recordingFocusActive = true
         recordingCropTopPx = crop.topPx
         recordingCropBottomPx = (crop.topPx + crop.heightPx).coerceAtMost(screenH)
@@ -4855,7 +4872,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingFocusDock?.let { rootFrame.removeView(it) }
 
         // Transparent touch shield: inactive while waiting for Play tap, active once clean recording begins.
-        // Tapping toggles the control dock manually (stays visible until the user taps again).
+        // Tapping toggles the control dock manually.
         val shield = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             isClickable = true
@@ -4874,230 +4891,607 @@ class FocusBrowserActivity : AppCompatActivity() {
             )
         )
 
-        // 上部専用スペース（録画枠の完全外側）にドックを配置する。
-        // 物理的にクロップ枠と重ならない場合は、UIを出しっぱなしにしても録画を一時停止せずシークバーをリアルタイム進行できる。
-        val spaceAbove = recordingCropTopPx
-        val spaceBelow = screenH - recordingCropBottomPx
-        val hasTopSpace = spaceAbove >= dp(80)
-        val hasBottomSpace = spaceBelow >= dp(96)
-        val placeAtTop = hasTopSpace || !hasBottomSpace
-        recordingDockStrictlyOutsideCrop = (placeAtTop && hasTopSpace) || (!placeAtTop && hasBottomSpace)
+        // 端末や動画のアスペクト比に依存せず、録画クロップ枠の外側にある4辺の実測余白から最適UIを自動選択する
+        val rootLoc = IntArray(2)
+        rootFrame.getLocationOnScreen(rootLoc)
+        val rootW = rootFrame.width.takeIf { it > 0 } ?: screenW
+        val rootH = rootFrame.height.takeIf { it > 0 } ?: screenH
+        val relLeft = (crop.leftPx - rootLoc[0]).coerceIn(0, rootW)
+        val relTop = (crop.topPx - rootLoc[1]).coerceIn(0, rootH)
+        val relRight = (crop.leftPx + crop.widthPx - rootLoc[0]).coerceIn(relLeft, rootW)
+        val relBottom = (crop.topPx + crop.heightPx - rootLoc[1]).coerceIn(relTop, rootH)
 
-        val dock = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable().apply {
-                setColor(0xF012141B.toInt())
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), 0x77FA2D48)
+        val spaceTop = relTop
+        val spaceBottom = (rootH - relBottom).coerceAtLeast(0)
+        val spaceLeft = relLeft
+        val spaceRight = (rootW - relRight).coerceAtLeast(0)
+
+        val fullMinPx = dp(104)
+        val slimMinPx = dp(20)
+        val sideMinPx = dp(46)
+
+        val layoutMode = when {
+            spaceTop >= fullMinPx || spaceBottom >= fullMinPx -> {
+                if (spaceTop >= spaceBottom) RecordingDockLayoutMode.FULL_TOP else RecordingDockLayoutMode.FULL_BOTTOM
             }
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            elevation = dp(16).toFloat()
-            isClickable = true
+            spaceTop >= slimMinPx || spaceBottom >= slimMinPx -> {
+                if (spaceTop >= spaceBottom) RecordingDockLayoutMode.SLIM_TOP else RecordingDockLayoutMode.SLIM_BOTTOM
+            }
+            spaceRight >= sideMinPx || spaceLeft >= sideMinPx -> {
+                if (spaceRight >= spaceLeft) RecordingDockLayoutMode.SIDE_RIGHT else RecordingDockLayoutMode.SIDE_LEFT
+            }
+            else -> RecordingDockLayoutMode.OVERLAY_AUTO_HIDE
         }
+        recordingDockLayoutMode = layoutMode
+        recordingDockStrictlyOutsideCrop = (layoutMode != RecordingDockLayoutMode.OVERLAY_AUTO_HIDE)
+        recordingDockVerticalProgress = (layoutMode == RecordingDockLayoutMode.SIDE_RIGHT || layoutMode == RecordingDockLayoutMode.SIDE_LEFT)
 
-        // Row 1: ステータス表示（左）＋ 進捗％＆残り時間（右）
-        val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val statusTv = TextView(this).apply {
-            text = "再生待機中 — 動画を再生してください"
-            textSize = 12f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(0xFFFFD166.toInt())
-            gravity = Gravity.CENTER_VERTICAL
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            setTextViewLeadingSvg(this, SvgIcon.CLOCK_WAIT, 0xFFFFD166.toInt(), sizeDp = 14, gapDp = 6)
-        }
-        recordingDockStatusView = statusTv
-        headerRow.addView(statusTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = dp(8)
-        })
+        recordingDockStatusView = null
+        recordingDockMetaView = null
+        recordingDockElapsedLabel = null
+        recordingDockTotalLabel = null
+        recordingDockProgressTrack = null
+        recordingDockProgressFill = null
+        recordingDockProgressThumb = null
+        recordingDockSilenceBtn = null
+        recordingDockHideBtn = null
 
-        val metaTv = TextView(this).apply {
-            text = "ロック中"
-            textSize = 11.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(0xFFE2E8F0.toInt())
-            gravity = Gravity.CENTER_VERTICAL
-            maxLines = 1
-            setTextViewLeadingSvg(this, SvgIcon.LOCK, 0xFFE2E8F0.toInt(), sizeDp = 12, gapDp = 4)
-        }
-        recordingDockMetaView = metaTv
-        headerRow.addView(metaTv, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-        dock.addView(headerRow, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(5) })
+        val dock: LinearLayout
+        val dockLp: FrameLayout.LayoutParams
 
-        // Row 2: 視覚的シークバー（経過時間 [====●------] 総尺）
-        val seekRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val elapsedLbl = TextView(this).apply {
-            text = "00:00"
-            textSize = 10.5f
-            typeface = Typeface.MONOSPACE
-            setTextColor(0xFFFF8FA0.toInt())
-        }
-        recordingDockElapsedLabel = elapsedLbl
-        seekRow.addView(elapsedLbl, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginEnd = dp(8) })
+        when (layoutMode) {
+            RecordingDockLayoutMode.SLIM_TOP, RecordingDockLayoutMode.SLIM_BOTTOM -> {
+                val isTop = (layoutMode == RecordingDockLayoutMode.SLIM_TOP)
+                val availPx = if (isTop) spaceTop else spaceBottom
+                val safetyGapPx = dp(2).coerceAtLeast(2)
+                val barHeightPx = (availPx - safetyGapPx).coerceIn(dp(18), dp(34))
+                val tight = barHeightPx < dp(25)
+                recordingDockThumbSizeDp = if (tight) 7 else 9
 
-        val trackFrame = FrameLayout(this).apply {
-            clipChildren = false
-            clipToPadding = false
-        }
-        val trackBg = View(this).apply {
-            background = GradientDrawable().apply {
-                setColor(0xFF2B3040.toInt())
-                cornerRadius = dp(4).toFloat()
+                dock = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundColor(0xEB101218.toInt())
+                    setPadding(dp(8), 0, dp(8), 0)
+                    elevation = dp(16).toFloat()
+                    isClickable = true
+                }
+
+                val statusTv = TextView(this).apply {
+                    text = "待機中"
+                    textSize = if (tight) 9.5f else 10.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(0xFFFFD166.toInt())
+                    gravity = Gravity.CENTER_VERTICAL
+                    maxLines = 1
+                    includeFontPadding = false
+                    setTextViewLeadingSvg(this, SvgIcon.CLOCK_WAIT, 0xFFFFD166.toInt(), sizeDp = if (tight) 10 else 12, gapDp = 4)
+                }
+                recordingDockStatusView = statusTv
+                dock.addView(statusTv, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) })
+
+                val elapsedLbl = TextView(this).apply {
+                    text = "00:00"
+                    textSize = if (tight) 9.5f else 10f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(0xFFFF8FA0.toInt())
+                    includeFontPadding = false
+                }
+                recordingDockElapsedLabel = elapsedLbl
+                dock.addView(elapsedLbl, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) })
+
+                val trackFrame = FrameLayout(this).apply {
+                    clipChildren = false
+                    clipToPadding = false
+                }
+                val trackH = dp(if (tight) 3 else 4)
+                val trackBg = View(this).apply {
+                    background = GradientDrawable().apply {
+                        setColor(0xFF2B3040.toInt())
+                        cornerRadius = dp(3).toFloat()
+                    }
+                }
+                trackFrame.addView(trackBg, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    trackH,
+                    Gravity.CENTER_VERTICAL
+                ))
+                val fillView = View(this).apply {
+                    background = GradientDrawable(
+                        GradientDrawable.Orientation.LEFT_RIGHT,
+                        intArrayOf(0xFFFA2D48.toInt(), 0xFFFF758F.toInt())
+                    ).apply {
+                        cornerRadius = dp(3).toFloat()
+                    }
+                }
+                recordingDockProgressFill = fillView
+                trackFrame.addView(fillView, FrameLayout.LayoutParams(
+                    0,
+                    trackH,
+                    Gravity.CENTER_VERTICAL or Gravity.START
+                ))
+                val thumbPx = dp(recordingDockThumbSizeDp)
+                val thumbView = View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.WHITE)
+                        setStroke(dp(1), 0xFFFA2D48.toInt())
+                    }
+                }
+                recordingDockProgressThumb = thumbView
+                trackFrame.addView(thumbView, FrameLayout.LayoutParams(
+                    thumbPx,
+                    thumbPx,
+                    Gravity.CENTER_VERTICAL or Gravity.START
+                ))
+                recordingDockProgressTrack = trackFrame
+                dock.addView(trackFrame, LinearLayout.LayoutParams(0, dp(if (tight) 12 else 14), 1f))
+
+                val totalLbl = TextView(this).apply {
+                    text = "--:--"
+                    textSize = if (tight) 9.5f else 10f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(0xFF9CA3AF.toInt())
+                    includeFontPadding = false
+                }
+                recordingDockTotalLabel = totalLbl
+                dock.addView(totalLbl, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = dp(6)
+                    marginEnd = dp(8)
+                })
+
+                val btnPadV = dp(if (tight) 1 else 2)
+                val silenceBtn = TextView(this).apply {
+                    val initOn = FocusVideoRecordService.autoStopSilenceLive
+                    text = if (initOn) "無音ON" else "無音OFF"
+                    textSize = if (tight) 9f else 9.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(0xFFE2E8F0.toInt())
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    minHeight = 0
+                    minimumHeight = 0
+                    background = pillBg(0xFF232734.toInt(), 6f, 0xFF3A4154.toInt())
+                    setPadding(dp(6), btnPadV, dp(6), btnPadV)
+                    setTextViewLeadingSvg(this, if (initOn) SvgIcon.BELL_OFF else SvgIcon.BELL, 0xFFE2E8F0.toInt(), sizeDp = if (tight) 9 else 10, gapDp = 3)
+                    setOnClickListener {
+                        val next = !FocusVideoRecordService.autoStopSilenceLive
+                        FocusVideoRecordService.autoStopSilenceLive = next
+                        text = if (next) "無音ON" else "無音OFF"
+                        setTextViewLeadingSvg(this, if (next) SvgIcon.BELL_OFF else SvgIcon.BELL, 0xFFE2E8F0.toInt(), sizeDp = if (tight) 9 else 10, gapDp = 3)
+                    }
+                }
+                recordingDockSilenceBtn = silenceBtn
+                dock.addView(silenceBtn, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(5) })
+
+                val stopBtn = TextView(this).apply {
+                    text = "停止"
+                    textSize = if (tight) 9.5f else 10f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    minHeight = 0
+                    minimumHeight = 0
+                    background = pillBg(0xFFFA2D48.toInt(), 6f, 0xFFFF6B82.toInt())
+                    setPadding(dp(8), btnPadV, dp(8), btnPadV)
+                    setTextViewLeadingSvg(this, SvgIcon.STOP_SQUARE, Color.WHITE, sizeDp = if (tight) 9 else 10, gapDp = 3)
+                    setOnClickListener {
+                        FocusVideoRecordService.requestStop(this@FocusBrowserActivity, "録画を停止して保存しました")
+                        updateMediaBadge()
+                    }
+                }
+                dock.addView(stopBtn, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ))
+
+                dockLp = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    barHeightPx
+                ).apply {
+                    gravity = if (isTop) Gravity.TOP else Gravity.BOTTOM
+                }
+            }
+
+            RecordingDockLayoutMode.SIDE_RIGHT, RecordingDockLayoutMode.SIDE_LEFT -> {
+                val isRight = (layoutMode == RecordingDockLayoutMode.SIDE_RIGHT)
+                val availPx = if (isRight) spaceRight else spaceLeft
+                val safetyGapPx = dp(3).coerceAtLeast(3)
+                val barWidthPx = (availPx - safetyGapPx).coerceIn(dp(42), dp(74))
+                val narrow = barWidthPx < dp(56)
+                recordingDockThumbSizeDp = 9
+
+                dock = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    background = GradientDrawable().apply {
+                        setColor(0xEB101218.toInt())
+                        cornerRadius = dp(10).toFloat()
+                        setStroke(dp(1), 0x55FA2D48)
+                    }
+                    setPadding(dp(3), dp(8), dp(3), dp(8))
+                    elevation = dp(16).toFloat()
+                    isClickable = true
+                }
+
+                val statusTv = TextView(this).apply {
+                    text = "待機"
+                    textSize = if (narrow) 9f else 10f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(0xFFFFD166.toInt())
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    includeFontPadding = false
+                    setTextViewLeadingSvg(this, SvgIcon.CLOCK_WAIT, 0xFFFFD166.toInt(), sizeDp = 10, gapDp = 2)
+                }
+                recordingDockStatusView = statusTv
+                dock.addView(statusTv, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4) })
+
+                val elapsedLbl = TextView(this).apply {
+                    text = "00:00"
+                    textSize = if (narrow) 8.5f else 9.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(0xFFFF8FA0.toInt())
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                }
+                recordingDockElapsedLabel = elapsedLbl
+                dock.addView(elapsedLbl, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(2) })
+
+                val totalLbl = TextView(this).apply {
+                    text = "--:--"
+                    textSize = if (narrow) 8f else 8.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(0xFF9CA3AF.toInt())
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                }
+                recordingDockTotalLabel = totalLbl
+                dock.addView(totalLbl, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) })
+
+                val trackFrame = FrameLayout(this).apply {
+                    clipChildren = false
+                    clipToPadding = false
+                }
+                val trackBg = View(this).apply {
+                    background = GradientDrawable().apply {
+                        setColor(0xFF2B3040.toInt())
+                        cornerRadius = dp(3).toFloat()
+                    }
+                }
+                trackFrame.addView(trackBg, FrameLayout.LayoutParams(
+                    dp(4),
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER_HORIZONTAL
+                ))
+                val fillView = View(this).apply {
+                    background = GradientDrawable(
+                        GradientDrawable.Orientation.TOP_BOTTOM,
+                        intArrayOf(0xFFFA2D48.toInt(), 0xFFFF758F.toInt())
+                    ).apply {
+                        cornerRadius = dp(3).toFloat()
+                    }
+                }
+                recordingDockProgressFill = fillView
+                trackFrame.addView(fillView, FrameLayout.LayoutParams(
+                    dp(4),
+                    0,
+                    Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                ))
+                val thumbPx = dp(recordingDockThumbSizeDp)
+                val thumbView = View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.WHITE)
+                        setStroke(dp(1), 0xFFFA2D48.toInt())
+                    }
+                }
+                recordingDockProgressThumb = thumbView
+                trackFrame.addView(thumbView, FrameLayout.LayoutParams(
+                    thumbPx,
+                    thumbPx,
+                    Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                ))
+                recordingDockProgressTrack = trackFrame
+                dock.addView(trackFrame, LinearLayout.LayoutParams(dp(14), 0, 1f).apply {
+                    bottomMargin = dp(8)
+                })
+
+                val silenceBtn = TextView(this).apply {
+                    val initOn = FocusVideoRecordService.autoStopSilenceLive
+                    text = if (initOn) "無音" else "OFF"
+                    textSize = 8.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(0xFFE2E8F0.toInt())
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    background = pillBg(0xFF232734.toInt(), 8f, 0xFF3A4154.toInt())
+                    setPadding(dp(4), dp(6), dp(4), dp(6))
+                    setOnClickListener {
+                        val next = !FocusVideoRecordService.autoStopSilenceLive
+                        FocusVideoRecordService.autoStopSilenceLive = next
+                        text = if (next) "無音" else "OFF"
+                    }
+                }
+                recordingDockSilenceBtn = silenceBtn
+                dock.addView(silenceBtn, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) })
+
+                val stopBtn = TextView(this).apply {
+                    text = "停止"
+                    textSize = 9.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    background = pillBg(0xFFFA2D48.toInt(), 8f, 0xFFFF6B82.toInt())
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                    setOnClickListener {
+                        FocusVideoRecordService.requestStop(this@FocusBrowserActivity, "録画を停止して保存しました")
+                        updateMediaBadge()
+                    }
+                }
+                dock.addView(stopBtn, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ))
+
+                dockLp = FrameLayout.LayoutParams(
+                    barWidthPx,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                ).apply {
+                    gravity = if (isRight) Gravity.END else Gravity.START
+                    topMargin = dp(8)
+                    bottomMargin = dp(8)
+                }
+            }
+
+            else -> {
+                val placeAtTop = (layoutMode != RecordingDockLayoutMode.FULL_BOTTOM)
+                recordingDockThumbSizeDp = 12
+
+                dock = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = GradientDrawable().apply {
+                        setColor(0xF012141B.toInt())
+                        cornerRadius = dp(14).toFloat()
+                        setStroke(dp(1), 0x77FA2D48)
+                    }
+                    setPadding(dp(12), dp(7), dp(12), dp(7))
+                    elevation = dp(16).toFloat()
+                    isClickable = true
+                }
+
+                // Row 1: ステータス表示（左）＋ 進捗％＆残り時間（右）
+                val headerRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val statusTv = TextView(this).apply {
+                    text = "再生待機中 — 動画を再生してください"
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(0xFFFFD166.toInt())
+                    gravity = Gravity.CENTER_VERTICAL
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setTextViewLeadingSvg(this, SvgIcon.CLOCK_WAIT, 0xFFFFD166.toInt(), sizeDp = 14, gapDp = 6)
+                }
+                recordingDockStatusView = statusTv
+                headerRow.addView(statusTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                })
+
+                val metaTv = TextView(this).apply {
+                    text = "ロック中"
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(0xFFE2E8F0.toInt())
+                    gravity = Gravity.CENTER_VERTICAL
+                    maxLines = 1
+                    setTextViewLeadingSvg(this, SvgIcon.LOCK, 0xFFE2E8F0.toInt(), sizeDp = 12, gapDp = 4)
+                }
+                recordingDockMetaView = metaTv
+                headerRow.addView(metaTv, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ))
+                dock.addView(headerRow, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(5) })
+
+                // Row 2: 視覚的シークバー（経過時間 [====●------] 総尺）
+                val seekRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val elapsedLbl = TextView(this).apply {
+                    text = "00:00"
+                    textSize = 10.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(0xFFFF8FA0.toInt())
+                }
+                recordingDockElapsedLabel = elapsedLbl
+                seekRow.addView(elapsedLbl, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(8) })
+
+                val trackFrame = FrameLayout(this).apply {
+                    clipChildren = false
+                    clipToPadding = false
+                }
+                val trackBg = View(this).apply {
+                    background = GradientDrawable().apply {
+                        setColor(0xFF2B3040.toInt())
+                        cornerRadius = dp(4).toFloat()
+                    }
+                }
+                trackFrame.addView(trackBg, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(6),
+                    Gravity.CENTER_VERTICAL
+                ))
+
+                val fillView = View(this).apply {
+                    background = GradientDrawable(
+                        GradientDrawable.Orientation.LEFT_RIGHT,
+                        intArrayOf(0xFFFA2D48.toInt(), 0xFFFF758F.toInt())
+                    ).apply {
+                        cornerRadius = dp(4).toFloat()
+                    }
+                }
+                recordingDockProgressFill = fillView
+                trackFrame.addView(fillView, FrameLayout.LayoutParams(
+                    0,
+                    dp(6),
+                    Gravity.CENTER_VERTICAL or Gravity.START
+                ))
+
+                val thumbView = View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.WHITE)
+                        setStroke(dp(2), 0xFFFA2D48.toInt())
+                    }
+                    elevation = dp(2).toFloat()
+                }
+                recordingDockProgressThumb = thumbView
+                trackFrame.addView(thumbView, FrameLayout.LayoutParams(
+                    dp(12),
+                    dp(12),
+                    Gravity.CENTER_VERTICAL or Gravity.START
+                ))
+                recordingDockProgressTrack = trackFrame
+                seekRow.addView(trackFrame, LinearLayout.LayoutParams(0, dp(16), 1f))
+
+                val totalLbl = TextView(this).apply {
+                    text = "--:--"
+                    textSize = 10.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(0xFF9CA3AF.toInt())
+                }
+                recordingDockTotalLabel = totalLbl
+                seekRow.addView(totalLbl, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(8) })
+
+                dock.addView(seekRow, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) })
+
+                // Row 3: 操作ボタン行（無音停止 / UIを隠す / 停止して保存）
+                val btnRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+
+                val silenceBtn = TextView(this).apply {
+                    val initOn = FocusVideoRecordService.autoStopSilenceLive
+                    text = if (initOn) "無音停止: ON" else "無音停止: OFF"
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    background = pillBg(0xFF232734.toInt(), 10f, 0xFF3A4154.toInt())
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    setTextViewLeadingSvg(this, if (initOn) SvgIcon.BELL_OFF else SvgIcon.BELL, 0xFFE2E8F0.toInt(), sizeDp = 13, gapDp = 5)
+                    setOnClickListener {
+                        val next = !FocusVideoRecordService.autoStopSilenceLive
+                        FocusVideoRecordService.autoStopSilenceLive = next
+                        text = if (next) "無音停止: ON" else "無音停止: OFF"
+                        setTextViewLeadingSvg(this, if (next) SvgIcon.BELL_OFF else SvgIcon.BELL, 0xFFE2E8F0.toInt(), sizeDp = 13, gapDp = 5)
+                    }
+                }
+                recordingDockSilenceBtn = silenceBtn
+                btnRow.addView(silenceBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f).apply {
+                    marginEnd = dp(6)
+                })
+
+                val hideBtn = TextView(this).apply {
+                    text = "UIを隠す"
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(0xFFE2E8F0.toInt())
+                    gravity = Gravity.CENTER
+                    background = pillBg(0xFF1F2430.toInt(), 10f, 0xFF3A4154.toInt())
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    setTextViewLeadingSvg(this, SvgIcon.EYE_OFF, 0xFFCBD5E1.toInt(), sizeDp = 13, gapDp = 5)
+                    setOnClickListener {
+                        setRecordingDockVisible(false)
+                    }
+                }
+                recordingDockHideBtn = hideBtn
+                btnRow.addView(hideBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f).apply {
+                    marginEnd = dp(6)
+                })
+
+                val stopBtn = TextView(this).apply {
+                    text = "停止して保存"
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    background = pillBg(0xFFFA2D48.toInt(), 10f, 0xFFFF6B82.toInt())
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    setTextViewLeadingSvg(this, SvgIcon.STOP_SQUARE, Color.WHITE, sizeDp = 13, gapDp = 5)
+                    setOnClickListener {
+                        FocusVideoRecordService.requestStop(this@FocusBrowserActivity, "録画を停止して保存しました")
+                        updateMediaBadge()
+                    }
+                }
+                btnRow.addView(stopBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f))
+                dock.addView(btnRow)
+
+                dockLp = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = if (placeAtTop) Gravity.TOP else Gravity.BOTTOM
+                    marginStart = dp(12)
+                    marginEnd = dp(12)
+                    if (placeAtTop) {
+                        topMargin = dp(4)
+                    } else {
+                        bottomMargin = dp(4)
+                    }
+                }
             }
         }
-        trackFrame.addView(trackBg, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(6),
-            Gravity.CENTER_VERTICAL
-        ))
 
-        val fillView = View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(0xFFFA2D48.toInt(), 0xFFFF758F.toInt())
-            ).apply {
-                cornerRadius = dp(4).toFloat()
-            }
-        }
-        recordingDockProgressFill = fillView
-        trackFrame.addView(fillView, FrameLayout.LayoutParams(
-            0,
-            dp(6),
-            Gravity.CENTER_VERTICAL or Gravity.START
-        ))
-
-        val thumbView = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.WHITE)
-                setStroke(dp(2), 0xFFFA2D48.toInt())
-            }
-            elevation = dp(2).toFloat()
-        }
-        recordingDockProgressThumb = thumbView
-        trackFrame.addView(thumbView, FrameLayout.LayoutParams(
-            dp(12),
-            dp(12),
-            Gravity.CENTER_VERTICAL or Gravity.START
-        ))
-        recordingDockProgressTrack = trackFrame
-        seekRow.addView(trackFrame, LinearLayout.LayoutParams(0, dp(16), 1f))
-
-        val totalLbl = TextView(this).apply {
-            text = "--:--"
-            textSize = 10.5f
-            typeface = Typeface.MONOSPACE
-            setTextColor(0xFF9CA3AF.toInt())
-        }
-        recordingDockTotalLabel = totalLbl
-        seekRow.addView(totalLbl, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginStart = dp(8) })
-
-        dock.addView(seekRow, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(6) })
-
-        // Row 3: 操作ボタン行（無音停止 / UIを隠す / 停止して保存）
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val silenceBtn = TextView(this).apply {
-            val initOn = FocusVideoRecordService.autoStopSilenceLive
-            text = if (initOn) "無音停止: ON" else "無音停止: OFF"
-            textSize = 11.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = pillBg(0xFF232734.toInt(), 10f, 0xFF3A4154.toInt())
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            setTextViewLeadingSvg(this, if (initOn) SvgIcon.BELL_OFF else SvgIcon.BELL, 0xFFE2E8F0.toInt(), sizeDp = 13, gapDp = 5)
-            setOnClickListener {
-                val next = !FocusVideoRecordService.autoStopSilenceLive
-                FocusVideoRecordService.autoStopSilenceLive = next
-                text = if (next) "無音停止: ON" else "無音停止: OFF"
-                setTextViewLeadingSvg(this, if (next) SvgIcon.BELL_OFF else SvgIcon.BELL, 0xFFE2E8F0.toInt(), sizeDp = 13, gapDp = 5)
-            }
-        }
-        recordingDockSilenceBtn = silenceBtn
-        btnRow.addView(silenceBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f).apply {
-            marginEnd = dp(6)
-        })
-
-        val hideBtn = TextView(this).apply {
-            text = "UIを隠す"
-            textSize = 11.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(0xFFE2E8F0.toInt())
-            gravity = Gravity.CENTER
-            background = pillBg(0xFF1F2430.toInt(), 10f, 0xFF3A4154.toInt())
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            setTextViewLeadingSvg(this, SvgIcon.EYE_OFF, 0xFFCBD5E1.toInt(), sizeDp = 13, gapDp = 5)
-            setOnClickListener {
-                setRecordingDockVisible(false)
-            }
-        }
-        recordingDockHideBtn = hideBtn
-        btnRow.addView(hideBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f).apply {
-            marginEnd = dp(6)
-        })
-
-        val stopBtn = TextView(this).apply {
-            text = "停止して保存"
-            textSize = 12f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = pillBg(0xFFFA2D48.toInt(), 10f, 0xFFFF6B82.toInt())
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            setTextViewLeadingSvg(this, SvgIcon.STOP_SQUARE, Color.WHITE, sizeDp = 13, gapDp = 5)
-            setOnClickListener {
-                FocusVideoRecordService.requestStop(this@FocusBrowserActivity, "録画を停止して保存しました")
-                updateMediaBadge()
-            }
-        }
-        btnRow.addView(stopBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f))
-        dock.addView(btnRow)
-
-        val dockLp = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = if (placeAtTop) Gravity.TOP else Gravity.BOTTOM
-            marginStart = dp(12)
-            marginEnd = dp(12)
-            if (placeAtTop) {
-                topMargin = dp(8)
-            } else {
-                bottomMargin = dp(12)
-            }
-        }
         recordingFocusDock = dock
         rootFrame.addView(dock, dockLp)
         if (crop.immediateStart) {
             shield.visibility = View.VISIBLE
-            setRecordingDockVisible(false)
+            setRecordingDockVisible(recordingDockStrictlyOutsideCrop)
         } else {
             setRecordingDockVisible(true)
         }
@@ -5178,24 +5572,43 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingDockTotalLabel?.text = if (hasTotal) formatRecordClock(totalSec) else "--:--"
 
         val applyGeometry = {
-            val tw = track.width
-            if (tw > 0) {
-                val thumbSize = dp(12)
-                val fillW = (tw * ratio).toInt().coerceIn(0, tw)
-                val fillLp = fill.layoutParams
-                if (fillLp.width != fillW) {
-                    fillLp.width = fillW
-                    fill.layoutParams = fillLp
+            val thumbSize = dp(recordingDockThumbSizeDp)
+            if (recordingDockVerticalProgress) {
+                val th = track.height
+                if (th > 0) {
+                    val fillH = (th * ratio).toInt().coerceIn(0, th)
+                    val fillLp = fill.layoutParams
+                    if (fillLp.height != fillH) {
+                        fillLp.height = fillH
+                        fill.layoutParams = fillLp
+                    }
+                    val thumbY = (fillH - thumbSize / 2).coerceIn(0, (th - thumbSize).coerceAtLeast(0))
+                    val thumbLp = thumb.layoutParams as? FrameLayout.LayoutParams
+                    if (thumbLp != null && thumbLp.topMargin != thumbY) {
+                        thumbLp.topMargin = thumbY
+                        thumb.layoutParams = thumbLp
+                    }
                 }
-                val thumbX = (fillW - thumbSize / 2).coerceIn(0, (tw - thumbSize).coerceAtLeast(0))
-                val thumbLp = thumb.layoutParams as? FrameLayout.LayoutParams
-                if (thumbLp != null && thumbLp.marginStart != thumbX) {
-                    thumbLp.marginStart = thumbX
-                    thumb.layoutParams = thumbLp
+            } else {
+                val tw = track.width
+                if (tw > 0) {
+                    val fillW = (tw * ratio).toInt().coerceIn(0, tw)
+                    val fillLp = fill.layoutParams
+                    if (fillLp.width != fillW) {
+                        fillLp.width = fillW
+                        fill.layoutParams = fillLp
+                    }
+                    val thumbX = (fillW - thumbSize / 2).coerceIn(0, (tw - thumbSize).coerceAtLeast(0))
+                    val thumbLp = thumb.layoutParams as? FrameLayout.LayoutParams
+                    if (thumbLp != null && thumbLp.marginStart != thumbX) {
+                        thumbLp.marginStart = thumbX
+                        thumb.layoutParams = thumbLp
+                    }
                 }
             }
         }
-        if (track.width > 0) {
+        val ready = if (recordingDockVerticalProgress) track.height > 0 else track.width > 0
+        if (ready) {
             applyGeometry()
         } else {
             track.post { applyGeometry() }
@@ -5249,23 +5662,35 @@ class FocusBrowserActivity : AppCompatActivity() {
                 applyTrueImmersiveFullscreen(true)
             }
             if (recordingFocusActive) {
+                val isSlim = (recordingDockLayoutMode == RecordingDockLayoutMode.SLIM_TOP || recordingDockLayoutMode == RecordingDockLayoutMode.SLIM_BOTTOM)
+                val isSide = (recordingDockLayoutMode == RecordingDockLayoutMode.SIDE_RIGHT || recordingDockLayoutMode == RecordingDockLayoutMode.SIDE_LEFT)
+                val iconSz = if (isSlim || isSide) 10 else 14
+                val iconGap = if (isSlim || isSide) 3 else 6
                 if (FocusVideoRecordService.isWaitingForPlayback) {
                     // Let user tap Play on the video while waiting
                     recordingTouchShieldView?.visibility = View.GONE
-                    recordingDockStatusView?.text = "再生待機中 — 動画を再生すると自動開始"
+                    recordingDockStatusView?.text = when {
+                        isSide -> "待機"
+                        isSlim -> "待機中"
+                        else -> "再生待機中 — 動画を再生すると自動開始"
+                    }
                     recordingDockStatusView?.setTextColor(0xFFFFD166.toInt())
-                    setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.CLOCK_WAIT, 0xFFFFD166.toInt(), sizeDp = 14, gapDp = 6)
+                    setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.CLOCK_WAIT, 0xFFFFD166.toInt(), sizeDp = iconSz, gapDp = iconGap)
                     recordingDockMetaView?.text = "回転ロック中"
                     recordingDockMetaView?.setTextColor(0xFFFFD166.toInt())
                     setTextViewLeadingSvg(recordingDockMetaView, SvgIcon.LOCK, 0xFFFFD166.toInt(), sizeDp = 12, gapDp = 4)
                     updateRecordingSeekBarUi(0L, embeddedVideoDurationMs)
                     if (!recordingDockVisible) setRecordingDockVisible(true)
                 } else {
-                    // クリーン録画開始時：タッチシールドを有効化し、最初はドックを隠す（タップで開閉トグル）
+                    // クリーン録画開始時：余白内に収まるUIは表示維持、動画に重なるUIのみ自動で隠す
                     val shield = recordingTouchShieldView
                     if (shield != null && shield.visibility != View.VISIBLE) {
                         shield.visibility = View.VISIBLE
-                        setRecordingDockVisible(false)
+                        if (!recordingDockStrictlyOutsideCrop) {
+                            setRecordingDockVisible(false)
+                        } else if (!recordingDockVisible) {
+                            setRecordingDockVisible(true)
+                        }
                     }
                     val sec = FocusVideoRecordService.elapsedSeconds().toLong()
                     val res = FocusVideoRecordService.outputResolutionLabel
@@ -5280,7 +5705,11 @@ class FocusBrowserActivity : AppCompatActivity() {
                         setTextViewLeadingSvg(recordingDockMetaView, SvgIcon.EYE_OFF, 0xFFFFD166.toInt(), sizeDp = 12, gapDp = 4)
                         recordingDockHideBtn?.text = "閉じて再開"
                     } else {
-                        if (totalMs > 1_000L) {
+                        if (isSide) {
+                            recordingDockStatusView?.text = "録画"
+                        } else if (isSlim) {
+                            recordingDockStatusView?.text = "録画中"
+                        } else if (totalMs > 1_000L) {
                             val totalSec = (totalMs / 1000L).coerceAtLeast(1L)
                             val pct = ((sec.toDouble() / totalSec.toDouble()) * 100.0).toInt().coerceIn(0, 100)
                             val remainSec = (totalSec - sec).coerceAtLeast(0L)
@@ -5295,25 +5724,43 @@ class FocusBrowserActivity : AppCompatActivity() {
                             setTextViewLeadingSvg(recordingDockMetaView, SvgIcon.LOCK, 0xFFCBD5E1.toInt(), sizeDp = 12, gapDp = 4)
                         }
                         recordingDockStatusView?.setTextColor(0xFFFF6B82.toInt())
-                        setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.REC_DOT, 0xFFFA2D48.toInt(), sizeDp = 15, gapDp = 6)
+                        setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.REC_DOT, 0xFFFA2D48.toInt(), sizeDp = if (isSlim || isSide) 10 else 15, gapDp = iconGap)
                         recordingDockHideBtn?.text = "UIを隠す"
                     }
                     updateRecordingSeekBarUi(sec, totalMs)
                 }
                 val silenceOn = FocusVideoRecordService.autoStopSilenceLive
-                recordingDockSilenceBtn?.text = if (silenceOn) "無音停止: ON" else "無音停止: OFF"
-                setTextViewLeadingSvg(
-                    recordingDockSilenceBtn,
-                    if (silenceOn) SvgIcon.BELL_OFF else SvgIcon.BELL,
-                    0xFFE2E8F0.toInt(),
-                    sizeDp = 13,
-                    gapDp = 5
-                )
+                if (isSide) {
+                    recordingDockSilenceBtn?.text = if (silenceOn) "無音" else "OFF"
+                    setTextViewLeadingSvg(recordingDockSilenceBtn, null, 0)
+                } else if (isSlim) {
+                    recordingDockSilenceBtn?.text = if (silenceOn) "無音ON" else "無音OFF"
+                    setTextViewLeadingSvg(
+                        recordingDockSilenceBtn,
+                        if (silenceOn) SvgIcon.BELL_OFF else SvgIcon.BELL,
+                        0xFFE2E8F0.toInt(),
+                        sizeDp = 10,
+                        gapDp = 3
+                    )
+                } else {
+                    recordingDockSilenceBtn?.text = if (silenceOn) "無音停止: ON" else "無音停止: OFF"
+                    setTextViewLeadingSvg(
+                        recordingDockSilenceBtn,
+                        if (silenceOn) SvgIcon.BELL_OFF else SvgIcon.BELL,
+                        0xFFE2E8F0.toInt(),
+                        sizeDp = 13,
+                        gapDp = 5
+                    )
+                }
             }
         } else if (FocusVideoRecordService.isFinalizing) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             if (recordingFocusActive) {
-                val stage = FocusVideoRecordService.finalizingStageLabel.ifBlank { "保存処理中..." }
+                val isCompact = (recordingDockLayoutMode == RecordingDockLayoutMode.SLIM_TOP ||
+                    recordingDockLayoutMode == RecordingDockLayoutMode.SLIM_BOTTOM ||
+                    recordingDockLayoutMode == RecordingDockLayoutMode.SIDE_RIGHT ||
+                    recordingDockLayoutMode == RecordingDockLayoutMode.SIDE_LEFT)
+                val stage = if (isCompact) "保存中..." else FocusVideoRecordService.finalizingStageLabel.ifBlank { "保存処理中..." }
                 recordingDockStatusView?.text = stage
                 recordingDockStatusView?.setTextColor(0xFF4ADE80.toInt())
                 setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.SAVE_DISK, 0xFF4ADE80.toInt(), sizeDp = 14, gapDp = 6)
@@ -5341,6 +5788,9 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingServiceStartPendingUntilMs = 0L
         recordingDockVisible = false
         recordingDockStrictlyOutsideCrop = false
+        recordingDockLayoutMode = RecordingDockLayoutMode.OVERLAY_AUTO_HIDE
+        recordingDockVerticalProgress = false
+        recordingDockThumbSizeDp = 12
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (::rootFrame.isInitialized) {
