@@ -2403,6 +2403,8 @@ class FocusBrowserActivity : AppCompatActivity() {
             pendingRecordCrop != null
     private var recordingFocusActive: Boolean = false
     private var recordingServiceStartPendingUntilMs: Long = 0L
+    @Volatile
+    private var lastBlockedPopupDuringRecordMs: Long = 0L
     private var recordingCropTopPx: Int = 0
     private var recordingCropBottomPx: Int = 0
     private var recordingTopReservePx: Int = 0
@@ -2450,6 +2452,28 @@ class FocusBrowserActivity : AppCompatActivity() {
         val prettyLabel = docId.substringAfter(':', docId).trim('/').ifBlank { "選択済みフォルダ" }
         FocusDetoxStore.setRecordSaveFolder(this, uri.toString(), prettyLabel)
         Toast.makeText(this, "録画の保存先を設定しました: $prettyLabel", Toast.LENGTH_SHORT).show()
+    }
+
+    private var pendingDeleteAfterConsentCount: Int = 0
+    private val deleteVideoIntentSenderLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val count = pendingDeleteAfterConsentCount
+        pendingDeleteAfterConsentCount = 0
+        if (result.resultCode == RESULT_OK) {
+            Toast.makeText(
+                this,
+                if (count > 1) "${count}件の動画を削除しました" else "動画を削除しました",
+                Toast.LENGTH_SHORT
+            ).show()
+            refreshSavedVideoStatus(force = true) { updated ->
+                if (updated.matches.isNotEmpty()) {
+                    showSavedVideoDetailsDialog(updated)
+                }
+            }
+        } else {
+            Toast.makeText(this, "動画の削除をキャンセルしました", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private val sniffedMediaUrls = ConcurrentHashMap<String, DetectedMediaItem>()
@@ -3246,7 +3270,9 @@ class FocusBrowserActivity : AppCompatActivity() {
                                         isPopup = true
                                     )
                                 ) {
-                                    if (!isRecordingSessionActive()) {
+                                    if (isRecordingSessionActive()) {
+                                        lastBlockedPopupDuringRecordMs = SystemClock.uptimeMillis()
+                                    } else {
                                         Toast.makeText(
                                             this@FocusBrowserActivity,
                                             "🛡️ 広告ポップアップを阻止しました",
@@ -4541,6 +4567,15 @@ class FocusBrowserActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun onIframePlaybackStarted() {
+            handler.post {
+                if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
+                    FocusVideoRecordService.notifyPlaybackDetected(this@FocusBrowserActivity)
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun onCleanIframeReady() {
             handler.post {
                 if (FocusVideoRecordService.isRecording && FocusVideoRecordService.isWaitingForPlayback) {
@@ -4662,21 +4697,32 @@ class FocusBrowserActivity : AppCompatActivity() {
     }
 
     private fun scheduleAutoPlayCenterTaps() {
-        // 広告オーバーレイが最初の1〜2タップを横取りするサイト対策：
-        // 「通信ストリーム開始」「中央▶ボタン消滅」「音声検知」のいずれかで再生開始を確証するまで
-        // 最大3回まで中央タップを試し、再生が確証された瞬間に残りのタップを即キャンセルする
-        fun attemptPlayTap(tapIndex: Int) {
-            if (!FocusVideoRecordService.isRecording || !FocusVideoRecordService.isWaitingForPlayback) return
-            if (FocusVideoRecordService.hasConfirmedPlayback()) {
-                // すでに再生開始が確証済みなら余計なタップ・キー入力は送らない（プレーヤーUI再表示を防止）
-                return
-            }
-            dispatchWebViewCenterTap()
-        }
+        // 1回目のタップで再生開始した動画を2回目タップで誤停止（一時停止トグル）させないよう、
+        // 2回目・3回目の追撃タップは「直前のタップで広告ポップアップが横取りされたことが確認できた場合」のみ実行する
+        var tap1AtMs = 0L
+        var tap2AtMs = 0L
 
-        handler.postDelayed({ attemptPlayTap(1) }, 900L)
-        handler.postDelayed({ attemptPlayTap(2) }, 2100L)
-        handler.postDelayed({ attemptPlayTap(3) }, 3300L)
+        handler.postDelayed({
+            if (!FocusVideoRecordService.isRecording || !FocusVideoRecordService.isWaitingForPlayback) return@postDelayed
+            if (FocusVideoRecordService.hasConfirmedPlayback()) return@postDelayed
+            tap1AtMs = SystemClock.uptimeMillis()
+            dispatchWebViewCenterTap()
+        }, 900L)
+
+        handler.postDelayed({
+            if (!FocusVideoRecordService.isRecording || !FocusVideoRecordService.isWaitingForPlayback) return@postDelayed
+            if (FocusVideoRecordService.hasConfirmedPlayback()) return@postDelayed
+            if (tap1AtMs == 0L || lastBlockedPopupDuringRecordMs < tap1AtMs) return@postDelayed
+            tap2AtMs = SystemClock.uptimeMillis()
+            dispatchWebViewCenterTap()
+        }, 2100L)
+
+        handler.postDelayed({
+            if (!FocusVideoRecordService.isRecording || !FocusVideoRecordService.isWaitingForPlayback) return@postDelayed
+            if (FocusVideoRecordService.hasConfirmedPlayback()) return@postDelayed
+            if (tap2AtMs == 0L || lastBlockedPopupDuringRecordMs < tap2AtMs) return@postDelayed
+            dispatchWebViewCenterTap()
+        }, 3300L)
     }
 
     private enum class SvgIcon(val paths: List<String>, val isRecDot: Boolean = false, val isStopSquare: Boolean = false) {
@@ -4697,7 +4743,9 @@ class FocusBrowserActivity : AppCompatActivity() {
         FOLDER(listOf("M22 19a2 2 0 0 1 -2 2H4a2 2 0 0 1 -2 -2V5a2 2 0 0 1 2 -2h5l2 3h9a2 2 0 0 1 2 2Z")),
         CROSSHAIR(listOf("M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0 -20Z", "M22 12h-4", "M6 12H2", "M12 6V2", "M12 22v-4")),
         DOWNLOAD(listOf("M21 15v4a2 2 0 0 1 -2 2H5a2 2 0 0 1 -2 -2v-4", "M7 10l5 5l5 -5", "M12 15V3")),
-        ROTATE_CCW(listOf("M1 4v6h6", "M3.51 15a9 9 0 1 0 2.13 -9.36L1 10"))
+        ROTATE_CCW(listOf("M1 4v6h6", "M3.51 15a9 9 0 1 0 2.13 -9.36L1 10")),
+        TRASH(listOf("M3 6h18", "M19 6v14a2 2 0 0 1 -2 2H7a2 2 0 0 1 -2 -2V6", "M8 6V4a2 2 0 0 1 2 -2h4a2 2 0 0 1 2 2v2", "M10 11v6", "M14 11v6")),
+        PLAY(listOf("M6 4l14 8l-14 8Z"))
     }
 
     private class LunarSvgIconDrawable(
@@ -5750,25 +5798,37 @@ class FocusBrowserActivity : AppCompatActivity() {
               }
 
               function tryTriggerPlay() {
+                var v = document.querySelector('video');
+                if (v && !v.paused) {
+                  postToHost({ type: '__LUNAR_IFRAME_PLAYING__' });
+                  return;
+                }
                 try { if (typeof window.jwplayer === 'function' && window.jwplayer().play) window.jwplayer().play(true); } catch(_) {}
                 try {
-                  var v = document.querySelector('video');
                   if (v && v.paused) {
                     v.muted = false;
                     var pr = v.play();
                     if (pr && pr.catch) pr.catch(function(){});
                   }
                 } catch(_) {}
-                try {
-                  var btns = document.querySelectorAll('.jw-display-icon-container,.jw-icon-display,.jw-icon-playback,.vjs-big-play-button,.vjs-play-control,.plyr__control--overlaid,[aria-label*="Play"],[aria-label*="再生"],button[class*="play"]');
-                  for (var i = 0; i < btns.length; i++) {
-                    var r = btns[i].getBoundingClientRect();
-                    if (r.width >= 16 && r.height >= 16) {
-                      btns[i].click();
-                      break;
+                // v.play()で既に再生開始した場合にトグルボタンで誤停止させないよう、まだ停止中のときだけ再生ボタンを押す
+                setTimeout(function() {
+                  try {
+                    var v2 = document.querySelector('video');
+                    if (v2 && !v2.paused) {
+                      postToHost({ type: '__LUNAR_IFRAME_PLAYING__' });
+                      return;
                     }
-                  }
-                } catch(_) {}
+                    var btns = document.querySelectorAll('.jw-display-icon-container,.jw-icon-display,.vjs-big-play-button,.plyr__control--overlaid');
+                    for (var i = 0; i < btns.length; i++) {
+                      var r = btns[i].getBoundingClientRect();
+                      if (r.width >= 16 && r.height >= 16) {
+                        btns[i].click();
+                        break;
+                      }
+                    }
+                  } catch(_) {}
+                }, 160);
               }
 
               function postToHost(msg) {
@@ -5860,6 +5920,9 @@ class FocusBrowserActivity : AppCompatActivity() {
                     if (v.paused && playAttempts < 3) {
                       playAttempts++;
                       tryTriggerPlay();
+                    }
+                    if (!v.paused && v.readyState >= 2) {
+                      postToHost({ type: '__LUNAR_IFRAME_PLAYING__' });
                     }
                     var isPlaying = !v.paused && v.readyState >= 2 && v.videoWidth > 0 && v.currentTime > 0.05;
                     var settled = (qualitySwitchedAt === 0) || (Date.now() - qualitySwitchedAt >= 1200);
@@ -6015,7 +6078,11 @@ class FocusBrowserActivity : AppCompatActivity() {
                 window.addEventListener('message', function(ev) {
                   var d = ev && ev.data;
                   if (!d || typeof d !== 'object') return;
-                  if (d.type === '__LUNAR_IFRAME_REC_READY__') {
+                  if (d.type === '__LUNAR_IFRAME_PLAYING__') {
+                    if (window.LunarPageShield && window.LunarPageShield.onIframePlaybackStarted) {
+                      window.LunarPageShield.onIframePlaybackStarted();
+                    }
+                  } else if (d.type === '__LUNAR_IFRAME_REC_READY__') {
                     if (window.LunarPageShield && window.LunarPageShield.onCleanIframeReady) {
                       window.LunarPageShield.onCleanIframeReady();
                     }
@@ -6190,7 +6257,11 @@ class FocusBrowserActivity : AppCompatActivity() {
                 window.addEventListener('message', function(ev) {
                   var d = ev && ev.data;
                   if (!d || typeof d !== 'object') return;
-                  if (d.type === '__LUNAR_IFRAME_REC_READY__') {
+                  if (d.type === '__LUNAR_IFRAME_PLAYING__') {
+                    if (window.LunarPageShield && window.LunarPageShield.onIframePlaybackStarted) {
+                      window.LunarPageShield.onIframePlaybackStarted();
+                    }
+                  } else if (d.type === '__LUNAR_IFRAME_REC_READY__') {
                     if (window.LunarPageShield && window.LunarPageShield.onCleanIframeReady) {
                       window.LunarPageShield.onCleanIframeReady();
                     }
@@ -7866,7 +7937,136 @@ class FocusBrowserActivity : AppCompatActivity() {
         }.start()
     }
 
+    private fun deleteSavedVideoMatches(
+        targets: List<SavedVideoMatch>,
+        parentDialog: androidx.appcompat.app.AppCompatDialog?
+    ) {
+        if (targets.isEmpty()) return
+        Thread {
+            var deletedCount = 0
+            val needsConsentUris = ArrayList<Uri>()
+            var firstRecoverableSender: android.content.IntentSender? = null
+
+            targets.forEach { m ->
+                val uri = runCatching { Uri.parse(m.uriStr) }.getOrNull() ?: return@forEach
+                val isSafTreeDoc = m.uriStr.contains("/tree/") && DocumentsContract.isDocumentUri(this, uri)
+                if (isSafTreeDoc) {
+                    val ok = runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }.getOrDefault(false)
+                    if (ok) {
+                        deletedCount++
+                    } else {
+                        val directOk = runCatching { contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+                        if (directOk) deletedCount++
+                    }
+                } else {
+                    try {
+                        val rows = contentResolver.delete(uri, null, null)
+                        if (rows > 0) {
+                            deletedCount++
+                        } else if (uri.authority == "media") {
+                            needsConsentUris.add(uri)
+                        }
+                    } catch (se: SecurityException) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && se is android.app.RecoverableSecurityException) {
+                            if (firstRecoverableSender == null) {
+                                firstRecoverableSender = se.userAction.actionIntent.intentSender
+                            }
+                            if (uri.authority == "media") {
+                                needsConsentUris.add(uri)
+                            }
+                        } else if (uri.authority == "media") {
+                            needsConsentUris.add(uri)
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
+
+            handler.post {
+                parentDialog?.dismiss()
+                if (needsConsentUris.isNotEmpty()) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        runCatching {
+                            val pi = android.provider.MediaStore.createDeleteRequest(contentResolver, needsConsentUris)
+                            pendingDeleteAfterConsentCount = deletedCount + needsConsentUris.size
+                            deleteVideoIntentSenderLauncher.launch(
+                                androidx.activity.result.IntentSenderRequest.Builder(pi.intentSender).build()
+                            )
+                        }.onFailure {
+                            Toast.makeText(this, "削除確認ダイアログを開けませんでした", Toast.LENGTH_SHORT).show()
+                        }
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && firstRecoverableSender != null) {
+                        runCatching {
+                            pendingDeleteAfterConsentCount = deletedCount + 1
+                            deleteVideoIntentSenderLauncher.launch(
+                                androidx.activity.result.IntentSenderRequest.Builder(firstRecoverableSender!!).build()
+                            )
+                        }.onFailure {
+                            Toast.makeText(this, "削除権限の確認に失敗しました", Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        Toast.makeText(this, "一部ファイルの削除権限がありませんでした", Toast.LENGTH_SHORT).show()
+                        refreshSavedVideoStatus(force = true)
+                    }
+                    return@post
+                }
+
+                if (deletedCount > 0) {
+                    Toast.makeText(
+                        this,
+                        if (deletedCount > 1) "${deletedCount}件の動画を削除しました" else "動画を削除しました",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshSavedVideoStatus(force = true) { updated ->
+                        if (updated.matches.isNotEmpty()) {
+                            showSavedVideoDetailsDialog(updated)
+                        }
+                    }
+                } else {
+                    Toast.makeText(this, "動画を削除できませんでした", Toast.LENGTH_SHORT).show()
+                    refreshSavedVideoStatus(force = true)
+                }
+            }
+        }.start()
+    }
+
+    private fun confirmDeleteSavedVideos(
+        targets: List<SavedVideoMatch>,
+        parentDialog: androidx.appcompat.app.AppCompatDialog?
+    ) {
+        if (targets.isEmpty()) return
+        val first = targets.first()
+        val msg = if (targets.size == 1) {
+            val mb = String.format(Locale.US, "%.1fMB", first.sizeBytes.toDouble() / (1024.0 * 1024.0))
+            "[${first.locationLabel}] ${first.displayName}
+尺: ${formatDurationCompact(first.durationMs)} / $mb"
+        } else {
+            val totalMb = targets.sumOf { it.sizeBytes }.toDouble() / (1024.0 * 1024.0)
+            "短尺・テスト動画 ${targets.size}件（合計 ${String.format(Locale.US, "%.1fMB", totalMb)}）を端末から削除します。"
+        }
+        val body = TextView(this).apply {
+            text = msg
+            textSize = 13f
+            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        AppleMusicSettingsUi.showPopup(
+            context = this,
+            title = if (targets.size == 1) "この動画を削除しますか？" else "短尺動画をまとめて削除しますか？",
+            subtitle = "削除したファイルは元に戻せません",
+            contentView = body,
+            positiveLabel = "削除する",
+            negativeLabel = "キャンセル",
+            destructive = true,
+            titleIcon = createSvgDrawable(SvgIcon.TRASH, AppleMusicSettingsUi.COLOR_ACCENT, sizeDp = 20),
+            onPositive = { dlg ->
+                dlg.dismiss()
+                deleteSavedVideoMatches(targets, parentDialog)
+            }
+        )
+    }
+
     private fun showSavedVideoDetailsDialog(result: SavedCheckResult) {
+        var dlgRef: androidx.appcompat.app.AppCompatDialog? = null
         val group = AppleMusicSettingsUi.cardGroup(this)
         val pageDurText = if (result.pageDurationMs > 0L) formatDurationCompact(result.pageDurationMs) else "未取得（再生すると精度UP）"
         val headerRow = AppleMusicSettingsUi.actionRow(
@@ -7879,6 +8079,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         ) {}
         AppleMusicSettingsUi.addCardRow(this, group, headerRow, showDivider = result.matches.isNotEmpty())
 
+        val shortMatches = ArrayList<SavedVideoMatch>()
         result.matches.forEachIndexed { idx, m ->
             val mb = String.format(Locale.US, "%.1fMB", m.sizeBytes.toDouble() / (1024.0 * 1024.0))
             val isFull = if (result.pageDurationMs > 1_000L) {
@@ -7886,20 +8087,11 @@ class FocusBrowserActivity : AppCompatActivity() {
             } else {
                 m.durationMs >= 180_000L
             }
+            if (!isFull) shortMatches.add(m)
             val tag = if (isFull) "完全版" else "短尺/テスト?"
-            val row = AppleMusicSettingsUi.actionRow(
-                context = this,
-                title = "${formatDurationCompact(m.durationMs)} ($tag) / $mb",
-                subtitle = "[${m.locationLabel}] ${m.displayName}",
-                trailingValue = "再生",
-                accentColor = if (isFull) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_AMBER,
-                showChevron = false,
-                icon = createSvgDrawable(
-                    if (isFull) SvgIcon.CHECK_CIRCLE else SvgIcon.ALERT_TRIANGLE,
-                    if (isFull) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_AMBER,
-                    sizeDp = 18
-                )
-            ) {
+            val accent = if (isFull) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_AMBER
+
+            val openVideo = {
                 runCatching {
                     val intent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(Uri.parse(m.uriStr), "video/*")
@@ -7909,8 +8101,102 @@ class FocusBrowserActivity : AppCompatActivity() {
                 }.onFailure {
                     Toast.makeText(this, "再生アプリを開けませんでした", Toast.LENGTH_SHORT).show()
                 }
+                Unit
             }
-            AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = idx < result.matches.lastIndex)
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(11), dp(12), dp(11))
+            }
+
+            val infoCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setOnClickListener { openVideo() }
+            }
+            val titleTv = TextView(this).apply {
+                text = "${formatDurationCompact(m.durationMs)} ($tag) / $mb"
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+                gravity = Gravity.CENTER_VERTICAL
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextViewLeadingSvg(
+                    this,
+                    if (isFull) SvgIcon.CHECK_CIRCLE else SvgIcon.ALERT_TRIANGLE,
+                    accent,
+                    sizeDp = 16,
+                    gapDp = 6
+                )
+            }
+            val subTv = TextView(this).apply {
+                text = "[${m.locationLabel}] ${m.displayName}"
+                textSize = 11.5f
+                setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            infoCol.addView(titleTv)
+            infoCol.addView(subTv, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2) })
+            row.addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            })
+
+            val playBtn = TextView(this).apply {
+                text = "再生"
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(accent)
+                gravity = Gravity.CENTER
+                background = pillBg(0x22FFFFFF, 9f, 0x33FFFFFF)
+                setPadding(dp(9), dp(6), dp(9), dp(6))
+                setTextViewLeadingSvg(this, SvgIcon.PLAY, accent, sizeDp = 12, gapDp = 4)
+                setOnClickListener { openVideo() }
+            }
+            row.addView(playBtn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) })
+
+            val delBtn = TextView(this).apply {
+                text = "削除"
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(0xFFFF6B82.toInt())
+                gravity = Gravity.CENTER
+                background = pillBg(0x2BFA2D48, 9f, 0x77FA2D48)
+                setPadding(dp(9), dp(6), dp(9), dp(6))
+                setTextViewLeadingSvg(this, SvgIcon.TRASH, 0xFFFF6B82.toInt(), sizeDp = 12, gapDp = 4)
+                setOnClickListener {
+                    confirmDeleteSavedVideos(listOf(m), dlgRef)
+                }
+            }
+            row.addView(delBtn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+
+            val hasMoreBelow = (idx < result.matches.lastIndex) || (shortMatches.size >= 2)
+            AppleMusicSettingsUi.addCardRow(this, group, row, showDivider = hasMoreBelow)
+        }
+
+        if (shortMatches.size >= 2) {
+            val batchDelRow = AppleMusicSettingsUi.actionRow(
+                context = this,
+                title = "短尺・テスト動画をまとめて削除",
+                subtitle = "${shortMatches.size}件のテスト録画を一括クリーンアップ",
+                trailingValue = "一括削除",
+                accentColor = AppleMusicSettingsUi.COLOR_ACCENT,
+                showChevron = false,
+                icon = createSvgDrawable(SvgIcon.TRASH, AppleMusicSettingsUi.COLOR_ACCENT, sizeDp = 18)
+            ) {
+                confirmDeleteSavedVideos(shortMatches.toList(), dlgRef)
+            }
+            AppleMusicSettingsUi.addCardRow(this, group, batchDelRow, showDivider = false)
         }
 
         val statusTitle = when (result.status) {
@@ -7923,10 +8209,10 @@ class FocusBrowserActivity : AppCompatActivity() {
             SavedCheckStatus.SAVED_PARTIAL -> createSvgDrawable(SvgIcon.ALERT_TRIANGLE, AppleMusicSettingsUi.COLOR_AMBER, sizeDp = 20)
             else -> createSvgDrawable(SvgIcon.CIRCLE_EMPTY, AppleMusicSettingsUi.COLOR_TEXT_SECONDARY, sizeDp = 20)
         }
-        AppleMusicSettingsUi.showPopup(
+        dlgRef = AppleMusicSettingsUi.showPopup(
             context = this,
             title = statusTitle,
-            subtitle = "同じタイトルで保存されている動画を尺の長い順に表示しています",
+            subtitle = "同じタイトルで保存されている動画を尺の長い順に表示しています（再生・削除可）",
             contentView = group,
             positiveLabel = "再チェック",
             negativeLabel = "閉じる",
