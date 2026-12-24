@@ -134,6 +134,42 @@ class FocusVideoRecordService : Service() {
         @Volatile
         var onRecordingGateOpening: (() -> Unit)? = null
 
+        @Volatile
+        var uiOverlaySuppressingCapture: Boolean = false
+            private set
+
+        @Volatile
+        private var uiOverlayPauseStartedNs: Long = 0L
+
+        @Volatile
+        private var uiOverlayTotalPausedUs: Long = 0L
+
+        @Volatile
+        var uiOverlayWasVisibleAtStop: Boolean = false
+            private set
+
+        fun setUiOverlayVisible(visible: Boolean) {
+            if (!isRecording || isWaitingForPlayback) {
+                uiOverlaySuppressingCapture = false
+                return
+            }
+            if (visible) {
+                if (!uiOverlaySuppressingCapture) {
+                    uiOverlaySuppressingCapture = true
+                    uiOverlayPauseStartedNs = System.nanoTime()
+                }
+            } else {
+                if (uiOverlaySuppressingCapture) {
+                    if (uiOverlayPauseStartedNs > 0L) {
+                        val pausedUs = ((System.nanoTime() - uiOverlayPauseStartedNs) / 1000L).coerceAtLeast(0L)
+                        uiOverlayTotalPausedUs += pausedUs
+                    }
+                    uiOverlayPauseStartedNs = 0L
+                    uiOverlaySuppressingCapture = false
+                }
+            }
+        }
+
         fun notifyPlaybackDetected(context: Context) {
             if (!isRecording || !isWaitingForPlayback) return
             if (hasDetectedPlaybackNetwork) return
@@ -285,7 +321,9 @@ class FocusVideoRecordService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_PLAYBACK_DETECTED -> {
-                if (isRecording && !recordingGateOpen && !stopping.get() && !gateScheduleTriggered) {
+                if (isRecording && !recordingGateOpen && !stopping.get() && !gateScheduleTriggered &&
+                    (System.currentTimeMillis() - serviceStartedMs) >= 700L
+                ) {
                     gateScheduleTriggered = true
                     // ストリーム読み込み開始を検知：プレーヤーUIがフェードアウトする約2.8秒後にクリーン録画開始
                     scheduleSmartGateOpen(2800L)
@@ -444,6 +482,10 @@ class FocusVideoRecordService : Service() {
             waitingCenterChangeStreak = 0
             gateScheduleTriggered = false
             gateOpeningScheduled = false
+            uiOverlaySuppressingCapture = false
+            uiOverlayPauseStartedNs = 0L
+            uiOverlayTotalPausedUs = 0L
+            uiOverlayWasVisibleAtStop = false
             firstNonBlackPtsUs = -1L
             lastNonBlackPtsUs = -1L
             firstActiveAudioPtsUs = -1L
@@ -875,22 +917,27 @@ class FocusVideoRecordService : Service() {
             val blackNow = avgLuma < 12.0
             isCurrentFrameBlack = blackNow
 
-            // 再生待機中：中央の▶再生ボタンが消えた（または画面が大きく切り替わった）ことをGPUで検知
-            if (!recordingGateOpen && isWaitingForPlayback && (nowMs - serviceStartedMs) >= 450L) {
+            // 再生待機中：ダイアログ消滅後(1400ms以降)に「フレーム間で連続して映像が動いていること」をGPUで検知
+            // （一時停止中の静止画やダイアログ消滅時の1回限りの輝度変化を誤検知しない）
+            if (!recordingGateOpen && isWaitingForPlayback && (nowMs - serviceStartedMs) >= 1400L) {
                 if (waitingCenterBaselineLuma < 0.0) {
                     waitingCenterBaselineLuma = avgLuma
                     waitingCenterChangeStreak = 0
-                } else if (abs(avgLuma - waitingCenterBaselineLuma) >= 14.0) {
-                    waitingCenterChangeStreak++
-                    if (waitingCenterChangeStreak >= 2 && !hasDetectedPlaybackVisual) {
-                        hasDetectedPlaybackVisual = true
-                        if (!gateScheduleTriggered) {
-                            gateScheduleTriggered = true
-                            mainHandler.post { scheduleSmartGateOpen(2400L) }
-                        }
-                    }
                 } else {
-                    waitingCenterChangeStreak = 0
+                    val frameDelta = abs(avgLuma - waitingCenterBaselineLuma)
+                    waitingCenterBaselineLuma = avgLuma
+                    if (frameDelta >= 4.0) {
+                        waitingCenterChangeStreak++
+                        if (waitingCenterChangeStreak >= 3 && !hasDetectedPlaybackVisual) {
+                            hasDetectedPlaybackVisual = true
+                            if (!gateScheduleTriggered) {
+                                gateScheduleTriggered = true
+                                mainHandler.post { scheduleSmartGateOpen(2400L) }
+                            }
+                        }
+                    } else {
+                        waitingCenterChangeStreak = 0
+                    }
                 }
             }
             if (!blackNow && recordingGateOpen && wroteFirstKeyframe && gateBasePtsUs >= 0L) {
@@ -968,7 +1015,7 @@ class FocusVideoRecordService : Service() {
                 val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                 if (outBuf != null && info.size > 0 && !isConfig) {
                     synchronized(muxerLock) {
-                        if (muxerStarted && recordingGateOpen) {
+                        if (muxerStarted && recordingGateOpen && !uiOverlaySuppressingCapture) {
                             val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
                             if (trackIdx >= 0) {
                                 if (isVideo && !wroteFirstKeyframe) {
@@ -979,7 +1026,7 @@ class FocusVideoRecordService : Service() {
                                     }
                                 }
                                 if (wroteFirstKeyframe) {
-                                    val adjPts = (info.presentationTimeUs - gateBasePtsUs).coerceAtLeast(0L)
+                                    val adjPts = (info.presentationTimeUs - gateBasePtsUs - uiOverlayTotalPausedUs).coerceAtLeast(0L)
                                     info.presentationTimeUs = adjPts
                                     if (isVideo) {
                                         if (info.presentationTimeUs <= lastVideoPtsUs) {
@@ -1010,6 +1057,7 @@ class FocusVideoRecordService : Service() {
 
     private fun stopAndFinalize(reason: String) {
         if (!stopping.compareAndSet(false, true)) return
+        uiOverlayWasVisibleAtStop = uiOverlaySuppressingCapture
         isFinalizing = true
         finalizingStageLabel = "MP4データを確定中..."
         updateProgressNotification("💾 保存処理中... (MP4確定中)")
@@ -1040,6 +1088,9 @@ class FocusVideoRecordService : Service() {
         hasDetectedPlaybackAudio = false
         recordingGateOpen = false
         gateOpeningScheduled = false
+        uiOverlaySuppressingCapture = false
+        uiOverlayPauseStartedNs = 0L
+        uiOverlayTotalPausedUs = 0L
         startedAtMs = 0L
         outputResolutionLabel = ""
 
@@ -1151,6 +1202,9 @@ class FocusVideoRecordService : Service() {
                     trimEndUs = (lastNonBlackPtsUs + 350_000L).coerceAtMost(totalDurUs)
                 }
 
+                if (uiOverlayWasVisibleAtStop && trimEndUs > 1_800_000L) {
+                    trimEndUs = (trimEndUs - 250_000L).coerceAtLeast(trimStartUs + 1_000_000L)
+                }
                 val cutStartUs = trimStartUs
                 val cutEndUs = (totalDurUs - trimEndUs).coerceAtLeast(0L)
                 if ((cutStartUs > 500_000L || cutEndUs > 1_000_000L) && (trimEndUs - trimStartUs) > 1_500_000L) {

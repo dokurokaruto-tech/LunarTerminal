@@ -4660,9 +4660,9 @@ class FocusBrowserActivity : AppCompatActivity() {
             dispatchWebViewCenterTap()
         }
 
-        handler.postDelayed({ attemptPlayTap(1) }, 550L)
-        handler.postDelayed({ attemptPlayTap(2) }, 1650L)
-        handler.postDelayed({ attemptPlayTap(3) }, 2850L)
+        handler.postDelayed({ attemptPlayTap(1) }, 900L)
+        handler.postDelayed({ attemptPlayTap(2) }, 2100L)
+        handler.postDelayed({ attemptPlayTap(3) }, 3300L)
     }
 
     private fun enterRecordingFocusMode(crop: PendingVideoRecordCrop, screenH: Int) {
@@ -4803,7 +4803,31 @@ class FocusBrowserActivity : AppCompatActivity() {
     private fun setRecordingDockVisible(visible: Boolean) {
         recordingDockVisible = visible
         handler.removeCallbacks(recordingDockHideRunnable)
-        recordingFocusDock?.visibility = if (visible) View.VISIBLE else View.GONE
+        val activeRec = FocusVideoRecordService.isRecording && !FocusVideoRecordService.isWaitingForPlayback
+        if (visible) {
+            if (activeRec) {
+                // 録画中にドックを表示する場合は、表示の直前に録画フレーム取り込みを一時停止し
+                // 赤い停止UIが映像に1フレームも混入しないようにする
+                FocusVideoRecordService.setUiOverlayVisible(true)
+                handler.postDelayed({
+                    if (recordingDockVisible) {
+                        recordingFocusDock?.visibility = View.VISIBLE
+                    }
+                }, 70L)
+            } else {
+                recordingFocusDock?.visibility = View.VISIBLE
+            }
+        } else {
+            recordingFocusDock?.visibility = View.GONE
+            if (FocusVideoRecordService.uiOverlaySuppressingCapture) {
+                // SurfaceFlingerからドックが完全に消えてから録画フレーム取り込みを再開
+                handler.postDelayed({
+                    if (!recordingDockVisible) {
+                        FocusVideoRecordService.setUiOverlayVisible(false)
+                    }
+                }, 180L)
+            }
+        }
     }
 
     private fun showRecordingFocusDockTemporarily() {
@@ -5326,18 +5350,21 @@ class FocusBrowserActivity : AppCompatActivity() {
               function tryTriggerPlay() {
                 try { if (typeof window.jwplayer === 'function' && window.jwplayer().play) window.jwplayer().play(true); } catch(_) {}
                 try {
-                  var btns = document.querySelectorAll('.jw-display-icon-container,.jw-icon-display,.vjs-big-play-button,.plyr__control--overlaid,[aria-label*="Play"],[aria-label*="再生"]');
-                  for (var i = 0; i < btns.length; i++) {
-                    var r = btns[i].getBoundingClientRect();
-                    if (r.width >= 20 && r.height >= 20) { btns[i].click(); break; }
-                  }
-                } catch(_) {}
-                try {
                   var v = document.querySelector('video');
                   if (v && v.paused) {
                     v.muted = false;
                     var pr = v.play();
                     if (pr && pr.catch) pr.catch(function(){});
+                  }
+                } catch(_) {}
+                try {
+                  var btns = document.querySelectorAll('.jw-display-icon-container,.jw-icon-display,.jw-icon-playback,.vjs-big-play-button,.vjs-play-control,.plyr__control--overlaid,[aria-label*="Play"],[aria-label*="再生"],button[class*="play"]');
+                  for (var i = 0; i < btns.length; i++) {
+                    var r = btns[i].getBoundingClientRect();
+                    if (r.width >= 16 && r.height >= 16) {
+                      btns[i].click();
+                      break;
+                    }
                   }
                 } catch(_) {}
               }
