@@ -5215,7 +5215,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                         shield.visibility = View.VISIBLE
                         setRecordingDockVisible(false)
                     }
-                    val sec = FocusVideoRecordService.elapsedSeconds()
+                    val sec = FocusVideoRecordService.elapsedSeconds().toLong()
                     val res = FocusVideoRecordService.outputResolutionLabel
                     val totalMs = embeddedVideoDurationMs
                     if (totalMs > 1_000L) {
