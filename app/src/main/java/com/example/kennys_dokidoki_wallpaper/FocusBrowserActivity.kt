@@ -8037,8 +8037,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         val first = targets.first()
         val msg = if (targets.size == 1) {
             val mb = String.format(Locale.US, "%.1fMB", first.sizeBytes.toDouble() / (1024.0 * 1024.0))
-            "[${first.locationLabel}] ${first.displayName}
-尺: ${formatDurationCompact(first.durationMs)} / $mb"
+            "[${first.locationLabel}] ${first.displayName}\n尺: ${formatDurationCompact(first.durationMs)} / $mb"
         } else {
             val totalMb = targets.sumOf { it.sizeBytes }.toDouble() / (1024.0 * 1024.0)
             "短尺・テスト動画 ${targets.size}件（合計 ${String.format(Locale.US, "%.1fMB", totalMb)}）を端末から削除します。"
