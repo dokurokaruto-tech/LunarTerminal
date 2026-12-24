@@ -2419,6 +2419,7 @@ class FocusBrowserActivity : AppCompatActivity() {
     private var recordingDockProgressFill: View? = null
     private var recordingDockProgressThumb: View? = null
     private var recordingDockSilenceBtn: TextView? = null
+    private var recordingDockHideBtn: TextView? = null
     private var recordingDockVisible: Boolean = false
 
     private val recordAudioPermLauncher = registerForActivityResult(
@@ -5057,6 +5058,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                 setRecordingDockVisible(false)
             }
         }
+        recordingDockHideBtn = hideBtn
         btnRow.addView(hideBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f).apply {
             marginEnd = dp(6)
         })
@@ -5268,22 +5270,34 @@ class FocusBrowserActivity : AppCompatActivity() {
                     val sec = FocusVideoRecordService.elapsedSeconds().toLong()
                     val res = FocusVideoRecordService.outputResolutionLabel
                     val totalMs = embeddedVideoDurationMs
-                    if (totalMs > 1_000L) {
-                        val totalSec = (totalMs / 1000L).coerceAtLeast(1L)
-                        val pct = ((sec.toDouble() / totalSec.toDouble()) * 100.0).toInt().coerceIn(0, 100)
-                        val remainSec = (totalSec - sec).coerceAtLeast(0L)
-                        recordingDockStatusView?.text = "録画中 ${formatRecordClock(sec)} / ${formatRecordClock(totalSec)}"
-                        recordingDockMetaView?.text = "${pct}% ・ 残り ${formatRecordClock(remainSec)}"
-                        recordingDockMetaView?.setTextColor(0xFFE2E8F0.toInt())
-                        setTextViewLeadingSvg(recordingDockMetaView, null, 0)
+                    val isUiPaused = FocusVideoRecordService.uiOverlaySuppressingCapture
+                    if (isUiPaused) {
+                        recordingDockStatusView?.text = "一時停止中（UI表示中） ${formatRecordClock(sec)}"
+                        recordingDockStatusView?.setTextColor(0xFFFFD166.toInt())
+                        setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.CLOCK_WAIT, 0xFFFFD166.toInt(), sizeDp = 14, gapDp = 6)
+                        recordingDockMetaView?.text = "閉じて録画再開"
+                        recordingDockMetaView?.setTextColor(0xFFFFD166.toInt())
+                        setTextViewLeadingSvg(recordingDockMetaView, SvgIcon.EYE_OFF, 0xFFFFD166.toInt(), sizeDp = 12, gapDp = 4)
+                        recordingDockHideBtn?.text = "閉じて再開"
                     } else {
-                        recordingDockStatusView?.text = "録画中 ${formatRecordClock(sec)}"
-                        recordingDockMetaView?.text = "$res ・ ロック中"
-                        recordingDockMetaView?.setTextColor(0xFFCBD5E1.toInt())
-                        setTextViewLeadingSvg(recordingDockMetaView, SvgIcon.LOCK, 0xFFCBD5E1.toInt(), sizeDp = 12, gapDp = 4)
+                        if (totalMs > 1_000L) {
+                            val totalSec = (totalMs / 1000L).coerceAtLeast(1L)
+                            val pct = ((sec.toDouble() / totalSec.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                            val remainSec = (totalSec - sec).coerceAtLeast(0L)
+                            recordingDockStatusView?.text = "録画中 ${formatRecordClock(sec)} / ${formatRecordClock(totalSec)}"
+                            recordingDockMetaView?.text = "${pct}% ・ 残り ${formatRecordClock(remainSec)}"
+                            recordingDockMetaView?.setTextColor(0xFFE2E8F0.toInt())
+                            setTextViewLeadingSvg(recordingDockMetaView, null, 0)
+                        } else {
+                            recordingDockStatusView?.text = "録画中 ${formatRecordClock(sec)}"
+                            recordingDockMetaView?.text = "$res ・ ロック中"
+                            recordingDockMetaView?.setTextColor(0xFFCBD5E1.toInt())
+                            setTextViewLeadingSvg(recordingDockMetaView, SvgIcon.LOCK, 0xFFCBD5E1.toInt(), sizeDp = 12, gapDp = 4)
+                        }
+                        recordingDockStatusView?.setTextColor(0xFFFF6B82.toInt())
+                        setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.REC_DOT, 0xFFFA2D48.toInt(), sizeDp = 15, gapDp = 6)
+                        recordingDockHideBtn?.text = "UIを隠す"
                     }
-                    recordingDockStatusView?.setTextColor(0xFFFF6B82.toInt())
-                    setTextViewLeadingSvg(recordingDockStatusView, SvgIcon.REC_DOT, 0xFFFA2D48.toInt(), sizeDp = 15, gapDp = 6)
                     updateRecordingSeekBarUi(sec, totalMs)
                 }
                 val silenceOn = FocusVideoRecordService.autoStopSilenceLive
@@ -5343,6 +5357,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         recordingDockProgressFill = null
         recordingDockProgressThumb = null
         recordingDockSilenceBtn = null
+        recordingDockHideBtn = null
         if (customFullscreenView != null) {
             exitFullscreenVideo()
         }

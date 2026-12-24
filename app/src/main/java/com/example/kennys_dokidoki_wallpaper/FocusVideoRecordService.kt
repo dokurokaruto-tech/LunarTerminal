@@ -213,7 +213,13 @@ class FocusVideoRecordService : Service() {
 
         fun elapsedSeconds(): Int {
             if (!isRecording || startedAtMs <= 0L) return 0
-            return ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt().coerceAtLeast(0)
+            val activePauseUs = if (uiOverlaySuppressingCapture && uiOverlayPauseStartedNs > 0L) {
+                ((System.nanoTime() - uiOverlayPauseStartedNs) / 1000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val totalPausedMs = (uiOverlayTotalPausedUs + activePauseUs) / 1000L
+            return ((System.currentTimeMillis() - startedAtMs - totalPausedMs) / 1000L).toInt().coerceAtLeast(0)
         }
 
         fun requestStop(context: Context, reason: String = "録画を停止して保存しました") {
@@ -1209,15 +1215,17 @@ class FocusVideoRecordService : Service() {
                     trimStartUs = (firstContentUs - 200_000L).coerceAtLeast(0L)
                 }
 
-                if (expectAudioTrack && lastActiveAudioPtsUs > 0L) {
-                    val trailingSilenceUs = totalDurUs - lastActiveAudioPtsUs
-                    if (stoppedBySilence || trailingSilenceUs > 1_800_000L) {
-                        trimEndUs = (lastActiveAudioPtsUs + 350_000L).coerceAtMost(totalDurUs)
-                    } else if (lastNonBlackPtsUs > 0L && (totalDurUs - lastNonBlackPtsUs) > 1_500_000L && trailingSilenceUs > 1_000_000L) {
-                        trimEndUs = (maxOf(lastActiveAudioPtsUs, lastNonBlackPtsUs) + 350_000L).coerceAtMost(totalDurUs)
-                    }
+                if (stoppedBySilence && expectAudioTrack && lastActiveAudioPtsUs > 0L) {
+                    // 無音8秒による自動停止時のみ、末尾の無音区間を無劣化カット
+                    trimEndUs = (lastActiveAudioPtsUs + 350_000L).coerceAtMost(totalDurUs)
                 } else if (lastNonBlackPtsUs > 0L && (totalDurUs - lastNonBlackPtsUs) > 1_500_000L) {
-                    trimEndUs = (lastNonBlackPtsUs + 350_000L).coerceAtMost(totalDurUs)
+                    // 手動停止時は、映像自体が黒画面になった末尾区間のみカット（静かな通常シーンは切らない）
+                    val contentEnd = if (expectAudioTrack && lastActiveAudioPtsUs > 0L) {
+                        maxOf(lastActiveAudioPtsUs, lastNonBlackPtsUs)
+                    } else {
+                        lastNonBlackPtsUs
+                    }
+                    trimEndUs = (contentEnd + 350_000L).coerceAtMost(totalDurUs)
                 }
 
                 if (uiOverlayWasVisibleAtStop && trimEndUs > 1_800_000L) {
