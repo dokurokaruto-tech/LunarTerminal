@@ -258,6 +258,7 @@ class FocusVideoRecordService : Service() {
     private val bottomBarSampleBuf: ByteBuffer = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder())
     @Volatile private var prevBottomBarLuma: Double = -1.0
     @Volatile private var bottomBarStableSinceMs: Long = 0L
+    @Volatile private var bottomBarSawChange: Boolean = false
     @Volatile private var lastLumaCheckMs: Long = 0L
     @Volatile private var isCurrentFrameBlack: Boolean = true
     @Volatile private var waitingCenterBaselineLuma: Double = -1.0
@@ -473,6 +474,7 @@ class FocusVideoRecordService : Service() {
             isCurrentFrameBlack = true
             prevBottomBarLuma = -1.0
             bottomBarStableSinceMs = System.currentTimeMillis()
+            bottomBarSawChange = false
             hasDetectedPlaybackAudio = false
         hasDetectedPlaybackNetwork = false
         hasDetectedPlaybackVisual = false
@@ -926,13 +928,13 @@ class FocusVideoRecordService : Service() {
                 } else {
                     val frameDelta = abs(avgLuma - waitingCenterBaselineLuma)
                     waitingCenterBaselineLuma = avgLuma
-                    if (frameDelta >= 4.0) {
+                    if (frameDelta >= 1.8) {
                         waitingCenterChangeStreak++
                         if (waitingCenterChangeStreak >= 3 && !hasDetectedPlaybackVisual) {
                             hasDetectedPlaybackVisual = true
                             if (!gateScheduleTriggered) {
                                 gateScheduleTriggered = true
-                                mainHandler.post { scheduleSmartGateOpen(2400L) }
+                                mainHandler.post { scheduleSmartGateOpen(1800L) }
                             }
                         }
                     } else {
@@ -962,10 +964,26 @@ class FocusVideoRecordService : Service() {
                     barSum += 0.299 * r + 0.587 * g + 0.114 * b
                 }
                 val barLuma = barSum / 16.0
-                if (prevBottomBarLuma < 0.0 || abs(barLuma - prevBottomBarLuma) > 3.5) {
+                if (prevBottomBarLuma < 0.0) {
+                    bottomBarStableSinceMs = nowMs
+                } else if (abs(barLuma - prevBottomBarLuma) > 3.5) {
+                    bottomBarSawChange = true
                     bottomBarStableSinceMs = nowMs
                 }
                 prevBottomBarLuma = barLuma
+
+                // 無音イントロや静止画に近い動画でも、プレーヤーUIが消えて画面が安定したら即座に録画を開始する
+                if (isWaitingForPlayback && !gateScheduleTriggered && !blackNow) {
+                    val elapsedWait = nowMs - serviceStartedMs
+                    val stableFor = nowMs - bottomBarStableSinceMs
+                    val uiFadedAndSettled = bottomBarSawChange && elapsedWait >= 1600L && stableFor >= 850L
+                    val alreadyCleanScreen = !bottomBarSawChange && elapsedWait >= 3200L && stableFor >= 1500L
+                    if (uiFadedAndSettled || alreadyCleanScreen) {
+                        hasDetectedPlaybackVisual = true
+                        gateScheduleTriggered = true
+                        mainHandler.post { openRecordingGate() }
+                    }
+                }
             }
         }
     }

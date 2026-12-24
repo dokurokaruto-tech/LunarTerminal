@@ -3189,6 +3189,7 @@ class FocusBrowserActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    bindParentIframeBridgeAndProbeDuration(view)
                     handler.postDelayed({ refreshSavedVideoStatus(force = false) }, 650L)
                     injectAdBlockIntoPage(view, url)
                     updateAdBlockBadge()
@@ -4460,11 +4461,11 @@ class FocusBrowserActivity : AppCompatActivity() {
                     else -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
                 }
 
-                // 回転・フルスクリーン確定後に上部UI専用スペース（録画枠の外側）を確保し、その下でクロップ領域を確定する
+                // 回転・フルスクリーン確定後、端末スクリーン全体（最大画質）を使ってクロップ領域を確定する
                 handler.postDelayed({
                     if (isFinishing || isDestroyed || !::webView.isInitialized) return@postDelayed
                     applyTrueImmersiveFullscreen(true)
-                    applyRecordingTopSafeInset(computeRecordingTopReservePx())
+                    applyRecordingTopSafeInset(0)
                     handler.postDelayed({
                         if (isFinishing || isDestroyed || !::webView.isInitialized) return@postDelayed
                         applyTrueImmersiveFullscreen(true)
@@ -4489,7 +4490,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                             cropH = (vw / safeAspect).toInt().coerceIn(64, vh)
                         }
                         val cropLeft = (loc[0] + (vw - cropW) / 2).coerceAtLeast(0)
-                        val cropTop = (loc[1] + (vh - cropH) / 2).coerceAtLeast(recordingTopReservePx)
+                        val cropTop = (loc[1] + (vh - cropH) / 2).coerceAtLeast(0)
                         val title = webView.title?.takeIf { it.isNotBlank() }
                             ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
 
@@ -4531,6 +4532,9 @@ class FocusBrowserActivity : AppCompatActivity() {
                         val updatedStatus = classifySavedStatus(prev.matches, durMs)
                         lastSavedCheckResult = prev.copy(status = updatedStatus, pageDurationMs = durMs)
                         updateMediaBadge()
+                    }
+                    if (recordingFocusActive && (FocusVideoRecordService.isRecording || FocusVideoRecordService.isFinalizing)) {
+                        syncRecordingFocusModeUi()
                     }
                 }
             }
@@ -5026,20 +5030,15 @@ class FocusBrowserActivity : AppCompatActivity() {
         btnRow.addView(stopBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f))
         dock.addView(btnRow)
 
-        val dockHeight = if (placeAtTop && hasTopSpace) {
-            (spaceAbove - dp(8)).coerceAtLeast(dp(72))
-        } else {
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        }
         val dockLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            dockHeight
+            ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = if (placeAtTop) Gravity.TOP else Gravity.BOTTOM
-            marginStart = dp(10)
-            marginEnd = dp(10)
+            marginStart = dp(12)
+            marginEnd = dp(12)
             if (placeAtTop) {
-                topMargin = dp(4)
+                topMargin = dp(8)
             } else {
                 bottomMargin = dp(12)
             }
@@ -5554,7 +5553,7 @@ class FocusBrowserActivity : AppCompatActivity() {
             handler.postDelayed({
                 if (isFinishing || isDestroyed || !cleanRecordPlayerActive) return@postDelayed
                 applyTrueImmersiveFullscreen(true)
-                applyRecordingTopSafeInset(computeRecordingTopReservePx())
+                applyRecordingTopSafeInset(0)
                 handler.postDelayed({
                     if (isFinishing || isDestroyed || !cleanRecordPlayerActive) return@postDelayed
                     applyTrueImmersiveFullscreen(true)
@@ -5573,7 +5572,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                         cropH = (cw / safeAspect).toInt().coerceIn(64, ch)
                     }
                     val cropLeft = (loc[0] + (cw - cropW) / 2).coerceAtLeast(0)
-                    val cropTop = (loc[1] + (ch - cropH) / 2).coerceAtLeast(recordingTopReservePx)
+                    val cropTop = (loc[1] + (ch - cropH) / 2).coerceAtLeast(0)
                 val title = webView.title?.takeIf { it.isNotBlank() }
                     ?: FocusAdBlockEngine.normalizeHost(webView.url).ifBlank { "LunarVideo" }
 
@@ -5772,26 +5771,68 @@ class FocusBrowserActivity : AppCompatActivity() {
                 } catch(_) {}
               }
 
+              function postToHost(msg) {
+                try {
+                  if (window.top && window.top !== window) window.top.postMessage(msg, '*');
+                } catch(_) {}
+                try {
+                  if (window.parent && window.parent !== window && window.parent !== window.top) {
+                    window.parent.postMessage(msg, '*');
+                  }
+                } catch(_) {}
+              }
+
+              function parseTimeTextSec(txt) {
+                if (!txt) return 0;
+                var m = String(txt).match(/\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b/);
+                if (!m) return 0;
+                if (typeof m[3] !== 'undefined' && m[3] !== '') {
+                  return parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseInt(m[3], 10);
+                }
+                return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+              }
+
               var lastReportedDur = 0;
-              function reportIframeDuration() {
+              function reportIframeDuration(forceSend) {
                 try {
                   var d = 0;
-                  var v = document.querySelector('video');
-                  if (v && isFinite(v.duration) && v.duration > 1) d = Math.max(d, v.duration);
+                  var vids = document.querySelectorAll('video');
+                  for (var vi = 0; vi < vids.length; vi++) {
+                    var vd = vids[vi].duration;
+                    if (isFinite(vd) && vd > 1 && vd < 86400) d = Math.max(d, vd);
+                  }
                   if (typeof window.jwplayer === 'function') {
                     var p = window.jwplayer();
                     if (p && typeof p.getDuration === 'function') {
                       var jd = Number(p.getDuration() || 0);
-                      if (isFinite(jd) && jd > 1) d = Math.max(d, jd);
+                      if (isFinite(jd) && jd > 1 && jd < 86400) d = Math.max(d, jd);
                     }
                   }
-                  if (d > 1 && Math.abs(d - lastReportedDur) >= 1) {
+                  if (window.player && typeof window.player.duration === 'number') {
+                    var pd = Number(window.player.duration || 0);
+                    if (isFinite(pd) && pd > 1 && pd < 86400) d = Math.max(d, pd);
+                  }
+                  if (window.videojs && typeof window.videojs.getAllPlayers === 'function') {
+                    var vps = window.videojs.getAllPlayers() || [];
+                    for (var pi = 0; pi < vps.length; pi++) {
+                      var vjd = Number(vps[pi] && vps[pi].duration ? vps[pi].duration() : 0);
+                      if (isFinite(vjd) && vjd > 1 && vjd < 86400) d = Math.max(d, vjd);
+                    }
+                  }
+                  if (d <= 1) {
+                    var durEls = document.querySelectorAll('.jw-text-duration,.vjs-duration-display,.plyr__time--duration,[class*="duration"],[class*="total-time"]');
+                    for (var di = 0; di < durEls.length; di++) {
+                      var sec = parseTimeTextSec(durEls[di].textContent || '');
+                      if (sec > 1 && sec < 86400) d = Math.max(d, sec);
+                    }
+                  }
+                  if (d > 1 && (forceSend || Math.abs(d - lastReportedDur) >= 1)) {
                     lastReportedDur = d;
-                    window.parent.postMessage({ type: '__LUNAR_IFRAME_VIDEO_DURATION__', durationSec: d }, '*');
+                    postToHost({ type: '__LUNAR_IFRAME_VIDEO_DURATION__', durationSec: d });
                   }
                 } catch(_) {}
               }
-              setInterval(reportIframeDuration, 1800);
+              setInterval(function(){ reportIframeDuration(false); }, 1800);
 
               function startCleanRecordFlow() {
                 if (active) return;
@@ -5813,7 +5854,7 @@ class FocusBrowserActivity : AppCompatActivity() {
                     if (!v.__lunarEndedHook) {
                       v.__lunarEndedHook = true;
                       v.addEventListener('ended', function() {
-                        try { window.parent.postMessage({ type: '__LUNAR_IFRAME_REC_ENDED__' }, '*'); } catch(_) {}
+                        postToHost({ type: '__LUNAR_IFRAME_REC_ENDED__' });
                       }, { once: true });
                     }
                     if (v.paused && playAttempts < 3) {
@@ -5831,7 +5872,8 @@ class FocusBrowserActivity : AppCompatActivity() {
                       setTimeout(function() {
                         if (!active) return;
                         applyCleanUiHide();
-                        try { window.parent.postMessage({ type: '__LUNAR_IFRAME_REC_READY__' }, '*'); } catch(_) {}
+                        reportIframeDuration(true);
+                        postToHost({ type: '__LUNAR_IFRAME_REC_READY__' });
                       }, 220);
                     }
                   }
@@ -5842,7 +5884,10 @@ class FocusBrowserActivity : AppCompatActivity() {
                 var d = ev && ev.data;
                 if (!d || typeof d !== 'object') return;
                 if (d.type === '__LUNAR_IFRAME_REC_START__') {
+                  reportIframeDuration(true);
                   startCleanRecordFlow();
+                } else if (d.type === '__LUNAR_IFRAME_PING_DURATION__') {
+                  reportIframeDuration(true);
                 } else if (d.type === '__LUNAR_IFRAME_REC_STOP__') {
                   restoreCleanUi();
                 }
@@ -5961,7 +6006,89 @@ class FocusBrowserActivity : AppCompatActivity() {
         }.getOrNull()
     }
 
+    private fun bindParentIframeBridgeAndProbeDuration(targetView: WebView?) {
+        val view = targetView ?: return
+        val probeJs = """
+            (function(){
+              if (!window.__lunarIframeMsgBridgeBound) {
+                window.__lunarIframeMsgBridgeBound = true;
+                window.addEventListener('message', function(ev) {
+                  var d = ev && ev.data;
+                  if (!d || typeof d !== 'object') return;
+                  if (d.type === '__LUNAR_IFRAME_REC_READY__') {
+                    if (window.LunarPageShield && window.LunarPageShield.onCleanIframeReady) {
+                      window.LunarPageShield.onCleanIframeReady();
+                    }
+                  } else if (d.type === '__LUNAR_IFRAME_VIDEO_DURATION__') {
+                    if (window.LunarPageShield && window.LunarPageShield.onEmbeddedVideoDuration) {
+                      window.LunarPageShield.onEmbeddedVideoDuration(Number(d.durationSec || 0));
+                    }
+                  } else if (d.type === '__LUNAR_IFRAME_REC_ENDED__') {
+                    if (window.LunarPageShield && window.LunarPageShield.onRecordedVideoEnded) {
+                      window.LunarPageShield.onRecordedVideoEnded();
+                    }
+                  }
+                });
+              }
+              function parseIsoDur(s) {
+                if (!s) return 0;
+                var m = String(s).match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/i);
+                if (!m) return 0;
+                return (parseInt(m[1]||'0',10)*3600) + (parseInt(m[2]||'0',10)*60) + parseFloat(m[3]||'0');
+              }
+              function parseColonDur(s) {
+                if (!s) return 0;
+                var m = String(s).match(/\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b/);
+                if (!m) return 0;
+                if (typeof m[3] !== 'undefined' && m[3] !== '') {
+                  return parseInt(m[1],10)*3600 + parseInt(m[2],10)*60 + parseInt(m[3],10);
+                }
+                return parseInt(m[1],10)*60 + parseInt(m[2],10);
+              }
+              var best = 0;
+              try {
+                document.querySelectorAll('video').forEach(function(v){
+                  if (isFinite(v.duration) && v.duration > 1 && v.duration < 86400) best = Math.max(best, v.duration);
+                });
+                var meta = document.querySelector('meta[itemprop="duration"],meta[property="video:duration"]');
+                if (meta) {
+                  var c = meta.getAttribute('content') || '';
+                  var md = /^\d+$/.test(c.trim()) ? parseInt(c.trim(),10) : parseIsoDur(c.trim());
+                  if (md > 1 && md < 86400) best = Math.max(best, md);
+                }
+                document.querySelectorAll('script[type="application/ld+json"]').forEach(function(sc){
+                  try {
+                    var txt = sc.textContent || '';
+                    var m = txt.match(/"duration"\s*:\s*"([^"]+)"/);
+                    if (m) {
+                      var jd = parseIsoDur(m[1]) || parseColonDur(m[1]);
+                      if (jd > 1 && jd < 86400) best = Math.max(best, jd);
+                    }
+                  } catch(_) {}
+                });
+                if (best <= 1) {
+                  var els = document.querySelectorAll('[class*="duration"],[class*="length"],[class*="runtime"],.video-time,.time');
+                  for (var i = 0; i < els.length; i++) {
+                    var cd = parseColonDur(els[i].textContent || '');
+                    if (cd >= 30 && cd < 86400) best = Math.max(best, cd);
+                  }
+                }
+                if (best > 1 && window.LunarPageShield && window.LunarPageShield.onEmbeddedVideoDuration) {
+                  window.LunarPageShield.onEmbeddedVideoDuration(best);
+                }
+              } catch(_) {}
+              try {
+                document.querySelectorAll('iframe').forEach(function(f){
+                  try { f.contentWindow && f.contentWindow.postMessage({ type: '__LUNAR_IFRAME_PING_DURATION__' }, '*'); } catch(_) {}
+                });
+              } catch(_) {}
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(probeJs, null)
+    }
+
     private fun startOneTapAutoVideoRecord() {
+        bindParentIframeBridgeAndProbeDuration(webView)
         if (!::webView.isInitialized) return
         val cleanStream = pickBestCleanPlayableStream()
         if (cleanStream != null) {
