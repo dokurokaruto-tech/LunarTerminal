@@ -45,6 +45,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
 import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import android.util.Log
 import android.util.LruCache
 import androidx.lifecycle.lifecycleScope
@@ -53,6 +54,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -102,6 +104,8 @@ class VisualThemeActivity : AppCompatActivity() {
     private val loadedGeneratedImages = ConcurrentHashMap<String, AgentGeneratedImage>()
     private val freshDriveThumbCache = ConcurrentHashMap<String, String>()
     private var generatedPrefetchJob: Job? = null
+    private var tagAiGenerateJob: Job? = null
+    private var tagAiModelsJob: Job? = null
     @Volatile
     private var lastGeneratedPageJson: String = """{"date":"","folderUri":"","append":false,"nextPageToken":"","items":[],"error":""}"""
     @Volatile
@@ -1142,12 +1146,108 @@ class VisualThemeActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        tagAiGenerateJob?.cancel()
+        tagAiModelsJob?.cancel()
         if (::webView.isInitialized) {
             webView.stopLoading()
             webView.removeJavascriptInterface("LunarVisual")
             webView.destroy()
         }
         super.onDestroy()
+    }
+
+    private fun dispatchTagAiEvent(fnName: String, payload: JSONObject) {
+        val quoted = JSONObject.quote(payload.toString())
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                webView.evaluateJavascript(
+                    "try { if (window.$fnName) window.$fnName(JSON.parse($quoted)); } catch (e) { console.error(e); }",
+                    null
+                )
+            }
+        }
+    }
+
+    private fun parseOpenRouterModelsJson(rawJson: String?): JSONArray {
+        val out = JSONArray()
+        if (rawJson.isNullOrBlank()) return out
+        try {
+            val dataArray = JSONObject(rawJson).optJSONArray("data") ?: return out
+            data class ModelItem(
+                val id: String,
+                val name: String,
+                val isFree: Boolean,
+                val contextLength: Int,
+                val pricePerMillion: Double,
+                val created: Long
+            )
+            val list = mutableListOf<ModelItem>()
+            for (i in 0 until dataArray.length()) {
+                val obj = dataArray.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isEmpty() || !OpenRouterModelVisibility.isSelectable(id)) continue
+                val pricing = obj.optJSONObject("pricing")
+                val isFree = (pricing?.optString("prompt") == "0" || pricing?.optDouble("prompt", 1.0) == 0.0) &&
+                    (pricing?.optString("completion") == "0" || pricing?.optDouble("completion", 1.0) == 0.0)
+                val price = pricing?.optDouble("prompt", 0.0) ?: 0.0
+                list.add(
+                    ModelItem(
+                        id = id,
+                        name = obj.optString("name", id),
+                        isFree = isFree,
+                        contextLength = obj.optInt("context_length", 0),
+                        pricePerMillion = price * 1_000_000.0,
+                        created = obj.optLong("created", 0L)
+                    )
+                )
+            }
+            list.sortedByDescending { it.created }.forEach { m ->
+                out.put(JSONObject().apply {
+                    put("id", m.id)
+                    put("name", m.name)
+                    put("isFree", m.isFree)
+                    put("contextLength", m.contextLength)
+                    put("pricePerMillion", m.pricePerMillion)
+                    put("created", m.created)
+                })
+            }
+        } catch (e: Exception) {
+            Log.e("VisualTheme", "Failed to parse cached OpenRouter models", e)
+        }
+        return out
+    }
+
+    private fun buildTagAiConfigJson(): String {
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val provider = prefs.getString("chat_cloud_provider", "GROK") ?: "GROK"
+        val openRouterModel = prefs.getString("chat_openrouter_model", "deepseek/deepseek-v4-flash:free")
+            ?: "deepseek/deepseek-v4-flash:free"
+        val hasGrokKey = !prefs.getString("xai_api_key", "").isNullOrBlank()
+        val hasOpenRouterKey = OpenRouterManager.getActiveApiKey(this) != null
+        val hasRemoteServer = !prefs.getString("remote_server_url", "").isNullOrBlank()
+        val presets = TagInstructionPolicy.parse(
+            prefs.getString(TagInstructionPolicy.PROFILES_KEY, null),
+            prefs.getString(TagInstructionPolicy.LEGACY_KEY, null)
+        )
+        val presetsArr = JSONArray()
+        presets.forEach { p ->
+            presetsArr.put(JSONObject().apply {
+                put("name", p.name)
+                put("content", p.content)
+            })
+        }
+        val modelsArr = parseOpenRouterModelsJson(prefs.getString("cached_openrouter_models", null))
+        return JSONObject().apply {
+            put("provider", provider)
+            put("grokModel", "grok-4-1-fast-non-reasoning")
+            put("openRouterModel", openRouterModel)
+            put("hasGrokKey", hasGrokKey)
+            put("hasOpenRouterKey", hasOpenRouterKey)
+            put("hasRemoteServer", hasRemoteServer)
+            put("defaultPrompt", TagInstructionPolicy.DEFAULT_PROMPT)
+            put("presets", presetsArr)
+            put("openRouterModels", modelsArr)
+        }.toString()
     }
 
     private inner class VisualJsBridge {
@@ -2309,6 +2409,185 @@ class VisualThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun batchAddTagGeneratedImages(urisJson: String, tag: String): String {
+            val cleanTag = tag.trim()
+            if (cleanTag.isEmpty()) {
+                return JSONObject().put("status", "error").put("message", "タグが空です").toString()
+            }
+            val uris = mutableListOf<String>()
+            runCatching {
+                val arr = JSONArray(urisJson)
+                for (i in 0 until arr.length()) {
+                    val u = arr.optString(i).trim()
+                    if (u.isNotEmpty()) uris.add(u)
+                }
+            }
+            if (uris.isEmpty()) {
+                return JSONObject().put("status", "error").put("message", "対象画像がありません").toString()
+            }
+            val now = System.currentTimeMillis()
+            var taggedCount = 0
+            var libraryChanged = false
+            uris.forEach { uriStr ->
+                val parsed = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return@forEach
+                val key = GeneratedImageDraftStore.keyFor(parsed)
+                runCatching {
+                    val entry = GeneratedImageDraftStore.entryFor(this@VisualThemeActivity, parsed)
+                    entry.tags.add(cleanTag)
+                    GeneratedImageDraftStore.save(this@VisualThemeActivity, parsed, entry)
+                }
+                DataManager.allImages.forEach { img ->
+                    if (img.uri.toString() == uriStr || GeneratedImageIdentity.canonicalKey(img.uri.toString()) == key) {
+                        if (img.tags.add(cleanTag)) {
+                            img.updatedAtMs = now
+                            libraryChanged = true
+                        }
+                    }
+                }
+                taggedCount++
+            }
+            if (libraryChanged) {
+                DataManager.saveData(this@VisualThemeActivity)
+                refreshOrderedImages()
+            }
+            return JSONObject().apply {
+                put("status", "ok")
+                put("count", taggedCount)
+                put("tag", cleanTag)
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun batchDownloadGeneratedImages(urisJson: String, date: String) {
+            val uris = mutableListOf<String>()
+            runCatching {
+                val arr = JSONArray(urisJson)
+                for (i in 0 until arr.length()) {
+                    val u = arr.optString(i).trim()
+                    if (u.isNotEmpty()) uris.add(u)
+                }
+            }
+            if (uris.isEmpty()) return
+            lifecycleScope.launch(Dispatchers.IO) {
+                val savedUris = JSONArray()
+                var addedCount = 0
+                uris.forEach { uriStr ->
+                    val parsed = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return@forEach
+                    val saved = runCatching {
+                        GeneratedImageDeviceStore.save(
+                            this@VisualThemeActivity,
+                            parsed,
+                            date.ifBlank { "downloaded" }
+                        )
+                    }.getOrNull()
+                    if (saved != null) {
+                        savedUris.put(uriStr)
+                        if (saved.addedToLibrary) addedCount++
+                    }
+                }
+                if (addedCount > 0) {
+                    refreshOrderedImages()
+                }
+                val totalSaved = savedUris.length()
+                lastGeneratedActionJson = JSONObject().apply {
+                    put("type", "batch_download")
+                    put("savedUris", savedUris)
+                    put("ok", totalSaved > 0)
+                    put("count", totalSaved)
+                    put("addedCount", addedCount)
+                    put(
+                        "message",
+                        if (totalSaved > 0) {
+                            "${totalSaved}枚を端末へ保存しました（全画像へ新規追加: ${addedCount}枚）"
+                        } else {
+                            "保存できませんでした。保存先設定を確認してください"
+                        }
+                    )
+                }.toString()
+                notifyBuilderUpdated("generated_action")
+            }
+        }
+
+        @JavascriptInterface
+        fun batchDeleteGeneratedImages(urisJson: String) {
+            val uris = mutableListOf<String>()
+            runCatching {
+                val arr = JSONArray(urisJson)
+                for (i in 0 until arr.length()) {
+                    val u = arr.optString(i).trim()
+                    if (u.isNotEmpty()) uris.add(u)
+                }
+            }
+            if (uris.isEmpty()) return
+
+            val remoteUris = mutableListOf<Pair<String, Uri>>()
+            val localEntries = mutableListOf<ImageEntry>()
+            uris.forEach { u ->
+                val parsed = runCatching { Uri.parse(u) }.getOrNull() ?: return@forEach
+                if (ImageStoragePolicy.isRemote(parsed)) {
+                    remoteUris.add(u to parsed)
+                } else {
+                    localEntries.add(ImageEntry(parsed))
+                }
+            }
+
+            fun finishBatchDelete(deletedList: List<String>) {
+                var libChanged = false
+                deletedList.forEach { uriStr ->
+                    val parsed = runCatching { Uri.parse(uriStr) }.getOrNull()
+                    if (parsed != null) {
+                        runCatching { GeneratedImageDraftStore.deleteImageAndMaybeChat(this@VisualThemeActivity, parsed) }
+                    }
+                    if (DataManager.allImages.removeAll { it.uri.toString() == uriStr }) {
+                        libChanged = true
+                    }
+                    loadedGeneratedImages.remove(uriStr)
+                }
+                if (libChanged) {
+                    DataManager.saveData(this@VisualThemeActivity)
+                    refreshOrderedImages()
+                }
+                val arr = JSONArray()
+                deletedList.forEach { arr.put(it) }
+                lastGeneratedActionJson = JSONObject().apply {
+                    put("type", "batch_delete")
+                    put("deletedUris", arr)
+                    put("ok", deletedList.isNotEmpty())
+                    put("count", deletedList.size)
+                    put(
+                        "message",
+                        if (deletedList.isNotEmpty()) "${deletedList.size}枚の完成イラストを削除しました"
+                        else "削除に失敗しました"
+                    )
+                }.toString()
+                notifyBuilderUpdated("generated_action")
+            }
+
+            lifecycleScope.launch(Dispatchers.IO) {
+                val deleted = mutableListOf<String>()
+                remoteUris.forEach { (raw, parsed) ->
+                    val ok = try {
+                        GenerationAgentClient.deleteLibraryImage(this@VisualThemeActivity, parsed)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        false
+                    }
+                    if (ok) deleted.add(raw)
+                }
+                if (localEntries.isEmpty()) {
+                    finishBatchDelete(deleted)
+                } else {
+                    withContext(Dispatchers.Main) {
+                        imageDeletionRequester.request(localEntries) { outcome ->
+                            outcome.deleted.forEach { deleted.add(it.uri.toString()) }
+                            finishBatchDelete(deleted)
+                        }
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun startGeneratedTempChat(imageUri: String, thumbnailUri: String) {
             val clean = imageUri.trim()
             if (clean.isBlank()) return
@@ -3019,6 +3298,291 @@ class VisualThemeActivity : AppCompatActivity() {
                 }
                 startActivity(intent)
             }
+            return true
+        }
+
+        @JavascriptInterface
+        fun getTagAiConfigJson(): String {
+            return buildTagAiConfigJson()
+        }
+
+        @JavascriptInterface
+        fun setTagAiProviderModel(provider: String, modelId: String): String {
+            val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+            val cleanProvider = if (provider.equals("OPENROUTER", ignoreCase = true)) "OPENROUTER" else "GROK"
+            val editor = prefs.edit().putString("chat_cloud_provider", cleanProvider)
+            val cleanModel = modelId.trim()
+            if (cleanProvider == "OPENROUTER" && cleanModel.isNotEmpty()) {
+                editor.putString("chat_openrouter_model", cleanModel)
+            }
+            editor.apply()
+            return JSONObject().apply {
+                put("status", "ok")
+                put("provider", cleanProvider)
+                put("grokModel", "grok-4-1-fast-non-reasoning")
+                put(
+                    "openRouterModel",
+                    prefs.getString("chat_openrouter_model", "deepseek/deepseek-v4-flash:free")
+                        ?: "deepseek/deepseek-v4-flash:free"
+                )
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun refreshTagAiOpenRouterModels(): Boolean {
+            tagAiModelsJob?.cancel()
+            tagAiModelsJob = lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    val url = URL("https://openrouter.ai/api/v1/models")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 20_000
+                        readTimeout = 30_000
+                    }
+                    val code = conn.responseCode
+                    if (code == 200) {
+                        val response = conn.inputStream.bufferedReader().use { it.readText() }
+                        conn.disconnect()
+                        getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                            .putString("cached_openrouter_models", response)
+                            .apply()
+                        val modelsArr = parseOpenRouterModelsJson(response)
+                        dispatchTagAiEvent(
+                            "__onPrismTagAiModelsUpdated",
+                            JSONObject().apply {
+                                put("status", "ok")
+                                put("models", modelsArr)
+                            }
+                        )
+                    } else {
+                        conn.disconnect()
+                        dispatchTagAiEvent(
+                            "__onPrismTagAiModelsUpdated",
+                            JSONObject().apply {
+                                put("status", "error")
+                                put("message", "モデルリスト取得失敗 (HTTP $code)")
+                            }
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    // ignore cancellation
+                } catch (e: Exception) {
+                    Log.e("VisualTheme", "Failed to fetch OpenRouter models", e)
+                    dispatchTagAiEvent(
+                        "__onPrismTagAiModelsUpdated",
+                        JSONObject().apply {
+                            put("status", "error")
+                            put("message", e.message ?: "モデルリストの取得に失敗しました")
+                        }
+                    )
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun saveTagInstructionPresetsJson(presetsJson: String): String {
+            return try {
+                val arr = JSONArray(presetsJson)
+                val parsed = mutableListOf<TagInstructionPolicy.Profile>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val name = obj.optString("name", "").trim().ifEmpty { "無題" }
+                    val content = obj.optString("content", "")
+                    parsed.add(TagInstructionPolicy.Profile(name, content))
+                }
+                val safe = TagInstructionPolicy.ensureNonEmpty(parsed)
+                val encoded = TagInstructionPolicy.encode(safe)
+                getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                    .putString(TagInstructionPolicy.PROFILES_KEY, encoded)
+                    .apply()
+                val outArr = JSONArray()
+                safe.forEach { p ->
+                    outArr.put(JSONObject().apply {
+                        put("name", p.name)
+                        put("content", p.content)
+                    })
+                }
+                JSONObject().apply {
+                    put("status", "ok")
+                    put("presets", outArr)
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("status", "error")
+                    put("message", e.message ?: "プリセットの保存に失敗しました")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun startTagAiGenerate(paramsJson: String): String {
+            val req = try {
+                JSONObject(paramsJson)
+            } catch (e: Exception) {
+                return JSONObject().put("status", "error").put("message", "リクエスト解析エラー").toString()
+            }
+            val tagName = req.optString("tagName", "").trim()
+            val instruction = req.optString("instruction", "").trim()
+            val existingPrompt = req.optString("existingPrompt", "")
+            val useTagName = req.optBoolean("useTagName", tagName.isNotEmpty())
+            val useExisting = req.optBoolean("useExisting", existingPrompt.isNotBlank())
+            val systemPrompt = req.optString("systemPrompt", "").ifBlank { TagInstructionPolicy.DEFAULT_PROMPT }
+            val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+            val provider = req.optString("provider", "")
+                .ifBlank { prefs.getString("chat_cloud_provider", "GROK") ?: "GROK" }
+                .uppercase(Locale.ROOT)
+            val openRouterModel = req.optString("model", "")
+                .ifBlank {
+                    prefs.getString("chat_openrouter_model", "deepseek/deepseek-v4-flash:free")
+                        ?: "deepseek/deepseek-v4-flash:free"
+                }
+
+            val userText = TagPromptStreamPolicy.userMessage(
+                tagName = tagName,
+                instruction = instruction,
+                existingPrompt = existingPrompt,
+                useTagName = useTagName,
+                useExisting = useExisting
+            )
+
+            tagAiGenerateJob?.cancel()
+            tagAiGenerateJob = lifecycleScope.launch(Dispatchers.IO) {
+                dispatchTagAiEvent(
+                    "__onPrismTagAiStream",
+                    JSONObject().apply {
+                        put("event", "start")
+                        put("provider", provider)
+                        put("model", if (provider == "OPENROUTER") openRouterModel else "grok-4-1-fast-non-reasoning")
+                    }
+                )
+                try {
+                    var lastEmitMs = 0L
+                    val onDelta: (String) -> Unit = { accumulated ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 45L) {
+                            lastEmitMs = now
+                            dispatchTagAiEvent(
+                                "__onPrismTagAiStream",
+                                JSONObject().apply {
+                                    put("event", "delta")
+                                    put("text", accumulated)
+                                }
+                            )
+                        }
+                    }
+
+                    val reply = if (provider == "OPENROUTER") {
+                        val apiKey = OpenRouterManager.getActiveApiKey(this@VisualThemeActivity)
+                            ?: throw IllegalStateException("OpenRouterのAPIキーが設定されていません。アプリ設定から登録してください。")
+                        val result = TagPromptStreamClient.stream(
+                            TagPromptStreamClient.Endpoint(
+                                url = "https://openrouter.ai/api/v1/chat/completions",
+                                apiKey = apiKey,
+                                model = openRouterModel,
+                                extraHeaders = mapOf(
+                                    "HTTP-Referer" to "https://github.com/example/android-toolkits",
+                                    "X-Title" to "Android Toolkits"
+                                )
+                            ),
+                            systemPrompt = systemPrompt,
+                            userText = userText,
+                            imageDataUrl = null,
+                            isActive = { tagAiGenerateJob?.isActive == true },
+                            onDelta = onDelta
+                        )
+                        if (result.isNotEmpty()) {
+                            OpenRouterManager.countFreeUsage(this@VisualThemeActivity, apiKey, openRouterModel)
+                        }
+                        result
+                    } else {
+                        var xaiApiKey = prefs.getString("xai_api_key", "")?.trim().orEmpty()
+                        if (xaiApiKey.isNotEmpty() && !xaiApiKey.startsWith("xai-")) {
+                            xaiApiKey = "xai-$xaiApiKey"
+                        }
+                        if (xaiApiKey.isNotEmpty()) {
+                            TagPromptStreamClient.stream(
+                                TagPromptStreamClient.Endpoint(
+                                    url = "https://api.x.ai/v1/chat/completions",
+                                    apiKey = xaiApiKey,
+                                    model = "grok-4-1-fast-non-reasoning"
+                                ),
+                                systemPrompt = systemPrompt,
+                                userText = userText,
+                                imageDataUrl = null,
+                                isActive = { tagAiGenerateJob?.isActive == true },
+                                onDelta = onDelta
+                            )
+                        } else {
+                            val baseUrl = prefs.getString("remote_server_url", "")?.trim().orEmpty()
+                            if (baseUrl.isEmpty()) {
+                                throw IllegalStateException("xAI (Grok) のAPIキーまたはリモートサーバーが未設定です。")
+                            }
+                            val url = URL("$baseUrl/api/generate-prompt")
+                            val conn = (url.openConnection() as HttpURLConnection).apply {
+                                requestMethod = "POST"
+                                setRequestProperty("Content-Type", "application/json")
+                                val agentKey = prefs.getString("generation_agent_api_key", "")?.trim().orEmpty()
+                                if (agentKey.isNotEmpty()) setRequestProperty("Authorization", "Bearer $agentKey")
+                                connectTimeout = 30_000
+                                readTimeout = 180_000
+                                doOutput = true
+                            }
+                            val requestBody = JSONObject().apply {
+                                put("tagName", if (useTagName) tagName else "")
+                                put("instruction", instruction)
+                                put("existingPrompt", if (useExisting) existingPrompt.trim() else "")
+                                put("systemPrompt", systemPrompt)
+                            }
+                            OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(requestBody.toString()) }
+                            val resText = if (conn.responseCode == 200) {
+                                JSONObject(conn.inputStream.bufferedReader().use { it.readText() }).optString("prompt")
+                            } else {
+                                ""
+                            }
+                            conn.disconnect()
+                            resText
+                        }
+                    }
+
+                    if (tagAiGenerateJob?.isActive != true) {
+                        dispatchTagAiEvent("__onPrismTagAiStream", JSONObject().put("event", "cancelled"))
+                    } else if (reply.isNotEmpty()) {
+                        dispatchTagAiEvent(
+                            "__onPrismTagAiStream",
+                            JSONObject().apply {
+                                put("event", "done")
+                                put("text", reply)
+                            }
+                        )
+                    } else {
+                        dispatchTagAiEvent(
+                            "__onPrismTagAiStream",
+                            JSONObject().apply {
+                                put("event", "error")
+                                put("message", "AIからの応答が空でした。モデルやAPIキー設定を確認してください。")
+                            }
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    dispatchTagAiEvent("__onPrismTagAiStream", JSONObject().put("event", "cancelled"))
+                } catch (e: Exception) {
+                    Log.e("VisualTheme", "Tag AI generation failed", e)
+                    dispatchTagAiEvent(
+                        "__onPrismTagAiStream",
+                        JSONObject().apply {
+                            put("event", "error")
+                            put("message", e.message ?: "AI生成に失敗しました")
+                        }
+                    )
+                }
+            }
+            return JSONObject().put("status", "started").toString()
+        }
+
+        @JavascriptInterface
+        fun cancelTagAiGenerate(): Boolean {
+            tagAiGenerateJob?.cancel()
+            tagAiGenerateJob = null
             return true
         }
 
