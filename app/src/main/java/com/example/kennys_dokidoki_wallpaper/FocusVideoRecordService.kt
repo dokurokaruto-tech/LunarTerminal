@@ -104,6 +104,10 @@ class FocusVideoRecordService : Service() {
         const val PRESET_HIGH = "high"
         const val PRESET_ASMR = "asmr"
         const val EXTRA_STOP_REASON = "stop_reason"
+        const val EXTRA_COMPLETED_NATURALLY = "completed_naturally"
+
+        @Volatile
+        var onRecordingSaved: ((savedFileName: String, completedNaturally: Boolean) -> Unit)? = null
 
         private const val CHANNEL_ID = "lunar_video_record_channel"
         private const val NOTIF_ID = 49210
@@ -222,10 +226,15 @@ class FocusVideoRecordService : Service() {
             return ((System.currentTimeMillis() - startedAtMs - totalPausedMs) / 1000L).toInt().coerceAtLeast(0)
         }
 
-        fun requestStop(context: Context, reason: String = "録画を停止して保存しました") {
+        fun requestStop(
+            context: Context,
+            reason: String = "録画を停止して保存しました",
+            completedNaturally: Boolean = false
+        ) {
             val intent = Intent(context, FocusVideoRecordService::class.java).apply {
                 action = ACTION_STOP
                 putExtra(EXTRA_STOP_REASON, reason)
+                putExtra(EXTRA_COMPLETED_NATURALLY, completedNaturally)
             }
             runCatching { context.startService(intent) }
         }
@@ -276,6 +285,7 @@ class FocusVideoRecordService : Service() {
     @Volatile private var firstActiveAudioPtsUs: Long = -1L
     @Volatile private var lastActiveAudioPtsUs: Long = -1L
     @Volatile private var stoppedBySilence: Boolean = false
+    @Volatile private var stoppedNaturally: Boolean = false
 
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
@@ -339,6 +349,7 @@ class FocusVideoRecordService : Service() {
             }
             ACTION_STOP -> {
                 val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "録画を停止して保存しました"
+                stoppedNaturally = intent.getBooleanExtra(EXTRA_COMPLETED_NATURALLY, false)
                 stopAndFinalize(reason)
                 return START_NOT_STICKY
             }
@@ -499,6 +510,7 @@ class FocusVideoRecordService : Service() {
             firstActiveAudioPtsUs = -1L
             lastActiveAudioPtsUs = -1L
             stoppedBySilence = false
+            stoppedNaturally = false
 
             val hasAudioPerm = ContextCompat.checkSelfPermission(
                 this,
@@ -1300,6 +1312,9 @@ class FocusVideoRecordService : Service() {
                 val infoLine = String.format(Locale.US, "%s %.1fMB%s", activeCodecLabel, sizeMb, trimNote)
                 val msg = "$reason\n($infoLine)\n保存先: $savedPath"
                 lastSavedEventMessage = msg
+                val savedFileName = savedPath.substringAfterLast('/')
+                val naturalComplete = stoppedNaturally || stoppedBySilence
+                runCatching { onRecordingSaved?.invoke(savedFileName, naturalComplete) }
                 showToast(msg)
             } else {
                 // データ消失防止：保存に失敗したらアプリ内の保護フォルダへ退避

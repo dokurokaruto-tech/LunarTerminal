@@ -49,7 +49,12 @@ import android.util.Log
 import android.util.LruCache
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
@@ -92,6 +97,13 @@ class VisualThemeActivity : AppCompatActivity() {
     private var imagesByUid: Map<String, ImageEntry> = emptyMap()
     @Volatile
     private var cachedThumbDir: File? = null
+
+    private val loadedGeneratedImages = ConcurrentHashMap<String, AgentGeneratedImage>()
+    private val freshDriveThumbCache = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var lastGeneratedPageJson: String = """{"date":"","folderUri":"","append":false,"nextPageToken":"","items":[],"error":""}"""
+    @Volatile
+    private var lastGeneratedActionJson: String = "{}"
 
     private val thumbMemCache = object : LruCache<String, ByteArray>(12 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
@@ -319,7 +331,8 @@ class VisualThemeActivity : AppCompatActivity() {
                     path == "/full" -> serveOriginalImage(uri)
                     path == "/set-cover" -> serveSetCover(uri)
                     path == "/builder-thumb" -> serveBuilderThumb(uri)
-                    path == "/generated-folder-thumb" -> serveGeneratedFolderThumb(uri)
+                    path == "/generated-folder-thumb" -> serveGeneratedImage(uri, isFull = false)
+                    path == "/generated-full" -> serveGeneratedImage(uri, isFull = true)
                     else -> emptyNotFound()
                 }
             }
@@ -503,29 +516,160 @@ class VisualThemeActivity : AppCompatActivity() {
         return decodeUriThumbCached(thumbUri, maxSize)
     }
 
-    private fun serveGeneratedFolderThumb(uri: Uri): WebResourceResponse {
-        val rawUrl = uri.getQueryParameter("url").orEmpty().trim()
-        val maxSize = (uri.getQueryParameter("max")?.toIntOrNull() ?: 360).coerceIn(120, 640)
-        if (rawUrl.isBlank()) return emptyNotFound()
+    private fun extractDriveFileId(rawUrl: String, explicitFileId: String): String {
+        if (explicitFileId.isNotBlank()) return explicitFileId.trim()
+        Regex("""#drive-thumb/([^/?#]+)""").find(rawUrl)?.groupValues?.getOrNull(1)?.let {
+            if (it.isNotBlank()) return it
+        }
+        Regex("""/drive/v3/files/([^/?#]+)""").find(rawUrl)?.groupValues?.getOrNull(1)?.let {
+            if (it.isNotBlank()) return it
+        }
+        return ""
+    }
+
+    private fun fetchRemoteImageBytes(urlStr: String, bearerToken: String? = null): ByteArray? {
+        if (urlStr.isBlank()) return null
+        val conn = runCatching { URL(urlStr).openConnection() as HttpURLConnection }.getOrNull() ?: return null
         return try {
-            val rawKey = "genfolder|$rawUrl|$maxSize"
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 25_000
+            conn.instanceFollowRedirects = true
+            conn.useCaches = true
+            if (!bearerToken.isNullOrBlank()) {
+                conn.setRequestProperty("Authorization", "Bearer $bearerToken")
+            }
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.use { it.readBytes() }.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchFreshDriveImageBytes(fileId: String, maxSize: Int, isFull: Boolean): ByteArray? {
+        if (fileId.isBlank()) return null
+        return runCatching {
+            runBlocking(Dispatchers.IO) {
+                DriveGeneratedLibraryClient.withDriveToken(applicationContext) { accessToken ->
+                    if (!isFull) {
+                        freshDriveThumbCache[fileId]?.let { cachedLink ->
+                            val sized = cachedLink.replace(Regex("""=s\d+$"""), "=s$maxSize")
+                            fetchRemoteImageBytes(sized)?.let { return@withDriveToken it }
+                        }
+                        val metaUrl = "https://www.googleapis.com/drive/v3/files/$fileId?fields=thumbnailLink"
+                        val metaBytes = fetchRemoteImageBytes(metaUrl, accessToken)
+                        if (metaBytes != null) {
+                            val link = runCatching {
+                                JSONObject(String(metaBytes, Charsets.UTF_8)).optString("thumbnailLink", "").trim()
+                            }.getOrDefault("")
+                            if (link.isNotBlank()) {
+                                freshDriveThumbCache[fileId] = link
+                                val sized = link.replace(Regex("""=s\d+$"""), "=s$maxSize")
+                                fetchRemoteImageBytes(sized)?.let { return@withDriveToken it }
+                            }
+                        }
+                    } else {
+                        freshDriveThumbCache[fileId]?.let { cachedLink ->
+                            val hi = cachedLink.replace(Regex("""=s\d+$"""), "=s1600")
+                            fetchRemoteImageBytes(hi)?.let { return@withDriveToken it }
+                        }
+                    }
+                    fetchRemoteImageBytes("https://www.googleapis.com/drive/v3/files/$fileId?alt=media", accessToken)
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun serveGeneratedImage(uri: Uri, isFull: Boolean): WebResourceResponse {
+        val rawUrl = uri.getQueryParameter("url").orEmpty().trim()
+        val explicitFileId = uri.getQueryParameter("fileId").orEmpty().trim()
+        val maxSize = (uri.getQueryParameter("max")?.toIntOrNull() ?: if (isFull) 1600 else 420).coerceIn(120, 2048)
+        val fileId = extractDriveFileId(rawUrl, explicitFileId)
+        if (rawUrl.isBlank() && fileId.isBlank()) return emptyNotFound()
+
+        return try {
+            // 1. Local SAF / file URI
+            if (rawUrl.startsWith("content://") || rawUrl.startsWith("file://")) {
+                val parsed = Uri.parse(rawUrl)
+                if (!isFull) {
+                    return decodeUriThumbCached(parsed, maxSize)
+                }
+                val stream = openImageStream(parsed) ?: return emptyNotFound()
+                val mime = contentResolver.getType(parsed)?.takeIf { it.startsWith("image/") } ?: "image/png"
+                return WebResourceResponse(mime, null, stream)
+            }
+
+            // 2. Memory cache for thumbnails
+            val rawKey = "genimg|$rawUrl|$fileId|$maxSize|$isFull"
             val digest = MessageDigest.getInstance("MD5").digest(rawKey.toByteArray(Charsets.UTF_8))
             val sb = StringBuilder(digest.size * 2)
             for (b in digest) sb.append(String.format(Locale.US, "%02x", b))
             val cacheKey = sb.toString()
+            if (!isFull) {
+                thumbMemCache.get(cacheKey)?.let { return jpegResponse(it) }
+                // Check existing local disk cache first
+                if (rawUrl.isNotBlank()) {
+                    ThumbnailLocalCache.existingLibrary(applicationContext, rawUrl)?.let { localUri ->
+                        return decodeUriThumbCached(localUri, maxSize)
+                    }
+                }
+            }
 
-            thumbMemCache.get(cacheKey)?.let { return jpegResponse(it) }
+            // 3. Direct HTTP fetch (strip #drive-thumb/... fragment)
+            val cleanBase = rawUrl.substringBefore("#").trim()
+            val resolvedUrl = if (cleanBase.startsWith("/")) {
+                GenerationAgentClient.absoluteUrl(applicationContext, cleanBase)
+            } else {
+                cleanBase
+            }
+            var bytes: ByteArray? = null
+            if (resolvedUrl.startsWith("http://") || resolvedUrl.startsWith("https://")) {
+                val isDriveMediaApi = resolvedUrl.contains("googleapis.com/drive/v3/files/")
+                if (!isDriveMediaApi) {
+                    val fetchUrl = if (isFull && resolvedUrl.contains("googleusercontent.com")) {
+                        resolvedUrl.replace(Regex("""=s\d+$"""), "=s1600")
+                    } else {
+                        resolvedUrl
+                    }
+                    bytes = fetchRemoteImageBytes(fetchUrl)
+                }
+            }
 
-            val bmp = Glide.with(applicationContext)
-                .asBitmap()
-                .load(rawUrl)
-                .submit(maxSize, maxSize)
-                .get()
+            // 4. Drive OAuth fallback when thumbnailLink expired or Drive API URL
+            if (bytes == null && fileId.isNotBlank()) {
+                bytes = fetchFreshDriveImageBytes(fileId, maxSize, isFull)
+            }
+            if (bytes == null || bytes.isEmpty()) return emptyNotFound()
+
+            if (isFull) {
+                val isJpeg = bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
+                val mime = if (isJpeg) "image/jpeg" else "image/png"
+                return WebResourceResponse(mime, null, ByteArrayInputStream(bytes))
+            }
+
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+            val w = boundsOpts.outWidth
+            val h = boundsOpts.outHeight
+            if (w <= 0 || h <= 0) return emptyNotFound()
+            var sample = 1
+            while ((w / sample) > maxSize * 2 || (h / sample) > maxSize * 2) sample *= 2
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return emptyNotFound()
             val baos = ByteArrayOutputStream()
             bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-            val bytes = baos.toByteArray()
-            thumbMemCache.put(cacheKey, bytes)
-            jpegResponse(bytes)
+            bmp.recycle()
+            val outBytes = baos.toByteArray()
+            thumbMemCache.put(cacheKey, outBytes)
+            jpegResponse(outBytes)
         } catch (_: Exception) {
             emptyNotFound()
         }
@@ -1741,43 +1885,277 @@ class VisualThemeActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun refreshGeneratedFolders() {
-            lifecycleScope.launch {
-                runCatching { DriveGeneratedLibraryClient.fetchFolders(this@VisualThemeActivity) }
-                    .onSuccess { fetched ->
-                        getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
-                            .putString(
-                                GeneratedFolderCachePolicy.KEY,
-                                GeneratedFolderCachePolicy.encode(
-                                    fetched.map { GeneratedFolderCachePolicy.Entry(it.date, it.count, it.thumbnailUrl) }
-                                )
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    val fetched = DriveGeneratedLibraryClient.fetchFolders(this@VisualThemeActivity)
+                    getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                        .putString(
+                            GeneratedFolderCachePolicy.KEY,
+                            GeneratedFolderCachePolicy.encode(
+                                fetched.map { GeneratedFolderCachePolicy.Entry(it.date, it.count, it.thumbnailUrl) }
                             )
-                            .apply()
-                    }
-                notifyBuilderUpdated("generated_folders")
+                        )
+                        .apply()
+                } catch (_: Exception) {
+                    // ignore; keep cached folders
+                } finally {
+                    notifyBuilderUpdated("generated_folders")
+                }
             }
         }
 
         @JavascriptInterface
         fun openGeneratedDateFolder(remoteDate: String, folderUri: String, displayName: String) {
-            runOnUiThread {
-                val cleanRemote = remoteDate.trim().takeIf { it.isNotEmpty() }
-                val cleanLocal = folderUri.trim().takeIf { it.isNotEmpty() }
-                if (cleanRemote == null && cleanLocal == null) {
-                    openGeneratedViewer()
-                    return@runOnUiThread
+            // Kept for backwards compatibility; Prism v4.2 uses loadGeneratedDateImages inline instead.
+            loadGeneratedDateImages(remoteDate, folderUri, "")
+        }
+
+        @JavascriptInterface
+        fun loadGeneratedDateImages(remoteDate: String, folderUri: String, pageToken: String) {
+            val cleanRemote = remoteDate.trim()
+            val cleanLocal = folderUri.trim()
+            val cleanCursor = pageToken.trim().takeIf { it.isNotEmpty() }
+            lifecycleScope.launch(Dispatchers.IO) {
+                val root = JSONObject()
+                root.put("date", cleanRemote)
+                root.put("folderUri", cleanLocal)
+                root.put("append", cleanCursor != null)
+                root.put("nextPageToken", "")
+                root.put("error", "")
+                val itemsArr = JSONArray()
+                try {
+                    PromptCardManager.loadCards(this@VisualThemeActivity)
+                    val roster = PromptCardManager.promptCards.map {
+                        GeneratedImagePresetPolicy.InferableCard(
+                            id = it.id,
+                            appliedTags = it.appliedTags.toSet(),
+                            mainPrompt = it.mainPrompt,
+                            useIndividualRandomizer = it.useIndividualRandomizer
+                        )
+                    }
+                    if (cleanRemote.isNotEmpty()) {
+                        val page = DriveGeneratedLibraryClient.fetchImagePage(
+                            this@VisualThemeActivity,
+                            cleanRemote,
+                            cleanCursor
+                        )
+                        val savedKeys = runCatching {
+                            GeneratedSavedImages.keys(this@VisualThemeActivity, cleanRemote)
+                        }.getOrDefault(emptySet())
+
+                        page.images.forEach { img ->
+                            loadedGeneratedImages[img.url] = img
+                            val fileId = extractDriveFileId(img.url, extractDriveFileId(img.thumbnailUrl, ""))
+                            val source = GeneratedImagePresetPolicy.sourceFrom(
+                                storedCards = img.cardStates,
+                                imageTags = img.tags.toSet(),
+                                roster = roster,
+                                width = img.width,
+                                height = img.height,
+                                steps = img.steps,
+                                sampler = img.sampler,
+                                thumbnail = img.thumbnailUrl,
+                                prompt = img.prompt,
+                                randomPickedIds = img.randomPickedIds,
+                                randomEnabledCategories = img.randomEnabledCategories
+                            )
+                            val isSaved = runCatching {
+                                GeneratedSavedPolicy.isSaved(img.url, savedKeys)
+                            }.getOrDefault(false)
+                            itemsArr.put(JSONObject().apply {
+                                put("name", img.name)
+                                put("uri", img.url)
+                                put("fileId", fileId)
+                                put("thumbnailUrl", img.thumbnailUrl)
+                                put("createdAt", img.createdAt)
+                                put("date", cleanRemote)
+                                put("prompt", img.prompt ?: "")
+                                put("negativePrompt", img.negativePrompt ?: "")
+                                put("width", img.width ?: 0)
+                                put("height", img.height ?: 0)
+                                put("steps", img.steps ?: 0)
+                                put("sampler", img.sampler ?: "")
+                                put("seed", img.seed ?: -1L)
+                                put("isSaved", isSaved)
+                                put("canRestoreCards", source != null)
+                                put("hasRandomizer", source?.hasRandomizerChoice == true)
+                                put("cardCount", source?.cardStates?.size ?: 0)
+                            })
+                        }
+                        root.put("nextPageToken", page.nextCursor ?: "")
+                    } else if (cleanLocal.isNotEmpty()) {
+                        val doc = DocumentFile.fromTreeUri(this@VisualThemeActivity, Uri.parse(cleanLocal))
+                        val files = doc?.listFiles()
+                            ?.filter { it.isFile && (it.type?.startsWith("image/") == true || it.name?.lowercase(Locale.US)?.let { n -> n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".webp") } == true) }
+                            ?.sortedByDescending { it.lastModified() }
+                            .orEmpty()
+                        files.forEach { f ->
+                            val uriStr = f.uri.toString()
+                            val source = runCatching {
+                                GeneratedImagePresetFactory.resolveSource(this@VisualThemeActivity, f.uri)
+                            }.getOrNull()
+                            val draft = runCatching {
+                                GeneratedImageDraftStore.get(this@VisualThemeActivity, GeneratedImageDraftStore.keyFor(f.uri))
+                            }.getOrNull()
+                            itemsArr.put(JSONObject().apply {
+                                put("name", f.name ?: "image")
+                                put("uri", uriStr)
+                                put("fileId", "")
+                                put("thumbnailUrl", uriStr)
+                                put("createdAt", "")
+                                put("date", doc?.name ?: "")
+                                put("prompt", draft?.prompt ?: "")
+                                put("negativePrompt", "")
+                                put("width", draft?.width ?: 0)
+                                put("height", draft?.height ?: 0)
+                                put("steps", draft?.steps ?: 0)
+                                put("sampler", draft?.sampler ?: "")
+                                put("seed", -1L)
+                                put("isSaved", true)
+                                put("canRestoreCards", source != null)
+                                put("hasRandomizer", source?.hasRandomizerChoice == true)
+                                put("cardCount", source?.cardStates?.size ?: 0)
+                            })
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    root.put("error", e.message ?: "画像の読み込みに失敗しました")
                 }
-                val title = displayName.trim().ifEmpty { cleanRemote ?: "生成" }
-                startActivity(Intent(this@VisualThemeActivity, AlbumDetailActivity::class.java).apply {
-                    putExtra("ALBUM_NAME", "生成: $title")
-                    putExtra("FROM_GENERATED_FOLDER_PICKER", true)
-                    putExtra("REMOTE_GENERATED", cleanRemote != null)
-                    putExtra("PAGED_GENERATED", cleanRemote != null)
-                    cleanRemote?.let { putExtra("REMOTE_DATE", it) }
-                    cleanLocal?.let { putExtra("FOLDER_URI", it) }
-                    putStringArrayListExtra("VIRTUAL_ALBUM_URIS", ArrayList())
-                })
+                root.put("items", itemsArr)
+                lastGeneratedPageJson = root.toString()
+                notifyBuilderUpdated("generated_images")
             }
         }
+
+        @JavascriptInterface
+        fun getGeneratedDateImagesJson(): String = lastGeneratedPageJson
+
+        @JavascriptInterface
+        fun applyGeneratedImageCards(imageUri: String, mode: String): String {
+            return try {
+                PromptCardManager.loadCards(this@VisualThemeActivity)
+                val roster = PromptCardManager.promptCards.map {
+                    GeneratedImagePresetPolicy.InferableCard(
+                        id = it.id,
+                        appliedTags = it.appliedTags.toSet(),
+                        mainPrompt = it.mainPrompt,
+                        useIndividualRandomizer = it.useIndividualRandomizer
+                    )
+                }
+                val cachedImg = loadedGeneratedImages[imageUri]
+                val source = if (cachedImg != null) {
+                    GeneratedImagePresetPolicy.sourceFrom(
+                        storedCards = cachedImg.cardStates,
+                        imageTags = cachedImg.tags.toSet(),
+                        roster = roster,
+                        width = cachedImg.width,
+                        height = cachedImg.height,
+                        steps = cachedImg.steps,
+                        sampler = cachedImg.sampler,
+                        thumbnail = cachedImg.thumbnailUrl,
+                        prompt = cachedImg.prompt,
+                        randomPickedIds = cachedImg.randomPickedIds,
+                        randomEnabledCategories = cachedImg.randomEnabledCategories
+                    )
+                } else {
+                    GeneratedImagePresetFactory.resolveSource(this@VisualThemeActivity, Uri.parse(imageUri))
+                }
+
+                if (source == null) {
+                    return JSONObject().apply {
+                        put("status", "missing")
+                        put("message", BuilderCardSetApplyPolicy.MISSING_CARDS)
+                    }.toString()
+                }
+
+                if (mode == "auto" && source.hasRandomizerChoice) {
+                    return JSONObject().apply {
+                        put("status", "choose_mode")
+                        put("cardCount", source.cardStates.size)
+                        put("randomCatCount", source.randomEnabledCategories.size)
+                    }.toString()
+                }
+
+                val applyMode = if (mode == "keep_randomizer") {
+                    GeneratedImagePresetPolicy.FromImageMode.KEEP_RANDOMIZER
+                } else {
+                    GeneratedImagePresetPolicy.FromImageMode.INDIVIDUAL_CARDS
+                }
+                val available = PromptCardManager.promptCards.mapTo(mutableSetOf()) { it.id }
+                val selection = BuilderCardSetApplyPolicy.selectionFor(source, applyMode, available)
+                val randomCategories = BuilderCardSetApplyPolicy.randomCategoriesFor(source, applyMode)
+                if (selection.isEmpty() && randomCategories.isEmpty()) {
+                    return JSONObject().apply {
+                        put("status", "empty")
+                        put("message", BuilderCardSetApplyPolicy.EMPTY_CARDS)
+                    }.toString()
+                }
+
+                PromptCardManager.selectionLevels.clear()
+                selection.forEach { (id, lv) ->
+                    if (lv > 0) PromptCardManager.selectionLevels[id] = lv.coerceIn(1, 3)
+                }
+                PromptCardManager.randomEnabledCategories.clear()
+                PromptCardManager.randomEnabledCategories.addAll(randomCategories)
+                PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
+
+                val resolution = BuilderCardSetApplyPolicy.resolutionFor(source)
+                if (resolution != null) {
+                    getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                        .putInt("gen_width", resolution.first)
+                        .putInt("gen_height", resolution.second)
+                        .apply()
+                }
+
+                notifyBuilderUpdated("cards_restored")
+                val label = BuilderCardSetApplyPolicy.appliedLabel(selection.size, randomCategories, resolution)
+                JSONObject().apply {
+                    put("status", "ok")
+                    put("message", label)
+                    put("cardCount", selection.size)
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("status", "error")
+                    put("message", e.message ?: "復元に失敗しました")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadGeneratedImage(imageUri: String, date: String) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val res = JSONObject().apply {
+                    put("type", "download")
+                    put("uri", imageUri)
+                }
+                try {
+                    val saved = GeneratedImageDeviceStore.save(
+                        this@VisualThemeActivity,
+                        Uri.parse(imageUri),
+                        date.ifBlank { "downloaded" }
+                    )
+                    if (saved != null) {
+                        res.put("ok", true)
+                        res.put("addedToLibrary", saved.addedToLibrary)
+                        res.put("message", if (saved.addedToLibrary) "端末へ保存し、全画像に追加しました" else "端末へ保存しました")
+                    } else {
+                        res.put("ok", false)
+                        res.put("message", "保存できませんでした。保存先設定を確認してください")
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    res.put("ok", false)
+                    res.put("message", e.message ?: "保存に失敗しました")
+                }
+                lastGeneratedActionJson = res.toString()
+                notifyBuilderUpdated("generated_action")
+            }
+        }
+
+        @JavascriptInterface
+        fun getLastGeneratedActionJson(): String = lastGeneratedActionJson
 
         @JavascriptInterface
         fun openGenerationProgress() {

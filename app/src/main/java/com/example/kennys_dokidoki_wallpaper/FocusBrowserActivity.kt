@@ -2498,6 +2498,7 @@ class FocusBrowserActivity : AppCompatActivity() {
         CHECKING,
         NOT_SAVED,
         SAVED_PARTIAL,
+        SAVED_UNVERIFIED,
         SAVED_FULL
     }
 
@@ -4608,6 +4609,8 @@ class FocusBrowserActivity : AppCompatActivity() {
             if (!durationSec.isFinite() || durationSec <= 1.0) return
             val durMs = (durationSec * 1000.0).toLong()
             handler.post {
+                val curUrl = if (::webView.isInitialized) webView.url else null
+                rememberPageDurationForUrl(curUrl, durMs)
                 if (durMs > embeddedVideoDurationMs) {
                     embeddedVideoDurationMs = durMs
                     val prev = lastSavedCheckResult
@@ -4647,7 +4650,8 @@ class FocusBrowserActivity : AppCompatActivity() {
                 if (FocusVideoRecordService.isRecording) {
                     FocusVideoRecordService.requestStop(
                         this@FocusBrowserActivity,
-                        "動画の再生終了を検知して自動保存しました"
+                        "動画の再生終了を検知して自動保存しました",
+                        completedNaturally = true
                     )
                 }
             }
@@ -4688,6 +4692,16 @@ class FocusBrowserActivity : AppCompatActivity() {
             putExtra(FocusVideoRecordService.EXTRA_SAVE_FOLDER_LABEL, FocusDetoxStore.getRecordSaveFolderLabel(this@FocusBrowserActivity))
             putExtra(FocusVideoRecordService.EXTRA_IMMEDIATE_START, crop.immediateStart)
             putExtra(FocusVideoRecordService.EXTRA_DISABLE_LEADING_TRIM, crop.disableLeadingTrim)
+        }
+        val recordingPageUrlSnapshot = if (::webView.isInitialized) webView.url else null
+        FocusVideoRecordService.onRecordingSaved = { savedFileName, completedNaturally ->
+            rememberRecordingCompletion(savedFileName, recordingPageUrlSnapshot, completedNaturally)
+            if (embeddedVideoDurationMs > 1_000L) {
+                rememberPageDurationForUrl(recordingPageUrlSnapshot, embeddedVideoDurationMs)
+            }
+            handler.post {
+                refreshSavedVideoStatus(force = true)
+            }
         }
         FocusVideoRecordService.onRecordingGateOpening = {
             handler.post {
@@ -6080,7 +6094,8 @@ class FocusBrowserActivity : AppCompatActivity() {
                 if (FocusVideoRecordService.isRecording) {
                     FocusVideoRecordService.requestStop(
                         this@FocusBrowserActivity,
-                        "専用プレーヤーの再生終了を検知して自動保存しました"
+                        "専用プレーヤーの再生終了を検知して自動保存しました",
+                        completedNaturally = true
                     )
                 }
             }
@@ -8246,6 +8261,12 @@ class FocusBrowserActivity : AppCompatActivity() {
                 mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_AMBER)
                 setTextViewLeadingSvg(mediaBadgeBtn, SvgIcon.ALERT_TRIANGLE, AppleMusicSettingsUi.COLOR_AMBER, sizeDp = 13, gapDp = 4)
             }
+            SavedCheckStatus.SAVED_UNVERIFIED -> {
+                mediaBadgeBtn.text = "$count"
+                mediaBadgeBtn.background = pillBg(0x2838BDF8, 10f, 0x8838BDF8.toInt())
+                mediaBadgeBtn.setTextColor(AppleMusicSettingsUi.COLOR_BLUE)
+                setTextViewLeadingSvg(mediaBadgeBtn, SvgIcon.FILM, AppleMusicSettingsUi.COLOR_BLUE, sizeDp = 13, gapDp = 4)
+            }
             else -> {
                 mediaBadgeBtn.text = "$count"
                 if (count > 0) {
@@ -8332,23 +8353,89 @@ class FocusBrowserActivity : AppCompatActivity() {
         return false
     }
 
-    private fun classifySavedStatus(matches: List<SavedVideoMatch>, pageDurationMs: Long): SavedCheckStatus {
-        if (matches.isEmpty()) return SavedCheckStatus.NOT_SAVED
-        val longest = matches.maxOfOrNull { it.durationMs } ?: 0L
+    private fun savedMetaPrefs(): android.content.SharedPreferences =
+        getSharedPreferences("lunar_browser_saved_meta", MODE_PRIVATE)
+
+    private fun normalizeSavedMetaUrlKey(rawUrl: String?): String {
+        val u = rawUrl?.trim().orEmpty()
+        if (u.isBlank()) return ""
+        return runCatching {
+            val uri = Uri.parse(u)
+            val host = uri.host?.lowercase(Locale.US).orEmpty()
+            val path = uri.path.orEmpty().trimEnd('/')
+            val query = uri.query?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
+            if (host.isBlank()) "" else "$host$path$query"
+        }.getOrDefault("")
+    }
+
+    private fun rememberPageDurationForUrl(rawUrl: String?, durMs: Long) {
+        if (durMs <= 1_000L || durMs >= 86_400_000L) return
+        val key = normalizeSavedMetaUrlKey(rawUrl)
+        if (key.isBlank()) return
+        val prefs = savedMetaPrefs()
+        val prev = prefs.getLong("dur|$key", 0L)
+        if (durMs > prev) {
+            prefs.edit().putLong("dur|$key", durMs).apply()
+        }
+    }
+
+    private fun getRememberedPageDurationForUrl(rawUrl: String?): Long {
+        val key = normalizeSavedMetaUrlKey(rawUrl)
+        if (key.isBlank()) return 0L
+        return savedMetaPrefs().getLong("dur|$key", 0L)
+    }
+
+    private fun rememberRecordingCompletion(savedFileName: String, rawUrl: String?, completedNaturally: Boolean) {
+        val prefs = savedMetaPrefs()
+        val state = if (completedNaturally) "COMPLETE" else "MANUAL_STOP"
+        val editor = prefs.edit()
+        val cleanName = savedFileName.trim().lowercase(Locale.US)
+        if (cleanName.isNotBlank()) {
+            editor.putString("rec|$cleanName", state)
+        }
+        val urlKey = normalizeSavedMetaUrlKey(rawUrl)
+        if (urlKey.isNotBlank()) {
+            editor.putString("url_status|$urlKey", state)
+        }
+        editor.apply()
+    }
+
+    private fun getRecordedCompletionState(displayName: String): String {
+        val cleanName = displayName.trim().lowercase(Locale.US)
+        if (cleanName.isBlank()) return ""
+        return savedMetaPrefs().getString("rec|$cleanName", "").orEmpty()
+    }
+
+    private fun classifySingleSavedVideo(m: SavedVideoMatch, pageDurationMs: Long): SavedCheckStatus {
+        val recState = getRecordedCompletionState(m.displayName)
         if (pageDurationMs > 1_000L) {
-            // 本編の長さが分かっている場合は 80% 以上保存されていれば完全版、未満なら短尺／テスト動画扱い
-            return if (longest >= (pageDurationMs * 0.80).toLong()) {
+            // 本編の総尺が確定している場合は 90% 以上で完全版、未満なら途中録画／短尺扱い
+            return if (m.durationMs >= (pageDurationMs * 0.90).toLong()) {
                 SavedCheckStatus.SAVED_FULL
             } else {
                 SavedCheckStatus.SAVED_PARTIAL
             }
         }
-        // 本編の長さがまだ不明な場合：3分未満はテスト録画の可能性が高いため警告表示
-        return if (longest in 1L..179_999L) {
-            SavedCheckStatus.SAVED_PARTIAL
-        } else {
-            SavedCheckStatus.SAVED_FULL
+        // 本編総尺が未取得の場合：手動停止や3分未満は途中録画扱い。完走履歴があれば完全版、履歴なしは「尺未確認」
+        return when {
+            recState == "MANUAL_STOP" -> SavedCheckStatus.SAVED_PARTIAL
+            m.durationMs in 1L..179_999L -> SavedCheckStatus.SAVED_PARTIAL
+            recState == "COMPLETE" -> SavedCheckStatus.SAVED_FULL
+            else -> SavedCheckStatus.SAVED_UNVERIFIED
         }
+    }
+
+    private fun classifySavedStatus(matches: List<SavedVideoMatch>, pageDurationMs: Long): SavedCheckStatus {
+        if (matches.isEmpty()) return SavedCheckStatus.NOT_SAVED
+        var hasUnverified = false
+        for (m in matches) {
+            when (classifySingleSavedVideo(m, pageDurationMs)) {
+                SavedCheckStatus.SAVED_FULL -> return SavedCheckStatus.SAVED_FULL
+                SavedCheckStatus.SAVED_UNVERIFIED -> hasUnverified = true
+                else -> {}
+            }
+        }
+        return if (hasUnverified) SavedCheckStatus.SAVED_UNVERIFIED else SavedCheckStatus.SAVED_PARTIAL
     }
 
     private fun probeVideoDurationMs(uri: Uri): Long {
@@ -8397,7 +8484,11 @@ class FocusBrowserActivity : AppCompatActivity() {
         if (savedCheckInFlight && !force) return
         savedCheckInFlight = true
         lastSavedCheckKey = key
-        val pageDurSnapshot = embeddedVideoDurationMs
+        val rememberedUrlDur = getRememberedPageDurationForUrl(webView.url)
+        if (rememberedUrlDur > embeddedVideoDurationMs) {
+            embeddedVideoDurationMs = rememberedUrlDur
+        }
+        val pageDurSnapshot = maxOf(embeddedVideoDurationMs, rememberedUrlDur)
 
         Thread {
             val found = ArrayList<SavedVideoMatch>()
@@ -8699,14 +8790,26 @@ class FocusBrowserActivity : AppCompatActivity() {
         val shortMatches = ArrayList<SavedVideoMatch>()
         result.matches.forEachIndexed { idx, m ->
             val mb = String.format(Locale.US, "%.1fMB", m.sizeBytes.toDouble() / (1024.0 * 1024.0))
-            val isFull = if (result.pageDurationMs > 1_000L) {
-                m.durationMs >= (result.pageDurationMs * 0.80).toLong()
-            } else {
-                m.durationMs >= 180_000L
+            val itemStatus = classifySingleSavedVideo(m, result.pageDurationMs)
+            val recState = getRecordedCompletionState(m.displayName)
+            if (itemStatus == SavedCheckStatus.SAVED_PARTIAL) shortMatches.add(m)
+            val pctStr = if (result.pageDurationMs > 1_000L && m.durationMs > 0L) {
+                " (${((m.durationMs.toDouble() / result.pageDurationMs.toDouble()) * 100.0).toInt().coerceIn(0, 100)}%)"
+            } else ""
+            val tag = when (itemStatus) {
+                SavedCheckStatus.SAVED_FULL -> if (result.pageDurationMs > 1_000L) "完全版$pctStr" else "完全版(完走済)"
+                SavedCheckStatus.SAVED_UNVERIFIED -> "尺未確認"
+                else -> when {
+                    result.pageDurationMs > 1_000L -> "途中録画$pctStr"
+                    recState == "MANUAL_STOP" -> "途中録画(手動停止)"
+                    else -> "短尺/テスト?"
+                }
             }
-            if (!isFull) shortMatches.add(m)
-            val tag = if (isFull) "完全版" else "短尺/テスト?"
-            val accent = if (isFull) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_AMBER
+            val accent = when (itemStatus) {
+                SavedCheckStatus.SAVED_FULL -> AppleMusicSettingsUi.COLOR_GREEN
+                SavedCheckStatus.SAVED_UNVERIFIED -> AppleMusicSettingsUi.COLOR_BLUE
+                else -> AppleMusicSettingsUi.COLOR_AMBER
+            }
 
             val openVideo = {
                 runCatching {
@@ -8741,7 +8844,11 @@ class FocusBrowserActivity : AppCompatActivity() {
                 ellipsize = TextUtils.TruncateAt.END
                 setTextViewLeadingSvg(
                     this,
-                    if (isFull) SvgIcon.CHECK_CIRCLE else SvgIcon.ALERT_TRIANGLE,
+                    when (itemStatus) {
+                        SavedCheckStatus.SAVED_FULL -> SvgIcon.CHECK_CIRCLE
+                        SavedCheckStatus.SAVED_UNVERIFIED -> SvgIcon.FILM
+                        else -> SvgIcon.ALERT_TRIANGLE
+                    },
                     accent,
                     sizeDp = 16,
                     gapDp = 6
@@ -8818,11 +8925,13 @@ class FocusBrowserActivity : AppCompatActivity() {
 
         val statusTitle = when (result.status) {
             SavedCheckStatus.SAVED_FULL -> "保存済み（完全版あり）"
-            SavedCheckStatus.SAVED_PARTIAL -> "短尺・テスト動画のみ（本編未保存の可能性）"
+            SavedCheckStatus.SAVED_UNVERIFIED -> "保存済み（本編尺が未確認）"
+            SavedCheckStatus.SAVED_PARTIAL -> "途中録画・短尺のみ（本編未完走）"
             else -> "未保存"
         }
         val statusIcon = when (result.status) {
             SavedCheckStatus.SAVED_FULL -> createSvgDrawable(SvgIcon.CHECK_CIRCLE, AppleMusicSettingsUi.COLOR_GREEN, sizeDp = 20)
+            SavedCheckStatus.SAVED_UNVERIFIED -> createSvgDrawable(SvgIcon.FILM, AppleMusicSettingsUi.COLOR_BLUE, sizeDp = 20)
             SavedCheckStatus.SAVED_PARTIAL -> createSvgDrawable(SvgIcon.ALERT_TRIANGLE, AppleMusicSettingsUi.COLOR_AMBER, sizeDp = 20)
             else -> createSvgDrawable(SvgIcon.CIRCLE_EMPTY, AppleMusicSettingsUi.COLOR_TEXT_SECONDARY, sizeDp = 20)
         }
@@ -8859,12 +8968,27 @@ class FocusBrowserActivity : AppCompatActivity() {
                     onClick = { showSavedVideoDetailsDialog(res) }
                 )
             }
+            SavedCheckStatus.SAVED_UNVERIFIED -> {
+                val best = res.matches.firstOrNull()
+                val mb = if (best != null) String.format(Locale.US, "%.1fMB", best.sizeBytes.toDouble() / (1024.0 * 1024.0)) else ""
+                AppleMenuItem(
+                    title = "保存済み（尺未確認 ${formatDurationCompact(best?.durationMs ?: 0L)}）",
+                    subtitle = "本編尺が未取得のため完全版判定を保留中 ($mb) ・ 再生すると自動判定",
+                    badge = "未確認",
+                    accentColor = AppleMusicSettingsUi.COLOR_BLUE,
+                    icon = createSvgDrawable(SvgIcon.FILM, AppleMusicSettingsUi.COLOR_BLUE, sizeDp = 18),
+                    onClick = { showSavedVideoDetailsDialog(res) }
+                )
+            }
             SavedCheckStatus.SAVED_PARTIAL -> {
                 val best = res.matches.firstOrNull()
+                val pctSuffix = if (pageDur > 1_000L && best != null && best.durationMs > 0L) {
+                    " / ${((best.durationMs.toDouble() / pageDur.toDouble()) * 100.0).toInt().coerceIn(0, 100)}%"
+                } else ""
                 AppleMenuItem(
-                    title = "短尺/テストのみ（${formatDurationCompact(best?.durationMs ?: 0L)}）",
-                    subtitle = "本編が未保存の可能性があります (${res.matches.size}件$pageDurSuffix) ・ タップで詳細",
-                    badge = "SHORT",
+                    title = "途中録画/短尺のみ（${formatDurationCompact(best?.durationMs ?: 0L)}$pctSuffix）",
+                    subtitle = "本編が未完走の可能性があります (${res.matches.size}件$pageDurSuffix) ・ タップで詳細",
+                    badge = "PARTIAL",
                     accentColor = AppleMusicSettingsUi.COLOR_AMBER,
                     icon = createSvgDrawable(SvgIcon.ALERT_TRIANGLE, AppleMusicSettingsUi.COLOR_AMBER, sizeDp = 18),
                     onClick = { showSavedVideoDetailsDialog(res) }
