@@ -2933,6 +2933,34 @@ class VisualThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun updatePromptCardContent(
+            cardId: String,
+            label: String,
+            mainPrompt: String,
+            negativePrompt: String
+        ): String {
+            val cleanId = cardId.trim()
+            if (cleanId.isEmpty()) {
+                return JSONObject().put("status", "error").put("message", "カードIDが指定されていません").toString()
+            }
+            PromptCardManager.loadCards(this@VisualThemeActivity)
+            val card = PromptCardManager.promptCards.firstOrNull { it.id == cleanId }
+                ?: return JSONObject().put("status", "error").put("message", "対象のカードが見つかりません").toString()
+            val cleanLabel = label.trim()
+            if (cleanLabel.isNotEmpty()) {
+                card.label = cleanLabel
+            }
+            card.mainPrompt = mainPrompt
+            card.negativePrompt = negativePrompt
+            PromptCardManager.saveCards(this@VisualThemeActivity)
+            return JSONObject()
+                .put("status", "ok")
+                .put("cardId", card.id)
+                .put("label", card.label)
+                .toString()
+        }
+
+        @JavascriptInterface
         fun duplicatePromptCard(cardId: String): String {
             val cleanId = cardId.trim()
             if (cleanId.isEmpty()) {
