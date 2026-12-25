@@ -1,0 +1,68 @@
+{
+  "job_id": "a8c49f8f17ad4d4c9fdd1ce15eb96954",
+  "task_index": 8,
+  "created_at": "2026-12-26T02:15:37.914+09:00",
+  "file": "image/2026-12-26/20261226_020646_039_GEN_a8c49f8f_0009.png",
+  "parameters": {
+    "prompt": "(Vivid-colors, High saturation, Technicolor:1.2), (iridescent glow, iridescent hair-glow:1.6), ((3d style, 3d rendering, game cg, unreal engine style, unity engine style, 3d asset style , japanese 3d game:1.2):1.2), ((artist: quasarcake:0.8),hair intake,eyeshadow,dynamic_outline,detailed close-up,excellent style,exquisite details,concept art,sharp focus,in fashion photography,dynamic_angle,sharp focus,unconventional masterpiece,fashion photography style ,(visual impact:1.4):1.2), (masterpiece, best quality, ultra-detailed:1.2), large frontal view shiny luxurious race car, prominent expansive engine compartment race car, long protruding front race car, glossy race car paint, premium race car body, f1 racetrack background, character standing in front of race car , colored car, (sweating skin, wet skin, damp hair :1.2), (bronze-skin, tanned-skin, healthy tan:1.2), oil skin, oily skin, sun-oil skin, sun-oily skin, shiny skin, glistening skin, Stuffy skin , very-Stuffy skin, Stuffy steam effects , Stuffy steam effects from armpits, looking at viewer , looking at me, night, evening,soft , low light,\r\n, (one leg raised pose, single leg up pose:1.2), <lora:Umamusume_in_game_style_3D_ILL-v2:0.4>, ummsmingame, ((colorful race queen one-piece high-leg leotard, shiny strapless connected top and bottom, high cut leg, bare neck, exposed collarbone, glossy material, form-fitting, sponsor logos on colorful race queen suit, colorful thigh-high stockings, colorful gloves : 1.4):1.2), (armpit hair, pubic hair:1.2), (Big butt, big hip ,large butt :1.4), ((muscular body, sexy muscular body, perfect muscular physique, erotic muscular body : 1.6):1.6), (thick healthy female body, plump healthy woman, curvaceous healthy female figure:1.6), ((large body, huge body, massive physique  ):1.2), Wink , doing wink , closed-eye, from above, high angle, high viewpoint, , random pose, dynamic pose, expressive pose, unique pose\r\n, (armpits, underarm , sweat on armpits , rising both-arms, show both armpits,hands on head, hands clasped behind head, arms-up :1.2), <lora:Curren Chan in game style 3D ILL-v2:1>, mmsmingame,curren chan \\(umamusume\\), big breasts,, tears, joy , crying",
+    "negative_prompt": "(Alphabet , Alphabets, Japanese-character, Chinese-character , title, sentence, sentences:1.4), low quality, worst quality, normal quality , water mark ,, dirty car hood, scratched car paint, rust on car, dusty suv, matte car finish,  damaged car exterior, small compact engine compartment race car, white car, dry, perfectly clean, not sweaty\r\n\r\n, pale, freckles, pale skin, fair skin, dry skin, \r\n, daylight, midday, noon, sunrise, morning, , smooth skin, baldness, frail body, slender body, skinny body, Open eyes, from below, looking up, low angle, low viewpoint, standing, simple pose, static, stiff, boring, sadness, anger",
+    "width": 1080,
+    "height": 1920,
+    "steps": 30,
+    "cfg_scale": 7.0,
+    "sampler_name": "Euler a",
+    "seed": 1825843381
+  },
+  "tags": [
+    "レース場",
+    "夜",
+    "レースクィーン",
+    "筋肉質❤",
+    "両腋",
+    "カレンチャン"
+  ],
+  "card_states": {
+    "1766525547168": 2,
+    "1771064478552": 1,
+    "1771651261233": 2,
+    "1771956475621": 2,
+    "q-1": 2,
+    "1771387632237": 1,
+    "1757231275805": 1,
+    "1757457249536": 2,
+    "1766421793909": 1,
+    "1768821389395": 1,
+    "1757295207901": 1,
+    "1757289213754": 1,
+    "1778166246845": 2,
+    "1758528660798": 1,
+    "2d657a58-8431-4505-8314-c947fd28635a": 2,
+    "1759239601734": 2,
+    "1766531786706": 1,
+    "7383287f-3b89-41b2-830c-421f72490b3d": 3,
+    "1775181600476": 3,
+    "1778314020138": 2,
+    "1766496618590": 1,
+    "1757293627212": 1,
+    "1757298223811": 1,
+    "1757212432103": 1,
+    "1758531332493": 1,
+    "1757599571515": 1
+  },
+  "random_picked_ids": [
+    "1766496618590",
+    "1757293627212",
+    "1757298223811",
+    "1757212432103",
+    "1758531332493",
+    "1757599571515"
+  ],
+  "random_categories": [
+    "アクション",
+    "構図",
+    "ポージング",
+    "強調したいボディパーツ",
+    "Lora (キャラクター ウマ娘)",
+    "表情"
+  ]
+}

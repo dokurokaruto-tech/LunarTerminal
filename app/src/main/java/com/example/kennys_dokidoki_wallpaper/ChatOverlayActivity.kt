@@ -9989,6 +9989,31 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         kvFreshnessHandler.removeCallbacks(kvFreshnessTicker)
     }
 
+    private fun isFreeChatModel(modelId: String?): Boolean {
+        val id = modelId?.trim().orEmpty()
+        if (id.isEmpty()) return false
+        if (id.endsWith(":free", ignoreCase = true) ||
+            id.equals("openrouter/free", ignoreCase = true) ||
+            id.endsWith("/free", ignoreCase = true)
+        ) {
+            return true
+        }
+        return openRouterModels.any { it.id.equals(id, ignoreCase = true) && it.isFree }
+    }
+
+    private fun isUsingFreeModelForKvMeter(lastAi: ChatNode?): Boolean {
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val engine = prefs.getString("chat_llm_engine", "CLOUD") ?: "CLOUD"
+        if (engine == "LOCAL") return true
+        val provider = prefs.getString("chat_cloud_provider", "GROK") ?: "GROK"
+        if (provider == "OPENROUTER") {
+            val selectedModel = prefs.getString("chat_openrouter_model", DEFAULT_OPENROUTER_MODEL)
+                ?: DEFAULT_OPENROUTER_MODEL
+            if (isFreeChatModel(selectedModel)) return true
+        }
+        return isFreeChatModel(lastAi?.modelName)
+    }
+
     private fun updateKvFreshnessBar() {
         val container = kvFreshnessContainer ?: return
         val label = kvFreshnessLabel ?: return
@@ -10014,7 +10039,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val summary = ChatKvCacheMonitor.computeSessionSummary(nodes)
         val lastAi = summary.lastAiNode
         val completedMs = lastAi?.completedAtMs
-        if (lastAi == null || completedMs == null) {
+        if (lastAi == null || completedMs == null || isUsingFreeModelForKvMeter(lastAi)) {
             container.visibility = View.GONE
             return
         }
