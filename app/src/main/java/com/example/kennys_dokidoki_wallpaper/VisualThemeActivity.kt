@@ -35,6 +35,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.documentfile.provider.DocumentFile
+import com.bumptech.glide.Glide
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -317,6 +319,7 @@ class VisualThemeActivity : AppCompatActivity() {
                     path == "/full" -> serveOriginalImage(uri)
                     path == "/set-cover" -> serveSetCover(uri)
                     path == "/builder-thumb" -> serveBuilderThumb(uri)
+                    path == "/generated-folder-thumb" -> serveGeneratedFolderThumb(uri)
                     else -> emptyNotFound()
                 }
             }
@@ -498,6 +501,34 @@ class VisualThemeActivity : AppCompatActivity() {
             else -> null
         } ?: return emptyNotFound()
         return decodeUriThumbCached(thumbUri, maxSize)
+    }
+
+    private fun serveGeneratedFolderThumb(uri: Uri): WebResourceResponse {
+        val rawUrl = uri.getQueryParameter("url").orEmpty().trim()
+        val maxSize = (uri.getQueryParameter("max")?.toIntOrNull() ?: 360).coerceIn(120, 640)
+        if (rawUrl.isBlank()) return emptyNotFound()
+        return try {
+            val rawKey = "genfolder|$rawUrl|$maxSize"
+            val digest = MessageDigest.getInstance("MD5").digest(rawKey.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(digest.size * 2)
+            for (b in digest) sb.append(String.format(Locale.US, "%02x", b))
+            val cacheKey = sb.toString()
+
+            thumbMemCache.get(cacheKey)?.let { return jpegResponse(it) }
+
+            val bmp = Glide.with(applicationContext)
+                .asBitmap()
+                .load(rawUrl)
+                .submit(maxSize, maxSize)
+                .get()
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+            val bytes = baos.toByteArray()
+            thumbMemCache.put(cacheKey, bytes)
+            jpegResponse(bytes)
+        } catch (_: Exception) {
+            emptyNotFound()
+        }
     }
 
     private fun decodeUriThumbCached(imageUri: Uri, maxDim: Int): WebResourceResponse {
@@ -1655,6 +1686,96 @@ class VisualThemeActivity : AppCompatActivity() {
         fun openGeneratedViewer() {
             runOnUiThread {
                 startActivity(Intent(this@VisualThemeActivity, GeneratedFolderPickerActivity::class.java))
+            }
+        }
+
+        @JavascriptInterface
+        fun getGeneratedFoldersJson(): String {
+            val today = GenerationPipExpandPolicy.todayDate()
+            val live = GeneratedLibraryLiveUpdate.snapshot.value.folders
+            val remoteEntries = if (live.isNotEmpty()) {
+                live.map { GeneratedFolderCachePolicy.Entry(it.date, it.count, it.thumbnailUrl) }
+            } else {
+                GeneratedFolderCachePolicy.decode(
+                    getSharedPreferences("settings", Context.MODE_PRIVATE)
+                        .getString(GeneratedFolderCachePolicy.KEY, null)
+                )
+            }
+            val remoteDates = remoteEntries.map { it.date }.toSet()
+            val arr = JSONArray()
+            remoteEntries.forEach { entry ->
+                arr.put(JSONObject().apply {
+                    put("date", entry.date)
+                    put("name", entry.date)
+                    put("count", entry.count)
+                    put("thumbnailUrl", entry.thumbnailUrl ?: "")
+                    put("remoteDate", entry.date)
+                    put("folderUri", "")
+                    put("isToday", entry.date == today)
+                })
+            }
+            runCatching {
+                val folderUri = getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    .getString("gen_save_folder_uri", null)?.let(Uri::parse) ?: return@runCatching
+                val root = DocumentFile.fromTreeUri(this@VisualThemeActivity, folderUri)
+                    ?.takeIf { it.exists() } ?: return@runCatching
+                root.listFiles()
+                    .filter { it.isDirectory }
+                    .sortedByDescending { it.name }
+                    .forEach { folder ->
+                        val rawName = folder.name ?: "Unknown"
+                        val dispName = if (rawName in remoteDates) "$rawName (端末)" else rawName
+                        arr.put(JSONObject().apply {
+                            put("date", rawName)
+                            put("name", dispName)
+                            put("count", -1)
+                            put("thumbnailUrl", "")
+                            put("remoteDate", "")
+                            put("folderUri", folder.uri.toString())
+                            put("isToday", rawName == today)
+                        })
+                    }
+            }
+            return arr.toString()
+        }
+
+        @JavascriptInterface
+        fun refreshGeneratedFolders() {
+            lifecycleScope.launch {
+                runCatching { DriveGeneratedLibraryClient.fetchFolders(this@VisualThemeActivity) }
+                    .onSuccess { fetched ->
+                        getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                            .putString(
+                                GeneratedFolderCachePolicy.KEY,
+                                GeneratedFolderCachePolicy.encode(
+                                    fetched.map { GeneratedFolderCachePolicy.Entry(it.date, it.count, it.thumbnailUrl) }
+                                )
+                            )
+                            .apply()
+                    }
+                notifyBuilderUpdated("generated_folders")
+            }
+        }
+
+        @JavascriptInterface
+        fun openGeneratedDateFolder(remoteDate: String, folderUri: String, displayName: String) {
+            runOnUiThread {
+                val cleanRemote = remoteDate.trim().takeIf { it.isNotEmpty() }
+                val cleanLocal = folderUri.trim().takeIf { it.isNotEmpty() }
+                if (cleanRemote == null && cleanLocal == null) {
+                    openGeneratedViewer()
+                    return@runOnUiThread
+                }
+                val title = displayName.trim().ifEmpty { cleanRemote ?: "生成" }
+                startActivity(Intent(this@VisualThemeActivity, AlbumDetailActivity::class.java).apply {
+                    putExtra("ALBUM_NAME", "生成: $title")
+                    putExtra("FROM_GENERATED_FOLDER_PICKER", true)
+                    putExtra("REMOTE_GENERATED", cleanRemote != null)
+                    putExtra("PAGED_GENERATED", cleanRemote != null)
+                    cleanRemote?.let { putExtra("REMOTE_DATE", it) }
+                    cleanLocal?.let { putExtra("FOLDER_URI", it) }
+                    putStringArrayListExtra("VIRTUAL_ALBUM_URIS", ArrayList())
+                })
             }
         }
 

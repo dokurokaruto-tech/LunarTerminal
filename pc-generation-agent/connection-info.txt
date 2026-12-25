@@ -1,0 +1,4 @@
+Android Toolkits PC Generation Agent
+RECOMMENDED_ANDROID_URL=http://192.168.1.45:3001
+SD_API_URL=http://127.0.0.1:7860
+OTHER_ANDROID_URLS=http://172.16.0.1:3001,http://100.77.66.114:3001

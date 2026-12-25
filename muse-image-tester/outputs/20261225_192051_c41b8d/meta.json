@@ -1,0 +1,99 @@
+{
+  "id": "20261225_192051_c41b8d",
+  "api_provider": "openrouter",
+  "created_at": "2026-12-25T19:21:03",
+  "model": "google/gemini-nano-banana-3",
+  "prompt": "A cinematic 3D CGI render photograph featuring the exact same 3D stylized character from the reference image.\nVISUAL & RENDERING FIDELITY:\n- Reproduce the reference's exact 3D CGI rendering engine look (Unreal Engine 5 / Octane Render aesthetic): smooth 3D sculpted forms, zero drawn edges, and surfaces defined purely by light, shadow falloff, and specular reflection.\n- Exact character identity: face shape, luminous glowing purple eyes, short brown bob hair with blue inner tint, pink ear accessories and hairpins, athletic sculpted physique, and glossy blue/magenta metallic bodysuit.\n- Physical material shaders: smooth glossy skin with bright specular highlights and warm subsurface scattering, mirror-like reflective metallic fabrics, and deep rich shadows.\n- Cinema camera optics: dramatic low-angle wide lens perspective, strong rim lighting, and shallow depth of field with creamy optical bokeh background.\n\nSCENE:\nPlace the character at an outdoor racing circuit during golden hour sunset. Dramatic low-angle camera shot with warm sunset light behind her creating intense golden rim lighting along her hair and shoulders, with rich contrast across her front. She raises one fist cheerfully with a bright confident smile, while the grandstand and sky dissolve into soft bokeh.",
+  "script": "A cinematic 3D CGI render photograph featuring the exact same 3D stylized character from the reference image.\nVISUAL & RENDERING FIDELITY:\n- Reproduce the reference's exact 3D CGI rendering engine look (Unreal Engine 5 / Octane Render aesthetic): smooth 3D sculpted forms, zero drawn edges, and surfaces defined purely by light, shadow falloff, and specular reflection.\n- Exact character identity: face shape, luminous glowing purple eyes, short brown bob hair with blue inner tint, pink ear accessories and hairpins, athletic sculpted physique, and glossy blue/magenta metallic bodysuit.\n- Physical material shaders: smooth glossy skin with bright specular highlights and warm subsurface scattering, mirror-like reflective metallic fabrics, and deep rich shadows.\n- Cinema camera optics: dramatic low-angle wide lens perspective, strong rim lighting, and shallow depth of field with creamy optical bokeh background.",
+  "scene": "[実験C2: 夕暮れ逆光のサーキットでガッツポーズ（3D CGI・屋外）] Place the character at an outdoor racing circuit during golden hour sunset. Dramatic low-angle camera shot with warm sunset light behind her creating intense golden rim lighting along her hair and shoulders, with rich contrast across her front. She raises one fist cheerfully with a bright confident smile, while the grandstand and sky dissolve into soft bokeh.",
+  "resolution": "1K",
+  "aspect_ratio": "9:16",
+  "output_format": "png",
+  "n": 1,
+  "elapsed_seconds": 11.69,
+  "usage": {
+    "prompt_tokens": 1378,
+    "completion_tokens": 2011,
+    "total_tokens": 3389,
+    "cost": 0.0423495,
+    "is_byok": false,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "cache_write_tokens": 0,
+      "audio_tokens": 0,
+      "video_tokens": 0
+    },
+    "cost_details": {
+      "upstream_inference_cost": 0.0423495,
+      "upstream_inference_prompt_cost": 0.002067,
+      "upstream_inference_completions_cost": 0.0402825
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 891,
+      "image_tokens": 1120
+    }
+  },
+  "cost": 0.0423495,
+  "references": [
+    {
+      "name": "20261031_210216_628_GEN_e957cdff_0008.png",
+      "url": "/outputs/20261225_192051_c41b8d/ref_1.jpg",
+      "width": 864,
+      "height": 1536
+    }
+  ],
+  "outputs": [
+    {
+      "name": "out_1.jpg",
+      "url": "/outputs/20261225_192051_c41b8d/out_1.jpg",
+      "path": "D:\\Drive\\software\\github\\LunarTerminal\\muse-image-tester\\outputs\\20261225_192051_c41b8d\\out_1.jpg",
+      "width": 756,
+      "height": 1344,
+      "size_bytes": 681565,
+      "media_type": "image/jpeg"
+    }
+  ],
+  "debug_request": {
+    "model": "google/gemini-nano-banana-3",
+    "prompt": "A cinematic 3D CGI render photograph featuring the exact same 3D stylized character from the reference image.\nVISUAL & RENDERING FIDELITY:\n- Reproduce the reference's exact 3D CGI rendering engine look (Unreal Engine 5 / Octane Render aesthetic): smooth 3D sculpted forms, zero drawn edges, and surfaces defined purely by light, shadow falloff, and specular reflection.\n- Exact character identity: face shape, luminous glowing purple eyes, short brown bob hair with blue inner tint, pink ear accessories and hairpins, athletic sculpted physique, and glossy blue/magenta metallic bodysuit.\n- Physical material shaders: smooth glossy skin with bright specular highlights and warm subsurface scattering, mirror-like reflective metallic fabrics, and deep rich shadows.\n- Cinema camera optics: dramatic low-angle wide lens perspective, strong rim lighting, and shallow depth of field with creamy optical bokeh background.\n\nSCENE:\nPlace the character at an outdoor racing circuit during golden hour sunset. Dramatic low-angle camera shot with warm sunset light behind her creating intense golden rim lighting along her hair and shoulders, with rich contrast across her front. She raises one fist cheerfully with a bright confident smile, while the grandstand and sky dissolve into soft bokeh.",
+    "n": 1,
+    "response_format": "b64_json",
+    "aspect_ratio": "9:16",
+    "resolution": "1K",
+    "output_format": "png",
+    "input_references": [
+      {
+        "type": "image_url",
+        "image_url": {
+          "url": "<base64 data URI #1 (384251 chars)>"
+        }
+      }
+    ]
+  },
+  "debug_response": {
+    "created": 0,
+    "usage": {
+      "prompt_tokens": 1378,
+      "completion_tokens": 2011,
+      "total_tokens": 3389,
+      "cost": 0.0423495,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.0423495,
+        "upstream_inference_prompt_cost": 0.002067,
+        "upstream_inference_completions_cost": 0.0402825
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 891,
+        "image_tokens": 1120
+      }
+    },
+    "data_count": 1
+  }
+}

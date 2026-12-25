@@ -1,0 +1,99 @@
+{
+  "id": "20261225_192857_14b96c",
+  "api_provider": "openrouter",
+  "created_at": "2026-12-25T19:29:31",
+  "model": "google/gemini-nano-banana-3",
+  "prompt": "参照画像のキャラクターと完全に同一の人物を描いてください。\n\n【絶対維持する要素（画風と質感）】\n- 顔立ち、目の形・発光感のある瞳の色、髪型・髪色・髪飾り、体型と雰囲気\n- 輪郭線（黒い線画）を使わない、立体的でフォトリアリスティックな厚塗り・3D CG風のレンダリング質感\n- 肌の強い光沢（スペキュラーハイライト）と滑らかな立体陰影、衣装の鏡面反射と質感\n- 深い影と強いリムライト（逆光・スポットライト）による高コントラストなライティング\n- 背景は浅い被写界深度で自然にボケさせること\n\n【禁止事項】\n- 太い輪郭線、漫画や2Dセルアニメのような黒い線画（アウトライン）は絶対に描かないこと\n- フラットで平板なアニメ塗りや、均等でコントラストの弱い照明にしないこと\n- 文字や吹き出し、ウォーターマークは入れないこと\n\n【新しいシーン指示】\n舞台を教室に映してキャラと一緒にボードゲームをしているイラストにしてほしいキャラクターは両手を上にあげて喜んでいるような様子にしてほしい",
+  "script": "参照画像のキャラクターと完全に同一の人物を描いてください。\n\n【絶対維持する要素（画風と質感）】\n- 顔立ち、目の形・発光感のある瞳の色、髪型・髪色・髪飾り、体型と雰囲気\n- 輪郭線（黒い線画）を使わない、立体的でフォトリアリスティックな厚塗り・3D CG風のレンダリング質感\n- 肌の強い光沢（スペキュラーハイライト）と滑らかな立体陰影、衣装の鏡面反射と質感\n- 深い影と強いリムライト（逆光・スポットライト）による高コントラストなライティング\n- 背景は浅い被写界深度で自然にボケさせること\n\n【禁止事項】\n- 太い輪郭線、漫画や2Dセルアニメのような黒い線画（アウトライン）は絶対に描かないこと\n- フラットで平板なアニメ塗りや、均等でコントラストの弱い照明にしないこと\n- 文字や吹き出し、ウォーターマークは入れないこと",
+  "scene": "舞台を教室に映してキャラと一緒にボードゲームをしているイラストにしてほしいキャラクターは両手を上にあげて喜んでいるような様子にしてほしい",
+  "resolution": "2K",
+  "aspect_ratio": "9:16",
+  "output_format": "png",
+  "n": 1,
+  "elapsed_seconds": 33.69,
+  "usage": {
+    "prompt_tokens": 1380,
+    "completion_tokens": 4162,
+    "total_tokens": 5542,
+    "cost": 0.071085,
+    "is_byok": false,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "cache_write_tokens": 0,
+      "audio_tokens": 0,
+      "video_tokens": 0
+    },
+    "cost_details": {
+      "upstream_inference_cost": 0.071085,
+      "upstream_inference_prompt_cost": 0.00207,
+      "upstream_inference_completions_cost": 0.069015
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 2482,
+      "image_tokens": 1680
+    }
+  },
+  "cost": 0.071085,
+  "references": [
+    {
+      "name": "20261031_185712_139_GEN_db8cc06a_0041.png",
+      "url": "/outputs/20261225_192857_14b96c/ref_1.jpg",
+      "width": 1080,
+      "height": 1920
+    }
+  ],
+  "outputs": [
+    {
+      "name": "out_1.jpg",
+      "url": "/outputs/20261225_192857_14b96c/out_1.jpg",
+      "path": "D:\\Drive\\software\\github\\LunarTerminal\\muse-image-tester\\outputs\\20261225_192857_14b96c\\out_1.jpg",
+      "width": 1530,
+      "height": 2720,
+      "size_bytes": 2637274,
+      "media_type": "image/jpeg"
+    }
+  ],
+  "debug_request": {
+    "model": "google/gemini-nano-banana-3",
+    "prompt": "参照画像のキャラクターと完全に同一の人物を描いてください。\n\n【絶対維持する要素（画風と質感）】\n- 顔立ち、目の形・発光感のある瞳の色、髪型・髪色・髪飾り、体型と雰囲気\n- 輪郭線（黒い線画）を使わない、立体的でフォトリアリスティックな厚塗り・3D CG風のレンダリング質感\n- 肌の強い光沢（スペキュラーハイライト）と滑らかな立体陰影、衣装の鏡面反射と質感\n- 深い影と強いリムライト（逆光・スポットライト）による高コントラストなライティング\n- 背景は浅い被写界深度で自然にボケさせること\n\n【禁止事項】\n- 太い輪郭線、漫画や2Dセルアニメのような黒い線画（アウトライン）は絶対に描かないこと\n- フラットで平板なアニメ塗りや、均等でコントラストの弱い照明にしないこと\n- 文字や吹き出し、ウォーターマークは入れないこと\n\n【新しいシーン指示】\n舞台を教室に映してキャラと一緒にボードゲームをしているイラストにしてほしいキャラクターは両手を上にあげて喜んでいるような様子にしてほしい",
+    "n": 1,
+    "response_format": "b64_json",
+    "aspect_ratio": "9:16",
+    "resolution": "2K",
+    "output_format": "png",
+    "input_references": [
+      {
+        "type": "image_url",
+        "image_url": {
+          "url": "<base64 data URI #1 (398659 chars)>"
+        }
+      }
+    ]
+  },
+  "debug_response": {
+    "created": 0,
+    "usage": {
+      "prompt_tokens": 1380,
+      "completion_tokens": 4162,
+      "total_tokens": 5542,
+      "cost": 0.071085,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.071085,
+        "upstream_inference_prompt_cost": 0.00207,
+        "upstream_inference_completions_cost": 0.069015
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 2482,
+        "image_tokens": 1680
+      }
+    },
+    "data_count": 1
+  }
+}
