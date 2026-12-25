@@ -3930,12 +3930,23 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     }
                 }
 
-                val raw = ChatSuggestionRetry.generateRaw(
+                var raw = ChatSuggestionRetry.generateRaw(
                     context = this@ChatOverlayActivity,
                     systemPrompt = systemPrompt,
                     history = history,
                     request = request
                 )
+                if (ChatFirstUserLinePolicy.cleanGeneratedLine(raw) == null &&
+                    ChatSuggestionRetry.getRetryModelId(prefs).isNotEmpty()
+                ) {
+                    raw = ChatSuggestionRetry.generateRaw(
+                        context = this@ChatOverlayActivity,
+                        systemPrompt = systemPrompt,
+                        history = history,
+                        request = request,
+                        useRetryModelOverride = true
+                    )
+                }
                 updateCounter()
                 if (token != firstUserLineGenerationToken) {
                     return@launch
@@ -3949,9 +3960,15 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
                 val generated = ChatFirstUserLinePolicy.cleanGeneratedLine(raw)
                 if (generated == null) {
+                    val reason = ChatSuggestionRetry.lastFailureReason?.takeIf { it.isNotBlank() }
+                    val failMsg = if (reason != null) {
+                        "最初のセリフを生成できませんでした（$reason）。"
+                    } else {
+                        "最初のセリフを生成できませんでした。エンジンやAPIキーを確認してください。"
+                    }
                     Toast.makeText(
                         this@ChatOverlayActivity,
-                        "最初のセリフを生成できませんでした。エンジンやAPIキーを確認してください。",
+                        failMsg,
                         Toast.LENGTH_LONG
                     ).show()
                     return@launch
@@ -11115,12 +11132,14 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 currentChatId?.let { ChatSessionManager.saveSessionData(this@ChatOverlayActivity, it, chatTree) }
             } else {
                 val retryId = ChatSuggestionRetry.getRetryModelId(prefs)
-                val failMsg = if (retryId.isNotEmpty()) {
+                val reason = ChatSuggestionRetry.lastFailureReason?.takeIf { it.isNotBlank() }
+                val baseFailMsg = if (retryId.isNotEmpty()) {
                     "${ChatSuggestionUiPolicy.FAILED_TOAST}（${ChatSuggestionRetry.formatRetryModelSummary(prefs)}）"
                 } else {
                     ChatSuggestionUiPolicy.FAILED_TOAST
                 }
-                Toast.makeText(this@ChatOverlayActivity, failMsg, Toast.LENGTH_SHORT).show()
+                val failMsg = if (reason != null) "$baseFailMsg（$reason）" else baseFailMsg
+                Toast.makeText(this@ChatOverlayActivity, failMsg, Toast.LENGTH_LONG).show()
             }
             adapter.retryingSuggestionNodeId = null
             refreshSuggestionRow(node.id)
