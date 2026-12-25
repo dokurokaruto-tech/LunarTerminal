@@ -1706,6 +1706,33 @@ class VisualThemeActivity : AppCompatActivity() {
 
         // ===== Prompt Builder Bridge =====
 
+        private fun <T> runOnUiThreadBlocking(block: () -> T): T {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                return block()
+            }
+            val resultRef = java.util.concurrent.atomic.AtomicReference<T>()
+            val errorRef = java.util.concurrent.atomic.AtomicReference<Throwable>()
+            val latch = java.util.concurrent.CountDownLatch(1)
+            runOnUiThread {
+                try {
+                    resultRef.set(block())
+                } catch (t: Throwable) {
+                    errorRef.set(t)
+                } finally {
+                    latch.countDown()
+                }
+            }
+            latch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+            errorRef.get()?.let { throw it }
+            return resultRef.get()
+        }
+
+        private fun ensurePromptCardsLoaded() {
+            if (PromptCardManager.promptCards.isEmpty()) {
+                PromptCardManager.loadCards(this@VisualThemeActivity)
+            }
+        }
+
         private fun loadBuilderGenSettings(): BuilderGenSettingPolicy.Settings {
             val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
             return BuilderGenSettingPolicy.sanitize(
@@ -1856,12 +1883,16 @@ class VisualThemeActivity : AppCompatActivity() {
             root.put("randomizerIncludedIds", JSONArray(PromptCardManager.randomizerIncludedIds.toList()))
 
             val gen = loadBuilderGenSettings()
+            val (cfgScale, seedLock, baseNegative) = loadBuilderExtendedGenSettings()
             root.put("settings", JSONObject().apply {
                 put("width", gen.width)
                 put("height", gen.height)
                 put("steps", gen.steps)
                 put("batchCount", gen.batch)
                 put("sampler", gen.sampler)
+                put("cfgScale", cfgScale.toDouble())
+                put("seedLock", seedLock ?: -1L)
+                put("baseNegativePrompt", baseNegative)
             })
             root.put("samplers", JSONArray(BuilderGenSettingPolicy.SAMPLERS))
             val sizePresetsArr = JSONArray()
@@ -1922,29 +1953,35 @@ class VisualThemeActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setCardLevel(cardId: String, level: Int): Boolean {
             if (cardId.isBlank()) return false
-            if (level <= 0) {
-                PromptCardManager.selectionLevels.remove(cardId)
-            } else {
-                PromptCardManager.selectionLevels[cardId] = level.coerceIn(1, 3)
+            return runOnUiThreadBlocking {
+                if (level <= 0) {
+                    PromptCardManager.selectionLevels.remove(cardId)
+                } else {
+                    PromptCardManager.selectionLevels[cardId] = level.coerceIn(1, 3)
+                }
+                PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
+                notifyLiveBatchBuilderChanged()
+                true
             }
-            PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
-            notifyLiveBatchBuilderChanged()
-            return true
         }
 
         @JavascriptInterface
         fun toggleCategoryRandom(category: String): Boolean {
             if (category.isBlank()) return false
-            PromptCardManager.toggleRandom(this@VisualThemeActivity, category)
-            notifyLiveBatchBuilderChanged()
-            return PromptCardManager.randomEnabledCategories.contains(category)
+            return runOnUiThreadBlocking {
+                PromptCardManager.toggleRandom(this@VisualThemeActivity, category)
+                notifyLiveBatchBuilderChanged()
+                PromptCardManager.randomEnabledCategories.contains(category)
+            }
         }
 
         @JavascriptInterface
         fun toggleCardCategoryCollapsed(category: String): Boolean {
             if (category.isBlank()) return false
-            PromptCardManager.toggleCollapsed(this@VisualThemeActivity, category)
-            return PromptCardManager.collapsedCategories.contains(category)
+            return runOnUiThreadBlocking {
+                PromptCardManager.toggleCollapsed(this@VisualThemeActivity, category)
+                PromptCardManager.collapsedCategories.contains(category)
+            }
         }
 
         @JavascriptInterface
@@ -1956,35 +1993,39 @@ class VisualThemeActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun resetBuilderSelection() {
-            PromptCardManager.selectionLevels.clear()
-            PromptCardManager.randomEnabledCategories.clear()
-            PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
-            notifyLiveBatchBuilderChanged()
+            runOnUiThreadBlocking {
+                PromptCardManager.selectionLevels.clear()
+                PromptCardManager.randomEnabledCategories.clear()
+                PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
+                notifyLiveBatchBuilderChanged()
+            }
         }
 
         @JavascriptInterface
         fun applyBuilderPreset(presetId: String): Boolean {
-            val preset = PresetManager.presets.firstOrNull { it.id == presetId } ?: return false
-            val validCardIds = PromptCardManager.promptCards.mapTo(mutableSetOf()) { it.id }
-            PromptCardManager.selectionLevels.clear()
-            preset.activePromptStates.forEach { (id, lv) ->
-                if (id in validCardIds && lv > 0) {
-                    PromptCardManager.selectionLevels[id] = lv.coerceIn(1, 3)
+            return runOnUiThreadBlocking {
+                val preset = PresetManager.presets.firstOrNull { it.id == presetId } ?: return@runOnUiThreadBlocking false
+                val validCardIds = PromptCardManager.promptCards.mapTo(mutableSetOf()) { it.id }
+                PromptCardManager.selectionLevels.clear()
+                preset.activePromptStates.forEach { (id, lv) ->
+                    if (id in validCardIds && lv > 0) {
+                        PromptCardManager.selectionLevels[id] = lv.coerceIn(1, 3)
+                    }
                 }
-            }
-            PromptCardManager.randomEnabledCategories.clear()
-            PromptCardManager.randomEnabledCategories.addAll(preset.randomEnabledCategories)
-            PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
-            saveBuilderGenSettings(
-                BuilderGenSettingPolicy.Settings(
-                    width = preset.width,
-                    height = preset.height,
-                    steps = preset.steps,
-                    batch = preset.batchCount,
-                    sampler = preset.sampler
+                PromptCardManager.randomEnabledCategories.clear()
+                PromptCardManager.randomEnabledCategories.addAll(preset.randomEnabledCategories)
+                PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
+                saveBuilderGenSettings(
+                    BuilderGenSettingPolicy.Settings(
+                        width = preset.width,
+                        height = preset.height,
+                        steps = preset.steps,
+                        batch = preset.batchCount,
+                        sampler = preset.sampler
+                    )
                 )
-            )
-            return true
+                true
+            }
         }
 
         @JavascriptInterface
@@ -2019,6 +2060,39 @@ class VisualThemeActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun updateGenSettings(width: Int, height: Int, steps: Int, batchCount: Int, sampler: String) {
+            saveBuilderGenSettings(
+                BuilderGenSettingPolicy.Settings(
+                    width = width,
+                    height = height,
+                    steps = steps,
+                    batch = batchCount,
+                    sampler = sampler
+                )
+            )
+        }
+
+        @JavascriptInterface
+        fun updateGenSettingsExtended(
+            width: Int,
+            height: Int,
+            steps: Int,
+            batchCount: Int,
+            sampler: String,
+            cfgScale: Float,
+            seedLockStr: String,
+            baseNegativePrompt: String
+        ) {
+            val cleanCfg = cfgScale.coerceIn(1.0f, 30.0f)
+            val parsedSeed = seedLockStr.trim().toLongOrNull()?.takeIf { it >= 0L }
+            val editor = getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                .putFloat("gen_cfg_scale", cleanCfg)
+                .putString("gen_base_negative", baseNegativePrompt.trim())
+            if (parsedSeed != null) {
+                editor.putLong("gen_seed_lock", parsedSeed)
+            } else {
+                editor.remove("gen_seed_lock")
+            }
+            editor.apply()
             saveBuilderGenSettings(
                 BuilderGenSettingPolicy.Settings(
                     width = width,
@@ -2296,23 +2370,34 @@ class VisualThemeActivity : AppCompatActivity() {
                     }.toString()
                 }
 
-                PromptCardManager.selectionLevels.clear()
-                selection.forEach { (id, lv) ->
-                    if (lv > 0) PromptCardManager.selectionLevels[id] = lv.coerceIn(1, 3)
-                }
-                PromptCardManager.randomEnabledCategories.clear()
-                PromptCardManager.randomEnabledCategories.addAll(randomCategories)
-                PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
-
                 val resolution = BuilderCardSetApplyPolicy.resolutionFor(source)
-                if (resolution != null) {
-                    getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
-                        .putInt("gen_width", resolution.first)
-                        .putInt("gen_height", resolution.second)
-                        .apply()
-                }
+                runOnUiThreadBlocking {
+                    PromptCardManager.selectionLevels.clear()
+                    selection.forEach { (id, lv) ->
+                        if (lv > 0) PromptCardManager.selectionLevels[id] = lv.coerceIn(1, 3)
+                    }
+                    PromptCardManager.randomEnabledCategories.clear()
+                    PromptCardManager.randomEnabledCategories.addAll(randomCategories)
+                    PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
 
-                notifyLiveBatchBuilderChanged()
+                    val editor = getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                    var settingsChanged = false
+                    if (resolution != null) {
+                        editor.putInt("gen_width", resolution.first)
+                        editor.putInt("gen_height", resolution.second)
+                        settingsChanged = true
+                    }
+                    source.steps?.takeIf { it in 1..150 }?.let { st ->
+                        editor.putInt("gen_steps", st)
+                        settingsChanged = true
+                    }
+                    source.sampler?.trim()?.takeIf { it.isNotEmpty() }?.let { sm ->
+                        editor.putString("gen_sampler", sm)
+                        settingsChanged = true
+                    }
+                    if (settingsChanged) editor.apply()
+                    notifyLiveBatchBuilderChanged()
+                }
                 notifyBuilderUpdated("cards_restored")
                 val label = BuilderCardSetApplyPolicy.appliedLabel(selection.size, randomCategories, resolution)
                 JSONObject().apply {
@@ -3247,22 +3332,24 @@ class VisualThemeActivity : AppCompatActivity() {
             if (cleanId.isEmpty()) {
                 return JSONObject().put("status", "error").put("message", "カードIDが指定されていません").toString()
             }
-            PromptCardManager.loadCards(this@VisualThemeActivity)
-            val card = PromptCardManager.promptCards.firstOrNull { it.id == cleanId }
-                ?: return JSONObject().put("status", "error").put("message", "対象のカードが見つかりません").toString()
-            val cleanLabel = label.trim()
-            if (cleanLabel.isNotEmpty()) {
-                card.label = cleanLabel
+            return runOnUiThreadBlocking {
+                ensurePromptCardsLoaded()
+                val card = PromptCardManager.promptCards.firstOrNull { it.id == cleanId }
+                    ?: return@runOnUiThreadBlocking JSONObject().put("status", "error").put("message", "対象のカードが見つかりません").toString()
+                val cleanLabel = label.trim()
+                if (cleanLabel.isNotEmpty()) {
+                    card.label = cleanLabel
+                }
+                card.mainPrompt = mainPrompt
+                card.negativePrompt = negativePrompt
+                PromptCardManager.saveCards(this@VisualThemeActivity)
+                notifyLiveBatchBuilderChanged()
+                JSONObject()
+                    .put("status", "ok")
+                    .put("cardId", card.id)
+                    .put("label", card.label)
+                    .toString()
             }
-            card.mainPrompt = mainPrompt
-            card.negativePrompt = negativePrompt
-            PromptCardManager.saveCards(this@VisualThemeActivity)
-            notifyLiveBatchBuilderChanged()
-            return JSONObject()
-                .put("status", "ok")
-                .put("cardId", card.id)
-                .put("label", card.label)
-                .toString()
         }
 
         @JavascriptInterface
@@ -3275,20 +3362,45 @@ class VisualThemeActivity : AppCompatActivity() {
             if (cleanId.isEmpty()) {
                 return JSONObject().put("status", "error").put("message", "カードIDが指定されていません").toString()
             }
-            PromptCardManager.loadCards(this@VisualThemeActivity)
-            val card = PromptCardManager.promptCards.firstOrNull { it.id == cleanId }
-                ?: return JSONObject().put("status", "error").put("message", "対象のカードが見つかりません").toString()
-            val clampedProb = probability.coerceIn(0, 100)
-            card.useIndividualRandomizer = enabled
-            card.randomizerProbability = clampedProb
-            PromptCardManager.saveCards(this@VisualThemeActivity)
-            notifyLiveBatchBuilderChanged()
-            return JSONObject()
-                .put("status", "ok")
-                .put("cardId", card.id)
-                .put("useIndividualRandomizer", card.useIndividualRandomizer)
-                .put("randomizerProbability", card.randomizerProbability)
-                .toString()
+            return runOnUiThreadBlocking {
+                ensurePromptCardsLoaded()
+                val card = PromptCardManager.promptCards.firstOrNull { it.id == cleanId }
+                    ?: return@runOnUiThreadBlocking JSONObject().put("status", "error").put("message", "対象のカードが見つかりません").toString()
+                val clampedProb = probability.coerceIn(0, 100)
+                card.useIndividualRandomizer = enabled
+                card.randomizerProbability = clampedProb
+                PromptCardManager.saveCards(this@VisualThemeActivity)
+                notifyLiveBatchBuilderChanged()
+                JSONObject()
+                    .put("status", "ok")
+                    .put("cardId", card.id)
+                    .put("useIndividualRandomizer", card.useIndividualRandomizer)
+                    .put("randomizerProbability", card.randomizerProbability)
+                    .toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun setCardRandomizerIncluded(cardId: String, included: Boolean): String {
+            val cleanId = cardId.trim()
+            if (cleanId.isEmpty()) {
+                return JSONObject().put("status", "error").put("message", "カードIDが指定されていません").toString()
+            }
+            return runOnUiThreadBlocking {
+                ensurePromptCardsLoaded()
+                if (included) {
+                    PromptCardManager.randomizerIncludedIds.add(cleanId)
+                } else {
+                    PromptCardManager.randomizerIncludedIds.remove(cleanId)
+                }
+                PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
+                notifyLiveBatchBuilderChanged()
+                JSONObject()
+                    .put("status", "ok")
+                    .put("cardId", cleanId)
+                    .put("included", PromptCardManager.randomizerIncludedIds.contains(cleanId))
+                    .toString()
+            }
         }
 
         @JavascriptInterface
@@ -3297,7 +3409,7 @@ class VisualThemeActivity : AppCompatActivity() {
             if (cleanId.isEmpty()) {
                 return JSONObject().put("status", "error").put("message", "カードIDが指定されていません").toString()
             }
-            PromptCardManager.loadCards(this@VisualThemeActivity)
+            ensurePromptCardsLoaded()
             val srcIndex = PromptCardManager.promptCards.indexOfFirst { it.id == cleanId }
             if (srcIndex < 0) {
                 return JSONObject().put("status", "error").put("message", "対象のカードが見つかりません").toString()

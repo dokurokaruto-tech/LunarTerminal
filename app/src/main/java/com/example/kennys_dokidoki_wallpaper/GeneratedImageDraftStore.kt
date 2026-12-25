@@ -138,9 +138,9 @@ object GeneratedImageDraftStore {
                 seed = existing?.seed,
                 randomPickedIds = existing?.randomPickedIds.orEmpty(),
                 randomEnabledCategories = existing?.randomEnabledCategories.orEmpty(),
-                cropBounds = entry.cropRect?.let {
+                cropBounds = existing?.cropBounds ?: entry.cropRect?.let {
                     GeneratedImageLifecycle.CropBounds(it.left, it.top, it.right, it.bottom)
-                } ?: existing?.cropBounds
+                }
             )
         )
         val chatId = entry.linkedChatId

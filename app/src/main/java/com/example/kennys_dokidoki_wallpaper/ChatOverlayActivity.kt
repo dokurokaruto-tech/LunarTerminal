@@ -3019,6 +3019,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == "com.example.kennys_dokidoki_wallpaper.ACTION_WALLPAPER_CHANGED") {
                 runOnUiThread {
+                    currentImageEntry?.let { entry ->
+                        if (isDraftGeneratedImage(entry)) {
+                            GeneratedImageDraftStore.entryFor(this@ChatOverlayActivity, entry.uri)?.cropRect?.let { freshCrop ->
+                                entry.cropRect = freshCrop
+                            }
+                        }
+                    }
                     persistCurrentChatLink()
                     currentChatId?.let { ChatSessionManager.saveSessionData(this@ChatOverlayActivity, it, chatTree) }
                     DataManager.loadData(this@ChatOverlayActivity)
