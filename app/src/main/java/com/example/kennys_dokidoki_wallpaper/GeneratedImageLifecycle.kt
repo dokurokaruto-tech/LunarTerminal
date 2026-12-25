@@ -4,6 +4,13 @@ package com.example.kennys_dokidoki_wallpaper
  * 閲覧専用の生成画像に紐づく仮チャット／タグを、全画像への取り込みや削除でどう扱うか。
  */
 object GeneratedImageLifecycle {
+    data class CropBounds(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float
+    )
+
     data class Draft(
         val tags: Set<String> = emptySet(),
         val description: String? = null,
@@ -17,7 +24,8 @@ object GeneratedImageLifecycle {
         val negativePrompt: String? = null,
         val seed: Long? = null,
         val randomPickedIds: Set<String> = emptySet(),
-        val randomEnabledCategories: Set<String> = emptySet()
+        val randomEnabledCategories: Set<String> = emptySet(),
+        val cropBounds: CropBounds? = null
     )
 
     data class ImportPlan(
@@ -25,7 +33,8 @@ object GeneratedImageLifecycle {
         val tags: Set<String>,
         val description: String?,
         val chatId: String?,
-        val persistedSessionName: String?
+        val persistedSessionName: String?,
+        val cropBounds: CropBounds? = null
     )
 
     data class DeletePlan(
@@ -47,7 +56,8 @@ object GeneratedImageLifecycle {
             tags = draft.tags,
             description = draft.description,
             chatId = draft.linkedChatId?.takeIf { it.isNotBlank() },
-            persistedSessionName = persistedName
+            persistedSessionName = persistedName,
+            cropBounds = draft.cropBounds
         )
     }
 

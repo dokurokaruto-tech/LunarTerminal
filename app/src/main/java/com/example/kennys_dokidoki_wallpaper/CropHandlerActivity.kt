@@ -38,7 +38,12 @@ class CropHandlerActivity : AppCompatActivity() {
                     // 壁紙サービスに変更を通知（即座に反映させるため）
                     // DataManager.saveData 内で settings の変更が走るから、Service側のリスナーでも検知されるはずだけど、
                     // 念のためブロードキャストも送っておくわね！
-                    sendBroadcast(Intent("com.example.kennys_dokidoki_wallpaper.ACTION_WALLPAPER_CHANGED"))
+                    sendBroadcast(Intent("com.example.kennys_dokidoki_wallpaper.ACTION_WALLPAPER_CHANGED").setPackage(packageName))
+                    Toast.makeText(this, "クロップ範囲を更新しました。", Toast.LENGTH_SHORT).show()
+                } else if (!imageUriStr.isNullOrBlank()) {
+                    // 未保存の生成イラスト（一時チャット等）のクロップ範囲をドラフトへ保存
+                    GeneratedImageDraftStore.saveCropRect(this, Uri.parse(imageUriStr), left, top, right, bottom)
+                    sendBroadcast(Intent("com.example.kennys_dokidoki_wallpaper.ACTION_WALLPAPER_CHANGED").setPackage(packageName))
                     Toast.makeText(this, "クロップ範囲を更新しました。", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this, "画像が見つからなかったわ…", Toast.LENGTH_SHORT).show()

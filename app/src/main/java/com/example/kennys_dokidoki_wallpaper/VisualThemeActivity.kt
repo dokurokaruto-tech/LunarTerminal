@@ -1720,6 +1720,49 @@ class VisualThemeActivity : AppCompatActivity() {
             )
         }
 
+        private fun loadBuilderExtendedGenSettings(): Triple<Float, Long?, String> {
+            val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+            val cfgScale = prefs.getFloat("gen_cfg_scale", BuilderGenSettingPolicy.DEFAULT_CFG_SCALE)
+            val seedLock = if (prefs.contains("gen_seed_lock")) {
+                prefs.getLong("gen_seed_lock", -1L).takeIf { it >= 0L }
+            } else {
+                null
+            }
+            val baseNegative = prefs.getString("gen_base_negative", "") ?: ""
+            return Triple(cfgScale, seedLock, baseNegative)
+        }
+
+        private fun liveBuilderSnapshot(batchCount: Int): GeneratedImageTagBinding.Snapshot {
+            val gen = loadBuilderGenSettings()
+            val (cfgScale, seedLock, baseNegative) = loadBuilderExtendedGenSettings()
+            val selected = PromptCardManager.promptCards.mapNotNull { card ->
+                val lv = PromptCardManager.selectionLevels[card.id] ?: 0
+                if (lv > 0) card to lv else null
+            }
+            return GeneratedImageTagBinding.snapshotAtStart(
+                selected = selected,
+                roster = PromptCardManager.promptCards.toList(),
+                randomEnabledCategories = PromptCardManager.randomEnabledCategories.toSet(),
+                randomizerIncludedIds = PromptCardManager.randomizerIncludedIds.toSet(),
+                width = gen.width,
+                height = gen.height,
+                steps = gen.steps,
+                sampler = gen.sampler,
+                batchCount = batchCount,
+                cfgScale = cfgScale,
+                seed = seedLock,
+                baseNegativePrompt = baseNegative
+            )
+        }
+
+        private fun notifyLiveBatchBuilderChanged() {
+            runOnUiThread {
+                LiveBatchCoordinator.scheduleFromBuilder(this@VisualThemeActivity) { pending ->
+                    liveBuilderSnapshot(pending)
+                }
+            }
+        }
+
         private fun saveBuilderGenSettings(settings: BuilderGenSettingPolicy.Settings) {
             val clean = BuilderGenSettingPolicy.sanitize(settings)
             getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
@@ -1729,6 +1772,7 @@ class VisualThemeActivity : AppCompatActivity() {
                 .putInt("gen_batch_count", clean.batch)
                 .putString("gen_sampler", clean.sampler)
                 .apply()
+            notifyLiveBatchBuilderChanged()
         }
 
         private fun notifyBuilderUpdated(reason: String) {
@@ -1884,6 +1928,7 @@ class VisualThemeActivity : AppCompatActivity() {
                 PromptCardManager.selectionLevels[cardId] = level.coerceIn(1, 3)
             }
             PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
+            notifyLiveBatchBuilderChanged()
             return true
         }
 
@@ -1891,6 +1936,7 @@ class VisualThemeActivity : AppCompatActivity() {
         fun toggleCategoryRandom(category: String): Boolean {
             if (category.isBlank()) return false
             PromptCardManager.toggleRandom(this@VisualThemeActivity, category)
+            notifyLiveBatchBuilderChanged()
             return PromptCardManager.randomEnabledCategories.contains(category)
         }
 
@@ -1913,6 +1959,7 @@ class VisualThemeActivity : AppCompatActivity() {
             PromptCardManager.selectionLevels.clear()
             PromptCardManager.randomEnabledCategories.clear()
             PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
+            notifyLiveBatchBuilderChanged()
         }
 
         @JavascriptInterface
@@ -2265,6 +2312,7 @@ class VisualThemeActivity : AppCompatActivity() {
                         .apply()
                 }
 
+                notifyLiveBatchBuilderChanged()
                 notifyBuilderUpdated("cards_restored")
                 val label = BuilderCardSetApplyPolicy.appliedLabel(selection.size, randomCategories, resolution)
                 JSONObject().apply {
@@ -2712,17 +2760,7 @@ class VisualThemeActivity : AppCompatActivity() {
                 }
 
                 val gen = loadBuilderGenSettings()
-                val startSnapshot = GeneratedImageTagBinding.snapshotAtStart(
-                    selected = selectedCards,
-                    roster = PromptCardManager.promptCards.toList(),
-                    randomEnabledCategories = PromptCardManager.randomEnabledCategories.toSet(),
-                    randomizerIncludedIds = PromptCardManager.randomizerIncludedIds.toSet(),
-                    width = gen.width,
-                    height = gen.height,
-                    steps = gen.steps,
-                    sampler = gen.sampler,
-                    batchCount = gen.batch
-                )
+                val startSnapshot = liveBuilderSnapshot(gen.batch)
                 val preparedImages = GeneratedImageTagBinding.buildPreparedImages(
                     startSnapshot,
                     chance = { Random.nextInt(100) },
@@ -2735,20 +2773,7 @@ class VisualThemeActivity : AppCompatActivity() {
                 startActivity(Intent(this@VisualThemeActivity, GenerationProgressActivity::class.java))
 
                 lifecycleScope.launch {
-                    val requests = preparedImages.map { prepared ->
-                        AgentGenerationRequest(
-                            prompt = prepared.prompt,
-                            negativePrompt = prepared.negativePrompt,
-                            width = startSnapshot.width,
-                            height = startSnapshot.height,
-                            steps = startSnapshot.steps,
-                            samplerName = startSnapshot.sampler,
-                            tags = TagManager.minimizeTags(prepared.tags.toSet()).toList(),
-                            cardStates = prepared.cardStates,
-                            randomPickedIds = prepared.randomPickedIds,
-                            randomEnabledCategories = prepared.randomEnabledCategories
-                        )
-                    }
+                    val requests = LiveBatchCoordinator.requestsFromPrepared(preparedImages)
 
                     if (requests.isEmpty()) {
                         GenerationProgressManager.endGeneration(force = true)
@@ -3232,10 +3257,37 @@ class VisualThemeActivity : AppCompatActivity() {
             card.mainPrompt = mainPrompt
             card.negativePrompt = negativePrompt
             PromptCardManager.saveCards(this@VisualThemeActivity)
+            notifyLiveBatchBuilderChanged()
             return JSONObject()
                 .put("status", "ok")
                 .put("cardId", card.id)
                 .put("label", card.label)
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun updatePromptCardRandomizer(
+            cardId: String,
+            enabled: Boolean,
+            probability: Int
+        ): String {
+            val cleanId = cardId.trim()
+            if (cleanId.isEmpty()) {
+                return JSONObject().put("status", "error").put("message", "カードIDが指定されていません").toString()
+            }
+            PromptCardManager.loadCards(this@VisualThemeActivity)
+            val card = PromptCardManager.promptCards.firstOrNull { it.id == cleanId }
+                ?: return JSONObject().put("status", "error").put("message", "対象のカードが見つかりません").toString()
+            val clampedProb = probability.coerceIn(0, 100)
+            card.useIndividualRandomizer = enabled
+            card.randomizerProbability = clampedProb
+            PromptCardManager.saveCards(this@VisualThemeActivity)
+            notifyLiveBatchBuilderChanged()
+            return JSONObject()
+                .put("status", "ok")
+                .put("cardId", card.id)
+                .put("useIndividualRandomizer", card.useIndividualRandomizer)
+                .put("randomizerProbability", card.randomizerProbability)
                 .toString()
         }
 

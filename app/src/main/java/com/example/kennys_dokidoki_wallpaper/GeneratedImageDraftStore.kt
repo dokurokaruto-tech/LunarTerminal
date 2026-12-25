@@ -1,6 +1,7 @@
 package com.example.kennys_dokidoki_wallpaper
 
 import android.content.Context
+import android.graphics.RectF
 import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
@@ -54,7 +55,9 @@ object GeneratedImageDraftStore {
             description = draft?.description,
             linkedChatId = draft?.linkedChatId,
             thumbnailUri = thumbnailUri
-        )
+        ).apply {
+            cropRect = draft?.cropBounds?.let { RectF(it.left, it.top, it.right, it.bottom) }
+        }
     }
 
     fun seedGeneratedTags(context: Context, uri: Uri, generatedTags: Collection<String>) {
@@ -102,7 +105,8 @@ object GeneratedImageDraftStore {
                 randomEnabledCategories
             } else {
                 existing?.randomEnabledCategories.orEmpty()
-            }
+            },
+            cropBounds = existing?.cropBounds
         )
         if (existing == next) return
         upsert(context, key, next)
@@ -133,11 +137,23 @@ object GeneratedImageDraftStore {
                 negativePrompt = existing?.negativePrompt,
                 seed = existing?.seed,
                 randomPickedIds = existing?.randomPickedIds.orEmpty(),
-                randomEnabledCategories = existing?.randomEnabledCategories.orEmpty()
+                randomEnabledCategories = existing?.randomEnabledCategories.orEmpty(),
+                cropBounds = entry.cropRect?.let {
+                    GeneratedImageLifecycle.CropBounds(it.left, it.top, it.right, it.bottom)
+                } ?: existing?.cropBounds
             )
         )
         val chatId = entry.linkedChatId
         ChatSessionManager.setLinkedChatId(context, keyFor(uri), chatId)
+    }
+
+    fun saveCropRect(context: Context, uri: Uri, left: Float, top: Float, right: Float, bottom: Float) {
+        val key = keyFor(uri)
+        if (key.isBlank()) return
+        val existing = get(context, key)
+        val bounds = GeneratedImageLifecycle.CropBounds(left, top, right, bottom)
+        val next = (existing ?: GeneratedImageLifecycle.Draft()).copy(cropBounds = bounds)
+        upsert(context, key, next)
     }
 
     fun upsert(context: Context, key: String, draft: GeneratedImageLifecycle.Draft) {
@@ -164,6 +180,14 @@ object GeneratedImageDraftStore {
         if (entry.linkedChatId.isNullOrBlank() && !draft.linkedChatId.isNullOrBlank()) {
             entry.linkedChatId = draft.linkedChatId
         }
+        if (entry.cropRect == null && draft.cropBounds != null) {
+            entry.cropRect = RectF(
+                draft.cropBounds.left,
+                draft.cropBounds.top,
+                draft.cropBounds.right,
+                draft.cropBounds.bottom
+            )
+        }
     }
 
     fun migrateOnImport(context: Context, sourceUri: Uri, destUri: Uri): ImageEntry {
@@ -181,7 +205,9 @@ object GeneratedImageDraftStore {
             tags = plan.tags.toMutableSet(),
             linkedChatId = plan.chatId,
             description = plan.description
-        )
+        ).apply {
+            plan.cropBounds?.let { cropRect = RectF(it.left, it.top, it.right, it.bottom) }
+        }
         if (draft.cardStates.isNotEmpty() || draft.width != null) {
             seedGeneratedSource(
                 context,
@@ -283,7 +309,16 @@ object GeneratedImageDraftStore {
                         negativePrompt = item.optString("negativePrompt").takeIf { it.isNotBlank() && it != "null" },
                         seed = item.optLong("seed", -1L).takeIf { it >= 0L },
                         randomPickedIds = GeneratedImageTagBinding.parseStringSet(item.optJSONArray("randomPickedIds")),
-                        randomEnabledCategories = GeneratedImageTagBinding.parseStringSet(item.optJSONArray("randomEnabledCategories"))
+                        randomEnabledCategories = GeneratedImageTagBinding.parseStringSet(item.optJSONArray("randomEnabledCategories")),
+                        cropBounds = item.optJSONObject("cropBounds")?.let { cb ->
+                            val l = cb.optDouble("left", Double.NaN)
+                            val t = cb.optDouble("top", Double.NaN)
+                            val r = cb.optDouble("right", Double.NaN)
+                            val b = cb.optDouble("bottom", Double.NaN)
+                            if (!l.isNaN() && !t.isNaN() && !r.isNaN() && !b.isNaN() && r > l && b > t) {
+                                GeneratedImageLifecycle.CropBounds(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat())
+                            } else null
+                        }
                     )
                 }
             }
@@ -312,6 +347,14 @@ object GeneratedImageDraftStore {
                 put("seed", draft.seed ?: JSONObject.NULL)
                 put("randomPickedIds", GeneratedImageTagBinding.encodeStringSet(draft.randomPickedIds))
                 put("randomEnabledCategories", GeneratedImageTagBinding.encodeStringSet(draft.randomEnabledCategories))
+                put("cropBounds", draft.cropBounds?.let { cb ->
+                    JSONObject().apply {
+                        put("left", cb.left.toDouble())
+                        put("top", cb.top.toDouble())
+                        put("right", cb.right.toDouble())
+                        put("bottom", cb.bottom.toDouble())
+                    }
+                } ?: JSONObject.NULL)
             })
         }
         AtomicFiles.writeUtf8(draftsFile(context), obj.toString())

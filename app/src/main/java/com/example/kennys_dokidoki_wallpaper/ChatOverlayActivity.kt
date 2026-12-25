@@ -2878,6 +2878,16 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             startActivity(Intent(this, ImageTagEditorActivity::class.java).apply {
                 putExtra("IMAGE_URI", entry.uri.toString())
             })
+        } else if (action == "CROP_IMAGE") {
+            // チャット表示中の画像を直接クロップする。壁紙サービス経由だと
+            // 登録壁紙の画像になり、未保存の生成イラスト一時チャット等で
+            // 別の壁紙画像のクロップが開いてしまう。
+            val entry = currentImageEntry
+            if (entry == null) {
+                Toast.makeText(this, "表示中の画像がありません。", Toast.LENGTH_SHORT).show()
+                return
+            }
+            launchCropForEntry(entry)
         } else if (action == TOOL_FINDER_ACTION) {
             Toast.makeText(this, "ツールファインダーはホーム画面で利用できます。", Toast.LENGTH_SHORT).show()
         } else if (action != "NONE") {
@@ -2886,6 +2896,123 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             intent.putExtra("action_string", action)
             sendBroadcast(intent)
         }
+    }
+
+    private var currentPinnedCropRect: RectF? = null
+    private var pinnedBgLayoutListenerAttached: Boolean = false
+
+    private fun launchCropForEntry(entry: ImageEntry) {
+        val imageUriStr = entry.uri.toString()
+        if (!ImageStoragePolicy.isRemote(entry.uri)) {
+            startActivity(Intent(this, CropHandlerActivity::class.java).apply {
+                putExtra("SOURCE_URI", imageUriStr)
+                putExtra("IMAGE_URI", imageUriStr)
+            })
+            return
+        }
+        val cached = OriginalImageMemoryCache.getFileIfPresent(entry.uri)
+        if (cached != null && cached.isFile && cached.length() > 0L) {
+            startActivity(Intent(this, CropHandlerActivity::class.java).apply {
+                putExtra("SOURCE_URI", android.net.Uri.fromFile(cached).toString())
+                putExtra("IMAGE_URI", imageUriStr)
+            })
+            return
+        }
+        Toast.makeText(this, "クロップ用に画像を準備しています…", Toast.LENGTH_SHORT).show()
+        coroutineScope.launch(Dispatchers.IO) {
+            val localFile = runCatching { OriginalImageMemoryCache.getFile(entry.uri) }.getOrNull()
+                ?: runCatching {
+                    Glide.with(applicationContext).downloadOnly().load(entry.uri).submit().get()
+                }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
+                if (localFile != null && localFile.isFile && localFile.length() > 0L) {
+                    startActivity(Intent(this@ChatOverlayActivity, CropHandlerActivity::class.java).apply {
+                        putExtra("SOURCE_URI", android.net.Uri.fromFile(localFile).toString())
+                        putExtra("IMAGE_URI", imageUriStr)
+                    })
+                } else {
+                    Toast.makeText(this@ChatOverlayActivity, "画像の読み込みに失敗しました。", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun applyPinnedBackgroundCropMatrix(bgView: ImageView, cropRect: RectF?) {
+        currentPinnedCropRect = cropRect
+        if (!pinnedBgLayoutListenerAttached) {
+            pinnedBgLayoutListenerAttached = true
+            bgView.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (currentPinnedCropRect != null && v is ImageView) {
+                    applyPinnedBackgroundCropMatrix(v, currentPinnedCropRect)
+                }
+            }
+        }
+        if (cropRect == null) {
+            if (bgView.scaleType != ImageView.ScaleType.CENTER_CROP) {
+                bgView.scaleType = ImageView.ScaleType.CENTER_CROP
+            }
+            return
+        }
+        val drawable = bgView.drawable ?: return
+        val dW = drawable.intrinsicWidth.toFloat()
+        val dH = drawable.intrinsicHeight.toFloat()
+        val vW = bgView.width.toFloat()
+        val vH = bgView.height.toFloat()
+        if (dW <= 0f || dH <= 0f || vW <= 0f || vH <= 0f) return
+
+        val left = (cropRect.left * dW).coerceIn(0f, dW)
+        val top = (cropRect.top * dH).coerceIn(0f, dH)
+        val right = (cropRect.right * dW).coerceIn(left, dW)
+        val bottom = (cropRect.bottom * dH).coerceIn(top, dH)
+        val cropW = right - left
+        val cropH = bottom - top
+        if (cropW <= 1f || cropH <= 1f) {
+            bgView.scaleType = ImageView.ScaleType.CENTER_CROP
+            return
+        }
+
+        val scale = maxOf(vW / cropW, vH / cropH)
+        val cropCenterX = (left + right) * 0.5f
+        val cropCenterY = (top + bottom) * 0.5f
+        val matrix = android.graphics.Matrix()
+        matrix.postScale(scale, scale)
+        matrix.postTranslate(vW * 0.5f - cropCenterX * scale, vH * 0.5f - cropCenterY * scale)
+        bgView.scaleType = ImageView.ScaleType.MATRIX
+        bgView.imageMatrix = matrix
+    }
+
+    private fun loadPinnedBackgroundImage(bgView: ImageView, entry: ImageEntry, useThumbnail: Boolean) {
+        val entryUri = entry.uri.toString()
+        val crop = entry.cropRect
+        currentPinnedCropRect = crop
+        bgView.visibility = View.VISIBLE
+        bgView.setBackgroundColor(Color.BLACK)
+        val cached = OriginalImageMemoryCache.getFileIfPresent(entry.uri)
+        val thumbnail = if (useThumbnail) {
+            ChatPinnedBackgroundPolicy.thumbnailUri(
+                intent.getStringExtra("THUMBNAIL_URI"),
+                entry.thumbnailUri?.toString()
+            )
+        } else null
+        val request = Glide.with(this)
+            .load(cached ?: entryUri)
+            .diskCacheStrategy(
+                if (cached != null) DiskCacheStrategy.RESOURCE
+                else ImageStoragePolicy.glideDiskCache(entry.uri)
+            )
+            .placeholder(ColorDrawable(Color.BLACK))
+            .error(ColorDrawable(Color.BLACK))
+            .dontAnimate()
+        if (cached == null && thumbnail != null) {
+            request.thumbnail(Glide.with(this).load(android.net.Uri.parse(thumbnail)))
+        }
+        request.into(object : com.bumptech.glide.request.target.DrawableImageViewTarget(bgView) {
+            override fun setResource(resource: android.graphics.drawable.Drawable?) {
+                super.setResource(resource)
+                bgView.post { applyPinnedBackgroundCropMatrix(bgView, currentPinnedCropRect) }
+            }
+        })
     }
 
     private val wallpaperChangeReceiver = object : BroadcastReceiver() {
@@ -7308,8 +7435,12 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 ?: ChatSessionManager.loadSessionData(this, notifiedSession)
             val background = findViewById<ImageView>(R.id.chat_background_image)
             background.setImageDrawable(null)
-            background.visibility = if (currentImageEntry == null) { View.GONE } else { View.VISIBLE }
-            currentImageEntry?.let { Glide.with(this).load(it.uri).into(background) }
+            if (currentImageEntry == null) {
+                currentPinnedCropRect = null
+                background.visibility = View.GONE
+            } else {
+                loadPinnedBackgroundImage(background, currentImageEntry!!, useThumbnail = false)
+            }
             buildDisplayList()
             restoreSavedChatViewport(notifiedSession)
             updateIntegrityWarnings()
@@ -7345,27 +7476,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
 
             val bgView = findViewById<ImageView>(R.id.chat_background_image)
             if (intentUri != null) {
-                bgView.visibility = View.VISIBLE
-                bgView.setBackgroundColor(Color.BLACK)
-                val cached = OriginalImageMemoryCache.getFileIfPresent(entry.uri)
-                val thumbnail = ChatPinnedBackgroundPolicy.thumbnailUri(
-                    intent.getStringExtra("THUMBNAIL_URI"),
-                    entry.thumbnailUri?.toString()
-                )
-                val request = Glide.with(this)
-                    .load(cached ?: entryUri)
-                    .diskCacheStrategy(
-                        if (cached != null) DiskCacheStrategy.RESOURCE
-                        else ImageStoragePolicy.glideDiskCache(entry.uri)
-                    )
-                    .placeholder(ColorDrawable(Color.BLACK))
-                    .error(ColorDrawable(Color.BLACK))
-                    .dontAnimate()
-                if (cached == null && thumbnail != null) {
-                    request.thumbnail(Glide.with(this).load(android.net.Uri.parse(thumbnail)))
-                }
-                request.into(bgView)
+                loadPinnedBackgroundImage(bgView, entry, useThumbnail = true)
             } else {
+                currentPinnedCropRect = null
                 bgView.visibility = View.GONE
                 bgView.setImageDrawable(null)
             }
