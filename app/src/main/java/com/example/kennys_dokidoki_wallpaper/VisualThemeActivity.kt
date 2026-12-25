@@ -2741,6 +2741,260 @@ class VisualThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getTagDetailJson(tagName: String): String {
+            val clean = tagName.trim()
+            val out = JSONObject()
+            out.put("tag", clean)
+            val cat = TagManager.categories.firstOrNull { it.tags.contains(clean) }?.name ?: "その他"
+            out.put("category", cat)
+            val usedImages = DataManager.allImages.count { it.tags.contains(clean) }
+            val usedSets = DataManager.imageSetList.count { it.targetTags.contains(clean) }
+            out.put("usedImagesCount", usedImages)
+            out.put("usedSetsCount", usedSets)
+
+            val variantsArr = JSONArray()
+            TagManager.getTagPromptVariants(clean).forEach { v ->
+                variantsArr.put(JSONObject().apply {
+                    put("name", v.name)
+                    put("text", v.text)
+                    put("chars", v.text.length)
+                    put("tokens", TagManager.estimateTokenCount(v.text))
+                })
+            }
+            out.put("variants", variantsArr)
+
+            val impliedArr = JSONArray()
+            TagManager.getImpliedTags(clean).forEach { impliedArr.put(it) }
+            out.put("impliedTags", impliedArr)
+
+            PromptCardManager.loadCards(this@VisualThemeActivity)
+            val linked = PromptCardManager.promptCards.firstOrNull { it.appliedTags.contains(clean) }
+            if (linked != null) {
+                out.put("linkedCard", JSONObject().apply {
+                    put("id", linked.id)
+                    put("label", linked.label)
+                    put("category", linked.category)
+                    put("hasThumb", linked.thumbnailUri != null)
+                })
+            } else {
+                out.put("linkedCard", JSONObject.NULL)
+            }
+
+            val allCardsArr = JSONArray()
+            PromptCardManager.promptCards.forEach { c ->
+                allCardsArr.put(JSONObject().apply {
+                    put("id", c.id)
+                    put("label", c.label)
+                    put("category", c.category)
+                    put("hasThumb", c.thumbnailUri != null)
+                })
+            }
+            out.put("allCards", allCardsArr)
+            return out.toString()
+        }
+
+        @JavascriptInterface
+        fun saveTagDetail(
+            originalTag: String,
+            newTagName: String,
+            variantsJson: String,
+            impliedTagsJson: String
+        ): String {
+            val oldClean = originalTag.trim()
+            val newClean = newTagName.trim()
+            if (oldClean.isEmpty() || newClean.isEmpty()) {
+                return JSONObject().put("status", "error").put("message", "タグ名を入力してください").toString()
+            }
+            var dataChanged = false
+            var cardsChanged = false
+            val now = System.currentTimeMillis()
+            if (newClean != oldClean) {
+                DataManager.allImages.forEach { entry ->
+                    if (entry.tags.remove(oldClean)) {
+                        entry.tags.add(newClean)
+                        entry.updatedAtMs = now
+                        dataChanged = true
+                    }
+                }
+                DataManager.imageSetList.forEach { set ->
+                    if (set.targetTags.remove(oldClean)) {
+                        set.targetTags.add(newClean)
+                        dataChanged = true
+                    }
+                }
+                PromptCardManager.loadCards(this@VisualThemeActivity)
+                PromptCardManager.promptCards.forEach { c ->
+                    if (c.appliedTags.remove(oldClean)) {
+                        c.appliedTags.add(newClean)
+                        cardsChanged = true
+                    }
+                }
+                val remoteId = TagManager.tagRemoteCardIds.remove(oldClean)
+                if (remoteId != null) TagManager.tagRemoteCardIds[newClean] = remoteId
+                TagManager.renameTag(this@VisualThemeActivity, oldClean, newClean)
+            }
+
+            val parsedVariants = mutableListOf<TagPromptVariant>()
+            runCatching {
+                val arr = JSONArray(variantsJson)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    parsedVariants.add(
+                        TagPromptVariant(
+                            name = obj.optString("name", TagVariantPolicy.ORIGINAL_NAME),
+                            text = obj.optString("text", "")
+                        )
+                    )
+                }
+            }
+            val safeVariants = TagVariantPolicy.ensureNonEmpty(parsedVariants)
+            TagManager.setTagPromptVariants(this@VisualThemeActivity, newClean, safeVariants)
+
+            val impliedSet = mutableSetOf<String>()
+            runCatching {
+                val arr = JSONArray(impliedTagsJson)
+                for (i in 0 until arr.length()) {
+                    val t = arr.optString(i, "").trim()
+                    if (t.isNotEmpty() && t != newClean) impliedSet.add(t)
+                }
+            }
+            TagManager.setImpliedTags(this@VisualThemeActivity, newClean, impliedSet)
+
+            if (dataChanged) {
+                DataManager.saveData(this@VisualThemeActivity)
+                refreshOrderedImages()
+            }
+            if (cardsChanged) {
+                PromptCardManager.saveCards(this@VisualThemeActivity)
+            }
+            return JSONObject().put("status", "ok").put("tag", newClean).toString()
+        }
+
+        @JavascriptInterface
+        fun linkTagToPromptCard(tagName: String, cardId: String): Boolean {
+            val cleanTag = tagName.trim()
+            if (cleanTag.isEmpty()) return false
+            PromptCardManager.loadCards(this@VisualThemeActivity)
+            PromptCardManager.promptCards.forEach { it.appliedTags.remove(cleanTag) }
+            val cleanCardId = cardId.trim()
+            if (cleanCardId.isNotEmpty()) {
+                val target = PromptCardManager.promptCards.firstOrNull { it.id == cleanCardId }
+                if (target != null) {
+                    target.appliedTags.add(cleanTag)
+                }
+            }
+            PromptCardManager.saveCards(this@VisualThemeActivity)
+            return true
+        }
+
+        @JavascriptInterface
+        fun migrateTag(sourceTag: String, destTagsJson: String, deleteSource: Boolean): String {
+            val srcClean = sourceTag.trim()
+            if (srcClean.isEmpty()) {
+                return JSONObject().put("status", "error").put("message", "元タグが指定されていません").toString()
+            }
+            val destSet = mutableSetOf<String>()
+            runCatching {
+                val arr = JSONArray(destTagsJson)
+                for (i in 0 until arr.length()) {
+                    val t = arr.optString(i, "").trim()
+                    if (t.isNotEmpty() && t != srcClean) destSet.add(t)
+                }
+            }
+            if (destSet.isEmpty()) {
+                return JSONObject().put("status", "error").put("message", "移住先のタグを選択してください").toString()
+            }
+            var migratedCount = 0
+            val now = System.currentTimeMillis()
+            DataManager.allImages.forEach { entry ->
+                if (entry.tags.contains(srcClean)) {
+                    entry.tags.addAll(destSet)
+                    if (deleteSource) entry.tags.remove(srcClean)
+                    entry.updatedAtMs = now
+                    migratedCount++
+                }
+            }
+            DataManager.imageSetList.forEach { set ->
+                if (set.targetTags.contains(srcClean)) {
+                    set.targetTags.addAll(destSet)
+                    if (deleteSource) set.targetTags.remove(srcClean)
+                }
+            }
+            if (deleteSource) {
+                TagManager.deleteTag(this@VisualThemeActivity, srcClean)
+            }
+            DataManager.saveData(this@VisualThemeActivity)
+            refreshOrderedImages()
+            return JSONObject()
+                .put("status", "ok")
+                .put("migratedImages", migratedCount)
+                .put("deletedSource", deleteSource)
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun duplicatePromptCard(cardId: String): String {
+            val cleanId = cardId.trim()
+            if (cleanId.isEmpty()) {
+                return JSONObject().put("status", "error").put("message", "カードIDが指定されていません").toString()
+            }
+            PromptCardManager.loadCards(this@VisualThemeActivity)
+            val srcIndex = PromptCardManager.promptCards.indexOfFirst { it.id == cleanId }
+            if (srcIndex < 0) {
+                return JSONObject().put("status", "error").put("message", "対象のカードが見つかりません").toString()
+            }
+            val src = PromptCardManager.promptCards[srcIndex]
+            val baseLabel = src.label.trim()
+                .replace(Regex("""\s*[（(]複製(?:\s*\d+)?[)）]$"""), "")
+                .ifEmpty { "カード" }
+            val existingLabels = PromptCardManager.promptCards.mapTo(mutableSetOf()) { it.label.trim() }
+            var newLabel = "$baseLabel (複製)"
+            var suffix = 2
+            while (existingLabels.contains(newLabel)) {
+                newLabel = "$baseLabel (複製 $suffix)"
+                suffix++
+            }
+            val newCard = PromptCard(
+                id = UUID.randomUUID().toString(),
+                label = newLabel,
+                mainPrompt = src.mainPrompt,
+                negativePrompt = src.negativePrompt,
+                thumbnailUri = src.thumbnailUri,
+                category = src.category,
+                appliedTags = src.appliedTags.toMutableSet(),
+                useIndividualRandomizer = src.useIndividualRandomizer,
+                randomizerProbability = src.randomizerProbability
+            )
+            PromptCardManager.promptCards.add(srcIndex + 1, newCard)
+            if (!PromptCardManager.categoryOrder.contains(newCard.category)) {
+                PromptCardManager.categoryOrder.add(newCard.category)
+            }
+            if (PromptCardManager.randomizerIncludedIds.contains(src.id)) {
+                PromptCardManager.randomizerIncludedIds.add(newCard.id)
+            }
+            PromptCardManager.saveCards(this@VisualThemeActivity)
+            return JSONObject()
+                .put("status", "ok")
+                .put("cardId", newCard.id)
+                .put("label", newCard.label)
+                .put("category", newCard.category)
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun openNativeTagPromptEditor(tagName: String): Boolean {
+            val clean = tagName.trim()
+            if (clean.isEmpty()) return false
+            runOnUiThread {
+                val intent = Intent(this@VisualThemeActivity, TagPromptEditorActivity::class.java).apply {
+                    putExtra("TAG_NAME", clean)
+                }
+                startActivity(intent)
+            }
+            return true
+        }
+
+        @JavascriptInterface
         fun addTagCategory(categoryName: String): Boolean {
             val clean = categoryName.trim()
             if (clean.isEmpty()) return false
