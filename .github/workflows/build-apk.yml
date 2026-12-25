@@ -9,6 +9,14 @@ on:
       - "docs/**"
       - "**/*.md"
       - "theme_packages/**"
+      - "pc-generation-agent/**"
+      - "tools/**"
+      - "jacket-manager/**"
+      - "public/**"
+      - ".gitignore"
+      - "**/*.sqlite3*"
+      - "**/_index.json"
+      - "**/*.png.json"
   workflow_dispatch:
     inputs:
       release_notes:

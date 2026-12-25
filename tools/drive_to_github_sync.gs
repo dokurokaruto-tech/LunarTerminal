@@ -38,13 +38,27 @@ const IGNORED_DIRS = new Set([
   "backups",
   "__pycache__",
   ".venv",
-  "venv"
+  "venv",
+  ".metadata",
+  "muse-image-tester"
+]);
+
+// ルートからの相対パス単位で除外するランタイム・データフォルダ（Android側の data パッケージ等とは衝突しない）
+const IGNORED_DIR_PATHS = new Set([
+  "pc-generation-agent/data",
+  "pc-generation-agent/generated",
+  "pc-generation-agent/thumbnails"
 ]);
 
 const IGNORED_FILES = new Set([
   "local.properties",
   ".DS_Store",
-  "Thumbs.db"
+  "Thumbs.db",
+  "connection-info.txt",
+  "_index.json",
+  "config.local.json",
+  "agent.sqlite3",
+  "library.sqlite3"
 ]);
 
 const IGNORED_EXTENSIONS = [
@@ -53,7 +67,19 @@ const IGNORED_EXTENSIONS = [
   ".aab",
   ".zip",
   ".hprof",
-  ".log"
+  ".log",
+  ".sqlite3",
+  ".sqlite3-wal",
+  ".sqlite3-shm",
+  ".sqlite",
+  ".db",
+  ".db-wal",
+  ".db-shm",
+  ".lnk",
+  ".png.json",
+  ".jpg.json",
+  ".jpeg.json",
+  ".webp.json"
 ];
 
 const TEXT_EXTENSIONS = [
@@ -500,10 +526,10 @@ function searchRecentRepoFiles_(rootFolderId, cutoffMs, startedMs) {
     while (subFolders.hasNext()) {
       const sub = subFolders.next();
       const subName = sub.getName();
-      if (IGNORED_DIRS.has(subName) || sub.isTrashed()) {
+      const subRelPath = current.relPath ? (current.relPath + "/" + subName) : subName;
+      if (IGNORED_DIRS.has(subName) || IGNORED_DIR_PATHS.has(subRelPath) || sub.isTrashed()) {
         continue;
       }
-      const subRelPath = current.relPath ? (current.relPath + "/" + subName) : subName;
       queue.push({ folder: sub, relPath: subRelPath, depth: current.depth + 1 });
     }
   }
