@@ -50,6 +50,7 @@ import android.util.LruCache
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.net.HttpURLConnection
@@ -100,6 +101,7 @@ class VisualThemeActivity : AppCompatActivity() {
 
     private val loadedGeneratedImages = ConcurrentHashMap<String, AgentGeneratedImage>()
     private val freshDriveThumbCache = ConcurrentHashMap<String, String>()
+    private var generatedPrefetchJob: Job? = null
     @Volatile
     private var lastGeneratedPageJson: String = """{"date":"","folderUri":"","append":false,"nextPageToken":"","items":[],"error":""}"""
     @Volatile
@@ -332,6 +334,7 @@ class VisualThemeActivity : AppCompatActivity() {
                     path == "/set-cover" -> serveSetCover(uri)
                     path == "/builder-thumb" -> serveBuilderThumb(uri)
                     path == "/generated-folder-thumb" -> serveGeneratedImage(uri, isFull = false)
+                    path == "/generated-preview" -> serveGeneratedPreview(uri)
                     path == "/generated-full" -> serveGeneratedImage(uri, isFull = true)
                     else -> emptyNotFound()
                 }
@@ -585,6 +588,44 @@ class VisualThemeActivity : AppCompatActivity() {
         }.getOrNull()
     }
 
+    private fun serveGeneratedPreview(uri: Uri): WebResourceResponse {
+        val rawUrl = uri.getQueryParameter("url").orEmpty().trim()
+        val explicitFileId = uri.getQueryParameter("fileId").orEmpty().trim()
+        val maxSize = (uri.getQueryParameter("max")?.toIntOrNull() ?: 1600).coerceIn(720, 2048)
+        val fileId = extractDriveFileId(rawUrl, explicitFileId)
+        if (rawUrl.isBlank() && fileId.isBlank()) return emptyNotFound()
+        return try {
+            if (rawUrl.startsWith("content://") || rawUrl.startsWith("file://")) {
+                return decodeUriThumbCached(Uri.parse(rawUrl), maxSize)
+            }
+            val cleanBase = rawUrl.substringBefore("#").trim()
+            val resolvedUrl = if (cleanBase.startsWith("/")) {
+                GenerationAgentClient.absoluteUrl(applicationContext, cleanBase)
+            } else {
+                cleanBase
+            }
+            var bytes: ByteArray? = null
+            if ((resolvedUrl.startsWith("http://") || resolvedUrl.startsWith("https://")) &&
+                !resolvedUrl.contains("googleapis.com/drive/v3/files/")
+            ) {
+                val upgraded = if (resolvedUrl.contains("googleusercontent.com")) {
+                    resolvedUrl.replace(Regex("""=s\d+$"""), "=s$maxSize")
+                } else {
+                    resolvedUrl
+                }
+                bytes = fetchRemoteImageBytes(upgraded)
+            }
+            if (bytes == null && fileId.isNotBlank()) {
+                bytes = fetchFreshDriveImageBytes(fileId, maxSize, isFull = true)
+            }
+            if (bytes == null || bytes.isEmpty()) return emptyNotFound()
+            val isJpeg = bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
+            WebResourceResponse(if (isJpeg) "image/jpeg" else "image/png", null, ByteArrayInputStream(bytes))
+        } catch (_: Exception) {
+            emptyNotFound()
+        }
+    }
+
     private fun serveGeneratedImage(uri: Uri, isFull: Boolean): WebResourceResponse {
         val rawUrl = uri.getQueryParameter("url").orEmpty().trim()
         val explicitFileId = uri.getQueryParameter("fileId").orEmpty().trim()
@@ -602,6 +643,22 @@ class VisualThemeActivity : AppCompatActivity() {
                 val stream = openImageStream(parsed) ?: return emptyNotFound()
                 val mime = contentResolver.getType(parsed)?.takeIf { it.startsWith("image/") } ?: "image/png"
                 return WebResourceResponse(mime, null, stream)
+            }
+
+            // 1b. For full original remote images, use OriginalImageMemoryCache (same cache as FullScreenImageActivity)
+            if (isFull && rawUrl.isNotBlank()) {
+                val parsedRemote = runCatching { Uri.parse(rawUrl) }.getOrNull()
+                if (parsedRemote != null && ImageStoragePolicy.isRemote(parsedRemote)) {
+                    val cachedFile = OriginalImageMemoryCache.getFileIfPresent(parsedRemote)
+                        ?: runCatching {
+                            runBlocking(Dispatchers.IO) { OriginalImageMemoryCache.getFile(parsedRemote) }
+                        }.getOrNull()
+                    if (cachedFile != null && cachedFile.isFile && cachedFile.length() > 0L) {
+                        val lower = cachedFile.name.lowercase(Locale.US)
+                        val mime = if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) "image/jpeg" else "image/png"
+                        return WebResourceResponse(mime, null, FileInputStream(cachedFile))
+                    }
+                }
             }
 
             // 2. Memory cache for thumbnails
@@ -2156,6 +2213,180 @@ class VisualThemeActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getLastGeneratedActionJson(): String = lastGeneratedActionJson
+
+        @JavascriptInterface
+        fun prefetchGeneratedViewer(currentUri: String, neighborUrisJson: String, keepUrisJson: String) {
+            val cleanCurrent = currentUri.trim()
+            if (cleanCurrent.isBlank()) return
+            val parsedCurrent = runCatching { Uri.parse(cleanCurrent) }.getOrNull() ?: return
+            if (!ImageStoragePolicy.isRemote(parsedCurrent)) return
+
+            val neighbors = buildList {
+                runCatching {
+                    val arr = JSONArray(neighborUrisJson)
+                    for (i in 0 until arr.length()) {
+                        val u = arr.optString(i).trim()
+                        if (u.isNotEmpty()) {
+                            runCatching { Uri.parse(u) }.getOrNull()?.let { parsed ->
+                                if (ImageStoragePolicy.isRemote(parsed)) add(parsed)
+                            }
+                        }
+                    }
+                }
+            }
+            val keepSet = buildSet {
+                add(cleanCurrent)
+                runCatching {
+                    val arr = JSONArray(keepUrisJson)
+                    for (i in 0 until arr.length()) {
+                        val u = arr.optString(i).trim()
+                        if (u.isNotEmpty()) add(u)
+                    }
+                }
+            }
+
+            generatedPrefetchJob?.cancel()
+            OriginalImageMemoryCache.cancelStalePrefetches(keepSet)
+            ImageMemoryGovernor.onViewerWorkingSet(this@VisualThemeActivity, keepSet)
+
+            generatedPrefetchJob = lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    if (OriginalImageMemoryCache.getFileIfPresent(parsedCurrent) == null) {
+                        runCatching { OriginalImageMemoryCache.getFile(parsedCurrent) }
+                    }
+                    for (neighbor in neighbors) {
+                        OriginalImageMemoryCache.prefetch(neighbor)
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteGeneratedImage(imageUri: String) {
+            val clean = imageUri.trim()
+            if (clean.isBlank()) return
+            val parsed = runCatching { Uri.parse(clean) }.getOrNull() ?: return
+
+            fun finalizeDelete(ok: Boolean, message: String) {
+                if (ok) {
+                    runCatching { GeneratedImageDraftStore.deleteImageAndMaybeChat(this@VisualThemeActivity, parsed) }
+                    runCatching {
+                        DataManager.allImages.removeAll { it.uri.toString() == clean }
+                        DataManager.saveData(this@VisualThemeActivity)
+                    }
+                    loadedGeneratedImages.remove(clean)
+                }
+                lastGeneratedActionJson = JSONObject().apply {
+                    put("type", "delete")
+                    put("uri", clean)
+                    put("ok", ok)
+                    put("message", message)
+                }.toString()
+                notifyBuilderUpdated("generated_action")
+            }
+
+            if (ImageStoragePolicy.isRemote(parsed)) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val deleted = try {
+                        GenerationAgentClient.deleteLibraryImage(this@VisualThemeActivity, parsed)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        false
+                    }
+                    finalizeDelete(deleted, if (deleted) "画像を削除しました" else "削除に失敗しました")
+                }
+            } else {
+                runOnUiThread {
+                    imageDeletionRequester.request(listOf(ImageEntry(parsed))) { outcome ->
+                        val ok = outcome.deleted.isNotEmpty()
+                        val msg = if (ok) "画像を削除しました" else ImageDeleteReportPolicy.singleFailure(outcome.userDeclined)
+                        finalizeDelete(ok, msg)
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun startGeneratedTempChat(imageUri: String, thumbnailUri: String) {
+            val clean = imageUri.trim()
+            if (clean.isBlank()) return
+            runOnUiThread {
+                startActivity(Intent(this@VisualThemeActivity, ChatOverlayActivity::class.java).apply {
+                    putExtra("IMAGE_URI", clean)
+                    thumbnailUri.trim().takeIf { it.isNotEmpty() }?.let { putExtra("THUMBNAIL_URI", it) }
+                    putExtra("GENERATED_TEMP_CHAT", true)
+                })
+            }
+        }
+
+        @JavascriptInterface
+        fun saveGeneratedAsPreset(imageUri: String, thumbnailUri: String) {
+            val clean = imageUri.trim()
+            if (clean.isBlank()) return
+            runOnUiThread {
+                val parsed = Uri.parse(clean)
+                val parsedThumb = thumbnailUri.trim().takeIf { it.isNotEmpty() }?.let(Uri::parse) ?: parsed
+                GeneratedImagePresetFactory.saveFromImage(this@VisualThemeActivity, parsed, parsedThumb)
+            }
+        }
+
+        @JavascriptInterface
+        fun replayGeneratedImage(imageUri: String, steps: Int, newSeed: Boolean, batch: Int): String {
+            return try {
+                val clean = imageUri.trim()
+                val cached = loadedGeneratedImages[clean]
+                val recipe = if (cached != null && !cached.prompt.isNullOrBlank()) {
+                    GeneratedImageReplayPolicy.Recipe(
+                        prompt = cached.prompt.trim(),
+                        negativePrompt = cached.negativePrompt.orEmpty(),
+                        width = cached.width?.takeIf { it > 0 } ?: 720,
+                        height = cached.height?.takeIf { it > 0 } ?: 1280,
+                        steps = GeneratedImageReplayPolicy.clampSteps(cached.steps),
+                        sampler = cached.sampler?.takeIf { it.isNotBlank() } ?: "Euler a",
+                        seed = GeneratedImageReplayPolicy.parseSeed(cached.seed),
+                        tags = cached.tags.toList(),
+                        cardStates = cached.cardStates,
+                        randomPickedIds = cached.randomPickedIds,
+                        randomEnabledCategories = cached.randomEnabledCategories
+                    )
+                } else {
+                    val draft = GeneratedImageDraftStore.get(this@VisualThemeActivity, GeneratedImageDraftStore.keyFor(Uri.parse(clean)))
+                    GeneratedImageReplayPolicy.recipeFrom(draft)
+                }
+                if (recipe == null) {
+                    return JSONObject().apply {
+                        put("ok", false)
+                        put("message", GeneratedImageReplayPolicy.MISSING_PROMPT)
+                    }.toString()
+                }
+                val safeSteps = GeneratedImageReplayPolicy.clampSteps(if (steps > 0) steps else recipe.steps)
+                val seedMode = if (newSeed || recipe.seed == null) {
+                    GeneratedImageReplayPolicy.SeedMode.NEW
+                } else {
+                    GeneratedImageReplayPolicy.SeedMode.SAME
+                }
+                val safeBatch = if (seedMode == GeneratedImageReplayPolicy.SeedMode.SAME) {
+                    1
+                } else {
+                    GeneratedImageReplayPolicy.clampBatch(batch)
+                }
+                val reqs = GeneratedImageReplayPolicy.requests(recipe, safeSteps, seedMode, safeBatch)
+                runOnUiThread {
+                    ImageGenerationCoordinator.start(this@VisualThemeActivity, reqs)
+                }
+                JSONObject().apply {
+                    put("ok", true)
+                    put("message", "再生成を送信しました（${safeSteps} steps / ${reqs.size}枚）")
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("message", e.message ?: "再生成に失敗しました")
+                }.toString()
+            }
+        }
 
         @JavascriptInterface
         fun openGenerationProgress() {
