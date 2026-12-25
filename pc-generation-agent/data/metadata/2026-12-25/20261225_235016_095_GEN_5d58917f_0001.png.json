@@ -1,0 +1,60 @@
+{
+  "job_id": "5d58917fb08e4961bada64e42cc82ddd",
+  "task_index": 0,
+  "created_at": "2026-12-25T23:51:23.597+09:00",
+  "file": "image/2026-12-25/20261225_235016_095_GEN_5d58917f_0001.png",
+  "parameters": {
+    "prompt": "(shiny skin, gloss-character, smooth skin-glow:1.6), ((artist: quasarcake:0.8),hair_ornament,full_body,virtual youtuber,hair intake,eyeshadow,dynamic_outline,detailed close-up,excellent style,iridescent texture,exquisite details,concept art,sharp focus,in fashion photography,dynamic_angle,sharp focus,unconventional masterpiece,fashion photography style ,(visual impact:1.2),give the poster a dynamic and visually attractive appearance,influential image,official art,wallpaper,), (iridescent texture , iridescent glow :1.6):1.2), vivid primary colors, bright saturated colors, bold pure colors, neon primary colors, highly saturated primary colors, (iridescent glow, iridescent hair-glow:1.6), (colorful painting, vibrant colors, rainbow hues, multicolored artwork:1.2), (masterpiece, best quality, ultra-detailed:1.2), 1girl, solo,, (large frontal view shiny luxurious race car, prominent expansive engine compartment race car, long protruding front race car, glossy race car paint, premium race car body, f1 racetrack background, character standing in front of race car , colored car:1.2), (bronze-skin, tanned-skin, healthy tan:1.6), oil skin, oily skin, sun-oil skin, sun-oily skin, shiny skin, glistening skin, detailed eyes, big pupils , big eyes , (anus, anus_spread,  buttocks,  (butt spread,  spreading anus with hands :1.3):1.6), <lora:Rice Shower in game style 3D ILL-v2:1>, ummsmingame, rice shower \\(umamusume\\) , ,(loli , child), (close-up,close-up character, (character :1.4):1.2), (low angle, upward ,looking down with cold attitude:1.2), (from behind,Directly behind, back view, rear view, from behind ,Character back :1.2) , (skirt lift, lifting own clothes:1.2), Wink , doing wink , closed-eye, (serious, stern, determined, intense stare,:1.2), looking at viewer , looking at me, (night, evening,soft , low light,\r\n:1.2), (one leg raised pose, single leg up pose:1.2), <lora:Umamusume_in_game_style_3D_ILL-v2:0.4>, ummsmingame, <lora:Smooth_Booster_v4:0.8>, (Colorful-race queen outfit, Colorful-form-fitting race queen bodysuit, Colorful-shiny latex race queen costume,( Colorful-high-leg race queen leotard), Colorful-cropped race queen jacket, gloves on race queen outfit, sponsor logo on race queen suit,Thigh-high boots:1.2), (ultra miniskirt, pleated ultra miniskirt, short ultra miniskirt :1.3), (Big butt, big hip ,large butt :1.4), <lora:heightRatioSliderIllustrious:-0.5>, (thick healthy female body, plump healthy woman, curvaceous healthy female figure:1.2)",
+    "negative_prompt": "(Alphabet , Alphabets, Japanese-character, Chinese-character , title, sentence, sentences:1.4), muted colors, pastel colors, desaturated colors, grayscale, washed-out colors, dull colors, low quality, worst quality, normal quality , water mark ,, 2girls, 3girls, multiple girls, extra head , duplicate character ,duplicate chibi-character, dirty car hood, scratched car paint, rust on car, dusty suv, matte car finish,  damaged car exterior, small compact engine compartment race car, white car, pale, freckles, pale skin, fair skin, wide shot, far away, from a distance\r\n, high angle, downward, frontal view, front view, side view, Open eyes, smiling, joyful, crying, playful,\r\n, \r\n, daylight, midday, noon, sunrise, morning,",
+    "width": 1080,
+    "height": 1920,
+    "steps": 25,
+    "cfg_scale": 7.0,
+    "sampler_name": "Euler a",
+    "seed": 3336730126
+  },
+  "tags": [
+    "レース場",
+    "ライスシャワー",
+    "綺麗な背中",
+    "純粋な顔",
+    "夜",
+    "レースクィーン",
+    "ミニスカ"
+  ],
+  "card_states": {
+    "1757454215955": 3,
+    "1768821082081": 2,
+    "1769507306099": 1,
+    "1771064478552": 1,
+    "1771852589429": 2,
+    "q-1": 2,
+    "1757289712197": 1,
+    "1771387632237": 2,
+    "1757457249536": 3,
+    "1766421793909": 1,
+    "1771948657037": 1,
+    "1768812179546": 3,
+    "1757321928566": 1,
+    "1757289412387": 2,
+    "1757336572918": 2,
+    "1775869145380": 1,
+    "1759441861459": 2,
+    "1766496618590": 1,
+    "1757293077340": 2,
+    "1757295207901": 1,
+    "1757289213754": 2,
+    "1778166246845": 2,
+    "1758528660798": 1,
+    "1757900186993": 1,
+    "1771847817416": 2,
+    "1775213242966": 1,
+    "1766531786706": 1,
+    "1769002729224": 1,
+    "1775181600476": 2
+  },
+  "random_picked_ids": [],
+  "random_categories": [
+    "アクション"
+  ]
+}
