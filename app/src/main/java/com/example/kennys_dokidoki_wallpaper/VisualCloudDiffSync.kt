@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.RectF
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Log
+import android.widget.Toast
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -18,8 +20,11 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -32,6 +37,7 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -226,6 +232,148 @@ internal object VisualCloudDiffSync {
     private const val KEY_TAGS_MD5 = "tags_md5"
     private const val KEY_TAGS_MOD_MS = "tags_mod_ms"
     private const val TIMING_LOG_FILE_NAME = "visual_sync_timing_log.txt"
+    private const val KEY_AUTO_UPLOAD_GENERATED_ON_SAVE = "auto_upload_generated_on_save"
+
+    private val autoUploadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val autoUploadMutex = Mutex()
+    private val pendingAutoUploadUris = ConcurrentLinkedQueue<Uri>()
+    private val pendingAutoUploadKeys = ConcurrentHashMap.newKeySet<String>()
+
+    fun isAutoUploadGeneratedEnabled(context: Context): Boolean {
+        return context.applicationContext
+            .getSharedPreferences(SNAPSHOT_CACHE_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_UPLOAD_GENERATED_ON_SAVE, true)
+    }
+
+    fun setAutoUploadGeneratedEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(SNAPSHOT_CACHE_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_UPLOAD_GENERATED_ON_SAVE, enabled)
+            .apply()
+    }
+
+    /**
+     * デフォルトUI / Prism Gallery のプロンプトビルダーから端末保存された生成イラストを、
+     * バックグラウンドで Google Drive へ自動アップロードし、タグ・メタデータも同時更新する。
+     */
+    fun enqueueAutoSyncSavedImage(context: Context, localUri: Uri) {
+        val app = context.applicationContext
+        if (!isAutoUploadGeneratedEnabled(app)) return
+        val (url, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+        if (url.isBlank() || token.isBlank() || DriveRootResolver.getRootFolderId(app) == null) return
+        val key = localUri.toString()
+        if (pendingAutoUploadKeys.add(key)) {
+            pendingAutoUploadUris.add(localUri)
+        }
+        autoUploadScope.launch {
+            drainAutoUploadQueue(app)
+        }
+    }
+
+    private suspend fun drainAutoUploadQueue(app: Context) {
+        autoUploadMutex.withLock {
+            val (url, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+            if (url.isBlank() || token.isBlank() || DriveRootResolver.getRootFolderId(app) == null) {
+                pendingAutoUploadUris.clear()
+                pendingAutoUploadKeys.clear()
+                return
+            }
+            var uploadedCount = 0
+            var metadataNeedsSync = false
+
+            while (true) {
+                val uri = pendingAutoUploadUris.poll()
+                if (uri == null) {
+                    if (metadataNeedsSync) {
+                        // 連続保存・一括保存時にメタデータ更新をまとめるための短いデバウンス
+                        delay(1200L)
+                        if (pendingAutoUploadUris.peek() != null) continue
+                    }
+                    break
+                }
+                val uriStr = uri.toString()
+                pendingAutoUploadKeys.remove(uriStr)
+
+                val manifestObj = runCatching { DriveBackupSync.exportManifestJson(app) }.getOrNull()
+                val alreadyMapped = !manifestObj?.optJSONObject(uriStr)?.optString("fileId").isNullOrBlank()
+                if (alreadyMapped) {
+                    metadataNeedsSync = true
+                    continue
+                }
+
+                val isManaged = ManagedVisualStorage.isManagedUri(app, uri)
+                val cloudName = extractDisplayNameFast(app, uri, isManaged)
+                val bytes = readLocalUriBytes(app, uri)
+                if (cloudName.isBlank() || bytes == null || bytes.isEmpty()) {
+                    Log.w("VisualCloudDiffSync", "Auto-upload skipped (unreadable): $uriStr")
+                    continue
+                }
+
+                val driveId = runCatching {
+                    uploadMediaFast(
+                        app = app,
+                        gasUrl = url,
+                        gasToken = token,
+                        category = VaultMediaCategory.IMAGE,
+                        cloudName = cloudName,
+                        mime = guessUploadMime(cloudName),
+                        bytes = bytes,
+                        onBytesWritten = {}
+                    )
+                }.onFailure { err ->
+                    Log.w("VisualCloudDiffSync", "Auto-upload image failed for $cloudName", err)
+                }.getOrNull()
+
+                if (!driveId.isNullOrBlank()) {
+                    val manifestBatch = JSONObject().put(
+                        uriStr,
+                        JSONObject().apply {
+                            put("category", VaultMediaCategory.IMAGE.wireName)
+                            put("fileName", cloudName)
+                            put("fileId", driveId)
+                        }
+                    )
+                    runCatching { DriveBackupSync.importManifestJson(app, manifestBatch) }
+                    runCatching { invalidateRemoteImagesIndexCache(app) }
+                    uploadedCount++
+                    metadataNeedsSync = true
+                }
+            }
+
+            if (metadataNeedsSync) {
+                val metaOk = runCatching {
+                    coroutineScope {
+                        val vmetaDef = async(Dispatchers.IO) {
+                            runCatching {
+                                uploadVisualMetaJsonDirect(app, url, token)
+                                true
+                            }.getOrDefault(false)
+                        }
+                        val bundleDef = async(Dispatchers.IO) {
+                            runCatching {
+                                uploadMetadataBundleDirectParallel(app, url, token)
+                            }.getOrDefault(false)
+                        }
+                        val vOk = vmetaDef.await()
+                        val bOk = bundleDef.await()
+                        vOk || bOk
+                    }
+                }.getOrDefault(false)
+
+                if (uploadedCount > 0 || metaOk) {
+                    val msg = when {
+                        uploadedCount > 0 && metaOk -> "☁️ Drive へ自動同期しました（${uploadedCount}枚・タグ更新済み）"
+                        uploadedCount > 0 -> "☁️ 画像を Drive へ自動アップロードしました（${uploadedCount}枚）"
+                        else -> "☁️ タグ・メタデータを Drive へ自動同期しました"
+                    }
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(app, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
 
     @Volatile
     private var lastScanTimingReport: String = ""
@@ -3094,7 +3242,7 @@ internal object VisualCloudDiffSync {
             return true
         }
 
-        onDetail("全メタデータ（タグ・チャット・設定）を反映中...")
+        onDetail("画像インデックス・イメージセットを反映中...")
         // 共通スナップショット復元前にこの端末の既存クロップ座標を退避（他端末のクロップで上書きされないようにする）
         val localCropsBeforeImport = HashMap<String, RectF>()
         for (entry in DataManager.allImages.toList()) {
@@ -3104,11 +3252,22 @@ internal object VisualCloudDiffSync {
                 localCropsBeforeImport[key] = RectF(c)
             }
         }
-        val ok = BackupManager.importBackup(app, ByteArrayInputStream(rawJson.toByteArray(Charsets.UTF_8)))
+        // プロンプトカード・プリセット・チャット・タグはそれぞれ独立したリアルタイム同期（PromptBuilderCloudSync /
+        // ChatRealtimeCloudSync / tags_latest.json）が正本のため、画像インデックス復元時に古いスナップショットで
+        // 巻き戻されないよう除外してからインポートする。
+        val scopedRoot = JSONObject(rawJson).apply {
+            remove("prompt_manager")
+            remove("preset_manager")
+            remove("chat_sessions")
+            remove("tag_manager")
+        }
+        val ok = BackupManager.importBackup(
+            app,
+            ByteArrayInputStream(scopedRoot.toString().toByteArray(Charsets.UTF_8))
+        )
         if (!ok) {
             return false
         }
-        TagManager.loadTags(app, forceReload = true)
         DataManager.loadData(app, forceReload = true)
         // 1) この端末専用の Drive フォルダ（devices/<deviceId>/wallpaper_crops.json）があれば優先適用
         val deviceRestoredCount = runCatching {

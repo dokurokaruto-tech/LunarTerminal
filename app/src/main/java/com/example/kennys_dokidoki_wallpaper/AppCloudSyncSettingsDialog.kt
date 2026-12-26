@@ -228,6 +228,19 @@ internal object AppCloudSyncSettingsDialog {
                 swPersistConfig
             )
         )
+        optCard.addView(divider(context, dp))
+        val swAutoUploadGenerated = Switch(context).apply {
+            isChecked = VisualCloudDiffSync.isAutoUploadGeneratedEnabled(context)
+        }
+        optCard.addView(
+            createSwitchRow(
+                context,
+                dp,
+                "生成イラスト保存時に Drive へ自動同期",
+                "デフォルトUI / Prism Gallery で端末保存した画像を Drive へ自動アップロードし、タグ・メタデータも同時更新",
+                swAutoUploadGenerated
+            )
+        )
         content.addView(optCard)
 
         // セクション4: 保存先ストレージ
@@ -357,6 +370,7 @@ internal object AppCloudSyncSettingsDialog {
 
             DriveBackupSync.setAutoBackupMode(context, DriveAutoBackupMode.DISABLED)
             PersistentSyncConfigStore.setPersistEnabled(context, swPersistConfig.isChecked)
+            VisualCloudDiffSync.setAutoUploadGeneratedEnabled(context, swAutoUploadGenerated.isChecked)
             Toast.makeText(context, "クラウド設定を保存しました", Toast.LENGTH_SHORT).show()
             dialog.dismiss()
             onSaved()

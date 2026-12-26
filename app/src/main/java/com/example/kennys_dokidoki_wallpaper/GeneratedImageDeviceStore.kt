@@ -76,6 +76,7 @@ object GeneratedImageDeviceStore {
                         it.randomEnabledCategories, it.seed, it.negativePrompt)
                 }
                 DataManager.saveData(context)
+                VisualCloudDiffSync.enqueueAutoSyncSavedImage(context.applicationContext, local)
                 Saved(local, existing == null)
             } catch (error: Exception) {
                 if (error is CancellationException) {

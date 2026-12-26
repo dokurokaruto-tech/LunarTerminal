@@ -210,7 +210,9 @@ object BackupManager {
     fun importBackup(context: Context, inputStream: InputStream): Boolean {
         return CloudDirtyTracker.runSuppressed(SyncDomain.VISUAL) {
             CloudDirtyTracker.runSuppressed(SyncDomain.MUSIC) {
-                importBackupInternal(context, inputStream)
+                PromptBuilderCloudSync.runSuppressed {
+                    importBackupInternal(context, inputStream)
+                }
             }
         }
     }

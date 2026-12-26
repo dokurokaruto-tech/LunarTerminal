@@ -69,7 +69,17 @@ object PromptBuilderCloudSync {
     private val syncMutex = Mutex()
 
     @Volatile
-    private var isApplyingRemote = false
+    @Volatile private var isApplyingRemote = false
+    private val suppressAutoPushDepth = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun <T> runSuppressed(block: () -> T): T {
+        suppressAutoPushDepth.incrementAndGet()
+        return try {
+            block()
+        } finally {
+            suppressAutoPushDepth.decrementAndGet()
+        }
+    }
 
     @Volatile
     private var lastAutoPullAtMs = 0L
@@ -119,7 +129,7 @@ object PromptBuilderCloudSync {
         immediate: Boolean = false,
         explicitDeletedIds: Collection<String> = emptyList()
     ) {
-        if (isApplyingRemote) return
+        if (isApplyingRemote || suppressAutoPushDepth.get() > 0) return
         val app = context.applicationContext
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
@@ -172,7 +182,7 @@ object PromptBuilderCloudSync {
      * 連打タップは 2.5 秒デバウンスで 1 回の Push にまとめる。
      */
     fun schedulePushInteractiveState(context: Context, immediate: Boolean = false) {
-        if (isApplyingRemote) return
+        if (isApplyingRemote || suppressAutoPushDepth.get() > 0) return
         val app = context.applicationContext
         val now = System.currentTimeMillis()
         app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
@@ -190,7 +200,7 @@ object PromptBuilderCloudSync {
         immediate: Boolean = false,
         explicitDeletedIds: Collection<String> = emptyList()
     ) {
-        if (isApplyingRemote) return
+        if (isApplyingRemote || suppressAutoPushDepth.get() > 0) return
         val app = context.applicationContext
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
