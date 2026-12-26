@@ -342,6 +342,18 @@ class VisualThemeActivity : AppCompatActivity() {
         }
     }
 
+    private fun notifyBuilderUpdated(reason: String) {
+        runOnUiThread {
+            if (::webView.isInitialized) {
+                val safe = reason.replace("'", "")
+                webView.evaluateJavascript(
+                    "if (window.onLunarBuilderUpdated) window.onLunarBuilderUpdated('$safe');",
+                    null
+                )
+            }
+        }
+    }
+
     private fun loadActiveTheme() {
         errorBanner.visibility = View.GONE
         activeThemeId = LunarThemeManager.getActiveVisualThemeId(this)
@@ -1870,17 +1882,6 @@ class VisualThemeActivity : AppCompatActivity() {
             notifyLiveBatchBuilderChanged()
         }
 
-        private fun notifyBuilderUpdated(reason: String) {
-            runOnUiThread {
-                if (::webView.isInitialized) {
-                    val safe = reason.replace("'", "")
-                    webView.evaluateJavascript(
-                        "if (window.onLunarBuilderUpdated) window.onLunarBuilderUpdated('$safe');",
-                        null
-                    )
-                }
-            }
-        }
 
         @JavascriptInterface
         fun getBuilderDataJson(): String {
