@@ -4598,6 +4598,13 @@ internal object VisualCloudDiffSync {
             return null
         }
 
+        // Changes API が20ページ上限で打ち切られた場合や newStartPageToken が得られなかった場合は
+        // 古いキャッシュを返さず null を返して安全に全件フルスキャンへ自動フォールバックする
+        if (batch.truncated || batch.newStartPageToken.isBlank()) {
+            runCatching { cacheFile.delete() }
+            return null
+        }
+
         for (ch in batch.changes) {
             byId.remove(ch.fileId)
             if (!ch.removed && !ch.trashed && folderId in ch.parents && ch.name.isNotBlank()) {
@@ -4611,10 +4618,19 @@ internal object VisualCloudDiffSync {
         }
 
         val resultList = byId.values.toList()
-        if (batch.newStartPageToken.isNotBlank() && (batch.changes.isNotEmpty() || batch.newStartPageToken != savedToken)) {
+        if (batch.changes.isNotEmpty() || batch.newStartPageToken != savedToken) {
             saveRemoteImagesIndexCache(app, folderId, batch.newStartPageToken, resultList)
         }
         return resultList
+    }
+
+    /**
+     * Drive Live Bridge 等で外部から画像を追加アップロードした直後に呼び出し、
+     * 次回スキャン時に古いクラウド画像キャッシュを参照しないように無効化する。
+     */
+    fun invalidateRemoteImagesIndexCache(context: Context) {
+        val app = context.applicationContext
+        runCatching { syncCacheFile(app, IMAGES_INDEX_CACHE_FILE_NAME).delete() }
     }
 
     private fun saveRemoteImagesIndexCache(

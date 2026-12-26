@@ -1349,7 +1349,8 @@ object GoogleDriveClient {
 
     data class DriveChangesBatch(
         val changes: List<DriveFileChange>,
-        val newStartPageToken: String
+        val newStartPageToken: String,
+        val truncated: Boolean = false
     )
 
     /**
@@ -1473,6 +1474,7 @@ object GoogleDriveClient {
         )
         var pageToken: String? = startPageToken.trim()
         var latestStartToken = startPageToken.trim()
+        var reachedEnd = false
         var guardPages = 0
         while (!pageToken.isNullOrBlank() && guardPages < 20) {
             guardPages++
@@ -1517,8 +1519,16 @@ object GoogleDriveClient {
                 latestStartToken = newStart
             }
             pageToken = root.optString("nextPageToken", "").ifBlank { null }
+            if (pageToken == null && newStart.isNotEmpty()) {
+                reachedEnd = true
+            }
         }
-        DriveChangesBatch(changes = out, newStartPageToken = latestStartToken)
+        val wasTruncated = !reachedEnd || !pageToken.isNullOrBlank()
+        DriveChangesBatch(
+            changes = out,
+            newStartPageToken = if (wasTruncated) "" else latestStartToken,
+            truncated = wasTruncated
+        )
     }
 
     suspend fun listFolderMediaWithThumbsDirect(

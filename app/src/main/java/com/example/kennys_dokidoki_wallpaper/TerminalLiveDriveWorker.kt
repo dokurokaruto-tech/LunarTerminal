@@ -1475,6 +1475,9 @@ internal object TerminalLiveDriveWorker {
         val locFail = localFailedCount.get()
         val totBytes = totalUploadedBytes.get()
 
+        if (up > 0 || registeredGallery > 0 || registeredManifest > 0) {
+            runCatching { VisualCloudDiffSync.invalidateRemoteImagesIndexCache(context) }
+        }
         return JSONObject()
             .put("ok", (up + sk) > 0 && fail == 0 && locFail == 0)
             .put("partialOk", (up + sk) > 0)
