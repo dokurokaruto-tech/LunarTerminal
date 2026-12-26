@@ -94,6 +94,10 @@ class VisualThemeActivity : AppCompatActivity() {
     private var activeThemeId: String = LunarThemeManager.THEME_ID_DEFAULT
     private var visualReadyNotified: Boolean = false
     private var visualReadyFallbackRunnable: Runnable? = null
+    private var pipAutoLaunchAttempted: Boolean = false
+    private val pipPresenceListener: (Boolean) -> Unit = {
+        runOnUiThread { notifyBuilderUpdated("gen_pip") }
+    }
     @Volatile
     private var orderedImages: List<ImageEntry> = emptyList()
     @Volatile
@@ -271,8 +275,71 @@ class VisualThemeActivity : AppCompatActivity() {
             }
         })
 
+        GenerationPipPresence.addListener(pipPresenceListener)
+        observeGenerationProgressForBuilder()
+        ThumbnailGenerationCoordinator.ensureWatching(this)
+        window.decorView.post { ensureGenerationPipOnLaunch() }
+
         loadActiveTheme()
         pruneOrphanThumbCacheAsync()
+    }
+
+    private fun ensureGenerationPipOnLaunch() {
+        if (pipAutoLaunchAttempted || isFinishing || isDestroyed) return
+        val hasPending = GenerationAgentClient.hasPendingJob(this) ||
+            GenerationAgentClient.hasPendingInsertion(this)
+        val state = GenerationProgressManager.state.value
+        if (hasPending && !state.isGenerating) {
+            GenerationProgressManager.startGeneration(
+                batchMode = true,
+                total = 1,
+                silent = false
+            )
+        }
+        val activeState = GenerationProgressManager.state.value
+        val shouldHavePip = (activeState.isGenerating && !activeState.silent) || hasPending
+        if (shouldHavePip &&
+            !GenerationProgressActivity.isPipActive &&
+            !GenerationPipExpandPolicy.shouldSuppressPipRelaunch()
+        ) {
+            pipAutoLaunchAttempted = true
+            startActivity(
+                Intent(this, GenerationProgressActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                }
+            )
+        }
+    }
+
+    private fun observeGenerationProgressForBuilder() {
+        lifecycleScope.launch {
+            var lastGenerating = GenerationProgressManager.state.value.isGenerating
+            var lastSilent = GenerationProgressManager.state.value.silent
+            var lastBatch = GenerationProgressManager.state.value.currentBatch
+            var lastTotal = GenerationProgressManager.state.value.totalBatch
+            var lastNotifyMs = 0L
+            GenerationProgressManager.state.collect { state ->
+                val now = System.currentTimeMillis()
+                val structuralChange =
+                    state.isGenerating != lastGenerating ||
+                    state.silent != lastSilent ||
+                    state.currentBatch != lastBatch ||
+                    state.totalBatch != lastTotal
+                if (structuralChange || (state.isGenerating && now - lastNotifyMs >= 650L)) {
+                    val reason = when {
+                        lastGenerating && !state.isGenerating -> "gen_done"
+                        !lastGenerating && state.isGenerating -> "gen_start"
+                        else -> "gen_progress"
+                    }
+                    lastGenerating = state.isGenerating
+                    lastSilent = state.silent
+                    lastBatch = state.currentBatch
+                    lastTotal = state.totalBatch
+                    lastNotifyMs = now
+                    notifyBuilderUpdated(reason)
+                }
+            }
+        }
     }
 
     private fun loadActiveTheme() {
@@ -1146,6 +1213,7 @@ class VisualThemeActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        GenerationPipPresence.removeListener(pipPresenceListener)
         tagAiGenerateJob?.cancel()
         tagAiModelsJob?.cancel()
         if (::webView.isInitialized) {
@@ -1905,10 +1973,17 @@ class VisualThemeActivity : AppCompatActivity() {
             }
             root.put("sizePresets", sizePresetsArr)
 
-            val isGenerating = GenerationProgressManager.state.value.isGenerating ||
+            val genState = GenerationProgressManager.state.value
+            val isGenerating = genState.isGenerating ||
                 GenerationAgentClient.hasPendingJob(this@VisualThemeActivity) ||
                 GenerationAgentClient.hasPendingInsertion(this@VisualThemeActivity)
             root.put("isGenerating", isGenerating)
+            root.put("isSilentGenerating", genState.isGenerating && genState.silent)
+            root.put("isPipActive", GenerationProgressActivity.isPipActive)
+            root.put("genProgress", (genState.progress * 100f).toInt().coerceIn(0, 100))
+            root.put("genCurrentBatch", genState.currentBatch)
+            root.put("genTotalBatch", genState.totalBatch)
+            root.put("genStatusText", genState.statusText)
             return root.toString()
         }
 
@@ -2803,6 +2878,26 @@ class VisualThemeActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openGenerationProgress() {
             runOnUiThread {
+                startActivity(
+                    Intent(this@VisualThemeActivity, GenerationProgressActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    }
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun restoreGenerationPip() {
+            runOnUiThread {
+                val hasPending = GenerationAgentClient.hasPendingJob(this@VisualThemeActivity) ||
+                    GenerationAgentClient.hasPendingInsertion(this@VisualThemeActivity)
+                if (hasPending && !GenerationProgressManager.state.value.isGenerating) {
+                    GenerationProgressManager.startGeneration(
+                        batchMode = true,
+                        total = 1,
+                        silent = false
+                    )
+                }
                 startActivity(
                     Intent(this@VisualThemeActivity, GenerationProgressActivity::class.java).apply {
                         flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
