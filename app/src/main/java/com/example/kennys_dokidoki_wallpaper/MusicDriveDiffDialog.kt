@@ -138,6 +138,10 @@ internal object MusicDriveDiffDialog {
         navBar.addView(btnRescan)
         root.addView(navBar)
 
+        // AIブリッジ（Live Bridge）クイックトグルバーのプレースホルダ
+        val bridgeBarSlot = FrameLayout(context)
+        root.addView(bridgeBarSlot)
+
         // Hero タイトル + ステータスサマリー
         val headerBlock = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -327,8 +331,27 @@ internal object MusicDriveDiffDialog {
         root.addView(bottomDock)
 
         var currentScan: DiffScanResult? = null
+        var isScanning = false
         var audioItems: List<UnifiedSyncItem> = emptyList()
         var rows: MutableList<SyncRow> = mutableListOf()
+        val bridgeBar = SyncLiveBridgeHelper.createToggleBar(
+            context = context,
+            dp = dp,
+            scope = scope,
+            screenName = "music_sync"
+        ) {
+            val tagRow = rows.filterIsInstance<SyncRow.TagDb>().firstOrNull()
+            SyncLiveBridgeHelper.buildMusicSyncContextPayload(
+                context = context,
+                scan = currentScan,
+                tagDiff = tagRow?.diff,
+                tagPlan = tagRow?.plan,
+                audioItems = audioItems.toList(),
+                isScanning = isScanning,
+                subtitle = tvSubtitle.text?.toString().orEmpty()
+            )
+        }
+        bridgeBarSlot.addView(bridgeBar.view)
         val remoteThumbPaths = ConcurrentHashMap<String, String>()
 
         fun refreshExecuteButton() {
@@ -467,6 +490,7 @@ internal object MusicDriveDiffDialog {
 
         fun renderResult(scan: DiffScanResult, tagDiff: MusicTagSyncDiff?) {
             currentScan = scan
+            isScanning = false
             loadingBox.visibility = View.GONE
             btnRescan.isEnabled = true
 
@@ -489,6 +513,7 @@ internal object MusicDriveDiffDialog {
                 tvEmptyTitle.text = "同期チェックに失敗しました"
                 tvEmptyDesc.text = scan.errorMessage
                 tvSubtitle.text = "通信状態や Google Drive 認証を確認して再試行してください"
+                bridgeBar.onScanFinished()
                 return
             }
 
@@ -520,6 +545,7 @@ internal object MusicDriveDiffDialog {
                 tvEmptyTitle.text = "すべて最新状態です"
                 tvEmptyDesc.text = "${scan.checkedTrackCount} 曲・タグ・Favorite List すべて Google Drive と一致しています。"
                 tvSubtitle.text = "照合完了 (${scan.checkedTrackCount} 曲)"
+                bridgeBar.onScanFinished()
                 return
             }
 
@@ -555,6 +581,7 @@ internal object MusicDriveDiffDialog {
             }
             adapter.submit(rows)
             refreshExecuteButton()
+            bridgeBar.onScanFinished()
 
             // 未キャッシュの「クラウドの新曲」ジャケットを並列 Range 取得して逐次反映する
             val driveOnlyNeedArt = rows.mapIndexedNotNull { idx, r ->
@@ -600,6 +627,7 @@ internal object MusicDriveDiffDialog {
         }
 
         fun runFullScan() {
+            isScanning = true
             btnRescan.isEnabled = false
             loadingBox.visibility = View.VISIBLE
             emptyBox.visibility = View.GONE

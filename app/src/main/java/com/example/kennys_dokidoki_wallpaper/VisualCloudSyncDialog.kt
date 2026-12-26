@@ -135,6 +135,10 @@ internal object VisualCloudSyncDialog {
         navBar.addView(btnRescan)
         root.addView(navBar)
 
+        // AIブリッジ（Live Bridge）クイックトグルバーのプレースホルダ
+        val bridgeBarSlot = FrameLayout(context)
+        root.addView(bridgeBarSlot)
+
         // ヘッダー
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -474,6 +478,22 @@ internal object VisualCloudSyncDialog {
         }
 
         var latestScanSnapshot: VisualDiffScanResult? = null
+        val bridgeBar = SyncLiveBridgeHelper.createToggleBar(
+            context = context,
+            dp = dp,
+            scope = scope,
+            screenName = "visual_sync"
+        ) {
+            SyncLiveBridgeHelper.buildVisualSyncContextPayload(
+                context = context,
+                scan = latestScanSnapshot,
+                items = syncItems.toList(),
+                isScanning = isScanning,
+                subtitle = tvSubtitle.text?.toString().orEmpty(),
+                statsText = tvStats.text?.toString().orEmpty()
+            )
+        }
+        bridgeBarSlot.addView(bridgeBar.view)
         var revealJob: Job? = null
 
         fun startIncrementalReveal() {
@@ -558,6 +578,7 @@ internal object VisualCloudSyncDialog {
                 displayedItems.clear()
                 adapter.notifyDataSetChanged()
                 updateDock()
+                bridgeBar.onScanFinished()
                 return
             }
 
@@ -641,6 +662,7 @@ internal object VisualCloudSyncDialog {
             if (mergedItems.isEmpty()) {
                 if (!scan.isPartial) {
                     CloudDirtyTracker.clearAll(context, SyncDomain.VISUAL)
+                    bridgeBar.onScanFinished()
                 }
                 revealJob?.cancel()
                 displayedItems.clear()
@@ -690,6 +712,9 @@ internal object VisualCloudSyncDialog {
                     "${displayedItems.size}件の差分が見つかりました（タップして方向を切替）"
                 }
                 updateDock()
+            }
+            if (!scan.isPartial) {
+                bridgeBar.onScanFinished()
             }
         }
 

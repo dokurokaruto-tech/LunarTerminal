@@ -44,6 +44,7 @@ internal object TerminalLiveDriveWorker {
     @Volatile private var cachedOutboxId: String? = null
     @Volatile private var cachedArchiveId: String? = null
     @Volatile private var cachedLastResultId: String? = null
+    @Volatile private var cachedSyncContextLogId: String? = null
 
     private fun ensureCacheForDevice(deviceId: String) {
         if (cachedDeviceId != deviceId) {
@@ -52,6 +53,7 @@ internal object TerminalLiveDriveWorker {
             cachedOutboxId = null
             cachedArchiveId = null
             cachedLastResultId = null
+            cachedSyncContextLogId = null
         }
     }
 
@@ -149,6 +151,53 @@ internal object TerminalLiveDriveWorker {
             bytes = bytes
         )
         cachedLastResultId = fid
+    }
+
+    /**
+     * ビジュアル同期・音楽同期画面から AIブリッジを起動した際、現在表示中の差分情報を
+     * デバイス outbox 内の `sync_screen_context_latest.json` へ一時ログとして送信する。
+     */
+    suspend fun uploadSyncScreenContextLog(
+        context: Context,
+        payload: JSONObject
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val deviceId = DeviceProfileStore.getDeviceId(context)
+            val deviceName = DeviceProfileStore.getDeviceNickname(context)
+            ensureCacheForDevice(deviceId)
+            if (!payload.has("deviceId")) payload.put("deviceId", deviceId)
+            if (!payload.has("deviceName")) payload.put("deviceName", deviceName)
+            payload.put("outboxFileName", "sync_screen_context_latest.json")
+            val bytes = payload.toString(2).toByteArray(Charsets.UTF_8)
+
+            TerminalBridgeEngine.withDriveTerminal(context) { accessToken, terminalId ->
+                val outboxId = getOutboxId(accessToken, terminalId)
+                val knownId = cachedSyncContextLogId
+                if (!knownId.isNullOrBlank()) {
+                    val ok = runCatching {
+                        GoogleDriveClient.overwriteFileDirect(
+                            accessToken,
+                            knownId,
+                            "sync_screen_context_latest.json",
+                            "application/json",
+                            bytes
+                        )
+                        true
+                    }.getOrDefault(false)
+                    if (ok) return@withDriveTerminal knownId
+                    cachedSyncContextLogId = null
+                }
+                val fid = TerminalBridgeEngine.uploadOrOverwrite(
+                    accessToken = accessToken,
+                    folderId = outboxId,
+                    fileName = "sync_screen_context_latest.json",
+                    mimeType = "application/json",
+                    bytes = bytes
+                )
+                cachedSyncContextLogId = fid
+                fid
+            }
+        }
     }
 
     suspend fun pollAndProcessOnce(
