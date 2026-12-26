@@ -3,7 +3,10 @@ package com.example.kennys_dokidoki_wallpaper
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
+import android.os.storage.StorageManager
 import android.os.Environment
 import android.os.StatFs
 import kotlinx.coroutines.Dispatchers
@@ -243,6 +246,37 @@ data class TerminalInspectFulfillResult(
     val copyMessage: String
 )
 
+data class RemovableVolumeInfo(
+    val root: File,
+    val uuid: String,
+    val description: String,
+    val state: String,
+    val isMountedWritable: Boolean
+)
+
+data class ResolvedStorageFile(
+    val root: File,
+    val file: File,
+    val relativePath: String,
+    val storageLabel: String,
+    val displayPath: String
+)
+
+data class TerminalFileOpOutcome(
+    val ok: Boolean,
+    val skipped: Boolean = false,
+    val detail: String = "",
+    val timestampPreserved: Boolean = false
+)
+
+data class VisualLibraryRegisterItem(
+    val localFile: File,
+    val tags: Set<String> = emptySet(),
+    val description: String? = null,
+    val driveFileName: String? = null,
+    val driveFileId: String? = null
+)
+
 internal object TerminalBridgePrefs {
     private const val PREF_NAME = "lunar_terminal_bridge_prefs"
     private const val KEY_ENABLED = "bridge_enabled"
@@ -360,6 +394,559 @@ internal object TerminalBridgeEngine {
         }
 
     fun storageRoot(): File = Environment.getExternalStorageDirectory()
+
+    private const val VOLUME_CACHE_TTL_MS = 5_000L
+    private const val MIN_FREE_HEADROOM_BYTES = 16L * 1024L * 1024L
+    private const val FAT32_MAX_FILE_BYTES = (4L * 1024L * 1024L * 1024L) - 1L
+    private const val TEMP_FILE_PREFIX = ".lt_tmp_"
+
+    @Volatile
+    private var cachedVolumes: List<RemovableVolumeInfo>? = null
+
+    @Volatile
+    private var cachedVolumesAtMs: Long = 0L
+
+    fun invalidateVolumeCache() {
+        cachedVolumes = null
+        cachedVolumesAtMs = 0L
+    }
+
+    /**
+     * Android 11+ 公式 API（StorageManager.storageVolumes / StorageVolume.directory）を優先し、
+     * マウント済みリムーバブルボリュームを一覧検出する（5秒キャッシュ付き）。
+     * SD カードを USB-OTG より優先して先頭に並べる。
+     */
+    fun detectRemovableVolumes(context: Context, forceRefresh: Boolean = false): List<RemovableVolumeInfo> {
+        val now = System.currentTimeMillis()
+        val cached = cachedVolumes
+        if (!forceRefresh && cached != null && (now - cachedVolumesAtMs) < VOLUME_CACHE_TTL_MS) {
+            return cached
+        }
+
+        val app = context.applicationContext
+        val primaryCanon = runCatching { Environment.getExternalStorageDirectory().canonicalPath }.getOrNull()
+        val primaryAbs = runCatching { Environment.getExternalStorageDirectory().absolutePath }.getOrNull()
+        val found = LinkedHashMap<String, RemovableVolumeInfo>()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val sm = runCatching { app.getSystemService(StorageManager::class.java) }.getOrNull()
+            val volumes = runCatching { sm?.storageVolumes }.getOrNull().orEmpty()
+            for (vol in volumes) {
+                if (vol.isPrimary || !vol.isRemovable) continue
+                val dir = runCatching { vol.directory }.getOrNull() ?: continue
+                val state = runCatching { vol.state }.getOrDefault(Environment.MEDIA_UNKNOWN)
+                if (state != Environment.MEDIA_MOUNTED && state != Environment.MEDIA_MOUNTED_READ_ONLY) continue
+                val canon = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+                if (canon == primaryCanon || dir.absolutePath == primaryAbs) continue
+                if (!dir.isDirectory || !dir.canRead()) continue
+                val desc = runCatching { vol.getDescription(app) }.getOrDefault("Removable Storage")
+                val uuid = runCatching { vol.uuid.orEmpty() }.getOrDefault(dir.name)
+                found[canon] = RemovableVolumeInfo(
+                    root = dir,
+                    uuid = uuid,
+                    description = desc,
+                    state = state,
+                    isMountedWritable = (state == Environment.MEDIA_MOUNTED)
+                )
+            }
+        }
+
+        // フォールバック: API 30 未満または StorageManager で取れなかった環境向け
+        if (found.isEmpty()) {
+            val dirs = runCatching { app.getExternalFilesDirs(null) }.getOrNull().orEmpty()
+            for (dir in dirs) {
+                if (dir == null) continue
+                val fullPath = dir.absolutePath
+                val markerIdx = fullPath.indexOf("/Android/data/")
+                if (markerIdx <= 0) continue
+                val rootPath = fullPath.substring(0, markerIdx)
+                val rootFile = File(rootPath)
+                val canon = runCatching { rootFile.canonicalPath }.getOrDefault(rootPath)
+                if (canon == primaryCanon || rootPath == primaryAbs || canon == primaryAbs) continue
+                if (!rootFile.isDirectory || !rootFile.canRead()) continue
+                val state = runCatching { Environment.getExternalStorageState(rootFile) }.getOrDefault(Environment.MEDIA_MOUNTED)
+                if (state != Environment.MEDIA_MOUNTED && state != Environment.MEDIA_MOUNTED_READ_ONLY) continue
+                found[canon] = RemovableVolumeInfo(
+                    root = rootFile,
+                    uuid = rootFile.name,
+                    description = "SD Card",
+                    state = state,
+                    isMountedWritable = (state == Environment.MEDIA_MOUNTED)
+                )
+            }
+        }
+
+        // SD カード優先ソート: MyDigitalRecord があるボリューム > 名称に SD を含む > 書き込み可能 > その他
+        val sorted = found.values.sortedWith(
+            compareByDescending<RemovableVolumeInfo> { File(it.root, "MyDigitalRecord").isDirectory }
+                .thenByDescending {
+                    val d = it.description.lowercase(Locale.US)
+                    d.contains("sd") && !d.contains("usb")
+                }
+                .thenByDescending { it.isMountedWritable }
+        )
+
+        cachedVolumes = sorted
+        cachedVolumesAtMs = now
+        return sorted
+    }
+
+    fun primarySdVolume(context: Context, forceRefresh: Boolean = false): RemovableVolumeInfo? =
+        detectRemovableVolumes(context, forceRefresh).firstOrNull()
+
+    fun sdCardRoot(context: Context): File? = primarySdVolume(context)?.root
+
+    /**
+     * exFAT / FAT32 の命名制約（禁止文字・制御文字・末尾スペース/ドット・255文字上限）に沿って
+     * 安全なファイル名へサニタイズする。
+     */
+    fun sanitizeStorageFileName(rawName: String, fallback: String = "file"): String {
+        val cleaned = rawName
+            .replace(Regex("[\\u0000-\\u001F\\\\/:*?\"<>|]"), "_")
+            .trim()
+            .trimEnd('.', ' ')
+        val baseCandidate = cleaned.ifBlank { fallback }
+        if (baseCandidate.length <= 240) return baseCandidate
+        val dotIdx = baseCandidate.lastIndexOf('.')
+        return if (dotIdx > 0 && dotIdx >= baseCandidate.length - 12) {
+            val ext = baseCandidate.substring(dotIdx)
+            val stem = baseCandidate.substring(0, (240 - ext.length).coerceAtLeast(1)).trimEnd('.', ' ')
+            "$stem$ext"
+        } else {
+            baseCandidate.take(240).trimEnd('.', ' ')
+        }
+    }
+
+    /**
+     * 内部ストレージ・microSDカードの両方を安全に解決する。
+     * 指定方法:
+     * - "@sd/..." または "sd:..." または "/storage/<UUID>/..." -> SDカード
+     * - "@internal/..." または "internal:..." -> 内部ストレージ
+     * - storageHint == "sd" / "sd_card" / "sdcard" -> SDカード
+     * - それ以外（デフォルト） -> 内部ストレージ
+     */
+    fun resolveStorageRootAndRelative(
+        context: Context,
+        rawPath: String,
+        storageHint: String = ""
+    ): Triple<File, String, String>? {
+        val cleaned = rawPath.trim().replace('\\', '/')
+        val lower = cleaned.lowercase(Locale.US)
+        val hintLower = storageHint.trim().lowercase(Locale.US)
+
+        val root: File
+        val storageLabel: String
+        val relRaw: String
+
+        when {
+            lower == "@sd" || lower.startsWith("@sd/") -> {
+                root = sdCardRoot(context) ?: return null
+                storageLabel = "sd"
+                relRaw = if (cleaned.length <= 3) "" else cleaned.substring(4).trimStart('/')
+            }
+            lower == "sd:" || lower.startsWith("sd:") -> {
+                root = sdCardRoot(context) ?: return null
+                storageLabel = "sd"
+                relRaw = cleaned.substring(3).trimStart('/')
+            }
+            lower == "@internal" || lower.startsWith("@internal/") -> {
+                root = storageRoot()
+                storageLabel = "internal"
+                relRaw = if (cleaned.length <= 9) "" else cleaned.substring(10).trimStart('/')
+            }
+            lower == "internal:" || lower.startsWith("internal:") -> {
+                root = storageRoot()
+                storageLabel = "internal"
+                relRaw = cleaned.substring(9).trimStart('/')
+            }
+            else -> {
+                val volumes = detectRemovableVolumes(context)
+                var matchedVolRoot: File? = null
+                var matchedPrefix: String? = null
+                for (vol in volumes) {
+                    val vAbs = vol.root.absolutePath.replace('\\', '/').trimEnd('/')
+                    val vCanon = runCatching { vol.root.canonicalPath.replace('\\', '/').trimEnd('/') }.getOrNull()
+                    when {
+                        cleaned == vAbs || cleaned.startsWith("$vAbs/") -> {
+                            matchedVolRoot = vol.root; matchedPrefix = vAbs; break
+                        }
+                        vCanon != null && (cleaned == vCanon || cleaned.startsWith("$vCanon/")) -> {
+                            matchedVolRoot = vol.root; matchedPrefix = vCanon; break
+                        }
+                    }
+                }
+                if (matchedVolRoot != null && matchedPrefix != null) {
+                    root = matchedVolRoot
+                    storageLabel = "sd"
+                    relRaw = cleaned.removePrefix(matchedPrefix).trimStart('/')
+                } else if (hintLower == "sd" || hintLower == "sd_card" || hintLower == "sdcard" || hintLower == "removable") {
+                    root = sdCardRoot(context) ?: return null
+                    storageLabel = "sd"
+                    relRaw = cleaned.trimStart('/')
+                } else {
+                    root = storageRoot()
+                    storageLabel = "internal"
+                    relRaw = cleaned
+                        .removePrefix("/storage/emulated/0/")
+                        .removePrefix("/storage/emulated/0")
+                        .removePrefix("/sdcard/")
+                        .removePrefix("/sdcard")
+                        .trimStart('/')
+                }
+            }
+        }
+
+        if (relRaw.isBlank()) {
+            return Triple(root, "", storageLabel)
+        }
+        val safeRel = TerminalBridgePolicy.normalizeRelativePath(relRaw) ?: return null
+        return Triple(root, safeRel, storageLabel)
+    }
+
+    fun resolveStorageFile(
+        context: Context,
+        rawPath: String,
+        storageHint: String = ""
+    ): ResolvedStorageFile? {
+        val (root, safeRel, label) = resolveStorageRootAndRelative(context, rawPath, storageHint) ?: return null
+        if (safeRel.isBlank()) return null
+        val file = TerminalBridgePolicy.resolveSafeFile(root, safeRel) ?: return null
+        val display = if (label == "sd") "@sd/$safeRel" else safeRel
+        return ResolvedStorageFile(
+            root = root,
+            file = file,
+            relativePath = safeRel,
+            storageLabel = label,
+            displayPath = display
+        )
+    }
+
+    fun resolveStorageDirOrRoot(
+        context: Context,
+        rawPath: String,
+        storageHint: String = ""
+    ): Triple<File, File, String>? {
+        val (root, safeRel, label) = resolveStorageRootAndRelative(context, rawPath, storageHint) ?: return null
+        val dir = if (safeRel.isBlank()) {
+            root
+        } else {
+            TerminalBridgePolicy.resolveSafeFile(root, safeRel)
+        } ?: return null
+        if (!dir.exists() || !dir.isDirectory) return null
+        return Triple(root, dir, label)
+    }
+
+    fun notifyMediaScanner(context: Context, file: File) {
+        runCatching {
+            MediaScannerConnection.scanFile(
+                context.applicationContext,
+                arrayOf(file.absolutePath),
+                null,
+                null
+            )
+        }
+    }
+
+    fun computeHeadSha256Short(file: File): String {
+        return try {
+            val md = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { input ->
+                val buf = ByteArray(minOf(file.length(), 64 * 1024L).toInt())
+                val n = input.read(buf)
+                if (n > 0) md.update(buf, 0, n)
+            }
+            md.digest().take(8).joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /**
+     * 異常終了で残った .lt_tmp_* 一時ファイルを掃除する（10分以上経過したもののみ）。
+     */
+    fun cleanupStaleTempFiles(dir: File?, olderThanMs: Long = 10 * 60 * 1000L): Int {
+        if (dir == null || !dir.isDirectory) return 0
+        val cutoff = System.currentTimeMillis() - olderThanMs
+        var cleaned = 0
+        val children = runCatching { dir.listFiles() }.getOrNull() ?: return 0
+        for (c in children) {
+            if (c.isFile && c.name.startsWith(TEMP_FILE_PREFIX) && c.lastModified() < cutoff) {
+                if (runCatching { c.delete() }.getOrDefault(false)) {
+                    cleaned++
+                }
+            }
+        }
+        return cleaned
+    }
+
+    private fun isVolumeWritable(context: Context, target: File): Boolean {
+        val sdVol = detectRemovableVolumes(context).firstOrNull { vol ->
+            val vPath = runCatching { vol.root.canonicalPath }.getOrDefault(vol.root.absolutePath)
+            val tPath = runCatching { target.canonicalPath }.getOrDefault(target.absolutePath)
+            tPath == vPath || tPath.startsWith(vPath.trimEnd(File.separatorChar) + File.separator)
+        }
+        return sdVol?.isMountedWritable ?: true
+    }
+
+    private fun checkAvailableSpace(dir: File, requiredBytes: Long): Pair<Boolean, Long> {
+        return try {
+            var probe: File? = dir
+            while (probe != null && !probe.exists()) {
+                probe = probe.parentFile
+            }
+            if (probe == null) return true to -1L
+            val avail = StatFs(probe.path).availableBytes
+            (avail >= requiredBytes + MIN_FREE_HEADROOM_BYTES) to avail
+        } catch (_: Exception) {
+            true to -1L
+        }
+    }
+
+    /**
+     * 内部ストレージ ⇄ SDカード間を含む安全なファイルコピー。
+     * - マウント状態（書き込み可能か）・事前空き容量チェック
+     * - exFAT 大文字小文字衝突検知
+     * - 既存スキップ時はサイズ＋先頭64KB SHA-256ハッシュ一致を検証
+     * - 一時ファイル書き込み＋サイズ検証＋原子的リネーム（残骸は必ず削除）
+     */
+    fun copyFileSafely(
+        context: Context,
+        src: File,
+        dest: File,
+        overwrite: Boolean = false
+    ): TerminalFileOpOutcome {
+        if (!src.exists() || !src.isFile) {
+            return TerminalFileOpOutcome(false, false, "コピー元ファイルが見つかりません")
+        }
+        val sameFile = runCatching { src.canonicalPath == dest.canonicalPath }.getOrDefault(false)
+        if (sameFile) {
+            return TerminalFileOpOutcome(true, true, "同一ファイルのためスキップ")
+        }
+        if (!isVolumeWritable(context, dest)) {
+            return TerminalFileOpOutcome(false, false, "保存先ボリュームが読み取り専用マウント状態です")
+        }
+
+        val expectedBytes = src.length()
+        val parent = dest.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            return TerminalFileOpOutcome(false, false, "保存先フォルダの作成に失敗しました: ${parent.absolutePath}")
+        }
+
+        // 既存ファイルおよび大文字小文字違いの衝突を確認
+        val existingDest: File? = when {
+            dest.exists() -> dest
+            parent != null -> runCatching {
+                parent.listFiles()?.firstOrNull { it.name.equals(dest.name, ignoreCase = true) }
+            }.getOrNull()
+            else -> null
+        }
+        if (existingDest != null) {
+            if (existingDest.isDirectory) {
+                return TerminalFileOpOutcome(false, false, "コピー先と同名のフォルダが存在します")
+            }
+            if (!overwrite) {
+                if (existingDest.length() == expectedBytes) {
+                    val srcHash = computeHeadSha256Short(src)
+                    val dstHash = computeHeadSha256Short(existingDest)
+                    if (srcHash.isNotEmpty() && srcHash == dstHash) {
+                        return TerminalFileOpOutcome(true, true, "同一内容ファイルが既に存在するためスキップ")
+                    }
+                }
+                return TerminalFileOpOutcome(false, false, "同名（または大文字小文字違い）の別ファイルが既に存在します（overwrite=true が必要）")
+            }
+        }
+
+        // 事前空き容量チェック（16MB 余裕込み）
+        val (hasSpace, availBytes) = checkAvailableSpace(parent ?: dest, expectedBytes)
+        if (!hasSpace) {
+            return TerminalFileOpOutcome(
+                false,
+                false,
+                "保存先の空き容量が不足しています（必要: ${TerminalBridgePolicy.formatBytes(expectedBytes)}, 空き: ${TerminalBridgePolicy.formatBytes(availBytes)}）"
+            )
+        }
+
+        val tmpDest = File(parent ?: dest.parentFile, "${TEMP_FILE_PREFIX}${System.nanoTime()}_${sanitizeStorageFileName(dest.name).take(24)}")
+        return try {
+            src.inputStream().use { input ->
+                tmpDest.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                    output.flush()
+                }
+            }
+            if (tmpDest.length() != expectedBytes) {
+                return TerminalFileOpOutcome(false, false, "書き込みサイズ検証に失敗しました")
+            }
+            if (existingDest != null && overwrite) {
+                existingDest.delete()
+            }
+            val finalized = if (tmpDest.renameTo(dest)) {
+                true
+            } else {
+                // 一部 FUSE/exFAT 環境でドットファイルからの renameTo が弾かれる場合のみ1回フォールバック
+                runCatching { tmpDest.delete() }
+                src.inputStream().use { input ->
+                    dest.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                        output.flush()
+                    }
+                }
+                dest.exists() && dest.length() == expectedBytes
+            }
+            if (!finalized) {
+                return TerminalFileOpOutcome(
+                    false,
+                    false,
+                    if (expectedBytes > FAT32_MAX_FILE_BYTES) {
+                        "ファイルの確定に失敗しました（FAT32 の 4GB 上限の可能性があります）"
+                    } else {
+                        "ファイルの確定に失敗しました"
+                    }
+                )
+            }
+            val tsOk = runCatching { dest.setLastModified(src.lastModified()) }.getOrDefault(false)
+            notifyMediaScanner(context, dest)
+            TerminalFileOpOutcome(
+                ok = true,
+                skipped = false,
+                detail = "コピー完了 (${TerminalBridgePolicy.formatBytes(expectedBytes)})",
+                timestampPreserved = tsOk
+            )
+        } catch (e: Exception) {
+            val errMsg = e.message ?: "コピーエラー"
+            val hint = if (expectedBytes > FAT32_MAX_FILE_BYTES) "（FAT32 の 4GB 上限の可能性があります）" else ""
+            TerminalFileOpOutcome(false, false, "$errMsg$hint")
+        } finally {
+            if (tmpDest.exists()) {
+                runCatching { tmpDest.delete() }
+            }
+        }
+    }
+
+    /**
+     * 内部ストレージ ⇄ SDカード間を含む安全なファイル移動（コピー＋サイズ検証後に元削除）。
+     */
+    fun moveFileCrossStorageSafely(
+        context: Context,
+        src: File,
+        dest: File,
+        overwrite: Boolean = false
+    ): TerminalFileOpOutcome {
+        if (!src.exists() || !src.isFile) {
+            return TerminalFileOpOutcome(false, false, "移動元ファイルが見つかりません")
+        }
+        val sameFile = runCatching { src.canonicalPath == dest.canonicalPath }.getOrDefault(false)
+        if (sameFile) {
+            return TerminalFileOpOutcome(true, true, "同一ファイルのためスキップ")
+        }
+        if (!isVolumeWritable(context, dest)) {
+            return TerminalFileOpOutcome(false, false, "移動先ボリュームが読み取り専用マウント状態です")
+        }
+        val parent = dest.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            return TerminalFileOpOutcome(false, false, "移動先フォルダの作成に失敗しました")
+        }
+        val expectedBytes = src.length()
+        if (!dest.exists() && src.renameTo(dest)) {
+            notifyMediaScanner(context, src)
+            notifyMediaScanner(context, dest)
+            return TerminalFileOpOutcome(true, false, "移動完了 (${TerminalBridgePolicy.formatBytes(expectedBytes)})", timestampPreserved = true)
+        }
+        val copied = copyFileSafely(context, src, dest, overwrite = overwrite)
+        if (!copied.ok) {
+            return copied
+        }
+        val deleted = src.delete()
+        if (deleted) {
+            notifyMediaScanner(context, src)
+            return TerminalFileOpOutcome(
+                ok = true,
+                skipped = false,
+                detail = "移動完了 (${TerminalBridgePolicy.formatBytes(expectedBytes)})",
+                timestampPreserved = copied.timestampPreserved
+            )
+        }
+        return TerminalFileOpOutcome(false, false, "コピーは成功しましたが元ファイルの削除に失敗しました")
+    }
+
+    /**
+     * SDカード等へ配置した画像を LunarTerminal 本体のギャラリー台帳（images_and_sets.json）と
+     * Vault 同期マニフェスト（drive_vault_manifest.json）へ一括登録する。
+     * これにより、アプリ内の手動同期なしで即座にギャラリーへ反映される。
+     */
+    @Synchronized
+    fun registerVisualImagesBatch(
+        context: Context,
+        items: List<VisualLibraryRegisterItem>
+    ): Pair<Int, Int> {
+        if (items.isEmpty()) return 0 to 0
+        val app = context.applicationContext
+        if (!DataManager.isLoaded) {
+            DataManager.loadData(app, forceReload = false)
+        }
+        if (!DataManager.isLoaded) {
+            return 0 to 0
+        }
+
+        val existingUriSet = HashSet<String>(DataManager.allImages.size * 2)
+        val existingNameSet = HashSet<String>(DataManager.allImages.size * 2)
+        for (e in DataManager.allImages) {
+            existingUriSet.add(e.uri.toString())
+            val seg = Uri.decode(e.uri.toString()).substringAfterLast('/')
+            if (seg.isNotBlank()) existingNameSet.add(seg)
+        }
+
+        val now = System.currentTimeMillis()
+        var addedToGallery = 0
+        val manifestPairs = ArrayList<Pair<String, VaultMediaRecord>>()
+
+        for (item in items) {
+            if (!item.localFile.isFile || item.localFile.length() <= 0L) continue
+            val fileUri = Uri.fromFile(item.localFile)
+            val uriStr = fileUri.toString()
+            val fileName = item.localFile.name
+
+            if (!existingUriSet.contains(uriStr) && !existingNameSet.contains(fileName)) {
+                val createdMs = ImageTimestampPolicy.extractTimestampMs(fileName)
+                    ?: item.localFile.lastModified().takeIf { it > 0L }
+                    ?: now
+                val entry = ImageEntry(
+                    uri = fileUri,
+                    tags = item.tags.toMutableSet(),
+                    isActive = true,
+                    description = item.description?.takeIf { it.isNotBlank() },
+                    createdAtMs = createdMs,
+                    updatedAtMs = now
+                )
+                DataManager.sortEntryTags(app, entry)
+                DataManager.allImages.add(entry)
+                existingUriSet.add(uriStr)
+                existingNameSet.add(fileName)
+                addedToGallery++
+            }
+
+            if (!item.driveFileName.isNullOrBlank() && !item.driveFileId.isNullOrBlank()) {
+                manifestPairs.add(
+                    uriStr to VaultMediaRecord(
+                        category = VaultMediaCategory.IMAGES,
+                        cloudFileName = item.driveFileName,
+                        driveFileId = item.driveFileId
+                    )
+                )
+            }
+        }
+
+        if (addedToGallery > 0) {
+            DataManager.rebuildUriIndex()
+            DataManager.saveData(app, createBackup = true)
+        }
+        val manifestUpdated = if (manifestPairs.isNotEmpty()) {
+            DriveBackupSync.recordSyncedMediaBatch(app, manifestPairs)
+        } else {
+            0
+        }
+        return addedToGallery to manifestUpdated
+    }
 
     private fun trashRoot(context: Context): File {
         val primary = File(storageRoot(), TerminalBridgePolicy.TRASH_DIR_NAME)
@@ -1050,27 +1637,35 @@ internal object TerminalBridgeEngine {
         if (!src.exists() || !src.isFile) {
             return false to "ファイルが見つかりません: $safeRel"
         }
-        val trashDir = File(root, TerminalBridgePolicy.TRASH_DIR_NAME)
+        // SDカード上のファイルは SDカード自身の .lunarterminal-trash へ退避し、内蔵ストレージを圧迫しない
+        val isSdRoot = runCatching { root.canonicalPath != storageRoot().canonicalPath }.getOrDefault(false)
+        val trashDir = if (isSdRoot) {
+            File(root, TerminalBridgePolicy.TRASH_DIR_NAME)
+        } else {
+            trashRoot(context)
+        }
         if (!trashDir.exists()) trashDir.mkdirs()
 
+        val storedRelPath = if (isSdRoot) "@sd/$safeRel" else safeRel
         val size = src.length()
         val id = UUID.randomUUID().toString().take(8)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val safeName = src.name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val safeName = sanitizeStorageFileName(src.name)
         val destName = "${stamp}_${id}_${safeName}"
         val dest = File(trashDir, destName)
 
         val ok = moveFileSafely(src, dest)
         if (!ok) {
-            return false to "安全退避に失敗しました: $safeRel"
+            return false to "安全退避に失敗しました: $storedRelPath"
         }
+        notifyMediaScanner(context, src)
 
         runCatching {
             val manifestItems = listTrashItems(context).toMutableList()
             manifestItems.add(
                 TerminalTrashItem(
                     id = id,
-                    originalRelativePath = safeRel,
+                    originalRelativePath = storedRelPath,
                     trashedFileName = destName,
                     sizeBytes = size,
                     trashedAtMs = System.currentTimeMillis(),
@@ -1079,7 +1674,19 @@ internal object TerminalBridgeEngine {
             )
             saveTrashManifest(context, manifestItems)
         }
-        return true to "安全退避しました: $safeRel (${TerminalBridgePolicy.formatBytes(size)})"
+        return true to "安全退避しました: $storedRelPath (${TerminalBridgePolicy.formatBytes(size)})"
+    }
+
+    private fun resolveTrashedFileLocation(context: Context, originalRelativePath: String, trashedFileName: String): File? {
+        if (originalRelativePath.startsWith("@sd/", ignoreCase = true)) {
+            val sd = sdCardRoot(context)
+            if (sd != null) {
+                val sdCandidate = File(File(sd, TerminalBridgePolicy.TRASH_DIR_NAME), trashedFileName)
+                if (sdCandidate.exists()) return sdCandidate
+            }
+        }
+        val internalCandidate = File(trashRoot(context), trashedFileName)
+        return if (internalCandidate.exists()) internalCandidate else null
     }
 
     fun listTrashItems(context: Context): List<TerminalTrashItem> {
@@ -1087,17 +1694,16 @@ internal object TerminalBridgeEngine {
         if (!manifest.exists()) return emptyList()
         return try {
             val arr = JSONArray(manifest.readText(Charsets.UTF_8))
-            val trashDir = trashRoot(context)
             val list = mutableListOf<TerminalTrashItem>()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
+                val origPath = o.optString("originalRelativePath", "")
                 val tName = o.optString("trashedFileName", "")
-                val f = File(trashDir, tName)
-                if (!f.exists()) continue
+                val f = resolveTrashedFileLocation(context, origPath, tName) ?: continue
                 list.add(
                     TerminalTrashItem(
                         id = o.optString("id", ""),
-                        originalRelativePath = o.optString("originalRelativePath", ""),
+                        originalRelativePath = origPath,
                         trashedFileName = tName,
                         sizeBytes = o.optLong("sizeBytes", f.length()),
                         trashedAtMs = o.optLong("trashedAtMs", f.lastModified()),
@@ -1112,10 +1718,9 @@ internal object TerminalBridgeEngine {
     }
 
     suspend fun restoreTrashItem(context: Context, item: TerminalTrashItem): Boolean = withContext(Dispatchers.IO) {
-        val trashDir = trashRoot(context)
-        val src = File(trashDir, item.trashedFileName)
-        if (!src.exists()) return@withContext false
-        val dest = TerminalBridgePolicy.resolveSafeFile(storageRoot(), item.originalRelativePath)
+        val src = resolveTrashedFileLocation(context, item.originalRelativePath, item.trashedFileName)
+            ?: return@withContext false
+        val dest = resolveStorageFile(context, item.originalRelativePath)?.file
             ?: return@withContext false
         dest.parentFile?.mkdirs()
         val finalDest = if (dest.exists()) {
@@ -1125,6 +1730,7 @@ internal object TerminalBridgeEngine {
         }
         val ok = moveFileSafely(src, finalDest)
         if (ok) {
+            notifyMediaScanner(context, finalDest)
             val remaining = listTrashItems(context).filterNot { it.id == item.id }
             saveTrashManifest(context, remaining)
         }
@@ -1133,12 +1739,11 @@ internal object TerminalBridgeEngine {
 
     suspend fun emptyTrash(context: Context): Pair<Int, Long> = withContext(Dispatchers.IO) {
         val items = listTrashItems(context)
-        val trashDir = trashRoot(context)
         var deletedCount = 0
         var freedBytes = 0L
         for (item in items) {
-            val f = File(trashDir, item.trashedFileName)
-            if (f.exists()) {
+            val f = resolveTrashedFileLocation(context, item.originalRelativePath, item.trashedFileName)
+            if (f != null && f.exists()) {
                 val len = f.length()
                 if (f.delete()) {
                     deletedCount++

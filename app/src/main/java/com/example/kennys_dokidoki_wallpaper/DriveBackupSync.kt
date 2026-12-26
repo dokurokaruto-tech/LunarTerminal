@@ -1445,6 +1445,33 @@ internal object DriveBackupSync {
         else -> VaultMediaCategory.IMAGES
     }
 
+    /**
+     * Live Bridge 等の外部経路で Drive へ直接アップロード済みのメディアを
+     * drive_vault_manifest.json へ一括記録し、アプリ側の未同期カウントとのズレを防ぐ。
+     */
+    internal fun recordSyncedMediaBatch(
+        context: Context,
+        entries: List<Pair<String, VaultMediaRecord>>
+    ): Int {
+        if (entries.isEmpty()) return 0
+        val app = context.applicationContext
+        return synchronized(manifestLock) {
+            val map = HashMap(loadManifest(app))
+            var changed = 0
+            for ((key, rec) in entries) {
+                if (key.isBlank() || rec.cloudFileName.isBlank() || rec.driveFileId.isBlank()) continue
+                if (map[key] != rec) {
+                    map[key] = rec
+                    changed++
+                }
+            }
+            if (changed > 0) {
+                saveManifest(app, map)
+            }
+            changed
+        }
+    }
+
     private fun loadManifest(app: Context): Map<String, VaultMediaRecord> = synchronized(manifestLock) {
         val file = PersistentStorageResolver.vaultManifestFile(app)
         val raw = AtomicFiles.readUtf8(file) ?: return emptyMap()
