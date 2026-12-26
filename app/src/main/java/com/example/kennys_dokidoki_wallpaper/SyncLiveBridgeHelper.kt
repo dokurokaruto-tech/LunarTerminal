@@ -524,7 +524,7 @@ internal object SyncLiveBridgeHelper {
             val obj = JSONObject()
                 .put("kind", item.kind.name)
                 .put("action", item.action.name)
-                .put("title", track?.title ?: remote?.title ?: remote?.name ?: "")
+                .put("title", track?.title ?: remote?.name ?: "")
                 .put("artist", track?.artist ?: "")
                 .put("localPath", track?.localPath ?: JSONObject.NULL)
                 .put("driveFileId", remote?.id ?: JSONObject.NULL)
