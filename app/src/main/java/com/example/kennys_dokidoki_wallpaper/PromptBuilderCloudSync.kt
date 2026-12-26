@@ -69,7 +69,7 @@ object PromptBuilderCloudSync {
     private val syncMutex = Mutex()
 
     @Volatile
-    @Volatile private var isApplyingRemote = false
+    private var isApplyingRemote = false
     private val suppressAutoPushDepth = java.util.concurrent.atomic.AtomicInteger(0)
 
     fun <T> runSuppressed(block: () -> T): T {

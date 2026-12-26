@@ -315,7 +315,7 @@ internal object VisualCloudDiffSync {
                         app = app,
                         gasUrl = url,
                         gasToken = token,
-                        category = VaultMediaCategory.IMAGE,
+                        category = VaultMediaCategory.IMAGES,
                         cloudName = cloudName,
                         mime = guessUploadMime(cloudName),
                         bytes = bytes,
@@ -329,7 +329,7 @@ internal object VisualCloudDiffSync {
                     val manifestBatch = JSONObject().put(
                         uriStr,
                         JSONObject().apply {
-                            put("category", VaultMediaCategory.IMAGE.wireName)
+                            put("category", VaultMediaCategory.IMAGES.wireName)
                             put("fileName", cloudName)
                             put("fileId", driveId)
                         }
