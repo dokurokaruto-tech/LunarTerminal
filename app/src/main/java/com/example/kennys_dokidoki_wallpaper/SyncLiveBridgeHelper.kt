@@ -478,7 +478,7 @@ internal object SyncLiveBridgeHelper {
             .put("errorMessage", scan?.errorMessage ?: JSONObject.NULL)
 
         val tagObj: Any = if (tagDiff != null && tagDiff.hasChanges) {
-            val plan = tagPlan ?: TagSyncPlan(action = tagDiff.suggestedAction)
+            val plan = tagPlan ?: tagDiff.initialPlan()
             val changesArr = JSONArray()
             val cLimit = minOf(tagDiff.trackTagChanges.size, MAX_TAG_CHANGE_ITEMS)
             for (i in 0 until cLimit) {
@@ -488,6 +488,10 @@ internal object SyncLiveBridgeHelper {
                         .put("trackId", c.trackId)
                         .put("title", c.title)
                         .put("effectiveAction", plan.effectiveTrackAction(c.trackId).name)
+                        .put("suggestedAction", c.suggestedAction.name)
+                        .put("decisionKind", c.decisionKind.name)
+                        .put("decisionReason", c.decisionReason)
+                        .put("isConflict", c.isConflict)
                         .put("oldTags", JSONArray(c.oldTags))
                         .put("newTags", JSONArray(c.newTags))
                         .put("oldFavorite", c.oldFavorite)
@@ -498,10 +502,23 @@ internal object SyncLiveBridgeHelper {
                         .put("newAlbum", c.newAlbum)
                 )
             }
+            val orderOverridesObj = JSONObject()
+            for ((k, v) in plan.orderSourceOverrides) {
+                orderOverridesObj.put(k, v.name)
+            }
             JSONObject()
                 .put("remoteModifiedMs", tagDiff.remoteModifiedMs)
+                .put("lastAppliedMs", tagDiff.diagnosticLastAppliedMs)
+                .put("lastSyncWallMs", tagDiff.diagnosticLastSyncWallMs)
+                .put("localTagEditedMs", tagDiff.diagnosticLocalTagEditedMs)
+                .put("lastLocalEditLabel", tagDiff.diagnosticLastLocalEditLabel)
+                .put("hasBaseSnapshot", tagDiff.hasBaseSnapshot)
+                .put("decisionSummary", tagDiff.decisionSummary)
+                .put("conflictCount", tagDiff.conflictCount)
+                .put("destructiveGuardCount", tagDiff.destructiveGuardCount)
                 .put("suggestedAction", tagDiff.suggestedAction.name)
                 .put("selectedAction", plan.action.name)
+                .put("orderSourceOverrides", orderOverridesObj)
                 .put("compactSummary", tagDiff.buildCompactSummary(plan))
                 .put("addedFavoriteLists", JSONArray(tagDiff.addedFavoriteLists))
                 .put("removedFavoriteLists", JSONArray(tagDiff.removedFavoriteLists))

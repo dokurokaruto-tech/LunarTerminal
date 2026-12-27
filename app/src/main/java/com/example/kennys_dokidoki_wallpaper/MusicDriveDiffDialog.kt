@@ -56,7 +56,7 @@ internal object MusicDriveDiffDialog {
     private sealed class SyncRow {
         data class TagDb(
             val diff: MusicTagSyncDiff,
-            var plan: TagSyncPlan = TagSyncPlan(action = diff.suggestedAction)
+            var plan: TagSyncPlan = diff.initialPlan()
         ) : SyncRow()
         data class Audio(val item: UnifiedSyncItem) : SyncRow()
     }
@@ -475,7 +475,7 @@ internal object MusicDriveDiffDialog {
                 }
                 for (r in rows) {
                     if (r is SyncRow.TagDb) {
-                        r.plan = r.plan.copy(action = tagAction)
+                        r.plan = r.plan.copy(action = tagAction, trackSourceOverrides = emptyMap(), orderSourceOverrides = emptyMap())
                     }
                 }
                 adapter.notifyDataSetChanged()
@@ -520,7 +520,7 @@ internal object MusicDriveDiffDialog {
             audioItems = MusicDriveDiffSync.buildUnifiedItems(scan)
             val builtRows = ArrayList<SyncRow>(audioItems.size + 1)
             if (tagDiff != null && tagDiff.hasChanges) {
-                builtRows.add(SyncRow.TagDb(tagDiff, TagSyncPlan(action = tagDiff.suggestedAction)))
+                builtRows.add(SyncRow.TagDb(tagDiff, tagDiff.initialPlan()))
             }
             for (item in audioItems) {
                 builtRows.add(SyncRow.Audio(item))
@@ -1329,12 +1329,14 @@ internal object MusicDriveDiffDialog {
                     val plan = row.plan
                     val diff = row.diff
                     h.tvSummary.text = diff.buildCompactSummary(plan)
-                    val suggestLabel = if (diff.suggestedAction == TagSyncAction.PHONE_TO_CLOUD) {
-                        "推奨: 端末 → クラウド"
-                    } else {
-                        "推奨: クラウド → 端末"
+                    val suggestLabel = diff.decisionSummary.ifBlank {
+                        if (diff.suggestedAction == TagSyncAction.PHONE_TO_CLOUD) {
+                            "推奨: 端末 → クラウド"
+                        } else {
+                            "推奨: クラウド → 端末"
+                        }
                     }
-                    h.tvSub.text = "$suggestLabel · タップで詳細比較（ピルで方向切替）"
+                    h.tvSub.text = "$suggestLabel · タップで詳細比較"
 
                     val executable = plan.isExecutable(diff)
                     val (pillText, pillBg, pillFg) = when {

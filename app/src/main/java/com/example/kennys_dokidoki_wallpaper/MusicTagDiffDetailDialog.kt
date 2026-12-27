@@ -37,6 +37,8 @@ internal object MusicTagDiffDetailDialog {
     private const val COLOR_SECONDARY = 0xFF98989D.toInt()
     private const val COLOR_BODY = 0xFFD1D1D6.toInt()
     private const val COLOR_SUCCESS = 0xFF30D158.toInt()
+    private const val COLOR_WARN = 0xFFFF9F0A.toInt()
+    private const val COLOR_DANGER = 0xFFFF453A.toInt()
     private const val COLOR_HAIRLINE = 0x1AFFFFFF
     private const val MIN_TOUCH_DP = 48
 
@@ -108,6 +110,7 @@ internal object MusicTagDiffDetailDialog {
         val excludedPool = LinkedHashSet(initialPlan.excludedPoolTags)
         val excludedOrders = LinkedHashSet(initialPlan.excludedOrderTags)
         val trackOverrides = LinkedHashMap(initialPlan.trackSourceOverrides)
+        val orderOverrides = LinkedHashMap(initialPlan.orderSourceOverrides)
 
         fun currentPlan(): TagSyncPlan = TagSyncPlan(
             action = draftAction,
@@ -115,7 +118,8 @@ internal object MusicTagDiffDetailDialog {
             excludedFavoriteLists = HashSet(excludedFavs),
             excludedPoolTags = HashSet(excludedPool),
             excludedOrderTags = HashSet(excludedOrders),
-            trackSourceOverrides = HashMap(trackOverrides)
+            trackSourceOverrides = HashMap(trackOverrides),
+            orderSourceOverrides = HashMap(orderOverrides)
         )
 
         val allRows = buildAllRows(diff)
@@ -184,8 +188,50 @@ internal object MusicTagDiffDetailDialog {
             setTextColor(COLOR_SECONDARY)
             setPadding((2 * dp).toInt(), (6 * dp).toInt(), 0, 0)
         }
+        val tvReasonBanner = TextView(context).apply {
+            textSize = 11.5f
+            setTextColor(COLOR_BODY)
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+            background = GradientDrawable().apply {
+                cornerRadius = 10f * dp
+                setColor(COLOR_SURFACE)
+                setStroke((1 * dp).toInt(), COLOR_HAIRLINE)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (6 * dp).toInt()
+            }
+            if (diff.decisionSummary.isNotBlank()) {
+                text = "判定理由: ${diff.decisionSummary}"
+                visibility = View.VISIBLE
+            } else {
+                visibility = View.GONE
+            }
+        }
+        val tvDestructiveWarn = TextView(context).apply {
+            textSize = 12f
+            setTextColor(COLOR_WARN)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
+            background = GradientDrawable().apply {
+                cornerRadius = 10f * dp
+                setColor(0x26FF9F0A)
+                setStroke((1 * dp).toInt(), 0x66FF9F0A)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (6 * dp).toInt()
+            }
+            visibility = View.GONE
+        }
         dirCard.addView(dirRow)
         dirCard.addView(tvDirHint)
+        dirCard.addView(tvReasonBanner)
+        dirCard.addView(tvDestructiveWarn)
         root.addView(dirCard)
 
         // 検索バー
@@ -279,6 +325,13 @@ internal object MusicTagDiffDetailDialog {
             } else {
                 "設定を確定（反映対象 $sel / $total 件）"
             }
+            val shrinkCount = plan.destructiveCloudShrinkCount(diff)
+            if (shrinkCount > 0) {
+                tvDestructiveWarn.text = "⚠ クラウド側のタグ・並び順が減少する項目があります（${shrinkCount}件）。意図した削除か確認してください"
+                tvDestructiveWarn.visibility = View.VISIBLE
+            } else {
+                tvDestructiveWarn.visibility = View.GONE
+            }
         }
 
         fun refreshDirButtons() {
@@ -326,6 +379,7 @@ internal object MusicTagDiffDetailDialog {
                 }
             },
             trackOverrideProvider = { trackId -> trackOverrides[trackId] },
+            orderOverrideProvider = { tagKey -> orderOverrides[tagKey] },
             onToggleChecked = { row, checked ->
                 when (row) {
                     is DetailRow.FavoriteItem -> updateSet(excludedFavs, row.tag, checked)
@@ -347,6 +401,21 @@ internal object MusicTagDiffDetailDialog {
                 } else {
                     trackOverrides[trackId] = next
                     excludedTracks.remove(trackId)
+                }
+                refreshConfirmText()
+            },
+            onCycleOrderOverride = { tagKey ->
+                val cur = orderOverrides[tagKey]
+                val next = when (cur) {
+                    null -> TagSyncAction.CLOUD_TO_PHONE
+                    TagSyncAction.CLOUD_TO_PHONE -> TagSyncAction.PHONE_TO_CLOUD
+                    else -> null
+                }
+                if (next == null) {
+                    orderOverrides.remove(tagKey)
+                } else {
+                    orderOverrides[tagKey] = next
+                    excludedOrders.remove(tagKey)
                 }
                 refreshConfirmText()
             }
@@ -383,11 +452,15 @@ internal object MusicTagDiffDetailDialog {
 
         btnCloudToPhone.setOnClickListener {
             draftAction = TagSyncAction.CLOUD_TO_PHONE
+            trackOverrides.clear()
+            orderOverrides.clear()
             refreshDirButtons()
             adapter.notifyDataSetChanged()
         }
         btnPhoneToCloud.setOnClickListener {
             draftAction = TagSyncAction.PHONE_TO_CLOUD
+            trackOverrides.clear()
+            orderOverrides.clear()
             refreshDirButtons()
             adapter.notifyDataSetChanged()
         }
@@ -530,8 +603,10 @@ internal object MusicTagDiffDetailDialog {
         private val globalActionProvider: () -> TagSyncAction,
         private val isCheckedProvider: (DetailRow) -> Boolean,
         private val trackOverrideProvider: (String) -> TagSyncAction?,
+        private val orderOverrideProvider: (String) -> TagSyncAction?,
         private val onToggleChecked: (DetailRow, Boolean) -> Unit,
-        private val onCycleTrackOverride: (String) -> Unit
+        private val onCycleTrackOverride: (String) -> Unit,
+        private val onCycleOrderOverride: (String) -> Unit
     ) : RecyclerView.Adapter<DetailAdapter.RowHolder>() {
 
         private var rows: List<DetailRow> = emptyList()
@@ -635,27 +710,46 @@ internal object MusicTagDiffDetailDialog {
                     holder, "タグ一覧", "#${row.tag}", row.side, globalAction, checked, dp
                 )
                 is DetailRow.OrderItem -> {
+                    val override = orderOverrideProvider(row.tag)
+                    val effAction = if (!checked) TagSyncAction.SKIP else (override ?: globalAction)
                     holder.tvCategory.text = "並び順"
                     holder.tvCategory.setTextColor(COLOR_SECONDARY)
                     holder.tvTitle.text = "#${row.tag}"
                     holder.tvDetail.text = "端末 ${row.localCount}曲 ↔ クラウド ${row.remoteCount}曲"
                     val (label, bg, fg) = when {
-                        !checked || globalAction == TagSyncAction.SKIP ->
-                            Triple("スキップ", COLOR_ELEVATED, COLOR_SECONDARY)
+                        !checked ->
+                            Triple("除外", COLOR_ELEVATED, COLOR_SECONDARY)
+                        override == TagSyncAction.CLOUD_TO_PHONE ->
+                            Triple("クラウド順を採用 ↻", 0x2630D158, COLOR_SUCCESS)
+                        override == TagSyncAction.PHONE_TO_CLOUD ->
+                            Triple("端末順を送信 ↻", 0x28FA2D48, accentColor)
                         globalAction == TagSyncAction.CLOUD_TO_PHONE ->
-                            Triple("クラウド順を採用", 0x2630D158, COLOR_SUCCESS)
+                            Triple("全体(クラウド順) ↻", 0x2630D158, COLOR_SUCCESS)
+                        globalAction == TagSyncAction.PHONE_TO_CLOUD ->
+                            Triple("全体(端末順) ↻", 0x28FA2D48, accentColor)
                         else ->
-                            Triple("端末順を送信", 0x28FA2D48, accentColor)
+                            Triple("全体(スキップ) ↻", COLOR_ELEVATED, COLOR_SECONDARY)
                     }
                     styleBadge(holder.tvBadge, label, bg, fg, dp)
-                    holder.tvBadge.setOnClickListener(null)
-                    holder.itemView.alpha = if (checked && globalAction != TagSyncAction.SKIP) 1f else 0.55f
+                    holder.tvBadge.setOnClickListener {
+                        onCycleOrderOverride(row.tag)
+                        val pos = holder.bindingAdapterPosition
+                        if (pos != RecyclerView.NO_POSITION) {
+                            notifyItemChanged(pos)
+                        }
+                    }
+                    holder.itemView.alpha = if (effAction == TagSyncAction.SKIP) 0.55f else 1f
                 }
                 is DetailRow.TrackItem -> {
                     val override = trackOverrideProvider(row.change.trackId)
                     val effAction = if (!checked) TagSyncAction.SKIP else (override ?: globalAction)
-                    holder.tvCategory.text = "楽曲メタデータ"
-                    holder.tvCategory.setTextColor(accentColor)
+                    val reason = row.change.decisionReason
+                    holder.tvCategory.text = when {
+                        row.change.isConflict -> "楽曲メタデータ · ⚠ 競合"
+                        reason.isNotEmpty() -> "楽曲メタデータ · $reason"
+                        else -> "楽曲メタデータ"
+                    }
+                    holder.tvCategory.setTextColor(if (row.change.isConflict) COLOR_WARN else accentColor)
                     holder.tvTitle.text = row.change.title
                     holder.tvDetail.text = row.lines.joinToString("\n") { "• $it" }
 
