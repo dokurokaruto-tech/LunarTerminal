@@ -1928,13 +1928,14 @@ object MusicPlayerController {
 
     private fun createConfiguredExoPlayer(ctx: Context): ExoPlayer {
         val sharedSid = ensureSharedAudioSessionId(ctx)
+        val channelHandle = MusicSharedAudioStage.createChannelHandle()
         val renderersFactory = object : DefaultRenderersFactory(ctx) {
             override fun buildAudioSink(
                 context: Context,
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean
             ): AudioSink {
-                return MusicSharedAudioStage.createAudioSink(context, sharedSid)
+                return MusicSharedAudioStage.createAudioSink(context, sharedSid, channelHandle)
             }
         }
         val media3AudioAttrs = androidx.media3.common.AudioAttributes.Builder()
@@ -1956,6 +1957,7 @@ object MusicPlayerController {
             .setAudioAttributes(media3AudioAttrs, false)
             .build()
             .apply {
+                MusicSharedAudioStage.bindPlayer(this, channelHandle)
                 if (sharedSid != C.AUDIO_SESSION_ID_UNSET && sharedSid > 0) {
                     runCatching { setAudioSessionId(sharedSid) }
                 }
@@ -2501,6 +2503,16 @@ object MusicPlayerController {
         queuedNextTrackId = null
         queuedNextClipStartMs = 0L
 
+        // 0. 共有ステージを最優先でダイレクト切替（ExoPlayer 内部スレッド起床を待たず先読み PCM を即出力）
+        val instantInitVol = MusicPlaybackFadePolicy.initialVolume(
+            MusicPlaybackFadePolicy.resolveStartMode(PlaybackStartKind.FRESH_TRACK)
+        )
+        MusicSharedAudioStage.instantCutover(
+            fromPlayer = oldExo,
+            toPlayer = standby,
+            targetVolume = instantInitVol
+        )
+
         // 1. 旧主役のリスナーを先に外して無音一時停止（stop() は MediaSession 切替後に行い STATE_IDLE 露出を防ぐ）
         runCatching {
             oldExo.removeListener(playerListener)
@@ -2655,6 +2667,16 @@ object MusicPlayerController {
         standbyFileModified = -1L
         queuedNextTrackId = null
         queuedNextClipStartMs = 0L
+
+        // 0. 共有ステージを最優先でダイレクト切替（ExoPlayer 内部スレッド起床を待たず先読み PCM を即出力）
+        val instantInitVol = MusicPlaybackFadePolicy.initialVolume(
+            MusicPlaybackFadePolicy.resolveStartMode(PlaybackStartKind.FRESH_TRACK)
+        )
+        MusicSharedAudioStage.instantCutover(
+            fromPlayer = oldExo,
+            toPlayer = prevStandby,
+            targetVolume = instantInitVol
+        )
 
         // 1. 旧主役のリスナーを先に外して無音一時停止（stop() は MediaSession 切替後に実行）
         runCatching {
