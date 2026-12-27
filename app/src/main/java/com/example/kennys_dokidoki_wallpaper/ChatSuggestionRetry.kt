@@ -187,7 +187,7 @@ internal object ChatSuggestionRetry {
         maxTokens: Int,
         useRetryModelOverride: Boolean,
         onRetryProgress: ((reason: String, attempt: Int, maxRetries: Int) -> Unit)?
-    ): String? = withContext(Dispatchers.IO) {
+    ): String? = withContext<String?>(Dispatchers.IO) {
         val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
         val retryModelId = if (useRetryModelOverride) getRetryModelId(prefs) else ""
         val retryProviderTag = if (useRetryModelOverride) getRetryProviderTag(prefs) else null
@@ -233,7 +233,7 @@ internal object ChatSuggestionRetry {
         var currentMaxTokens = maxTokens.coerceAtLeast(DEFAULT_HELPER_MAX_TOKENS)
         var retryAttempt = 0
 
-        while (true) {
+        while (retryAttempt <= maxAutoRetries) {
             val body = JSONObject().apply {
                 put("model", model)
                 put("stream", false)
@@ -399,6 +399,7 @@ internal object ChatSuggestionRetry {
                 return@withContext null
             }
         }
+        null
     }
 
     private suspend fun local(
