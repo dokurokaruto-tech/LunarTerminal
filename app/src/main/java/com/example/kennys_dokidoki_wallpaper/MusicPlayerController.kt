@@ -2,7 +2,9 @@ package com.example.kennys_dokidoki_wallpaper
 
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -47,6 +49,10 @@ import java.io.File
 object MusicPlayerController {
 
     private const val PROGRESS_POLL_MS = 400L
+    private const val SYNC_UI_BLUETOOTH_STAGE_DELAY_MS = 165L
+    private const val SYNC_UI_BLUETOOTH_EXO_DELAY_MS = 140L
+    private const val SYNC_UI_LOCAL_STAGE_DELAY_MS = 25L
+    private const val SYNC_UI_SAFETY_TIMEOUT_MS = 700L
     private const val STANDBY_IDLE_RELEASE_MS = 45_000L
     private const val LOOP_UI_POLL_MS = 200L
     private const val RESTART_THRESHOLD_MS = 3_000L
@@ -130,6 +136,11 @@ object MusicPlayerController {
     private var activeClipPhase: ClipPassPhase = ClipPassPhase.MAIN
     private var pendingLoopEndMsg: PlayerMessage? = null
     private var queuedNextTrackId: String? = null
+    private var pendingSyncedUiState: MusicPlaybackState? = null
+    private var pendingSyncedUiGeneration: Long = -1L
+    private var pendingSyncedUiAwaitPlaying: Boolean = false
+    private var pendingSyncedUiRunnable: Runnable? = null
+    private var pendingSyncedUiTimeoutRunnable: Runnable? = null
     private var queuedNextClipStartMs: Long = 0L
     private var activeFullDurationMs: Long = 0L
     private var prepareJob: Job? = null
@@ -291,6 +302,7 @@ object MusicPlayerController {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             val exo = exoPlayer ?: return
             if (isPlaying) {
+                onAudioPlaybackStartedForSyncedUi()
                 val sid = resolveAudioSessionId(exo)
                 if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {
                     appContext?.let { ctx -> MusicAudioVisualizer.start(ctx, sid) }
@@ -639,6 +651,7 @@ object MusicPlayerController {
         val app = context.applicationContext
         runOnMain {
             appContext = app
+            flushPendingSyncedUiNow()
             val currentExo = exoPlayer
             if (currentExo == null || activeSlot == null) {
                 if (_state.value.isPlaying) {
@@ -797,6 +810,7 @@ object MusicPlayerController {
         val app = context.applicationContext
         runOnMain {
             appContext = app
+            flushPendingSyncedUiNow()
             advance(AdvanceTrigger.USER_SKIP)
         }
     }
@@ -805,6 +819,7 @@ object MusicPlayerController {
         val app = context.applicationContext
         runOnMain {
             appContext = app
+            flushPendingSyncedUiNow()
             val currentState = _state.value
             if (currentState.queue.isEmpty()) {
                 return@runOnMain
@@ -861,6 +876,7 @@ object MusicPlayerController {
         val app = context.applicationContext
         runOnMain {
             appContext = app
+            flushPendingSyncedUiNow()
             if (index !in _state.value.queue.indices) {
                 return@runOnMain
             }
@@ -1305,6 +1321,7 @@ object MusicPlayerController {
 
     fun stop() {
         runOnMain {
+            clearPendingSyncedUi()
             resumeOnFocusGain = false
             clearTransientFocusTimers()
             cancelIdleStandbyRelease()
@@ -1409,15 +1426,20 @@ object MusicPlayerController {
         )
         val initialStartMs = startUiOverrideMs ?: initialSpec.initialSeekUiMs
 
-        // タップ直後に曲情報と再生中表示を先行反映し、体感レイテンシを極小化する
-        _state.value = _state.value.copy(
+        val baseState = pendingSyncedUiState ?: _state.value
+        val targetUiState = baseState.copy(
             currentTrack = initialTrack,
             queueIndex = targetIndex,
             isPlaying = true,
             positionMs = initialStartMs,
             durationMs = initialTrack.durationMs.coerceAtLeast(0L)
         )
-        persistCurrentState()
+        commitTrackSwitchUiState(
+            targetState = targetUiState,
+            generation = generation,
+            audioAlreadyStarted = false,
+            isSharedStageCutover = false
+        )
 
         prepareJob = scope.launch {
             prepareAndStartTrack(
@@ -1463,12 +1485,19 @@ object MusicPlayerController {
         MusicTrackMemoryPool.registerActive(slot)
 
         val initialPhase = MusicPlaybackClipPolicy.resolvePhase(spec, startUiMs)
-        _state.value = _state.value.copy(
+        val baseState = pendingSyncedUiState ?: _state.value
+        val targetUiState = baseState.copy(
             currentTrack = finalTrack,
             queueIndex = targetIndex,
             isPlaying = true,
             positionMs = MusicPlaybackClipPolicy.clampUiSeekMs(spec, startUiMs, duration, initialPhase),
             durationMs = duration
+        )
+        commitTrackSwitchUiState(
+            targetState = targetUiState,
+            generation = generation,
+            audioAlreadyStarted = false,
+            isSharedStageCutover = false
         )
         startWithExoPlayer(
             slot = slot,
@@ -1535,12 +1564,19 @@ object MusicPlayerController {
         activeFullDurationMs = duration
         MusicTrackMemoryPool.registerActive(slot)
         val initialPhase = MusicPlaybackClipPolicy.resolvePhase(spec, startUiMs)
-        _state.value = _state.value.copy(
+        val baseState = pendingSyncedUiState ?: _state.value
+        val targetUiState = baseState.copy(
             currentTrack = finalTrack,
             queueIndex = targetIndex,
             isPlaying = true,
             positionMs = MusicPlaybackClipPolicy.clampUiSeekMs(spec, startUiMs, duration, initialPhase),
             durationMs = duration
+        )
+        commitTrackSwitchUiState(
+            targetState = targetUiState,
+            generation = generation,
+            audioAlreadyStarted = false,
+            isSharedStageCutover = false
         )
         if (ctx != null && !finalTrack.isEphemeralStream) {
             MusicLibraryStore.markPlayed(ctx, finalTrack.id)
@@ -1761,7 +1797,7 @@ object MusicPlayerController {
         if (exo.mediaItemCount == 0 || exo.currentMediaItemIndex != INITIAL_MEDIA_ITEM_INDEX) {
             return
         }
-        val desired = buildNextSourceForState(ctx, _state.value)
+        val desired = buildNextSourceForState(ctx, pendingSyncedUiState ?: _state.value)
         val existingNextId = if (exo.mediaItemCount > 1) {
             MusicExoSourceBuilder.parseNextTrackId(exo.getMediaItemAt(1).mediaId)
         } else {
@@ -1879,12 +1915,18 @@ object MusicPlayerController {
             exo.removeMediaItem(INITIAL_MEDIA_ITEM_INDEX)
         }
 
-        _state.value = current.copy(
+        val targetUiState = current.copy(
             currentTrack = promotedTrack,
             queueIndex = nextIdx,
             isPlaying = true,
             positionMs = appliedClipStart,
             durationMs = promotedTrack.durationMs.coerceAtLeast(0L)
+        )
+        commitTrackSwitchUiState(
+            targetState = targetUiState,
+            generation = playGeneration,
+            audioAlreadyStarted = exo.isPlaying,
+            isSharedStageCutover = false
         )
         val ctx = appContext
         syncUpcomingQueueItem(exo)
@@ -1895,17 +1937,18 @@ object MusicPlayerController {
         MusicTrackMemoryPool.schedulePreload(ctx, queue, nextIdx, promotedTrack.id)
     }
 
-    fun isSharedAudioStageEnabled(context: Context): Boolean {
-        return MusicSharedAudioStage.isEnabled(context)
+    fun getAudioEngineMode(context: Context): MusicAudioEngineMode {
+        return MusicSharedAudioStage.getEngineMode(context)
     }
 
-    fun setSharedAudioStageEnabled(context: Context, enabled: Boolean) {
+    fun setAudioEngineMode(context: Context, mode: MusicAudioEngineMode) {
         val app = context.applicationContext
-        val previous = MusicSharedAudioStage.isEnabled(app)
-        MusicSharedAudioStage.setEnabled(app, enabled)
-        if (previous == enabled) return
+        val previous = MusicSharedAudioStage.getEngineMode(app)
+        MusicSharedAudioStage.setEngineMode(app, mode)
+        if (previous == mode) return
         runOnMain {
             appContext = app
+            flushPendingSyncedUiNow()
             val st = _state.value
             val wasPlaying = st.isPlaying
             val idx = st.queueIndex
@@ -1918,6 +1961,135 @@ object MusicPlayerController {
                     _state.value = _state.value.copy(isPlaying = false)
                 }
             }
+        }
+    }
+
+    fun getArtworkSyncMode(context: Context): MusicArtworkSyncMode {
+        return MusicSharedAudioStage.getArtworkSyncMode(context)
+    }
+
+    fun setArtworkSyncMode(context: Context, mode: MusicArtworkSyncMode) {
+        val app = context.applicationContext
+        MusicSharedAudioStage.setArtworkSyncMode(app, mode)
+        if (mode == MusicArtworkSyncMode.SPEED_FIRST) {
+            runOnMain { flushPendingSyncedUiNow() }
+        }
+    }
+
+    fun isSharedAudioStageEnabled(context: Context): Boolean {
+        return MusicSharedAudioStage.isEnabled(context)
+    }
+
+    fun setSharedAudioStageEnabled(context: Context, enabled: Boolean) {
+        setAudioEngineMode(
+            context,
+            if (enabled) MusicAudioEngineMode.SHARED_STAGE else MusicAudioEngineMode.LEGACY_TRIPLE
+        )
+    }
+
+    private fun isBluetoothAudioOutputActive(ctx: Context?): Boolean {
+        val am = ctx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        return runCatching {
+            val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            devices.any { dev ->
+                when (dev.type) {
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> true
+                    else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+                            dev.type == AudioDeviceInfo.TYPE_HEARING_AID)
+                }
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun clearPendingSyncedUi() {
+        pendingSyncedUiRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSyncedUiRunnable = null
+        pendingSyncedUiTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSyncedUiTimeoutRunnable = null
+        pendingSyncedUiState = null
+        pendingSyncedUiGeneration = -1L
+        pendingSyncedUiAwaitPlaying = false
+    }
+
+    private fun flushPendingSyncedUiNow() {
+        val pending = pendingSyncedUiState ?: return
+        clearPendingSyncedUi()
+        _state.value = pending
+        persistCurrentState()
+    }
+
+    private fun scheduleSyncedUiCommitAfter(delayMs: Long, generation: Long) {
+        pendingSyncedUiRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (delayMs <= 0L) {
+            if (pendingSyncedUiGeneration == generation) {
+                flushPendingSyncedUiNow()
+            }
+            return
+        }
+        val task = Runnable {
+            if (pendingSyncedUiGeneration == generation) {
+                flushPendingSyncedUiNow()
+            }
+        }
+        pendingSyncedUiRunnable = task
+        mainHandler.postDelayed(task, delayMs)
+    }
+
+    private fun onAudioPlaybackStartedForSyncedUi() {
+        if (!pendingSyncedUiAwaitPlaying || pendingSyncedUiState == null) return
+        val gen = pendingSyncedUiGeneration
+        pendingSyncedUiAwaitPlaying = false
+        val delayMs = if (isBluetoothAudioOutputActive(appContext)) {
+            SYNC_UI_BLUETOOTH_EXO_DELAY_MS
+        } else {
+            0L
+        }
+        scheduleSyncedUiCommitAfter(delayMs, gen)
+    }
+
+    private fun commitTrackSwitchUiState(
+        targetState: MusicPlaybackState,
+        generation: Long,
+        audioAlreadyStarted: Boolean,
+        isSharedStageCutover: Boolean
+    ) {
+        val ctx = appContext
+        val syncMode = if (ctx != null) {
+            MusicSharedAudioStage.getArtworkSyncMode(ctx)
+        } else {
+            MusicArtworkSyncMode.SPEED_FIRST
+        }
+        if (syncMode == MusicArtworkSyncMode.SPEED_FIRST) {
+            clearPendingSyncedUi()
+            _state.value = targetState
+            persistCurrentState()
+            return
+        }
+        clearPendingSyncedUi()
+        pendingSyncedUiState = targetState
+        pendingSyncedUiGeneration = generation
+        val timeout = Runnable {
+            if (pendingSyncedUiGeneration == generation) {
+                flushPendingSyncedUiNow()
+            }
+        }
+        pendingSyncedUiTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, SYNC_UI_SAFETY_TIMEOUT_MS)
+
+        if (audioAlreadyStarted) {
+            val isBt = isBluetoothAudioOutputActive(ctx)
+            val delayMs = when {
+                isBt && isSharedStageCutover -> SYNC_UI_BLUETOOTH_STAGE_DELAY_MS
+                isBt -> SYNC_UI_BLUETOOTH_EXO_DELAY_MS
+                isSharedStageCutover -> SYNC_UI_LOCAL_STAGE_DELAY_MS
+                else -> 0L
+            }
+            scheduleSyncedUiCommitAfter(delayMs, generation)
+        } else {
+            pendingSyncedUiAwaitPlaying = true
         }
     }
 
@@ -2034,8 +2206,12 @@ object MusicPlayerController {
 
     private fun prepareStandbyNextPlayer() {
         val ctx = appContext ?: return
-        val currentState = _state.value
+        val currentState = pendingSyncedUiState ?: _state.value
         preloadAdjacentArtwork(currentState)
+        if (!MusicSharedAudioStage.usesStandbyPlayers(ctx)) {
+            clearStandbyMedia()
+            return
+        }
         val (_, nextTrack) = resolveNextPlayable(currentState) ?: run {
             clearStandbyMedia()
             return
@@ -2138,7 +2314,11 @@ object MusicPlayerController {
      */
     private fun preparePrevStandbyPlayer() {
         val ctx = appContext ?: return
-        val currentState = _state.value
+        if (!MusicSharedAudioStage.usesStandbyPlayers(ctx)) {
+            clearPrevStandbyMedia()
+            return
+        }
+        val currentState = pendingSyncedUiState ?: _state.value
         val (_, prevTrack) = resolvePrevPlayable(currentState) ?: run {
             clearPrevStandbyMedia()
             return
@@ -2632,12 +2812,19 @@ object MusicPlayerController {
             appliedClipStart = appliedClipStart
         )
 
-        _state.value = currentState.copy(
+        val usedStageCutover = MusicSharedAudioStage.isEnabled(ctx)
+        val targetUiState = currentState.copy(
             currentTrack = promotedTrack,
             queueIndex = nextIndex,
             isPlaying = true,
             positionMs = initialUiPos,
             durationMs = promotedTrack.durationMs.coerceAtLeast(0L)
+        )
+        commitTrackSwitchUiState(
+            targetState = targetUiState,
+            generation = playGeneration,
+            audioAlreadyStarted = usedStageCutover || standby.isPlaying,
+            isSharedStageCutover = usedStageCutover
         )
         startTicker()
         // 新主役に次々曲を連結（REPEAT_ONE 時はループ維持）し、待機2台を裏で補充する
@@ -2794,12 +2981,19 @@ object MusicPlayerController {
             appliedClipStart = appliedClipStart
         )
 
-        _state.value = currentState.copy(
+        val usedStageCutover = MusicSharedAudioStage.isEnabled(ctx)
+        val targetUiState = currentState.copy(
             currentTrack = promotedTrack,
             queueIndex = prevIndex,
             isPlaying = true,
             positionMs = initialUiPos,
             durationMs = promotedTrack.durationMs.coerceAtLeast(0L)
+        )
+        commitTrackSwitchUiState(
+            targetState = targetUiState,
+            generation = playGeneration,
+            audioAlreadyStarted = usedStageCutover || prevStandby.isPlaying,
+            isSharedStageCutover = usedStageCutover
         )
         startTicker()
         if (currentState.playbackMode == PlaybackMode.REPEAT_ONE) {
@@ -3068,6 +3262,7 @@ object MusicPlayerController {
     }
 
     private fun releasePlayer() {
+        clearPendingSyncedUi()
         cancelLoopEndMsg()
         queuedNextTrackId = null
         queuedNextClipStartMs = 0L

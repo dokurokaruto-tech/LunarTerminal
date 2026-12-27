@@ -1172,17 +1172,17 @@ class MusicActivity : AppCompatActivity() {
             ExternalMediaHub.isEnabled(this) -> "ON"
             else -> "OFF"
         }
-        val audioEngineBadge = if (MusicPlayerController.isSharedAudioStageEnabled(this)) {
-            "共有ステージ"
-        } else {
-            "従来方式"
-        }
+        val audioEngineBadge = MusicPlayerController.getAudioEngineMode(this).badge
+        val artworkSyncBadge = MusicPlayerController.getArtworkSyncMode(this).badge
         AppleMusicSettingsUi.showMenuPopup(
             context = this,
             title = "LunarTune 設定・ツール",
             items = listOf(
-                AppleMenuItem("オーディオ再生エンジン", "共有ステージ（高速切替） / 従来の個別プレーヤー", badge = audioEngineBadge) {
+                AppleMenuItem("オーディオ再生エンジン", "共有ステージ / 1台統合 / 従来3台の3方式を切替", badge = audioEngineBadge) {
                     showAudioEngineDialog()
+                },
+                AppleMenuItem("ジャケット切替タイミング", "速度優先 / 音とジャケット同期を切替", badge = artworkSyncBadge) {
+                    showArtworkSyncDialog()
                 },
                 AppleMenuItem("Wallpaper Designer", "音楽壁紙のレイアウト・背景・波形設定") {
                     startActivity(MusicWallpaperDesignerActivity.createIntent(this))
@@ -1207,32 +1207,42 @@ class MusicActivity : AppCompatActivity() {
     }
 
     private fun showAudioEngineDialog() {
-        val sharedEnabled = MusicPlayerController.isSharedAudioStageEnabled(this)
+        val currentMode = MusicPlayerController.getAudioEngineMode(this)
         AppleMusicSettingsUi.showMenuPopup(
             context = this,
             title = "オーディオ再生エンジン",
-            items = listOf(
+            items = MusicAudioEngineMode.entries.map { mode ->
                 AppleMenuItem(
-                    title = "共有オーディオステージ（新方式）",
-                    subtitle = "単一常設ステージ＋先読みPCM即時切替＋タップ音同時合成",
-                    badge = if (sharedEnabled) "使用中" else null
+                    title = mode.label,
+                    subtitle = mode.subtitle,
+                    badge = if (mode == currentMode) "使用中" else null
                 ) {
-                    if (!sharedEnabled) {
-                        MusicPlayerController.setSharedAudioStageEnabled(this, true)
-                        Toast.makeText(this, "共有オーディオステージ（新方式）に切り替えました", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                AppleMenuItem(
-                    title = "従来の個別プレーヤー方式（旧方式）",
-                    subtitle = "各ExoPlayer標準出力＋SoundPoolタップ音",
-                    badge = if (!sharedEnabled) "使用中" else null
-                ) {
-                    if (sharedEnabled) {
-                        MusicPlayerController.setSharedAudioStageEnabled(this, false)
-                        Toast.makeText(this, "従来の個別プレーヤー方式（旧方式）に切り替えました", Toast.LENGTH_SHORT).show()
+                    if (mode != currentMode) {
+                        MusicPlayerController.setAudioEngineMode(this, mode)
+                        Toast.makeText(this, "${mode.label}に切り替えました", Toast.LENGTH_SHORT).show()
                     }
                 }
-            )
+            }
+        )
+    }
+
+    private fun showArtworkSyncDialog() {
+        val currentMode = MusicPlayerController.getArtworkSyncMode(this)
+        AppleMusicSettingsUi.showMenuPopup(
+            context = this,
+            title = "ジャケット切替タイミング",
+            items = MusicArtworkSyncMode.entries.map { mode ->
+                AppleMenuItem(
+                    title = mode.label,
+                    subtitle = mode.subtitle,
+                    badge = if (mode == currentMode) "使用中" else null
+                ) {
+                    if (mode != currentMode) {
+                        MusicPlayerController.setArtworkSyncMode(this, mode)
+                        Toast.makeText(this, "${mode.label}に切り替えました", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
         )
     }
 

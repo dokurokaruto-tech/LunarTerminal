@@ -36,12 +36,74 @@ import kotlin.math.roundToInt
  * - タップ効果音も同じ 5ms ミキシングフレームへ直接合成することで、Bluetooth 遅延下でも
  *   「ポチッ」と次の曲の 1 音目を物理的に同時発音させる。
  */
+enum class MusicAudioEngineMode(
+    val key: String,
+    val badge: String,
+    val label: String,
+    val subtitle: String
+) {
+    SHARED_STAGE(
+        key = "shared_stage",
+        badge = "共有ステージ",
+        label = "共有オーディオステージ（案A・最速）",
+        subtitle = "3台先読み＋単一常設ステージ＋先読みPCM即時切替＋タップ音同時合成"
+    ),
+    SINGLE_PLAYER(
+        key = "single_player",
+        badge = "1台統合",
+        label = "1台統合プレーヤー（案B・軽量安定）",
+        subtitle = "ExoPlayer 1台のみで再生（省メモリ・自然遷移は無停止・手動スキップ時のみ仕切り直し）"
+    ),
+    LEGACY_TRIPLE(
+        key = "legacy_triple",
+        badge = "従来3台",
+        label = "従来の3台個別プレーヤー（旧方式）",
+        subtitle = "3台先読み＋各ExoPlayer標準出力＋SoundPoolタップ音"
+    );
+
+    companion object {
+        fun fromKey(raw: String?): MusicAudioEngineMode {
+            val clean = raw?.trim().orEmpty()
+            return entries.firstOrNull { it.key.equals(clean, ignoreCase = true) } ?: SHARED_STAGE
+        }
+    }
+}
+
+enum class MusicArtworkSyncMode(
+    val key: String,
+    val badge: String,
+    val label: String,
+    val subtitle: String
+) {
+    SPEED_FIRST(
+        key = "speed_first",
+        badge = "速度優先",
+        label = "速度優先（タップ即座にジャケット切替）",
+        subtitle = "音とのズレよりボタン反応と画面切替の速さを最優先"
+    ),
+    SYNC_WITH_AUDIO(
+        key = "sync_with_audio",
+        badge = "音と同期",
+        label = "音とジャケットを同期（発音タイミングで切替）",
+        subtitle = "実際の音出し開始（Bluetooth遅延も補正）に合わせてジャケットを切替"
+    );
+
+    companion object {
+        fun fromKey(raw: String?): MusicArtworkSyncMode {
+            val clean = raw?.trim().orEmpty()
+            return entries.firstOrNull { it.key.equals(clean, ignoreCase = true) } ?: SPEED_FIRST
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 internal object MusicSharedAudioStage {
 
     private const val TAG = "LunarAudioStage"
     private const val PREFS_NAME = "settings"
     private const val KEY_SHARED_STAGE_ENABLED = "music_shared_audio_stage_enabled"
+    private const val KEY_AUDIO_ENGINE_MODE = "music_audio_engine_mode"
+    private const val KEY_ARTWORK_SYNC_MODE = "music_artwork_sync_mode"
     const val STAGE_SAMPLE_RATE = 48_000
     const val STAGE_CHANNELS = 2
     private const val BYTES_PER_STAGE_FRAME = STAGE_CHANNELS * 2 // 16-bit stereo = 4 bytes
@@ -99,28 +161,78 @@ internal object MusicSharedAudioStage {
     private var lastActiveElapsedMs: Long = 0L
 
     @Volatile
-    private var enabledLoaded: Boolean = false
+    private var prefsLoaded: Boolean = false
+
+    @Volatile
+    private var engineModeCached: MusicAudioEngineMode = MusicAudioEngineMode.SHARED_STAGE
+
+    @Volatile
+    private var artworkSyncModeCached: MusicArtworkSyncMode = MusicArtworkSyncMode.SPEED_FIRST
 
     @Volatile
     private var enabledCached: Boolean = true
 
-    fun isEnabled(context: Context): Boolean {
-        if (!enabledLoaded) {
-            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            enabledCached = prefs.getBoolean(KEY_SHARED_STAGE_ENABLED, true)
-            enabledLoaded = true
+    private fun ensurePrefsLoaded(context: Context) {
+        if (prefsLoaded) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val rawEngine = prefs.getString(KEY_AUDIO_ENGINE_MODE, null)
+        val resolvedEngine = if (rawEngine != null) {
+            MusicAudioEngineMode.fromKey(rawEngine)
+        } else {
+            val legacyEnabled = prefs.getBoolean(KEY_SHARED_STAGE_ENABLED, true)
+            if (legacyEnabled) MusicAudioEngineMode.SHARED_STAGE else MusicAudioEngineMode.LEGACY_TRIPLE
         }
-        return enabledCached
+        engineModeCached = resolvedEngine
+        enabledCached = (resolvedEngine == MusicAudioEngineMode.SHARED_STAGE)
+        artworkSyncModeCached = MusicArtworkSyncMode.fromKey(prefs.getString(KEY_ARTWORK_SYNC_MODE, null))
+        prefsLoaded = true
+    }
+
+    fun getEngineMode(context: Context): MusicAudioEngineMode {
+        ensurePrefsLoaded(context)
+        return engineModeCached
+    }
+
+    fun setEngineMode(context: Context, mode: MusicAudioEngineMode) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val useShared = (mode == MusicAudioEngineMode.SHARED_STAGE)
+        prefs.edit()
+            .putString(KEY_AUDIO_ENGINE_MODE, mode.key)
+            .putBoolean(KEY_SHARED_STAGE_ENABLED, useShared)
+            .apply()
+        engineModeCached = mode
+        enabledCached = useShared
+        prefsLoaded = true
+        if (!useShared) {
+            release()
+        }
+    }
+
+    fun usesStandbyPlayers(context: Context): Boolean {
+        return getEngineMode(context) != MusicAudioEngineMode.SINGLE_PLAYER
+    }
+
+    fun getArtworkSyncMode(context: Context): MusicArtworkSyncMode {
+        ensurePrefsLoaded(context)
+        return artworkSyncModeCached
+    }
+
+    fun setArtworkSyncMode(context: Context, mode: MusicArtworkSyncMode) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_ARTWORK_SYNC_MODE, mode.key).apply()
+        artworkSyncModeCached = mode
+        prefsLoaded = true
+    }
+
+    fun isEnabled(context: Context): Boolean {
+        return getEngineMode(context) == MusicAudioEngineMode.SHARED_STAGE
     }
 
     fun setEnabled(context: Context, enabled: Boolean) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean(KEY_SHARED_STAGE_ENABLED, enabled).apply()
-        enabledCached = enabled
-        enabledLoaded = true
-        if (!enabled) {
-            release()
-        }
+        setEngineMode(
+            context,
+            if (enabled) MusicAudioEngineMode.SHARED_STAGE else MusicAudioEngineMode.LEGACY_TRIPLE
+        )
     }
 
     fun createChannelHandle(): ChannelHandle = ChannelHandle(StageChannel())
