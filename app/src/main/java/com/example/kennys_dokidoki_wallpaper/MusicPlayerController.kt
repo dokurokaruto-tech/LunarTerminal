@@ -13,7 +13,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.PlayerMessage
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.MediaSource
@@ -1894,6 +1896,11 @@ object MusicPlayerController {
     }
 
     private fun ensureSharedAudioSessionId(ctx: Context): Int {
+        val stageSid = MusicSharedAudioStage.ensureSessionId(ctx, sharedAudioSessionId)
+        if (stageSid != C.AUDIO_SESSION_ID_UNSET && stageSid > 0) {
+            sharedAudioSessionId = stageSid
+            return stageSid
+        }
         if (sharedAudioSessionId != C.AUDIO_SESSION_ID_UNSET && sharedAudioSessionId > 0) {
             return sharedAudioSessionId
         }
@@ -1908,6 +1915,10 @@ object MusicPlayerController {
     }
 
     private fun resolveAudioSessionId(exo: ExoPlayer): Int {
+        val stageSid = MusicSharedAudioStage.activeAudioSessionId()
+        if (stageSid != C.AUDIO_SESSION_ID_UNSET && stageSid > 0) {
+            return stageSid
+        }
         val sid = runCatching { exo.audioSessionId }.getOrDefault(C.AUDIO_SESSION_ID_UNSET)
         if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {
             return sid
@@ -1917,6 +1928,15 @@ object MusicPlayerController {
 
     private fun createConfiguredExoPlayer(ctx: Context): ExoPlayer {
         val sharedSid = ensureSharedAudioSessionId(ctx)
+        val renderersFactory = object : DefaultRenderersFactory(ctx) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return MusicSharedAudioStage.createAudioSink(context, sharedSid)
+            }
+        }
         val media3AudioAttrs = androidx.media3.common.AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -1930,7 +1950,7 @@ object MusicPlayerController {
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
-        return ExoPlayer.Builder(ctx)
+        return ExoPlayer.Builder(ctx, renderersFactory)
             .setLooper(Looper.getMainLooper())
             .setLoadControl(loadControl)
             .setAudioAttributes(media3AudioAttrs, false)
@@ -3004,6 +3024,7 @@ object MusicPlayerController {
             }
         }
         releaseStandbyPlayer()
+        MusicSharedAudioStage.release()
         currentVolume = MusicPlaybackFadePolicy.FULL_VOLUME
         MusicAudioVisualizer.release()
     }

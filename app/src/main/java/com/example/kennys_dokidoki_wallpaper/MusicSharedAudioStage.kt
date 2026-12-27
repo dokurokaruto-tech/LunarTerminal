@@ -1,0 +1,810 @@
+package com.example.kennys_dokidoki_wallpaper
+
+import android.content.Context
+import android.media.AudioAttributes as AndroidAudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.AuxEffectInfo
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * 複数の ExoPlayer（メイン・次曲スタンバイ・前曲スタンバイ）の音声出力を
+ * 単一の常設 AudioTrack（48kHz / Stereo / 16-bit PCM）へ集約する共有オーディオステージ。
+ *
+ * 曲切替やシーク時に AudioTrack の破棄・再生成やサンプルレート再ネゴシエーションを
+ * 一切発生させないことで、Bluetooth (A2DP / LDAC 等) の一瞬の途切れ・再同期遅延を解消し、
+ * 3 プレーヤー先読み切替をシームレスかつ高速に保つ。
+ */
+@OptIn(UnstableApi::class)
+internal object MusicSharedAudioStage {
+
+    private const val TAG = "LunarAudioStage"
+    private const val STAGE_SAMPLE_RATE = 48_000
+    private const val STAGE_CHANNELS = 2
+    private const val BYTES_PER_STAGE_FRAME = STAGE_CHANNELS * 2 // 16-bit stereo = 4 bytes
+
+    // 10ms ごとにミキシングして AudioTrack へ書き込む (480 frames = 960 shorts = 1,920 bytes)
+    private const val MIX_FRAME_COUNT = 480
+
+    // 各チャンネルのリングバッファ容量: 500ms 分 (先読みスタンバイの冒頭 PCM を十分保持)
+    private const val CHANNEL_RING_CAPACITY_FRAMES = STAGE_SAMPLE_RATE / 2
+
+    // 再生停止・一時停止後も 8 秒間は無音を流して AudioTrack / Bluetooth パイプラインを温存
+    private const val IDLE_KEEP_WARM_MS = 8_000L
+
+    // 音量変化・曲切替時のマイクロランプ（約 6ms で 0 -> 1）によるクリックノイズ防止
+    private const val VOLUME_RAMP_PER_FRAME = 1.0f / (STAGE_SAMPLE_RATE * 0.006f)
+
+    private val channels = CopyOnWriteArrayList<StageChannel>()
+    private val stageLock = Any()
+    private val wakeLock = Object()
+
+    @Volatile
+    private var sharedSessionId: Int = C.AUDIO_SESSION_ID_UNSET
+
+    @Volatile
+    private var audioTrack: AudioTrack? = null
+
+    @Volatile
+    private var mixerThread: Thread? = null
+
+    @Volatile
+    private var stageRunning: Boolean = false
+
+    @Volatile
+    private var lastActiveElapsedMs: Long = 0L
+
+    /**
+     * 単一常設 AudioTrack に紐づく AudioSessionId を確定して返す。
+     * MusicAudioVisualizer や ExoPlayer のセッション ID と統一するために使用する。
+     */
+    fun ensureSessionId(context: Context, preferredSessionId: Int = C.AUDIO_SESSION_ID_UNSET): Int {
+        synchronized(stageLock) {
+            val existingTrack = audioTrack
+            if (existingTrack != null && existingTrack.state == AudioTrack.STATE_INITIALIZED) {
+                val trackSid = existingTrack.audioSessionId
+                if (trackSid > 0) {
+                    sharedSessionId = trackSid
+                    return trackSid
+                }
+            }
+            if (sharedSessionId != C.AUDIO_SESSION_ID_UNSET && sharedSessionId > 0) {
+                return sharedSessionId
+            }
+            if (preferredSessionId != C.AUDIO_SESSION_ID_UNSET && preferredSessionId > 0) {
+                sharedSessionId = preferredSessionId
+                return preferredSessionId
+            }
+            val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val generated = runCatching { am?.generateAudioSessionId() ?: AudioManager.ERROR }
+                .getOrDefault(AudioManager.ERROR)
+            if (generated != AudioManager.ERROR && generated > 0) {
+                sharedSessionId = generated
+            }
+            return sharedSessionId
+        }
+    }
+
+    fun activeAudioSessionId(): Int {
+        val trackSid = runCatching { audioTrack?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET }
+            .getOrDefault(C.AUDIO_SESSION_ID_UNSET)
+        if (trackSid > 0) return trackSid
+        return sharedSessionId
+    }
+
+    /**
+     * ExoPlayer の DefaultRenderersFactory.buildAudioSink から呼び出される Sink を生成する。
+     * 生成された Sink は独自の AudioTrack を作らず、この共有ステージのチャンネルとして動作する。
+     */
+    fun createAudioSink(context: Context, preferredSessionId: Int = C.AUDIO_SESSION_ID_UNSET): AudioSink {
+        val appCtx = context.applicationContext
+        ensureSessionId(appCtx, preferredSessionId)
+        val channel = StageChannel()
+        channels.add(channel)
+        val fallbackDelegate = DefaultAudioSink.Builder(appCtx).build()
+        return StageAudioSink(fallbackDelegate, channel)
+    }
+
+    /**
+     * ステージのミキサースレッドと常設 AudioTrack を起動・起床する。
+     */
+    private fun ensureStageStartedAndWake() {
+        lastActiveElapsedMs = SystemClock.elapsedRealtime()
+        synchronized(stageLock) {
+            if (!stageRunning || mixerThread?.isAlive != true) {
+                stageRunning = true
+                val thread = Thread({ runMixerLoop() }, "LunarAudioStageMixer").apply {
+                    isDaemon = true
+                }
+                mixerThread = thread
+                thread.start()
+            }
+        }
+        synchronized(wakeLock) {
+            wakeLock.notifyAll()
+        }
+    }
+
+    /**
+     * 完全停止（MusicPlayerController.releasePlayer）時に常設 AudioTrack とスレッドを解放する。
+     * 次回再生時は createAudioSink / play() から自動的に再生成される。
+     */
+    fun release() {
+        val threadToJoin: Thread?
+        synchronized(stageLock) {
+            stageRunning = false
+            threadToJoin = mixerThread
+            mixerThread = null
+        }
+        synchronized(wakeLock) {
+            wakeLock.notifyAll()
+        }
+        if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
+            runCatching { threadToJoin.join(350L) }
+        }
+        synchronized(stageLock) {
+            releaseAudioTrackLocked()
+        }
+        channels.forEach { it.resetAll() }
+    }
+
+    private fun buildPersistentAudioTrackLocked(): AudioTrack? {
+        val minBufBytes = AudioTrack.getMinBufferSize(
+            STAGE_SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBufBytes <= 0) {
+            Log.e(TAG, "Invalid AudioTrack minBufferSize=$minBufBytes")
+            return null
+        }
+        // 低遅延を保ちつつ Bluetooth / 画面消灯でもアンダーランしない 40ms 以上を確保
+        val targetBufBytes = max(minBufBytes, MIX_FRAME_COUNT * BYTES_PER_STAGE_FRAME * 4)
+
+        val attrs = AndroidAudioAttributes.Builder()
+            .setUsage(AndroidAudioAttributes.USAGE_MEDIA)
+            .setContentType(AndroidAudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val format = AudioFormat.Builder()
+            .setSampleRate(STAGE_SAMPLE_RATE)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .build()
+
+        val builder = AudioTrack.Builder()
+            .setAudioAttributes(attrs)
+            .setAudioFormat(format)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(targetBufBytes)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+
+        val sid = sharedSessionId
+        if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {
+            builder.setSessionId(sid)
+        }
+
+        val track = runCatching { builder.build() }.getOrElse { err ->
+            Log.w(TAG, "Low-latency AudioTrack build failed, retrying standard mode", err)
+            runCatching {
+                val fallbackBuilder = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(format)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(targetBufBytes)
+                if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {
+                    fallbackBuilder.setSessionId(sid)
+                }
+                fallbackBuilder.build()
+            }.getOrNull()
+        }
+
+        if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+            if (track.audioSessionId > 0) {
+                sharedSessionId = track.audioSessionId
+            }
+            audioTrack = track
+            return track
+        }
+        runCatching { track?.release() }
+        return null
+    }
+
+    private fun releaseAudioTrackLocked() {
+        val track = audioTrack
+        audioTrack = null
+        if (track != null) {
+            runCatching {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                }
+                track.flush()
+                track.release()
+            }
+        }
+    }
+
+    private fun runMixerLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+
+        val mixFloat = FloatArray(MIX_FRAME_COUNT * STAGE_CHANNELS)
+        val mixOut = ShortArray(MIX_FRAME_COUNT * STAGE_CHANNELS)
+        val scratchCh = ShortArray(MIX_FRAME_COUNT * STAGE_CHANNELS)
+
+        while (stageRunning) {
+            val anyPlaying = hasAnyPlayingChannel()
+            val nowMs = SystemClock.elapsedRealtime()
+
+            if (anyPlaying) {
+                lastActiveElapsedMs = nowMs
+            } else if (nowMs - lastActiveElapsedMs >= IDLE_KEEP_WARM_MS) {
+                // 一定時間すべてのプレーヤーが停止中なら AudioTrack を一時停止して省電力待機
+                synchronized(stageLock) {
+                    val t = audioTrack
+                    if (t != null && t.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        runCatching {
+                            t.pause()
+                            t.flush()
+                        }
+                    }
+                }
+                synchronized(wakeLock) {
+                    while (stageRunning && !hasAnyPlayingChannel()) {
+                        try {
+                            wakeLock.wait(2_000L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                }
+                if (!stageRunning) break
+                lastActiveElapsedMs = SystemClock.elapsedRealtime()
+                continue
+            }
+
+            val track = synchronized(stageLock) {
+                val cur = audioTrack
+                if (cur != null && cur.state == AudioTrack.STATE_INITIALIZED) {
+                    cur
+                } else {
+                    releaseAudioTrackLocked()
+                    buildPersistentAudioTrackLocked()
+                }
+            }
+
+            if (track == null) {
+                SystemClock.sleep(25L)
+                continue
+            }
+
+            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                val started = runCatching {
+                    track.play()
+                    true
+                }.getOrDefault(false)
+                if (!started) {
+                    synchronized(stageLock) { releaseAudioTrackLocked() }
+                    SystemClock.sleep(25L)
+                    continue
+                }
+            }
+
+            // 10ms フレーム分をゼロ初期化してアクティブチャンネルを加算ミキシング
+            mixFloat.fill(0f)
+            for (ch in channels) {
+                if (ch.isPlaying) {
+                    ch.mixInto(mixFloat, scratchCh, MIX_FRAME_COUNT)
+                }
+            }
+
+            // ソフトクランプして 16-bit PCM に変換
+            for (i in mixOut.indices) {
+                val sample = mixFloat[i]
+                val clamped = when {
+                    sample > 32767f -> 32767
+                    sample < -32768f -> -32768
+                    else -> sample.roundToInt()
+                }
+                mixOut[i] = clamped.toShort()
+            }
+
+            val written = runCatching {
+                track.write(mixOut, 0, mixOut.size, AudioTrack.WRITE_BLOCKING)
+            }.getOrDefault(AudioTrack.ERROR_DEAD_OBJECT)
+
+            if (written < 0) {
+                Log.w(TAG, "AudioTrack write error=$written; recreating shared stage track")
+                synchronized(stageLock) { releaseAudioTrackLocked() }
+                SystemClock.sleep(15L)
+            }
+        }
+
+        synchronized(stageLock) { releaseAudioTrackLocked() }
+    }
+
+    private fun hasAnyPlayingChannel(): Boolean {
+        for (ch in channels) {
+            if (ch.isPlaying) return true
+        }
+        return false
+    }
+
+    /**
+     * 各 ExoPlayer インスタンスに 1 つ割り当てられる入力チャンネル。
+     * デコード済み PCM を 48kHz ステレオへ変換してリングバッファに蓄積し、
+     * ミキサースレッドからの読み出しに応じて再生フレーム数を進める。
+     */
+    private class StageChannel {
+        private val bufferLock = Any()
+
+        // インターリーブ済み 48kHz ステレオ 16-bit PCM リングバッファ
+        private val ring = ShortArray(CHANNEL_RING_CAPACITY_FRAMES * STAGE_CHANNELS)
+        private var readFrameIndex = 0
+        private var writeFrameIndex = 0
+        private var bufferedFrames = 0
+
+        @Volatile
+        var isPlaying: Boolean = false
+
+        @Volatile
+        var targetVolume: Float = 1.0f
+
+        private var smoothedVolume: Float = 1.0f
+
+        @Volatile
+        var inputEnded: Boolean = false
+
+        @Volatile
+        var hasStartTime: Boolean = false
+
+        @Volatile
+        var startPresentationTimeUs: Long = 0L
+
+        @Volatile
+        var consumedOutputFrames: Long = 0L
+
+        // 入力フォーマットとリサンプラー状態
+        private var inputSampleRate: Int = STAGE_SAMPLE_RATE
+        private var inputChannelCount: Int = STAGE_CHANNELS
+        private var inputPcmEncoding: Int = C.ENCODING_PCM_16BIT
+
+        private var resamplePhase: Double = 0.0
+        private var hasPrevSample: Boolean = false
+        private var prevL: Float = 0f
+        private var prevR: Float = 0f
+
+        // 曲切替・シーク直後のポップ音を抑える 5ms フェードイン
+        private var fadeInRemainingFrames: Int = 0
+
+        fun configureFormat(sampleRate: Int, channelCount: Int, pcmEncoding: Int) {
+            synchronized(bufferLock) {
+                inputSampleRate = if (sampleRate > 0) sampleRate else STAGE_SAMPLE_RATE
+                inputChannelCount = channelCount.coerceIn(1, 8)
+                inputPcmEncoding = pcmEncoding
+                clearLocked(triggerFadeIn = true)
+            }
+        }
+
+        fun onPlay() {
+            synchronized(bufferLock) {
+                if (!isPlaying) {
+                    // 再生開始直後は 4ms のマイクロフェードインでクリック音を防止
+                    fadeInRemainingFrames = (STAGE_SAMPLE_RATE * 0.004f).toInt()
+                    smoothedVolume = 0f
+                    isPlaying = true
+                }
+            }
+        }
+
+        fun onPause() {
+            isPlaying = false
+        }
+
+        fun onDiscontinuity() {
+            synchronized(bufferLock) {
+                hasStartTime = false
+                consumedOutputFrames = 0L
+                fadeInRemainingFrames = (STAGE_SAMPLE_RATE * 0.004f).toInt()
+            }
+        }
+
+        fun flush() {
+            synchronized(bufferLock) {
+                clearLocked(triggerFadeIn = true)
+            }
+        }
+
+        fun resetAll() {
+            synchronized(bufferLock) {
+                isPlaying = false
+                clearLocked(triggerFadeIn = false)
+            }
+        }
+
+        private fun clearLocked(triggerFadeIn: Boolean) {
+            readFrameIndex = 0
+            writeFrameIndex = 0
+            bufferedFrames = 0
+            inputEnded = false
+            hasStartTime = false
+            startPresentationTimeUs = 0L
+            consumedOutputFrames = 0L
+            resamplePhase = 0.0
+            hasPrevSample = false
+            prevL = 0f
+            prevR = 0f
+            fadeInRemainingFrames = if (triggerFadeIn) (STAGE_SAMPLE_RATE * 0.004f).toInt() else 0
+        }
+
+        fun hasPendingData(): Boolean = synchronized(bufferLock) { bufferedFrames > 0 }
+
+        fun isEnded(): Boolean = synchronized(bufferLock) { inputEnded && bufferedFrames == 0 }
+
+        fun currentPositionUs(): Long {
+            synchronized(bufferLock) {
+                if (!hasStartTime) return AudioSink.CURRENT_POSITION_NOT_SET
+                val playedUs = (consumedOutputFrames * 1_000_000L) / STAGE_SAMPLE_RATE
+                return startPresentationTimeUs + playedUs
+            }
+        }
+
+        /**
+         * ExoPlayer の handleBuffer から渡された PCM ByteBuffer を 48kHz ステレオへ変換して格納する。
+         * リングバッファに空きが足りない場合は false を返して ExoPlayer 側へバックプレッシャーを伝える。
+         */
+        fun offerBuffer(buffer: ByteBuffer, presentationTimeUs: Long): Boolean {
+            val remainingBytes = buffer.remaining()
+            if (remainingBytes <= 0) return true
+
+            val bytesPerSample = bytesPerPcmSample(inputPcmEncoding)
+            val bytesPerInputFrame = bytesPerSample * inputChannelCount
+            if (bytesPerInputFrame <= 0) return true
+
+            val inputFrames = remainingBytes / bytesPerInputFrame
+            if (inputFrames <= 0) {
+                buffer.position(buffer.limit())
+                return true
+            }
+
+            // このバッファを 48kHz 化したときに必要な出力フレーム数の上限を見積もる
+            val ratio = STAGE_SAMPLE_RATE.toDouble() / inputSampleRate.toDouble()
+            val estimatedOutFrames = (inputFrames * ratio).toInt() + 4
+
+            synchronized(bufferLock) {
+                val freeFrames = CHANNEL_RING_CAPACITY_FRAMES - bufferedFrames
+                if (freeFrames < estimatedOutFrames && bufferedFrames > 0) {
+                    // 空きができるまでバックオフ（スタンバイ先読み時はここで自然に待機する）
+                    return false
+                }
+
+                if (!hasStartTime) {
+                    startPresentationTimeUs = presentationTimeUs
+                    consumedOutputFrames = 0L
+                    hasStartTime = true
+                }
+
+                val savedOrder = buffer.order()
+                buffer.order(ByteOrder.LITTLE_ENDIAN)
+                try {
+                    if (inputSampleRate == STAGE_SAMPLE_RATE) {
+                        // 高速パス: 48kHz 入力はリサンプリングなしでそのまま書き込む
+                        for (i in 0 until inputFrames) {
+                            val l = readSampleAsShortFloat(buffer, inputPcmEncoding)
+                            val r = if (inputChannelCount >= 2) {
+                                readSampleAsShortFloat(buffer, inputPcmEncoding)
+                            } else {
+                                l
+                            }
+                            if (inputChannelCount > 2) {
+                                skipExtraChannels(buffer, inputChannelCount - 2, bytesPerSample)
+                            }
+                            writeRingFrameLocked(l, r)
+                            prevL = l
+                            prevR = r
+                            hasPrevSample = true
+                        }
+                    } else {
+                        // 任意サンプルレート (44.1kHz, 96kHz 等) -> 48kHz 線形補間リサンプリング
+                        val step = inputSampleRate.toDouble() / STAGE_SAMPLE_RATE.toDouble()
+                        for (i in 0 until inputFrames) {
+                            val curL = readSampleAsShortFloat(buffer, inputPcmEncoding)
+                            val curR = if (inputChannelCount >= 2) {
+                                readSampleAsShortFloat(buffer, inputPcmEncoding)
+                            } else {
+                                curL
+                            }
+                            if (inputChannelCount > 2) {
+                                skipExtraChannels(buffer, inputChannelCount - 2, bytesPerSample)
+                            }
+
+                            if (!hasPrevSample) {
+                                prevL = curL
+                                prevR = curR
+                                hasPrevSample = true
+                                resamplePhase = 0.0
+                                writeRingFrameLocked(curL, curR)
+                                resamplePhase += step
+                            } else {
+                                while (resamplePhase < 1.0) {
+                                    val t = resamplePhase.toFloat()
+                                    val outL = prevL + (curL - prevL) * t
+                                    val outR = prevR + (curR - prevR) * t
+                                    writeRingFrameLocked(outL, outR)
+                                    resamplePhase += step
+                                }
+                                resamplePhase -= 1.0
+                                prevL = curL
+                                prevR = curR
+                            }
+                        }
+                    }
+                    // 端数バイトがあれば位置を揃える
+                    val leftover = buffer.remaining()
+                    if (leftover in 1 until bytesPerInputFrame) {
+                        buffer.position(buffer.limit())
+                    }
+                } finally {
+                    buffer.order(savedOrder)
+                }
+                return true
+            }
+        }
+
+        private fun writeRingFrameLocked(l: Float, r: Float) {
+            if (bufferedFrames >= CHANNEL_RING_CAPACITY_FRAMES) {
+                // 万が一のオーバーフロー時は最古フレームを押し出して安全を保つ
+                readFrameIndex = (readFrameIndex + 1) % CHANNEL_RING_CAPACITY_FRAMES
+                bufferedFrames--
+            }
+            val base = writeFrameIndex * STAGE_CHANNELS
+            ring[base] = l.coerceIn(-32768f, 32767f).roundToInt().toShort()
+            ring[base + 1] = r.coerceIn(-32768f, 32767f).roundToInt().toShort()
+            writeFrameIndex = (writeFrameIndex + 1) % CHANNEL_RING_CAPACITY_FRAMES
+            bufferedFrames++
+        }
+
+        /**
+         * ミキサースレッドから呼ばれ、最大 frameCount フレームを取り出して mixFloat へ加算する。
+         */
+        fun mixInto(mixFloat: FloatArray, scratch: ShortArray, frameCount: Int) {
+            var pulledFrames: Int
+            var fadeRem: Int
+            synchronized(bufferLock) {
+                pulledFrames = min(frameCount, bufferedFrames)
+                if (pulledFrames <= 0) return
+                var dst = 0
+                for (i in 0 until pulledFrames) {
+                    val src = readFrameIndex * STAGE_CHANNELS
+                    scratch[dst++] = ring[src]
+                    scratch[dst++] = ring[src + 1]
+                    readFrameIndex = (readFrameIndex + 1) % CHANNEL_RING_CAPACITY_FRAMES
+                }
+                bufferedFrames -= pulledFrames
+                consumedOutputFrames += pulledFrames
+                fadeRem = fadeInRemainingFrames
+                fadeInRemainingFrames = max(0, fadeInRemainingFrames - pulledFrames)
+            }
+
+            val tgtVol = targetVolume
+            var curVol = smoothedVolume
+            val fadeTotal = (STAGE_SAMPLE_RATE * 0.004f).coerceAtLeast(1f)
+
+            for (i in 0 until pulledFrames) {
+                val diff = tgtVol - curVol
+                curVol = if (abs(diff) <= VOLUME_RAMP_PER_FRAME) {
+                    tgtVol
+                } else if (diff > 0f) {
+                    curVol + VOLUME_RAMP_PER_FRAME
+                } else {
+                    curVol - VOLUME_RAMP_PER_FRAME
+                }
+
+                val gain = if (fadeRem > 0) {
+                    val ramp = 1f - (fadeRem / fadeTotal)
+                    fadeRem--
+                    curVol * ramp.coerceIn(0f, 1f)
+                } else {
+                    curVol
+                }
+
+                val idx = i * STAGE_CHANNELS
+                mixFloat[idx] += scratch[idx] * gain
+                mixFloat[idx + 1] += scratch[idx + 1] * gain
+            }
+            smoothedVolume = curVol
+        }
+    }
+
+    private fun bytesPerPcmSample(encoding: Int): Int = when (encoding) {
+        C.ENCODING_PCM_8BIT -> 1
+        C.ENCODING_PCM_16BIT -> 2
+        C.ENCODING_PCM_24BIT -> 3
+        C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> 4
+        else -> 0
+    }
+
+    private fun readSampleAsShortFloat(buffer: ByteBuffer, encoding: Int): Float = when (encoding) {
+        C.ENCODING_PCM_16BIT -> buffer.short.toFloat()
+        C.ENCODING_PCM_8BIT -> (((buffer.get().toInt() and 0xFF) - 128) shl 8).toFloat()
+        C.ENCODING_PCM_24BIT -> {
+            val b0 = buffer.get().toInt() and 0xFF
+            val b1 = buffer.get().toInt() and 0xFF
+            val b2 = buffer.get().toInt() // signed MSB
+            val sample24 = (b2 shl 16) or (b1 shl 8) or b0
+            (sample24 shr 8).toFloat()
+        }
+        C.ENCODING_PCM_32BIT -> (buffer.int shr 16).toFloat()
+        C.ENCODING_PCM_FLOAT -> (buffer.float.coerceIn(-1f, 1f) * 32767f)
+        else -> 0f
+    }
+
+    private fun skipExtraChannels(buffer: ByteBuffer, count: Int, bytesPerSample: Int) {
+        val skip = count * bytesPerSample
+        val nextPos = min(buffer.limit(), buffer.position() + skip)
+        buffer.position(nextPos)
+    }
+
+    /**
+     * ExoPlayer の MediaCodecAudioRenderer からデコード済み PCM を受け取り、
+     * 独自の AudioTrack を生成せず MusicSharedAudioStage へ流すカスタム AudioSink。
+     */
+    private class StageAudioSink(
+        delegate: AudioSink,
+        private val channel: StageChannel
+    ) : ForwardingAudioSink(delegate) {
+
+        @Volatile
+        private var sinkListener: AudioSink.Listener? = null
+
+        @Volatile
+        private var playbackParams: PlaybackParameters = PlaybackParameters.DEFAULT
+
+        @Volatile
+        private var skipSilence: Boolean = false
+
+        @Volatile
+        private var audioAttrs: AudioAttributes = AudioAttributes.DEFAULT
+
+        override fun setListener(listener: AudioSink.Listener) {
+            sinkListener = listener
+        }
+
+        override fun supportsFormat(format: Format): Boolean {
+            return getFormatSupport(format) != AudioSink.SINK_FORMAT_UNSUPPORTED
+        }
+
+        override fun getFormatSupport(format: Format): Int {
+            if (format.sampleMimeType != MimeTypes.AUDIO_RAW) {
+                return AudioSink.SINK_FORMAT_UNSUPPORTED
+            }
+            val supportedEncoding = when (format.pcmEncoding) {
+                C.ENCODING_PCM_8BIT,
+                C.ENCODING_PCM_16BIT,
+                C.ENCODING_PCM_24BIT,
+                C.ENCODING_PCM_32BIT,
+                C.ENCODING_PCM_FLOAT -> true
+                else -> false
+            }
+            if (!supportedEncoding) return AudioSink.SINK_FORMAT_UNSUPPORTED
+            if (format.channelCount !in 1..8 || format.sampleRate <= 0) {
+                return AudioSink.SINK_FORMAT_UNSUPPORTED
+            }
+            return AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
+        }
+
+        override fun configure(
+            inputFormat: Format,
+            specifiedBufferSize: Int,
+            outputChannels: IntArray?
+        ) {
+            if (!channels.contains(channel)) {
+                channels.add(channel)
+            }
+            channel.configureFormat(
+                sampleRate = inputFormat.sampleRate,
+                channelCount = inputFormat.channelCount,
+                pcmEncoding = inputFormat.pcmEncoding
+            )
+        }
+
+        override fun play() {
+            channel.onPlay()
+            ensureStageStartedAndWake()
+        }
+
+        override fun pause() {
+            channel.onPause()
+        }
+
+        override fun handleDiscontinuity() {
+            channel.onDiscontinuity()
+            sinkListener?.onPositionDiscontinuity()
+        }
+
+        override fun handleBuffer(
+            buffer: ByteBuffer,
+            presentationTimeUs: Long,
+            encodedAccessUnitCount: Int
+        ): Boolean {
+            return channel.offerBuffer(buffer, presentationTimeUs)
+        }
+
+        override fun playToEndOfStream() {
+            channel.inputEnded = true
+        }
+
+        override fun isEnded(): Boolean = channel.isEnded()
+
+        override fun hasPendingData(): Boolean = channel.hasPendingData()
+
+        override fun getCurrentPositionUs(sourceEnded: Boolean): Long = channel.currentPositionUs()
+
+        override fun setPlaybackParameters(playbackParameters: PlaybackParameters) {
+            playbackParams = playbackParameters
+        }
+
+        override fun getPlaybackParameters(): PlaybackParameters = playbackParams
+
+        override fun setSkipSilenceEnabled(skipSilenceEnabled: Boolean) {
+            skipSilence = skipSilenceEnabled
+        }
+
+        override fun getSkipSilenceEnabled(): Boolean = skipSilence
+
+        override fun setAudioAttributes(audioAttributes: AudioAttributes) {
+            audioAttrs = audioAttributes
+        }
+
+        override fun getAudioAttributes(): AudioAttributes = audioAttrs
+
+        override fun setAudioSessionId(audioSessionId: Int) {
+            if (audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId > 0) {
+                synchronized(stageLock) {
+                    if (sharedSessionId == C.AUDIO_SESSION_ID_UNSET || sharedSessionId <= 0) {
+                        sharedSessionId = audioSessionId
+                    }
+                }
+            }
+        }
+
+        override fun setAuxEffectInfo(auxEffectInfo: AuxEffectInfo) {
+            // 単一常設ステージでは AuxEffect を個別適用しない
+        }
+
+        override fun setVolume(volume: Float) {
+            channel.targetVolume = volume.coerceIn(0f, 1f)
+        }
+
+        override fun flush() {
+            channel.flush()
+        }
+
+        override fun reset() {
+            channel.resetAll()
+        }
+
+        override fun release() {
+            channel.resetAll()
+            channels.remove(channel)
+        }
+    }
+}
