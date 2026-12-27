@@ -1194,6 +1194,47 @@ class VisualThemeActivity : AppCompatActivity() {
                 null
             )
         }
+        LiveBatchCoordinator.scheduleFromBuilder(this) { pending ->
+            val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+            val gen = BuilderGenSettingPolicy.sanitize(
+                BuilderGenSettingPolicy.Settings(
+                    width = prefs.getInt("gen_width", BuilderGenSettingPolicy.DEFAULT_WIDTH),
+                    height = prefs.getInt("gen_height", BuilderGenSettingPolicy.DEFAULT_HEIGHT),
+                    steps = prefs.getInt("gen_steps", BuilderGenSettingPolicy.DEFAULT_STEPS),
+                    batch = prefs.getInt("gen_batch_count", BuilderGenSettingPolicy.DEFAULT_BATCH),
+                    sampler = prefs.getString("gen_sampler", BuilderGenSettingPolicy.DEFAULT_SAMPLER)
+                        ?: BuilderGenSettingPolicy.DEFAULT_SAMPLER
+                )
+            )
+            val cfgScale = BuilderGenSettingPolicy.sanitizeCfgScale(
+                prefs.getFloat("gen_cfg_scale", BuilderGenSettingPolicy.DEFAULT_CFG_SCALE)
+            )
+            val seedLock = if (prefs.contains("gen_seed_lock")) {
+                prefs.getLong("gen_seed_lock", -1L).takeIf { it >= 0L }
+            } else {
+                null
+            }
+            val baseNegative = prefs.getString("gen_base_negative", "") ?: ""
+            val selected = PromptCardManager.promptCards.mapNotNull { card ->
+                val lv = PromptCardManager.selectionLevels[card.id] ?: 0
+                if (lv > 0) card to lv else null
+            }
+            GeneratedImageTagBinding.snapshotAtStart(
+                selected = selected,
+                roster = PromptCardManager.promptCards.toList(),
+                randomEnabledCategories = PromptCardManager.randomEnabledCategories.toSet(),
+                randomizerIncludedIds = PromptCardManager.randomizerIncludedIds.toSet(),
+                width = gen.width,
+                height = gen.height,
+                steps = gen.steps,
+                sampler = gen.sampler,
+                batchCount = pending,
+                cfgScale = cfgScale,
+                seed = seedLock,
+                baseNegativePrompt = baseNegative,
+                cardColorConfigs = PromptCardManager.cardColorConfigs.toMap()
+            )
+        }
     }
 
     private fun dp(v: Int): Int =
@@ -1871,7 +1912,8 @@ class VisualThemeActivity : AppCompatActivity() {
                 batchCount = batchCount,
                 cfgScale = cfgScale,
                 seed = seedLock,
-                baseNegativePrompt = baseNegative
+                baseNegativePrompt = baseNegative,
+                cardColorConfigs = PromptCardManager.cardColorConfigs.toMap()
             )
         }
 
@@ -1963,6 +2005,8 @@ class VisualThemeActivity : AppCompatActivity() {
             root.put("selectionLevels", levelsObj)
             root.put("randomEnabledCategories", JSONArray(PromptCardManager.randomEnabledCategories.toList()))
             root.put("randomizerIncludedIds", JSONArray(PromptCardManager.randomizerIncludedIds.toList()))
+            root.put("cardColorConfigs", CardColorPolicy.encodeConfigMap(PromptCardManager.cardColorConfigs))
+            root.put("colorPresets", CardColorPolicy.presetsToJsonArray())
 
             val gen = loadBuilderGenSettings()
             val (cfgScale, seedLock, baseNegative) = loadBuilderExtendedGenSettings()
@@ -2081,10 +2125,25 @@ class VisualThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun setCardColorConfig(cardId: String, configJson: String): Boolean {
+            if (cardId.isBlank()) return false
+            return runOnUiThreadBlocking {
+                val cfg = runCatching {
+                    if (configJson.isBlank()) CardColorPolicy.ColorConfig()
+                    else CardColorPolicy.fromJsonObject(JSONObject(configJson))
+                }.getOrDefault(CardColorPolicy.ColorConfig())
+                PromptCardManager.setCardColorConfig(this@VisualThemeActivity, cardId, cfg)
+                notifyLiveBatchBuilderChanged()
+                true
+            }
+        }
+
+        @JavascriptInterface
         fun resetBuilderSelection() {
             runOnUiThreadBlocking {
                 PromptCardManager.selectionLevels.clear()
                 PromptCardManager.randomEnabledCategories.clear()
+                PromptCardManager.cardColorConfigs.clear()
                 PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
                 notifyLiveBatchBuilderChanged()
             }

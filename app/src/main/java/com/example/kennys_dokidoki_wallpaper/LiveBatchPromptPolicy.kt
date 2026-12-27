@@ -32,7 +32,8 @@ object LiveBatchPromptPolicy {
             snapshot.sampler,
             BuilderGenSettingPolicy.formatCfgScale(snapshot.cfgScale),
             snapshot.seed?.toString() ?: "",
-            snapshot.baseNegativePrompt
+            snapshot.baseNegativePrompt,
+            CardColorPolicy.fingerprintMap(snapshot.cardColorConfigs)
         ).joinToString("\n")
     }
 

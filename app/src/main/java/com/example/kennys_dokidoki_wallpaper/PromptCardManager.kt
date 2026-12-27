@@ -14,6 +14,7 @@ object PromptCardManager {
     private const val KEY_SELECTION_LEVELS = "prompt_selection_levels"
     private const val KEY_COLLAPSED_CATEGORIES = "prompt_collapsed_categories"
     private const val KEY_RANDOMIZER_INCLUDED_IDS = "prompt_randomizer_included_ids"
+    private const val KEY_CARD_COLOR_CONFIGS = "prompt_card_color_configs"
 
     val promptCards = mutableListOf<PromptCard>()
     val categoryOrder = mutableListOf<String>()
@@ -21,6 +22,7 @@ object PromptCardManager {
     val selectionLevels = mutableMapOf<String, Int>()
     val collapsedCategories = mutableSetOf<String>()
     val randomizerIncludedIds = mutableSetOf<String>()
+    val cardColorConfigs = mutableMapOf<String, CardColorPolicy.ColorConfig>()
 
     @Synchronized
     fun loadCards(context: Context) {
@@ -117,6 +119,14 @@ object PromptCardManager {
             }
         }
 
+        val newCardColorConfigs = mutableMapOf<String, CardColorPolicy.ColorConfig>()
+        val colorConfigsJson = prefs.getString(KEY_CARD_COLOR_CONFIGS, null)
+        if (colorConfigsJson != null) {
+            runCatching {
+                newCardColorConfigs.putAll(CardColorPolicy.parseConfigMap(JSONObject(colorConfigsJson)))
+            }
+        }
+
         // Ensure all categories in cards are in the order list
         for (card in newCards) {
             if (!newCategoryOrder.contains(card.category)) {
@@ -137,6 +147,8 @@ object PromptCardManager {
         collapsedCategories.addAll(newCollapsed)
         randomizerIncludedIds.clear()
         randomizerIncludedIds.addAll(newRandomizerIncluded)
+        cardColorConfigs.clear()
+        cardColorConfigs.putAll(newCardColorConfigs)
         PromptBuilderCloudSync.onLocalCardsLoaded(context)
     }
 
@@ -152,10 +164,12 @@ object PromptCardManager {
         randomEnabledCategories.forEach { randomCategories.put(it) }
         val includedIds = JSONArray()
         randomizerIncludedIds.forEach { includedIds.put(it) }
+        val colorConfigsObj = CardColorPolicy.encodeConfigMap(cardColorConfigs)
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_SELECTION_LEVELS, levels.toString())
             .putString(KEY_RANDOM_CATEGORIES, randomCategories.toString())
             .putString(KEY_RANDOMIZER_INCLUDED_IDS, includedIds.toString())
+            .putString(KEY_CARD_COLOR_CONFIGS, colorConfigsObj.toString())
             .apply()
         PromptBuilderCloudSync.schedulePushInteractiveState(context)
     }
@@ -205,6 +219,7 @@ object PromptCardManager {
         val randomizerIncludedArray = JSONArray()
         randomizerIncludedIds.forEach { randomizerIncludedArray.put(it) }
 
+        val colorConfigsObj = CardColorPolicy.encodeConfigMap(cardColorConfigs)
         prefs.edit()
             .putString(KEY_CARDS, cardsArray.toString())
             .putString(KEY_CATEGORIES, catsArray.toString())
@@ -212,6 +227,7 @@ object PromptCardManager {
             .putString(KEY_SELECTION_LEVELS, levelsObj.toString())
             .putString(KEY_COLLAPSED_CATEGORIES, collapsedArray.toString())
             .putString(KEY_RANDOMIZER_INCLUDED_IDS, randomizerIncludedArray.toString())
+            .putString(KEY_CARD_COLOR_CONFIGS, colorConfigsObj.toString())
             .apply()
         CloudDirtyTracker.markDirty(context, SyncDomain.VISUAL, "prompt_cards")
         DriveBackupSync.scheduleAutoBackupIfEnabled(context)
@@ -232,6 +248,7 @@ object PromptCardManager {
         promptCards.remove(card)
         selectionLevels.remove(card.id)
         randomizerIncludedIds.remove(card.id)
+        cardColorConfigs.remove(card.id)
         saveCards(context, explicitDeletedIds = listOf(card.id))
     }
 
@@ -265,6 +282,7 @@ object PromptCardManager {
         removedCards.forEach {
             selectionLevels.remove(it.id)
             randomizerIncludedIds.remove(it.id)
+            cardColorConfigs.remove(it.id)
         }
         saveCards(context, explicitDeletedIds = removedCards.map { it.id })
     }
@@ -312,6 +330,17 @@ object PromptCardManager {
             randomizerIncludedIds.remove(cardId)
         } else {
             randomizerIncludedIds.add(cardId)
+        }
+        saveInteractiveState(context)
+    }
+
+    @Synchronized
+    fun setCardColorConfig(context: Context, cardId: String, config: CardColorPolicy.ColorConfig?) {
+        val clean = CardColorPolicy.sanitize(config)
+        if (!clean.isActive) {
+            cardColorConfigs.remove(cardId)
+        } else {
+            cardColorConfigs[cardId] = clean
         }
         saveInteractiveState(context)
     }

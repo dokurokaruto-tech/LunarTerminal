@@ -594,6 +594,8 @@ object PromptBuilderCloudSync {
             val includedArr = JSONArray()
             PromptCardManager.randomizerIncludedIds.forEach { includedArr.put(it) }
             root.put("randomizer_included_ids", includedArr)
+
+            root.put("card_color_configs", CardColorPolicy.encodeConfigMap(PromptCardManager.cardColorConfigs))
         }
 
         root.put("updated_at_ms", now)
@@ -804,6 +806,7 @@ object PromptBuilderCloudSync {
                 val newSelectionLevels = LinkedHashMap<String, Int>()
                 val newRandomCategories = LinkedHashSet<String>()
                 val newRandomizerIncluded = LinkedHashSet<String>()
+                val newCardColorConfigs = LinkedHashMap<String, CardColorPolicy.ColorConfig>()
                 val finalSelectionUpdatedAt = maxOf(localSelectionUpdatedAt, remoteSelectionUpdatedAt)
 
                 if (adoptRemoteSelection) {
@@ -822,6 +825,9 @@ object PromptBuilderCloudSync {
                     parseStringList(remoteRoot.optJSONArray("randomizer_included_ids")).forEach {
                         if (it in survivingIds) newRandomizerIncluded.add(it)
                     }
+                    CardColorPolicy.parseConfigMap(remoteRoot.optJSONObject("card_color_configs")).forEach { (id, cfg) ->
+                        if (id in survivingIds) newCardColorConfigs[id] = cfg
+                    }
                 } else {
                     PromptCardManager.selectionLevels.forEach { (id, lv) ->
                         if (lv > 0 && id in survivingIds) newSelectionLevels[id] = lv
@@ -830,6 +836,9 @@ object PromptBuilderCloudSync {
                     PromptCardManager.randomizerIncludedIds.forEach {
                         if (it in survivingIds) newRandomizerIncluded.add(it)
                     }
+                    PromptCardManager.cardColorConfigs.forEach { (id, cfg) ->
+                        if (id in survivingIds && cfg.isActive) newCardColorConfigs[id] = cfg
+                    }
                 }
 
                 val beforeSnapshot = buildCardsStateSignature(
@@ -837,14 +846,16 @@ object PromptBuilderCloudSync {
                     PromptCardManager.categoryOrder,
                     PromptCardManager.selectionLevels,
                     PromptCardManager.randomEnabledCategories,
-                    PromptCardManager.randomizerIncludedIds
+                    PromptCardManager.randomizerIncludedIds,
+                    PromptCardManager.cardColorConfigs
                 )
                 val afterSnapshot = buildCardsStateSignature(
                     mergedCards,
                     mergedCatOrder,
                     newSelectionLevels,
                     newRandomCategories,
-                    newRandomizerIncluded
+                    newRandomizerIncluded,
+                    newCardColorConfigs
                 )
                 changed = (beforeSnapshot != afterSnapshot)
 
@@ -859,6 +870,8 @@ object PromptBuilderCloudSync {
                     PromptCardManager.randomEnabledCategories.addAll(newRandomCategories)
                     PromptCardManager.randomizerIncludedIds.clear()
                     PromptCardManager.randomizerIncludedIds.addAll(newRandomizerIncluded)
+                    PromptCardManager.cardColorConfigs.clear()
+                    PromptCardManager.cardColorConfigs.putAll(newCardColorConfigs)
                     // collapsedCategories は一切変更しない
                     PromptCardManager.saveCards(app)
                 }
@@ -1434,7 +1447,8 @@ object PromptBuilderCloudSync {
         catOrder: List<String>,
         selectionLevels: Map<String, Int>,
         randomCats: Set<String>,
-        includedIds: Set<String>
+        includedIds: Set<String>,
+        cardColorConfigs: Map<String, CardColorPolicy.ColorConfig> = emptyMap()
     ): String = buildString {
         append(catOrder.joinToString(","))
         append('|')
@@ -1443,6 +1457,8 @@ object PromptBuilderCloudSync {
         append(randomCats.sorted().joinToString(","))
         append('|')
         append(includedIds.sorted().joinToString(","))
+        append('|')
+        append(CardColorPolicy.fingerprintMap(cardColorConfigs))
         append('|')
         cards.forEach { append(it.id).append('=').append(computeCardHash(it)).append(';') }
     }
@@ -1751,6 +1767,10 @@ object PromptBuilderCloudSync {
         parseStringList(remoteRoot.optJSONArray("randomizer_included_ids")).forEach {
             if (it in survivingIds) newRandomizerIncluded.add(it)
         }
+        val newCardColorConfigs = LinkedHashMap<String, CardColorPolicy.ColorConfig>()
+        CardColorPolicy.parseConfigMap(remoteRoot.optJSONObject("card_color_configs")).forEach { (id, cfg) ->
+            if (id in survivingIds) newCardColorConfigs[id] = cfg
+        }
 
         isApplyingRemote = true
         try {
@@ -1774,6 +1794,8 @@ object PromptBuilderCloudSync {
                 PromptCardManager.randomEnabledCategories.addAll(newRandomCategories)
                 PromptCardManager.randomizerIncludedIds.clear()
                 PromptCardManager.randomizerIncludedIds.addAll(newRandomizerIncluded)
+                PromptCardManager.cardColorConfigs.clear()
+                PromptCardManager.cardColorConfigs.putAll(newCardColorConfigs)
                 PromptCardManager.saveCards(app)
 
                 val newHashes = finalCards.associate { it.id to computeCardHash(it) }

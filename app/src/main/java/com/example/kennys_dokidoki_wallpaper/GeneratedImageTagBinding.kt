@@ -29,7 +29,8 @@ object GeneratedImageTagBinding {
         val batchCount: Int,
         val cfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
         val seed: Long? = null,
-        val baseNegativePrompt: String = ""
+        val baseNegativePrompt: String = "",
+        val cardColorConfigs: Map<String, CardColorPolicy.ColorConfig> = emptyMap()
     )
 
     data class PreparedImage(
@@ -84,7 +85,8 @@ object GeneratedImageTagBinding {
         batchCount: Int,
         cfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
         seed: Long? = null,
-        baseNegativePrompt: String = ""
+        baseNegativePrompt: String = "",
+        cardColorConfigs: Map<String, CardColorPolicy.ColorConfig> = emptyMap()
     ): Snapshot = Snapshot(
         selected = selected.map { freezeCard(it.first) to it.second },
         roster = roster.map(::freezeCard),
@@ -97,7 +99,8 @@ object GeneratedImageTagBinding {
         batchCount = batchCount,
         cfgScale = BuilderGenSettingPolicy.sanitizeCfgScale(cfgScale),
         seed = seed?.takeIf { it >= 0L },
-        baseNegativePrompt = baseNegativePrompt.trim()
+        baseNegativePrompt = baseNegativePrompt.trim(),
+        cardColorConfigs = cardColorConfigs.mapValues { CardColorPolicy.sanitize(it.value) }.filterValues { it.isActive }
     )
 
     fun buildPreparedImages(
@@ -125,10 +128,16 @@ object GeneratedImageTagBinding {
             }
             if (chosen.isEmpty()) return@repeat
             val prompt = chosen.joinToString(", ") { (card, level) ->
+                val resolvedMain = CardColorPolicy.applyToCard(
+                    mainPrompt = card.mainPrompt,
+                    category = card.category,
+                    config = snapshot.cardColorConfigs[card.id],
+                    pickIndex = pickIndex
+                )
                 when (level) {
-                    2 -> "(${card.mainPrompt}:1.2)"
-                    3 -> "(${card.mainPrompt}:1.6)"
-                    else -> card.mainPrompt
+                    2 -> "($resolvedMain:1.2)"
+                    3 -> "($resolvedMain:1.6)"
+                    else -> resolvedMain
                 }
             }.trim()
             val cardNegative = chosen.map { it.first.negativePrompt }
