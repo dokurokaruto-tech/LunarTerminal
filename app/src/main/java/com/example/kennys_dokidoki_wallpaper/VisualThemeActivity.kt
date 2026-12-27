@@ -115,6 +115,8 @@ class VisualThemeActivity : AppCompatActivity() {
     @Volatile
     private var lastGeneratedActionJson: String = "{}"
 
+    // Limit concurrent native Skia/BitmapFactory decodes from WebView IO threads to prevent native heap spikes
+    private val thumbDecodeSemaphore = java.util.concurrent.Semaphore(3)
     private val thumbMemCache = object : LruCache<String, ByteArray>(12 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
     }
@@ -792,22 +794,32 @@ class VisualThemeActivity : AppCompatActivity() {
                 return WebResourceResponse(mime, null, ByteArrayInputStream(bytes))
             }
 
-            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
-            val w = boundsOpts.outWidth
-            val h = boundsOpts.outHeight
-            if (w <= 0 || h <= 0) return emptyNotFound()
-            var sample = 1
-            while ((w / sample) > maxSize * 2 || (h / sample) > maxSize * 2) sample *= 2
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
+            val outBytes = run {
+                thumbDecodeSemaphore.acquire()
+                try {
+                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+                    val w = boundsOpts.outWidth
+                    val h = boundsOpts.outHeight
+                    if (w <= 0 || h <= 0) return emptyNotFound()
+                    var sample = 1
+                    while ((w / sample) > maxSize * 2 || (h / sample) > maxSize * 2) sample *= 2
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return emptyNotFound()
+                    try {
+                        val baos = ByteArrayOutputStream()
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                        baos.toByteArray()
+                    } finally {
+                        bmp.recycle()
+                    }
+                } finally {
+                    thumbDecodeSemaphore.release()
+                }
             }
-            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return emptyNotFound()
-            val baos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-            bmp.recycle()
-            val outBytes = baos.toByteArray()
             thumbMemCache.put(cacheKey, outBytes)
             jpegResponse(outBytes)
         } catch (_: Exception) {
@@ -825,39 +837,49 @@ class VisualThemeActivity : AppCompatActivity() {
 
             thumbMemCache.get(cacheKey)?.let { return jpegResponse(it) }
 
-            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            openImageStream(imageUri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
-            val srcW = boundsOpts.outWidth
-            val srcH = boundsOpts.outHeight
-            if (srcW <= 0 || srcH <= 0) return emptyNotFound()
+            val bytes = run {
+                thumbDecodeSemaphore.acquire()
+                try {
+                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    openImageStream(imageUri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
+                    val srcW = boundsOpts.outWidth
+                    val srcH = boundsOpts.outHeight
+                    if (srcW <= 0 || srcH <= 0) return emptyNotFound()
 
-            var sample = 1
-            while (srcW / sample > maxDim * 2 || srcH / sample > maxDim * 2) {
-                sample *= 2
-            }
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            val decoded = openImageStream(imageUri)?.use {
-                BitmapFactory.decodeStream(it, null, decodeOpts)
-            } ?: return emptyNotFound()
+                    var sample = 1
+                    while (srcW / sample > maxDim * 2 || srcH / sample > maxDim * 2) {
+                        sample *= 2
+                    }
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+                    val decoded = openImageStream(imageUri)?.use {
+                        BitmapFactory.decodeStream(it, null, decodeOpts)
+                    } ?: return emptyNotFound()
 
-            val finalBitmap = if (decoded.width > maxDim || decoded.height > maxDim) {
-                val scale = maxDim.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
-                val w = (decoded.width * scale).toInt().coerceAtLeast(1)
-                val h = (decoded.height * scale).toInt().coerceAtLeast(1)
-                val scaled = Bitmap.createScaledBitmap(decoded, w, h, true)
-                if (scaled !== decoded) decoded.recycle()
-                scaled
-            } else {
-                decoded
-            }
+                    val finalBitmap = if (decoded.width > maxDim || decoded.height > maxDim) {
+                        val scale = maxDim.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
+                        val w = (decoded.width * scale).toInt().coerceAtLeast(1)
+                        val h = (decoded.height * scale).toInt().coerceAtLeast(1)
+                        val scaled = Bitmap.createScaledBitmap(decoded, w, h, true)
+                        if (scaled !== decoded) decoded.recycle()
+                        scaled
+                    } else {
+                        decoded
+                    }
 
-            val baos = ByteArrayOutputStream()
-            finalBitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-            finalBitmap.recycle()
-            val bytes = baos.toByteArray()
+                    try {
+                        val baos = ByteArrayOutputStream()
+                        finalBitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                        baos.toByteArray()
+                    } finally {
+                        finalBitmap.recycle()
+                    }
+                } finally {
+                    thumbDecodeSemaphore.release()
+                }
+            }
             thumbMemCache.put(cacheKey, bytes)
             jpegResponse(bytes)
         } catch (_: Exception) {
@@ -893,39 +915,49 @@ class VisualThemeActivity : AppCompatActivity() {
 
             // 3. 未キャッシュ時のみ原寸からサムネイル変換し、永続キャッシュへ保存
             val imageUri = entry.displayUri
-            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            openImageStream(imageUri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
-            val srcW = boundsOpts.outWidth
-            val srcH = boundsOpts.outHeight
-            if (srcW <= 0 || srcH <= 0) return emptyNotFound()
+            val bytes = run {
+                thumbDecodeSemaphore.acquire()
+                try {
+                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    openImageStream(imageUri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
+                    val srcW = boundsOpts.outWidth
+                    val srcH = boundsOpts.outHeight
+                    if (srcW <= 0 || srcH <= 0) return emptyNotFound()
 
-            var sample = 1
-            while (srcW / sample > maxDim * 2 || srcH / sample > maxDim * 2) {
-                sample *= 2
-            }
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            val decoded = openImageStream(imageUri)?.use {
-                BitmapFactory.decodeStream(it, null, decodeOpts)
-            } ?: return emptyNotFound()
+                    var sample = 1
+                    while (srcW / sample > maxDim * 2 || srcH / sample > maxDim * 2) {
+                        sample *= 2
+                    }
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+                    val decoded = openImageStream(imageUri)?.use {
+                        BitmapFactory.decodeStream(it, null, decodeOpts)
+                    } ?: return emptyNotFound()
 
-            val finalBitmap = if (decoded.width > maxDim || decoded.height > maxDim) {
-                val scale = maxDim.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
-                val w = (decoded.width * scale).toInt().coerceAtLeast(1)
-                val h = (decoded.height * scale).toInt().coerceAtLeast(1)
-                val scaled = Bitmap.createScaledBitmap(decoded, w, h, true)
-                if (scaled !== decoded) decoded.recycle()
-                scaled
-            } else {
-                decoded
-            }
+                    val finalBitmap = if (decoded.width > maxDim || decoded.height > maxDim) {
+                        val scale = maxDim.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
+                        val w = (decoded.width * scale).toInt().coerceAtLeast(1)
+                        val h = (decoded.height * scale).toInt().coerceAtLeast(1)
+                        val scaled = Bitmap.createScaledBitmap(decoded, w, h, true)
+                        if (scaled !== decoded) decoded.recycle()
+                        scaled
+                    } else {
+                        decoded
+                    }
 
-            val baos = ByteArrayOutputStream()
-            finalBitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-            finalBitmap.recycle()
-            val bytes = baos.toByteArray()
+                    try {
+                        val baos = ByteArrayOutputStream()
+                        finalBitmap.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                        baos.toByteArray()
+                    } finally {
+                        finalBitmap.recycle()
+                    }
+                } finally {
+                    thumbDecodeSemaphore.release()
+                }
+            }
 
             // アトミック書き込みで永続保存（クラウド非同期）
             runCatching {
@@ -1285,6 +1317,8 @@ class VisualThemeActivity : AppCompatActivity() {
         if (::webView.isInitialized) {
             webView.stopLoading()
             webView.removeJavascriptInterface("LunarVisual")
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.loadUrl("about:blank")
             webView.destroy()
         }
         super.onDestroy()

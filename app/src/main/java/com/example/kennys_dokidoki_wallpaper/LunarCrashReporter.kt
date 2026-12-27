@@ -49,6 +49,7 @@ internal object LunarCrashReporter {
     private const val DRIVE_LATEST_FILE_NAME = "latest_crash.txt"
     private const val MAX_STACK_CHARS = 32_000
     private const val MAX_EXIT_TRACE_BYTES = 64 * 1024
+    private const val MAX_NATIVE_TOMBSTONE_BYTES = 512 * 1024
     private const val CRASH_DEDUP_WINDOW_MS = 15_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -156,14 +157,17 @@ internal object LunarCrashReporter {
 
             val traceText = runCatching {
                 info.traceInputStream?.use { input ->
-                    val buf = ByteArray(MAX_EXIT_TRACE_BYTES)
-                    var total = 0
-                    while (total < buf.size) {
-                        val n = input.read(buf, total, buf.size - total)
-                        if (n <= 0) break
-                        total += n
+                    val maxBytes = if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                        MAX_NATIVE_TOMBSTONE_BYTES
+                    } else {
+                        MAX_EXIT_TRACE_BYTES
                     }
-                    String(buf, 0, total, Charsets.UTF_8)
+                    val raw = readStreamLimited(input, maxBytes)
+                    if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && isBinaryTombstoneProto(raw)) {
+                        parseNativeTombstoneProto(raw) ?: String(raw, 0, minOf(raw.size, MAX_EXIT_TRACE_BYTES), Charsets.UTF_8)
+                    } else {
+                        String(raw, Charsets.UTF_8)
+                    }
                 }.orEmpty()
             }.getOrDefault("")
 
@@ -377,5 +381,273 @@ internal object LunarCrashReporter {
                 .setNegativeButton("Close", null)
                 .show()
         }
+    }
+
+    private fun readStreamLimited(input: java.io.InputStream, maxBytes: Int): ByteArray {
+        val baos = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val toRead = minOf(buf.size, maxBytes - total)
+            val n = input.read(buf, 0, toRead)
+            if (n <= 0) break
+            baos.write(buf, 0, n)
+            total += n
+        }
+        return baos.toByteArray()
+    }
+
+    private fun isBinaryTombstoneProto(bytes: ByteArray): Boolean {
+        if (bytes.size < 8) return false
+        var controlCount = 0
+        val sampleLen = minOf(bytes.size, 256)
+        for (i in 0 until sampleLen) {
+            val b = bytes[i].toInt() and 0xFF
+            if (b == 0 || (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D)) {
+                controlCount++
+            }
+        }
+        return controlCount >= 4
+    }
+
+    private class ProtoReader(
+        private val data: ByteArray,
+        private var pos: Int = 0,
+        private val end: Int = data.size
+    ) {
+        fun hasRemaining(): Boolean = pos < end
+
+        fun readVarint(): Long {
+            var result = 0L
+            var shift = 0
+            while (pos < end && shift < 64) {
+                val b = data[pos++].toInt() and 0xFF
+                result = result or ((b and 0x7F).toLong() shl shift)
+                if ((b and 0x80) == 0) return result
+                shift += 7
+            }
+            return result
+        }
+
+        fun readBytesSlice(): Pair<Int, Int>? {
+            val len = readVarint().toInt()
+            if (len < 0 || pos + len > end) {
+                pos = end
+                return null
+            }
+            val start = pos
+            pos += len
+            return start to (start + len)
+        }
+
+        fun readString(): String {
+            val slice = readBytesSlice() ?: return ""
+            return String(data, slice.first, slice.second - slice.first, Charsets.UTF_8)
+        }
+
+        fun skipField(wireType: Int): Boolean {
+            when (wireType) {
+                0 -> readVarint()
+                1 -> pos = minOf(end, pos + 8)
+                2 -> {
+                    val len = readVarint().toInt()
+                    if (len < 0 || pos + len > end) {
+                        pos = end
+                        return false
+                    }
+                    pos += len
+                }
+                5 -> pos = minOf(end, pos + 4)
+                else -> {
+                    pos = end
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    private data class TombstoneFrame(
+        val relPc: Long = 0L,
+        val fileName: String = "",
+        val functionName: String = "",
+        val functionOffset: Long = 0L
+    )
+
+    private data class TombstoneThread(
+        val id: Int = 0,
+        val name: String = "",
+        val frames: List<TombstoneFrame> = emptyList()
+    )
+
+    /**
+     * Android 12+ (API 31+) の ApplicationExitInfo.REASON_CRASH_NATIVE が返す
+     * バイナリ Tombstone Protobuf をデコードし、クラッシュしたスレッドのバックトレースを
+     * 可読テキストとして抽出する。
+     */
+    private fun parseNativeTombstoneProto(bytes: ByteArray): String? {
+        return runCatching {
+            val reader = ProtoReader(bytes)
+            var pid = 0
+            var tid = 0
+            var buildFingerprint = ""
+            var abortMessage = ""
+            var signalName = ""
+            var signalCodeName = ""
+            var faultAddress = 0L
+            var hasFaultAddress = false
+            val commandLine = ArrayList<String>()
+            val threads = LinkedHashMap<Int, TombstoneThread>()
+
+            while (reader.hasRemaining()) {
+                val tag = reader.readVarint()
+                val fieldNum = (tag ushr 3).toInt()
+                val wireType = (tag and 0x7L).toInt()
+                when {
+                    fieldNum == 5 && wireType == 0 -> pid = reader.readVarint().toInt()
+                    fieldNum == 6 && wireType == 0 -> tid = reader.readVarint().toInt()
+                    fieldNum == 9 && wireType == 2 -> commandLine.add(reader.readString())
+                    fieldNum == 10 && wireType == 2 -> {
+                        val slice = reader.readBytesSlice() ?: break
+                        // AOSP tombstone.proto: field 10 is signal_info (message) or build_fingerprint (string)
+                        val sub = ProtoReader(bytes, slice.first, slice.second)
+                        var parsedSignal = false
+                        while (sub.hasRemaining()) {
+                            val st = sub.readVarint()
+                            val sf = (st ushr 3).toInt()
+                            val sw = (st and 0x7L).toInt()
+                            when {
+                                sf == 2 && sw == 2 -> { signalName = sub.readString(); parsedSignal = true }
+                                sf == 4 && sw == 2 -> { signalCodeName = sub.readString(); parsedSignal = true }
+                                sf == 6 && sw == 0 -> { faultAddress = sub.readVarint(); hasFaultAddress = true; parsedSignal = true }
+                                else -> if (!sub.skipField(sw)) break
+                            }
+                        }
+                        if (!parsedSignal) {
+                            buildFingerprint = String(bytes, slice.first, slice.second - slice.first, Charsets.UTF_8)
+                        }
+                    }
+                    fieldNum == 14 && wireType == 2 -> abortMessage = reader.readString()
+                    fieldNum == 15 && wireType == 2 -> {
+                        val entrySlice = reader.readBytesSlice() ?: break
+                        val parsed = parseTombstoneThreadMapEntry(bytes, entrySlice.first, entrySlice.second)
+                        if (parsed != null) {
+                            threads[parsed.id] = parsed
+                        }
+                    }
+                    else -> if (!reader.skipField(wireType)) break
+                }
+            }
+
+            if (threads.isEmpty() && abortMessage.isBlank() && signalName.isBlank()) {
+                return@runCatching null
+            }
+
+            buildString {
+                appendLine("[Decoded Android Tombstone]")
+                if (buildFingerprint.isNotBlank()) appendLine("Build: $buildFingerprint")
+                if (pid > 0 || tid > 0) appendLine("PID: $pid, Crashing TID: $tid")
+                if (commandLine.isNotEmpty()) appendLine("Cmdline: ${commandLine.joinToString(" ")}")
+                if (signalName.isNotBlank()) {
+                    val faultStr = if (hasFaultAddress) ", fault addr 0x${faultAddress.toString(16)}" else ""
+                    appendLine("Signal: $signalName ($signalCodeName)$faultStr")
+                }
+                if (abortMessage.isNotBlank()) {
+                    appendLine("Abort message: $abortMessage")
+                }
+
+                val crashingThread = threads[tid]
+                    ?: threads.values.firstOrNull { t ->
+                        t.frames.any { f ->
+                            f.functionName.contains("abort", ignoreCase = true) ||
+                                f.functionName.contains("scudo", ignoreCase = true) ||
+                                f.functionName.contains("tgkill", ignoreCase = true) ||
+                                f.functionName.contains("Fatal", ignoreCase = true)
+                        }
+                    }
+
+                if (crashingThread != null) {
+                    appendLine()
+                    appendLine("=== Crashing Thread: ${crashingThread.name} (tid=${crashingThread.id}) ===")
+                    crashingThread.frames.take(40).forEachIndexed { idx, frame ->
+                        val fnPart = if (frame.functionName.isNotBlank()) {
+                            if (frame.functionOffset > 0L) " (${frame.functionName}+${frame.functionOffset})"
+                            else " (${frame.functionName})"
+                        } else ""
+                        val pcHex = frame.relPc.toString(16).padStart(16, '0')
+                        appendLine("#${idx.toString().padStart(2, '0')} pc $pcHex  ${frame.fileName}$fnPart")
+                    }
+                }
+
+                val otherThreads = threads.values.filter { it.id != crashingThread?.id }
+                if (otherThreads.isNotEmpty()) {
+                    appendLine()
+                    appendLine("Other threads (${otherThreads.size}): " +
+                        otherThreads.take(20).joinToString(", ") { "${it.name}(${it.id})" })
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun parseTombstoneThreadMapEntry(bytes: ByteArray, start: Int, end: Int): TombstoneThread? {
+        val entry = ProtoReader(bytes, start, end)
+        var mapKey = 0
+        var threadSlice: Pair<Int, Int>? = null
+        while (entry.hasRemaining()) {
+            val tag = entry.readVarint()
+            val fn = (tag ushr 3).toInt()
+            val wt = (tag and 0x7L).toInt()
+            when {
+                fn == 1 && wt == 0 -> mapKey = entry.readVarint().toInt()
+                fn == 2 && wt == 2 -> threadSlice = entry.readBytesSlice()
+                else -> if (!entry.skipField(wt)) break
+            }
+        }
+        val slice = threadSlice ?: return null
+        val tr = ProtoReader(bytes, slice.first, slice.second)
+        var tid = mapKey
+        var name = ""
+        val frames = ArrayList<TombstoneFrame>()
+        while (tr.hasRemaining()) {
+            val tag = tr.readVarint()
+            val fn = (tag ushr 3).toInt()
+            val wt = (tag and 0x7L).toInt()
+            when {
+                fn == 1 && wt == 0 -> tid = tr.readVarint().toInt()
+                fn == 2 && wt == 2 -> name = tr.readString()
+                fn == 4 && wt == 2 -> {
+                    val fSlice = tr.readBytesSlice() ?: break
+                    frames.add(parseTombstoneFrame(bytes, fSlice.first, fSlice.second))
+                }
+                else -> if (!tr.skipField(wt)) break
+            }
+        }
+        return TombstoneThread(id = tid, name = name, frames = frames)
+    }
+
+    private fun parseTombstoneFrame(bytes: ByteArray, start: Int, end: Int): TombstoneFrame {
+        val fr = ProtoReader(bytes, start, end)
+        var relPc = 0L
+        var fileName = ""
+        var functionName = ""
+        var functionOffset = 0L
+        while (fr.hasRemaining()) {
+            val tag = fr.readVarint()
+            val fn = (tag ushr 3).toInt()
+            val wt = (tag and 0x7L).toInt()
+            when {
+                fn == 1 && wt == 0 -> relPc = fr.readVarint()
+                fn == 4 && wt == 2 -> functionName = fr.readString()
+                fn == 5 && wt == 0 -> functionOffset = fr.readVarint()
+                fn == 6 && wt == 2 -> fileName = fr.readString()
+                else -> if (!fr.skipField(wt)) break
+            }
+        }
+        return TombstoneFrame(
+            relPc = relPc,
+            fileName = fileName,
+            functionName = functionName,
+            functionOffset = functionOffset
+        )
     }
 }
