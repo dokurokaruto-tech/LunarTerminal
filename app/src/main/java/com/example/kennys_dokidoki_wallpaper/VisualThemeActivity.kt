@@ -1315,10 +1315,14 @@ class VisualThemeActivity : AppCompatActivity() {
         tagAiGenerateJob?.cancel()
         tagAiModelsJob?.cancel()
         if (::webView.isInitialized) {
+            // NOTE: Do NOT call loadUrl("about:blank") right before destroy() on a detached WebView.
+            // VisualThemeActivity.onDestroy() runs right after MenuThemeActivity.onResume(), and starting
+            // an async navigation immediately before destroy() stalls Android's shared WebView renderer/GPU
+            // compositor and freezes MenuThemeActivity's Live2D canvas for 10-20s.
             webView.stopLoading()
+            webView.onPause()
             webView.removeJavascriptInterface("LunarVisual")
             (webView.parent as? ViewGroup)?.removeView(webView)
-            webView.loadUrl("about:blank")
             webView.destroy()
         }
         super.onDestroy()

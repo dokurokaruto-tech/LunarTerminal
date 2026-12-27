@@ -89,6 +89,7 @@ class MenuThemeActivity : AppCompatActivity() {
     private var contentReadyFallbackRunnable: Runnable? = null
     private var idleCachePurgeRunnable: Runnable? = null
     private var idleCachePurged = false
+    private var postResumeWebViewKickRunnable: Runnable? = null
     private var isActivityResumed = false
     private var pendingConfigSync = false
     private var configPrefsListenerRegistered = false
@@ -308,12 +309,27 @@ class MenuThemeActivity : AppCompatActivity() {
                     pushJsCallback("onLunarMenuResume", buildSectionsPayload())
                 }
             }
+            // 子画面（VisualThemeActivity等）の onDestroy が onResume 直後に走った場合でも
+            // 共有 WebView タイマー/描画ループが停止したままにならないよう安全に再キックする
+            postResumeWebViewKickRunnable?.let { window.decorView.removeCallbacks(it) }
+            val kick = Runnable {
+                if (isActivityResumed && !isFinishing && !isDestroyed && ::webView.isInitialized &&
+                    SharedMenuWebViewHost.isOwnedByActivity(this@MenuThemeActivity)
+                ) {
+                    webView.onResume()
+                    webView.resumeTimers()
+                }
+            }
+            postResumeWebViewKickRunnable = kick
+            window.decorView.postDelayed(kick, 250L)
         }
     }
 
     override fun onPause() {
         isActivityResumed = false
         hasPausedOnce = true
+        postResumeWebViewKickRunnable?.let { window.decorView.removeCallbacks(it) }
+        postResumeWebViewKickRunnable = null
         if (::webView.isInitialized && SharedMenuWebViewHost.isOwnedByActivity(this)) {
             webView.evaluateJavascript(
                 "try { if (typeof window.onLunarMenuPause === 'function') window.onLunarMenuPause(); } catch(e) {}",
@@ -334,7 +350,7 @@ class MenuThemeActivity : AppCompatActivity() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (!::webView.isInitialized || isFinishing || isDestroyed) return
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE && !hasWindowFocus()) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE && !hasWindowFocus()) {
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
                     purgeIdleLive2dCache("trim_memory_$level")
@@ -366,6 +382,8 @@ class MenuThemeActivity : AppCompatActivity() {
             configPrefsListenerRegistered = false
         }
         cancelIdleCachePurgeTimer()
+        postResumeWebViewKickRunnable?.let { window.decorView.removeCallbacks(it) }
+        postResumeWebViewKickRunnable = null
         contentReadyFallbackRunnable?.let { window.decorView.removeCallbacks(it) }
         contentReadyFallbackRunnable = null
         activeDownloadJob?.cancel()
@@ -592,6 +610,7 @@ class MenuThemeActivity : AppCompatActivity() {
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                 runOnUiThread {
+                    SharedMenuWebViewHost.handleRenderProcessGone()
                     if (!isFinishing && !isDestroyed) {
                         Toast.makeText(
                             this@MenuThemeActivity,

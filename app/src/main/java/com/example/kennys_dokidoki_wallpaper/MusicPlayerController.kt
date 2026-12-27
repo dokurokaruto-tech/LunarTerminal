@@ -1895,11 +1895,39 @@ object MusicPlayerController {
         MusicTrackMemoryPool.schedulePreload(ctx, queue, nextIdx, promotedTrack.id)
     }
 
+    fun isSharedAudioStageEnabled(context: Context): Boolean {
+        return MusicSharedAudioStage.isEnabled(context)
+    }
+
+    fun setSharedAudioStageEnabled(context: Context, enabled: Boolean) {
+        val app = context.applicationContext
+        val previous = MusicSharedAudioStage.isEnabled(app)
+        MusicSharedAudioStage.setEnabled(app, enabled)
+        if (previous == enabled) return
+        runOnMain {
+            appContext = app
+            val st = _state.value
+            val wasPlaying = st.isPlaying
+            val idx = st.queueIndex
+            val hasLoadedTrack = idx in st.queue.indices
+            if (exoPlayer != null || standbyExoPlayer != null || prevStandbyExoPlayer != null) {
+                releasePlayer()
+                if (hasLoadedTrack && wasPlaying) {
+                    startTrackAt(idx, HistoryMode.SKIP)
+                } else {
+                    _state.value = _state.value.copy(isPlaying = false)
+                }
+            }
+        }
+    }
+
     private fun ensureSharedAudioSessionId(ctx: Context): Int {
-        val stageSid = MusicSharedAudioStage.ensureSessionId(ctx, sharedAudioSessionId)
-        if (stageSid != C.AUDIO_SESSION_ID_UNSET && stageSid > 0) {
-            sharedAudioSessionId = stageSid
-            return stageSid
+        if (MusicSharedAudioStage.isEnabled(ctx)) {
+            val stageSid = MusicSharedAudioStage.ensureSessionId(ctx, sharedAudioSessionId)
+            if (stageSid != C.AUDIO_SESSION_ID_UNSET && stageSid > 0) {
+                sharedAudioSessionId = stageSid
+                return stageSid
+            }
         }
         if (sharedAudioSessionId != C.AUDIO_SESSION_ID_UNSET && sharedAudioSessionId > 0) {
             return sharedAudioSessionId
@@ -1915,9 +1943,12 @@ object MusicPlayerController {
     }
 
     private fun resolveAudioSessionId(exo: ExoPlayer): Int {
-        val stageSid = MusicSharedAudioStage.activeAudioSessionId()
-        if (stageSid != C.AUDIO_SESSION_ID_UNSET && stageSid > 0) {
-            return stageSid
+        val useStage = appContext?.let { MusicSharedAudioStage.isEnabled(it) } ?: false
+        if (useStage) {
+            val stageSid = MusicSharedAudioStage.activeAudioSessionId()
+            if (stageSid != C.AUDIO_SESSION_ID_UNSET && stageSid > 0) {
+                return stageSid
+            }
         }
         val sid = runCatching { exo.audioSessionId }.getOrDefault(C.AUDIO_SESSION_ID_UNSET)
         if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {
@@ -1927,17 +1958,8 @@ object MusicPlayerController {
     }
 
     private fun createConfiguredExoPlayer(ctx: Context): ExoPlayer {
+        val useSharedStage = MusicSharedAudioStage.isEnabled(ctx)
         val sharedSid = ensureSharedAudioSessionId(ctx)
-        val channelHandle = MusicSharedAudioStage.createChannelHandle()
-        val renderersFactory = object : DefaultRenderersFactory(ctx) {
-            override fun buildAudioSink(
-                context: Context,
-                enableFloatOutput: Boolean,
-                enableAudioTrackPlaybackParams: Boolean
-            ): AudioSink {
-                return MusicSharedAudioStage.createAudioSink(context, sharedSid, channelHandle)
-            }
-        }
         val media3AudioAttrs = androidx.media3.common.AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -1951,6 +1973,29 @@ object MusicPlayerController {
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
+        if (!useSharedStage) {
+            return ExoPlayer.Builder(ctx)
+                .setLooper(Looper.getMainLooper())
+                .setLoadControl(loadControl)
+                .setAudioAttributes(media3AudioAttrs, false)
+                .build()
+                .apply {
+                    if (sharedSid != C.AUDIO_SESSION_ID_UNSET && sharedSid > 0) {
+                        runCatching { setAudioSessionId(sharedSid) }
+                    }
+                    setSeekParameters(SeekParameters.EXACT)
+                }
+        }
+        val channelHandle = MusicSharedAudioStage.createChannelHandle()
+        val renderersFactory = object : DefaultRenderersFactory(ctx) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return MusicSharedAudioStage.createAudioSink(context, sharedSid, channelHandle)
+            }
+        }
         return ExoPlayer.Builder(ctx, renderersFactory)
             .setLooper(Looper.getMainLooper())
             .setLoadControl(loadControl)
@@ -2503,15 +2548,17 @@ object MusicPlayerController {
         queuedNextTrackId = null
         queuedNextClipStartMs = 0L
 
-        // 0. 共有ステージを最優先でダイレクト切替（ExoPlayer 内部スレッド起床を待たず先読み PCM を即出力）
-        val instantInitVol = MusicPlaybackFadePolicy.initialVolume(
-            MusicPlaybackFadePolicy.resolveStartMode(PlaybackStartKind.FRESH_TRACK)
-        )
-        MusicSharedAudioStage.instantCutover(
-            fromPlayer = oldExo,
-            toPlayer = standby,
-            targetVolume = instantInitVol
-        )
+        // 0. 共有ステージ有効時は最優先でダイレクト切替（ExoPlayer 内部スレッド起床を待たず先読み PCM を即出力）
+        if (MusicSharedAudioStage.isEnabled(ctx)) {
+            val instantInitVol = MusicPlaybackFadePolicy.initialVolume(
+                MusicPlaybackFadePolicy.resolveStartMode(PlaybackStartKind.FRESH_TRACK)
+            )
+            MusicSharedAudioStage.instantCutover(
+                fromPlayer = oldExo,
+                toPlayer = standby,
+                targetVolume = instantInitVol
+            )
+        }
 
         // 1. 旧主役のリスナーを先に外して無音一時停止（stop() は MediaSession 切替後に行い STATE_IDLE 露出を防ぐ）
         runCatching {
@@ -2668,15 +2715,17 @@ object MusicPlayerController {
         queuedNextTrackId = null
         queuedNextClipStartMs = 0L
 
-        // 0. 共有ステージを最優先でダイレクト切替（ExoPlayer 内部スレッド起床を待たず先読み PCM を即出力）
-        val instantInitVol = MusicPlaybackFadePolicy.initialVolume(
-            MusicPlaybackFadePolicy.resolveStartMode(PlaybackStartKind.FRESH_TRACK)
-        )
-        MusicSharedAudioStage.instantCutover(
-            fromPlayer = oldExo,
-            toPlayer = prevStandby,
-            targetVolume = instantInitVol
-        )
+        // 0. 共有ステージ有効時は最優先でダイレクト切替（ExoPlayer 内部スレッド起床を待たず先読み PCM を即出力）
+        if (MusicSharedAudioStage.isEnabled(ctx)) {
+            val instantInitVol = MusicPlaybackFadePolicy.initialVolume(
+                MusicPlaybackFadePolicy.resolveStartMode(PlaybackStartKind.FRESH_TRACK)
+            )
+            MusicSharedAudioStage.instantCutover(
+                fromPlayer = oldExo,
+                toPlayer = prevStandby,
+                targetVolume = instantInitVol
+            )
+        }
 
         // 1. 旧主役のリスナーを先に外して無音一時停止（stop() は MediaSession 切替後に実行）
         runCatching {

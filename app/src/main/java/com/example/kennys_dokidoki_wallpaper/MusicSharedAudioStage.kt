@@ -40,6 +40,8 @@ import kotlin.math.roundToInt
 internal object MusicSharedAudioStage {
 
     private const val TAG = "LunarAudioStage"
+    private const val PREFS_NAME = "settings"
+    private const val KEY_SHARED_STAGE_ENABLED = "music_shared_audio_stage_enabled"
     const val STAGE_SAMPLE_RATE = 48_000
     const val STAGE_CHANNELS = 2
     private const val BYTES_PER_STAGE_FRAME = STAGE_CHANNELS * 2 // 16-bit stereo = 4 bytes
@@ -95,6 +97,31 @@ internal object MusicSharedAudioStage {
 
     @Volatile
     private var lastActiveElapsedMs: Long = 0L
+
+    @Volatile
+    private var enabledLoaded: Boolean = false
+
+    @Volatile
+    private var enabledCached: Boolean = true
+
+    fun isEnabled(context: Context): Boolean {
+        if (!enabledLoaded) {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            enabledCached = prefs.getBoolean(KEY_SHARED_STAGE_ENABLED, true)
+            enabledLoaded = true
+        }
+        return enabledCached
+    }
+
+    fun setEnabled(context: Context, enabled: Boolean) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_SHARED_STAGE_ENABLED, enabled).apply()
+        enabledCached = enabled
+        enabledLoaded = true
+        if (!enabled) {
+            release()
+        }
+    }
 
     fun createChannelHandle(): ChannelHandle = ChannelHandle(StageChannel())
 
@@ -155,6 +182,7 @@ internal object MusicSharedAudioStage {
      * メインスレッドから即座に旧チャンネルを止め、先読み済み新チャンネルの PCM 出力を開始する。
      */
     fun instantCutover(fromPlayer: Any?, toPlayer: Any?, targetVolume: Float) {
+        if (!enabledCached) return
         val fromCh: StageChannel?
         val toCh: StageChannel?
         synchronized(bindingLock) {
@@ -179,7 +207,7 @@ internal object MusicSharedAudioStage {
      * ステージが稼働していない場合は false を返す（呼び出し元で SoundPool フォールバック可能）。
      */
     fun triggerOneShotSfx(pcm48kStereo: ShortArray, volume: Float): Boolean {
-        if (pcm48kStereo.isEmpty() || !isStageWarmOrActive()) {
+        if (!enabledCached || pcm48kStereo.isEmpty() || !isStageWarmOrActive()) {
             return false
         }
         val clampedVol = volume.coerceIn(0f, 1f)
