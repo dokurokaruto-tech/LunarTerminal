@@ -1213,9 +1213,22 @@ class VisualThemeActivity : AppCompatActivity() {
                 null
             )
         }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                PromptBuilderCloudSync.syncNow(this@VisualThemeActivity)
+            }.getOrNull() ?: return@launch
+            if (result.hasChanges) {
+                withContext(Dispatchers.Main) {
+                    if (!isFinishing && !isDestroyed) {
+                        refreshThemeDataAfterSync()
+                    }
+                }
+            }
+        }
     }
 
     override fun onPause() {
+        PromptBuilderCloudSync.flushPendingPushesAsync(this)
         if (::webView.isInitialized) {
             webView.onPause()
             // NOTE: Do NOT call webView.pauseTimers() here. pauseTimers() is process-wide across ALL WebViews

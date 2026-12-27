@@ -2515,8 +2515,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             )
             addView(
                 createSettingsRow(
-                    "📦 Google Drive クラウド Vault（一括保存・復元）",
-                    "全画像・タグ・チャット・日記・音楽スナップショットの一括保存と復元"
+                    "📦 Google Drive クラウド Vault（一括保存）",
+                    "全画像・タグ・チャット・日記・音楽スナップショットの一括保存（復元・同期はビジュアルクラウド同期を使用）"
                 ) {
                     showDriveBackupMenuDialog()
                 }
@@ -2573,8 +2573,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                             }
                         },
                         SettingsRowSpec(
-                            "クラウド Vault 一括保存・復元",
-                            "全画像・タグ・AIチャット・日記・音楽スナップショットの保存と復元"
+                            "クラウド Vault 一括保存",
+                            "全画像・タグ・AIチャット・日記・音楽スナップショットの保存（復元・同期はビジュアルクラウド同期を使用）"
                         ) {
                             showDriveBackupMenuDialog()
                         }

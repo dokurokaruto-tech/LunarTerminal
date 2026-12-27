@@ -359,6 +359,7 @@ internal object SyncLiveBridgeHelper {
             it.kind == VisualSyncKind.MODIFIED_IMAGE ||
                 it.kind == VisualSyncKind.METADATA_BUNDLE ||
                 it.kind == VisualSyncKind.TAGS_PROMPTS ||
+                it.kind == VisualSyncKind.PROMPT_CARDS ||
                 it.kind == VisualSyncKind.CHAT_SESSIONS
         }
         val cloudOnlyCnt = items.count {

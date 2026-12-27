@@ -1524,4 +1524,270 @@ object PromptBuilderCloudSync {
     private fun mapToStringJson(map: Map<String, String>): String = toJsonObjectString(map).toString()
 
     private fun mapToLongJson(map: Map<String, Long>): String = toJsonObjectLong(map).toString()
+
+    data class RemotePromptCardsSummary(
+        val cardCount: Int,
+        val cardHashes: Map<String, String>,
+        val cardLabels: Map<String, String>,
+        val modifiedTimeMs: Long = 0L,
+        val updatedAtMs: Long = 0L
+    )
+
+    fun computeLocalCardsSummary(context: Context): RemotePromptCardsSummary {
+        val app = context.applicationContext
+        if (PromptCardManager.promptCards.isEmpty()) {
+            PromptCardManager.loadCards(app)
+        }
+        val hashes = LinkedHashMap<String, String>()
+        val labels = LinkedHashMap<String, String>()
+        synchronized(PromptCardManager) {
+            for (c in PromptCardManager.promptCards) {
+                hashes[c.id] = computeCardHash(c)
+                labels[c.id] = c.label
+            }
+        }
+        return RemotePromptCardsSummary(
+            cardCount = hashes.size,
+            cardHashes = hashes,
+            cardLabels = labels
+        )
+    }
+
+    suspend fun fetchRemotePromptCardsSummary(context: Context): RemotePromptCardsSummary? = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        val (webAppUrl, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+        if (webAppUrl.isBlank() || token.isBlank()) return@withContext null
+        val rootFolder = DriveRootResolver.getRootFolder(app) ?: return@withContext null
+
+        runCatching {
+            DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
+                val accessToken = session.accessToken
+                val folders = resolveFolders(app, accessToken, rootFolder.first, rootFolder.second)
+                    ?: return@withValidSession null
+                val builderFiles = GoogleDriveClient.listFolderFileMetaDirect(accessToken, folders.first)
+                val cardsMeta = builderFiles
+                    .filter { it.name.equals(FILE_PROMPT_CARDS, ignoreCase = true) }
+                    .maxByOrNull { it.modifiedTimeMs }
+                    ?: return@withValidSession null
+                val rawJson = GoogleDriveClient.downloadFileTextDirect(accessToken, cardsMeta.id)
+                if (rawJson.isNullOrBlank()) return@withValidSession null
+                val root = JSONObject(rawJson)
+                val arr = root.optJSONArray("cards") ?: return@withValidSession null
+                val hashes = LinkedHashMap<String, String>()
+                val labels = LinkedHashMap<String, String>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val card = parsePromptCard(obj) ?: continue
+                    hashes[card.id] = computeCardHash(card)
+                    labels[card.id] = card.label
+                }
+                RemotePromptCardsSummary(
+                    cardCount = hashes.size,
+                    cardHashes = hashes,
+                    cardLabels = labels,
+                    modifiedTimeMs = cardsMeta.modifiedTimeMs,
+                    updatedAtMs = root.optLong("updated_at_ms", cardsMeta.modifiedTimeMs)
+                )
+            }
+        }.getOrNull()
+    }
+
+    suspend fun pullCardsFromCloudForVisualSync(
+        context: Context,
+        merge: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        val (webAppUrl, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+        if (webAppUrl.isBlank() || token.isBlank()) return@withContext false
+        val rootFolder = DriveRootResolver.getRootFolder(app) ?: return@withContext false
+
+        syncMutex.withLock {
+            runCatching {
+                DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
+                    val accessToken = session.accessToken
+                    val folders = resolveFolders(app, accessToken, rootFolder.first, rootFolder.second)
+                        ?: return@withValidSession false
+                    val builderFiles = GoogleDriveClient.listFolderFileMetaDirect(accessToken, folders.first)
+                    val cardsMeta = builderFiles
+                        .filter { it.name.equals(FILE_PROMPT_CARDS, ignoreCase = true) }
+                        .maxByOrNull { it.modifiedTimeMs }
+                        ?: return@withValidSession false
+                    val rawJson = GoogleDriveClient.downloadFileTextDirect(accessToken, cardsMeta.id)
+                    if (rawJson.isNullOrBlank()) return@withValidSession false
+
+                    if (merge) {
+                        mergeAndApplyRemoteCards(app, rawJson, preferRemoteOnTie = true)
+                    } else {
+                        applyRemoteCardsOverwrite(app, rawJson)
+                    }
+                    val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    prefs.edit()
+                        .putLong(KEY_MOD_CARDS, cardsMeta.modifiedTimeMs)
+                        .putBoolean(KEY_DIRTY_CARDS, false)
+                        .apply()
+                    if (!folders.second.isNullOrBlank()) {
+                        runCatching { restoreMissingThumbnailsDirect(app, accessToken, folders.second!!) }
+                    }
+                    lastAutoPullAtMs = System.currentTimeMillis()
+                    true
+                }
+            }.getOrDefault(false)
+        }
+    }
+
+    suspend fun pushCardsToCloudForVisualSync(
+        context: Context,
+        mergeFirst: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        val (webAppUrl, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+        if (webAppUrl.isBlank() || token.isBlank()) return@withContext false
+        val rootFolder = DriveRootResolver.getRootFolder(app) ?: return@withContext false
+
+        syncMutex.withLock {
+            runCatching {
+                DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
+                    val accessToken = session.accessToken
+                    val folders = resolveFolders(app, accessToken, rootFolder.first, rootFolder.second)
+                        ?: return@withValidSession false
+                    val builderFolderId = folders.first
+                    val thumbsFolderId = folders.second
+                    val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+                    if (mergeFirst) {
+                        val remoteMeta = runCatching {
+                            GoogleDriveClient.listFolderFileMetaDirect(accessToken, builderFolderId)
+                                .filter { it.name.equals(FILE_PROMPT_CARDS, ignoreCase = true) }
+                                .maxByOrNull { it.modifiedTimeMs }
+                        }.getOrNull()
+                        if (remoteMeta != null) {
+                            val remoteText = runCatching {
+                                GoogleDriveClient.downloadFileTextDirect(accessToken, remoteMeta.id)
+                            }.getOrNull()
+                            if (!remoteText.isNullOrBlank()) {
+                                mergeAndApplyRemoteCards(app, remoteText, preferRemoteOnTie = true)
+                            }
+                        }
+                    }
+
+                    if (!thumbsFolderId.isNullOrBlank()) {
+                        val remoteThumbs = runCatching {
+                            GoogleDriveClient.listFolderFilesDirect(accessToken, thumbsFolderId).toMutableMap()
+                        }.getOrElse { mutableMapOf() }
+                        runCatching { uploadMissingCardThumbnails(app, accessToken, thumbsFolderId, remoteThumbs) }
+                        if (mergeFirst) {
+                            runCatching { restoreMissingThumbnailsDirect(app, accessToken, thumbsFolderId) }
+                        }
+                    }
+
+                    val payload = exportPromptCardsJson(app).toByteArray(Charsets.UTF_8)
+                    TerminalBridgeEngine.uploadOrOverwrite(
+                        accessToken = accessToken,
+                        folderId = builderFolderId,
+                        fileName = FILE_PROMPT_CARDS,
+                        mimeType = "application/json",
+                        bytes = payload
+                    )
+                    val modMs = fetchFileModTimeMs(accessToken, builderFolderId, FILE_PROMPT_CARDS)
+                    prefs.edit()
+                        .putBoolean(KEY_DIRTY_CARDS, false)
+                        .putLong(KEY_MOD_CARDS, modMs)
+                        .apply()
+                    lastAutoPullAtMs = System.currentTimeMillis()
+                    true
+                }
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun applyRemoteCardsOverwrite(app: Context, rawJson: String): Boolean {
+        val remoteRoot = runCatching { JSONObject(rawJson) }.getOrNull() ?: return false
+        val remoteCardsArr = remoteRoot.optJSONArray("cards") ?: return false
+        val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+
+        val remoteUpdatedAt = parseLongMap(remoteRoot.optJSONObject("card_updated_at"))
+        val remoteDeletedAt = pruneTombstones(parseLongMap(remoteRoot.optJSONObject("deleted_card_ids")), now)
+        val remoteThumbNames = parseStringMap(remoteRoot.optJSONObject("thumbnail_cloud_names"))
+        val remoteSelectionUpdatedAt = remoteRoot.optLong("selection_updated_at_ms", remoteRoot.optLong("updated_at_ms", 0L))
+
+        val remoteCards = ArrayList<PromptCard>(remoteCardsArr.length())
+        for (i in 0 until remoteCardsArr.length()) {
+            val obj = remoteCardsArr.optJSONObject(i) ?: continue
+            val card = parsePromptCard(obj) ?: continue
+            val cardUpd = obj.optLong("updatedAt", 0L)
+            if (cardUpd > (remoteUpdatedAt[card.id] ?: 0L)) {
+                remoteUpdatedAt[card.id] = cardUpd
+            }
+            val thumbName = obj.optString("thumbnailCloudName", "").trim()
+            if (thumbName.isNotEmpty()) {
+                remoteThumbNames[card.id] = thumbName
+            }
+            remoteCards.add(card)
+        }
+
+        val remoteCats = parseStringList(remoteRoot.optJSONArray("category_order")).toMutableList()
+        for (c in remoteCards) {
+            if (!remoteCats.contains(c.category)) remoteCats.add(c.category)
+        }
+        if (remoteCats.isEmpty()) remoteCats.add("未分類")
+
+        val survivingIds = remoteCards.mapTo(HashSet()) { it.id }
+        val newSelectionLevels = LinkedHashMap<String, Int>()
+        val levelsObj = remoteRoot.optJSONObject("selection_levels")
+        if (levelsObj != null) {
+            val keys = levelsObj.keys()
+            while (keys.hasNext()) {
+                val id = keys.next()
+                val lv = levelsObj.optInt(id, 0)
+                if (lv > 0 && id in survivingIds) newSelectionLevels[id] = lv
+            }
+        }
+        val newRandomCategories = LinkedHashSet<String>()
+        parseStringList(remoteRoot.optJSONArray("random_categories")).forEach {
+            if (it.isNotBlank()) newRandomCategories.add(it)
+        }
+        val newRandomizerIncluded = LinkedHashSet<String>()
+        parseStringList(remoteRoot.optJSONArray("randomizer_included_ids")).forEach {
+            if (it in survivingIds) newRandomizerIncluded.add(it)
+        }
+
+        isApplyingRemote = true
+        try {
+            synchronized(PromptCardManager) {
+                val localById = PromptCardManager.promptCards.associateBy { it.id }
+                val finalCards = remoteCards.map { remote ->
+                    val local = localById[remote.id]
+                    val resolvedThumb = pickBestThumbnailUri(app, remote.thumbnailUri, local?.thumbnailUri)
+                    remote.copy(
+                        thumbnailUri = resolvedThumb,
+                        appliedTags = remote.appliedTags.toMutableSet()
+                    )
+                }
+                PromptCardManager.promptCards.clear()
+                PromptCardManager.promptCards.addAll(finalCards)
+                PromptCardManager.categoryOrder.clear()
+                PromptCardManager.categoryOrder.addAll(remoteCats)
+                PromptCardManager.selectionLevels.clear()
+                PromptCardManager.selectionLevels.putAll(newSelectionLevels)
+                PromptCardManager.randomEnabledCategories.clear()
+                PromptCardManager.randomEnabledCategories.addAll(newRandomCategories)
+                PromptCardManager.randomizerIncludedIds.clear()
+                PromptCardManager.randomizerIncludedIds.addAll(newRandomizerIncluded)
+                PromptCardManager.saveCards(app)
+
+                val newHashes = finalCards.associate { it.id to computeCardHash(it) }
+                prefs.edit()
+                    .putString(KEY_CARD_HASHES, mapToStringJson(newHashes))
+                    .putString(KEY_CARD_UPDATED_AT, mapToLongJson(remoteUpdatedAt))
+                    .putString(KEY_DELETED_CARD_IDS, mapToLongJson(remoteDeletedAt))
+                    .putString(KEY_CARD_THUMB_NAMES, mapToStringJson(remoteThumbNames))
+                    .putLong(KEY_SELECTION_UPDATED_AT, remoteSelectionUpdatedAt)
+                    .apply()
+            }
+        } finally {
+            isApplyingRemote = false
+        }
+        return true
+    }
 }

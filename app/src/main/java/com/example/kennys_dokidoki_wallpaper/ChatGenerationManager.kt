@@ -67,7 +67,7 @@ object ChatGenerationManager {
         }
 
         val descView = TextView(context).apply {
-            text = "空レスポンス・レート制限 (HTTP 429)・サーバー混雑・一時的な通信エラー時に自動で再試行する最大回数を設定します。0回にすると自動再試行をオフにします。"
+            text = "通常チャットや最初のサジェスト生成・サジェスト再生成などで、空レスポンス・レート制限 (HTTP 429)・サーバー混雑・一時的な通信エラー時に自動で再試行する最大回数を設定します。0回にすると自動再試行をオフにします。"
             textSize = 13f
             alpha = 0.8f
             setPadding(0, 0, 0, (14 * dp).toInt())
@@ -774,7 +774,7 @@ object ChatGenerationManager {
                             if (retryHeaderSec != null && retryHeaderSec in 1L..15L) {
                                 retryAfterMs = retryHeaderSec * 1000L
                             }
-                            if ((code == 429 || code == 502 || code == 503 || code == 504) && attempt < maxAutoRetries) {
+                            if ((code == 408 || code == 429 || code == 502 || code == 503 || code == 504 || code == 529) && attempt < maxAutoRetries) {
                                 retryReason = if (code == 429) "レート制限 (HTTP 429)" else "サーバー混雑 (HTTP $code)"
                                 return@withContext null
                             }

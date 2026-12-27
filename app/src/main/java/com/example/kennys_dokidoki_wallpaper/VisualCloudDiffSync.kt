@@ -51,6 +51,7 @@ internal enum class VisualSyncPreset {
 
 internal enum class VisualSyncKind {
     TAGS_PROMPTS,
+    PROMPT_CARDS,
     CHAT_SESSIONS,
     METADATA_BUNDLE,
     MODIFIED_IMAGE,
@@ -119,6 +120,7 @@ internal data class VisualSyncItem(
 ) {
     fun availableActions(): List<VisualSyncAction> = when (kind) {
         VisualSyncKind.TAGS_PROMPTS,
+        VisualSyncKind.PROMPT_CARDS,
         VisualSyncKind.CHAT_SESSIONS -> listOf(
             VisualSyncAction.MERGE,
             VisualSyncAction.DRIVE_TO_PHONE,
@@ -161,6 +163,8 @@ internal data class VisualDiffScanResult(
     val cloudTagCount: Int,
     val localChatCount: Int,
     val cloudChatCount: Int,
+    val localPromptCardCount: Int = 0,
+    val cloudPromptCardCount: Int = 0,
     val localThreeJsCount: Int = 0,
     val cloudThreeJsCount: Int = 0,
     val accessToken: String? = null,
@@ -1216,6 +1220,7 @@ internal object VisualCloudDiffSync {
                 VisualSyncPreset.CLEAR_ALL -> VisualSyncAction.SKIP
                 VisualSyncPreset.PREFER_CLOUD -> when (item.kind) {
                     VisualSyncKind.TAGS_PROMPTS,
+                    VisualSyncKind.PROMPT_CARDS,
                     VisualSyncKind.CHAT_SESSIONS,
                     VisualSyncKind.METADATA_BUNDLE,
                     VisualSyncKind.MODIFIED_IMAGE,
@@ -1227,6 +1232,7 @@ internal object VisualCloudDiffSync {
                 }
                 VisualSyncPreset.PREFER_DEVICE -> when (item.kind) {
                     VisualSyncKind.TAGS_PROMPTS,
+                    VisualSyncKind.PROMPT_CARDS,
                     VisualSyncKind.CHAT_SESSIONS,
                     VisualSyncKind.METADATA_BUNDLE,
                     VisualSyncKind.MODIFIED_IMAGE,
@@ -1238,6 +1244,7 @@ internal object VisualCloudDiffSync {
                 }
                 VisualSyncPreset.MIRROR_DEVICE -> when (item.kind) {
                     VisualSyncKind.TAGS_PROMPTS,
+                    VisualSyncKind.PROMPT_CARDS,
                     VisualSyncKind.CHAT_SESSIONS,
                     VisualSyncKind.METADATA_BUNDLE,
                     VisualSyncKind.MODIFIED_IMAGE,
@@ -1254,6 +1261,7 @@ internal object VisualCloudDiffSync {
                     VisualSyncKind.PHONE_ONLY_THUMB,
                     VisualSyncKind.PHONE_ONLY_THREEJS -> VisualSyncAction.PHONE_TO_DRIVE
                     VisualSyncKind.TAGS_PROMPTS,
+                    VisualSyncKind.PROMPT_CARDS,
                     VisualSyncKind.CHAT_SESSIONS,
                     VisualSyncKind.MODIFIED_IMAGE,
                     VisualSyncKind.METADATA_BUNDLE -> item.defaultAction
@@ -1399,6 +1407,7 @@ internal object VisualCloudDiffSync {
         // 段階的（ストリーミング）差分通知用のスレッドセーフなスロット
         val emitLock = Any()
         var tagsItems: List<VisualSyncItem> = emptyList()
+        var promptCardItems: List<VisualSyncItem> = emptyList()
         var chatItems: List<VisualSyncItem> = emptyList()
         var metaItems: List<VisualSyncItem> = emptyList()
         var imageItems: List<VisualSyncItem> = emptyList()
@@ -1408,9 +1417,12 @@ internal object VisualCloudDiffSync {
         var syncedImageCount = 0
         var cloudTagCount = 0
         var cloudChatCount = 0
+        var localPromptCardCount = PromptCardManager.promptCards.size
+        var cloudPromptCardCount = 0
         var cloudThreeJsCount = 0
         val pendingStages = LinkedHashSet<String>().apply {
             add("タグ・指示書")
+            add("プロンプトカード")
             add("チャット履歴")
             add("メタデータ")
             add("3D作品")
@@ -1420,9 +1432,10 @@ internal object VisualCloudDiffSync {
 
         fun buildSnapshotLocked(isPartial: Boolean): VisualDiffScanResult {
             val merged = ArrayList<VisualSyncItem>(
-                tagsItems.size + chatItems.size + metaItems.size + imageItems.size + thumbItems.size + threeJsItems.size
+                tagsItems.size + promptCardItems.size + chatItems.size + metaItems.size + imageItems.size + thumbItems.size + threeJsItems.size
             )
             merged.addAll(tagsItems)
+            merged.addAll(promptCardItems)
             merged.addAll(chatItems)
             merged.addAll(metaItems)
             merged.addAll(imageItems)
@@ -1442,6 +1455,8 @@ internal object VisualCloudDiffSync {
                 cloudTagCount = cloudTagCount,
                 localChatCount = localChatCount,
                 cloudChatCount = cloudChatCount,
+                localPromptCardCount = localPromptCardCount,
+                cloudPromptCardCount = cloudPromptCardCount,
                 localThreeJsCount = localThreeJsWorks.size,
                 cloudThreeJsCount = cloudThreeJsCount,
                 accessToken = directSession?.accessToken,
@@ -1616,6 +1631,89 @@ internal object VisualCloudDiffSync {
                 }
                 profiler.record("並列: tags_latest.json取得・比較", tTags, if (tagsParsed != null) "タグ${tagsParsed.tagCount}" else "null")
                 tagsParsed
+            }
+
+            // 0.6. 独立ドメイン3: プロンプトカード (prompt_builder/prompt_cards_latest.json リアルタイム正本)
+            val promptCardsDef = async(Dispatchers.IO) {
+                val tPromptCards = profiler.now()
+                val localSummary = runCatching { PromptBuilderCloudSync.computeLocalCardsSummary(app) }.getOrNull()
+                val remoteSummary = withTimeoutOrNull(15_000L) {
+                    runCatching { PromptBuilderCloudSync.fetchRemotePromptCardsSummary(app) }.getOrNull()
+                }
+                val localHashes = localSummary?.cardHashes ?: emptyMap()
+                val localLabels = localSummary?.cardLabels ?: emptyMap()
+                val detectedPromptCards = ArrayList<VisualSyncItem>(1)
+                if (remoteSummary != null) {
+                    val onlyLocal = localHashes.keys - remoteSummary.cardHashes.keys
+                    val onlyCloud = remoteSummary.cardHashes.keys - localHashes.keys
+                    val modified = localHashes.keys.intersect(remoteSummary.cardHashes.keys).filter { id ->
+                        localHashes[id] != remoteSummary.cardHashes[id]
+                    }
+                    if (onlyLocal.isNotEmpty() || onlyCloud.isNotEmpty() || modified.isNotEmpty()) {
+                        fun previewNames(ids: Collection<String>, labelMap: Map<String, String>): String {
+                            val names = ids.mapNotNull { labelMap[it]?.takeIf { s -> s.isNotBlank() } }.take(3)
+                            if (names.isEmpty()) return ""
+                            val suffix = if (ids.size > 3) " ほか" else ""
+                            return "（${names.joinToString(" / ")}$suffix）"
+                        }
+                        val (recAction, recReason) = when {
+                            onlyCloud.isNotEmpty() && onlyLocal.isEmpty() && modified.isEmpty() ->
+                                VisualSyncAction.DRIVE_TO_PHONE to "推奨: クラウドを採用（クラウドの新規カード ${onlyCloud.size}件 を端末へ反映）"
+                            onlyLocal.isNotEmpty() && onlyCloud.isEmpty() && modified.isEmpty() ->
+                                VisualSyncAction.MERGE to "推奨: 両方を統合（端末の新規カード ${onlyLocal.size}件 をクラウドへ安全に追加）"
+                            else ->
+                                VisualSyncAction.MERGE to "推奨: 両方を統合（端末とクラウドのカード差分を非破壊で統合）"
+                        }
+                        val pcReasons = ArrayList<String>(5).apply {
+                            add("プロンプトカード (リアルタイム同期正本): 端末 ${localHashes.size}枚 ↔ クラウド ${remoteSummary.cardCount}枚")
+                            if (onlyCloud.isNotEmpty()) add("クラウドのみに存在: ${onlyCloud.size}枚${previewNames(onlyCloud, remoteSummary.cardLabels)}")
+                            if (onlyLocal.isNotEmpty()) add("端末のみに存在: ${onlyLocal.size}枚${previewNames(onlyLocal, localLabels)}")
+                            if (modified.isNotEmpty()) add("内容が異なるカード: ${modified.size}枚${previewNames(modified, remoteSummary.cardLabels)}")
+                            add(recReason)
+                        }
+                        detectedPromptCards.add(
+                            VisualSyncItem(
+                                id = "prompt_cards",
+                                kind = VisualSyncKind.PROMPT_CARDS,
+                                title = "プロンプトカード",
+                                subtitle = "端末: ${localHashes.size}枚  ↔  クラウド: ${remoteSummary.cardCount}枚",
+                                changeReasons = pcReasons,
+                                cloudUpdatedAtMs = remoteSummary.updatedAtMs,
+                                action = recAction,
+                                defaultAction = recAction
+                            )
+                        )
+                    }
+                    synchronized(emitLock) {
+                        promptCardItems = detectedPromptCards
+                        localPromptCardCount = localHashes.size
+                        cloudPromptCardCount = remoteSummary.cardCount
+                        pendingStages.remove("プロンプトカード")
+                    }
+                    emitPartialUpdate()
+                } else {
+                    if (localHashes.isNotEmpty()) {
+                        detectedPromptCards.add(
+                            VisualSyncItem(
+                                id = "prompt_cards",
+                                kind = VisualSyncKind.PROMPT_CARDS,
+                                title = "プロンプトカード",
+                                subtitle = "端末: ${localHashes.size}枚  ↔  クラウド: 未作成",
+                                changeReasons = listOf("推奨: この端末を反映（クラウドにプロンプトカードの初期バックアップを作成）"),
+                                action = VisualSyncAction.PHONE_TO_DRIVE,
+                                defaultAction = VisualSyncAction.PHONE_TO_DRIVE
+                            )
+                        )
+                    }
+                    synchronized(emitLock) {
+                        promptCardItems = detectedPromptCards
+                        localPromptCardCount = localHashes.size
+                        pendingStages.remove("プロンプトカード")
+                    }
+                    emitPartialUpdate()
+                }
+                profiler.record("並列: prompt_cards_latest.json取得・比較", tPromptCards, if (remoteSummary != null) "カード${remoteSummary.cardCount}" else "null")
+                remoteSummary
             }
 
             // 0.5. 独立ドメイン2: AIキャラチャット履歴 (chat/chat_sessions_latest.json リアルタイム正本)
@@ -2364,7 +2462,7 @@ internal object VisualCloudDiffSync {
                 profiler.record("並列: 画像2ハッシュ照合全体", tImgAll, "クラウド${remoteEntries.size}件/新規MD5=${uncachedFiles.size}件/差分${detectedImages.size}件")
             }
 
-            awaitAll(visualMetaDef, tagsDef, chatDef, snapDef, threeJsDef, thumbDef, imgDef)
+            awaitAll(visualMetaDef, tagsDef, promptCardsDef, chatDef, snapDef, threeJsDef, thumbDef, imgDef)
         }
 
         val finalResult = synchronized(emitLock) { buildSnapshotLocked(isPartial = false) }
@@ -2399,6 +2497,9 @@ internal object VisualCloudDiffSync {
 
         val tagsItem = items.firstOrNull {
             it.kind == VisualSyncKind.TAGS_PROMPTS && it.action != VisualSyncAction.SKIP
+        }
+        val promptCardsItem = items.firstOrNull {
+            it.kind == VisualSyncKind.PROMPT_CARDS && it.action != VisualSyncAction.SKIP
         }
         val chatItem = items.firstOrNull {
             it.kind == VisualSyncKind.CHAT_SESSIONS && it.action != VisualSyncAction.SKIP
@@ -2507,6 +2608,40 @@ internal object VisualCloudDiffSync {
             }
             tracker?.taskFinished("チャット履歴同期", chatItem.id, success = ok)
             execProfiler.record("同期0b: チャット履歴(${chatItem.action})", tChatExec, "ok=$ok")
+        }
+
+
+        // 0c. プロンプトカードの個別同期 (MERGE / DRIVE_TO_PHONE / PHONE_TO_DRIVE)
+        if (promptCardsItem != null) {
+            val tPcExec = execProfiler.now()
+            val label = when (promptCardsItem.action) {
+                VisualSyncAction.MERGE -> "プロンプトカードを両方統合中"
+                VisualSyncAction.DRIVE_TO_PHONE -> "プロンプトカードをクラウドから復元中"
+                else -> "プロンプトカードをクラウドへ保存中"
+            }
+            tracker?.startPhase(label, 1)
+            tracker?.taskStarted("プロンプトカード同期", promptCardsItem.id)
+            onProgress("$label...")
+            val ok = runCatching {
+                when (promptCardsItem.action) {
+                    VisualSyncAction.MERGE -> PromptBuilderCloudSync.pushCardsToCloudForVisualSync(app, mergeFirst = true)
+                    VisualSyncAction.DRIVE_TO_PHONE -> PromptBuilderCloudSync.pullCardsFromCloudForVisualSync(app, merge = false)
+                    VisualSyncAction.PHONE_TO_DRIVE -> PromptBuilderCloudSync.pushCardsToCloudForVisualSync(app, mergeFirst = false)
+                    else -> false
+                }
+            }.getOrDefault(false)
+            if (ok) {
+                if (promptCardsItem.action == VisualSyncAction.DRIVE_TO_PHONE || promptCardsItem.action == VisualSyncAction.MERGE) {
+                    metadataRestored = true
+                }
+                if (promptCardsItem.action == VisualSyncAction.PHONE_TO_DRIVE || promptCardsItem.action == VisualSyncAction.MERGE) {
+                    metadataUploaded = true
+                }
+            } else {
+                failed++
+            }
+            tracker?.taskFinished("プロンプトカード同期", promptCardsItem.id, success = ok)
+            execProfiler.record("同期0c: プロンプトカード(${promptCardsItem.action})", tPcExec, "ok=$ok")
         }
 
         // 1. クラウドからのメタデータ・欠損イラスト復元

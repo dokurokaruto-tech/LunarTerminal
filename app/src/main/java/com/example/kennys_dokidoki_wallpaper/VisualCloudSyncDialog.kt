@@ -267,6 +267,7 @@ internal object VisualCloudSyncDialog {
                     if (
                         item?.kind == VisualSyncKind.METADATA_BUNDLE ||
                         item?.kind == VisualSyncKind.TAGS_PROMPTS ||
+                        item?.kind == VisualSyncKind.PROMPT_CARDS ||
                         item?.kind == VisualSyncKind.CHAT_SESSIONS
                     ) {
                         return spanCount
@@ -623,6 +624,7 @@ internal object VisualCloudSyncDialog {
                 it.kind == VisualSyncKind.MODIFIED_IMAGE ||
                     it.kind == VisualSyncKind.METADATA_BUNDLE ||
                     it.kind == VisualSyncKind.TAGS_PROMPTS ||
+                    it.kind == VisualSyncKind.PROMPT_CARDS ||
                     it.kind == VisualSyncKind.CHAT_SESSIONS
             }
             val cloudOnlyCnt = mergedItems.count { it.kind == VisualSyncKind.CLOUD_ONLY_IMAGE || it.kind == VisualSyncKind.CLOUD_ONLY_THREEJS }
@@ -646,7 +648,7 @@ internal object VisualCloudSyncDialog {
             } else {
                 ""
             }
-            tvStats.text = "2ハッシュ整合 ${scan.syncedImageCount} / クラウド画像 ${scan.cloudImageCount} / タグ ${scan.localTagCount}↔${scan.cloudTagCount} / チャット ${scan.localChatCount}↔${scan.cloudChatCount}$threeJsStats"
+            tvStats.text = "2ハッシュ整合 ${scan.syncedImageCount} / クラウド画像 ${scan.cloudImageCount} / タグ ${scan.localTagCount}↔${scan.cloudTagCount} / カード ${scan.localPromptCardCount}↔${scan.cloudPromptCardCount} / チャット ${scan.localChatCount}↔${scan.cloudChatCount}$threeJsStats"
             if (!scan.accessToken.isNullOrBlank()) {
                 adapter.accessToken = scan.accessToken
             }
@@ -1272,6 +1274,7 @@ internal object VisualCloudSyncDialog {
         }
 
         val isMergeable = item.kind == VisualSyncKind.TAGS_PROMPTS ||
+            item.kind == VisualSyncKind.PROMPT_CARDS ||
             item.kind == VisualSyncKind.CHAT_SESSIONS
         val isBidirectional = item.kind == VisualSyncKind.MODIFIED_IMAGE ||
             item.kind == VisualSyncKind.METADATA_BUNDLE ||
@@ -1865,6 +1868,7 @@ internal object VisualCloudSyncDialog {
                 layoutMode == SyncViewLayout.LIST ||
                 item.kind == VisualSyncKind.METADATA_BUNDLE ||
                 item.kind == VisualSyncKind.TAGS_PROMPTS ||
+                item.kind == VisualSyncKind.PROMPT_CARDS ||
                 item.kind == VisualSyncKind.CHAT_SESSIONS
             ) {
                 return TYPE_LIST
@@ -2162,6 +2166,7 @@ internal object VisualCloudSyncDialog {
                 is ListHolder -> {
                     val (dotLabel, dotColor) = when (item.kind) {
                         VisualSyncKind.TAGS_PROMPTS -> "● タグ・指示書差分" to COLOR_WARN
+                        VisualSyncKind.PROMPT_CARDS -> "● プロンプトカード差分" to COLOR_WARN
                         VisualSyncKind.CHAT_SESSIONS -> "● チャット履歴差分" to COLOR_WARN
                         VisualSyncKind.MODIFIED_IMAGE -> "● 変更あり" to COLOR_WARN
                         VisualSyncKind.METADATA_BUNDLE -> "● 画像インデックス差分" to COLOR_WARN
@@ -2175,6 +2180,7 @@ internal object VisualCloudSyncDialog {
                     holder.tvStatusDot.setTextColor(dotColor)
                     holder.tvTitle.ellipsize = if (
                         item.kind == VisualSyncKind.TAGS_PROMPTS ||
+                        item.kind == VisualSyncKind.PROMPT_CARDS ||
                         item.kind == VisualSyncKind.CHAT_SESSIONS ||
                         item.kind == VisualSyncKind.METADATA_BUNDLE ||
                         item.kind == VisualSyncKind.CLOUD_ONLY_THREEJS ||
@@ -2200,6 +2206,7 @@ internal object VisualCloudSyncDialog {
                     }
 
                     val isMergeable = item.kind == VisualSyncKind.TAGS_PROMPTS ||
+                        item.kind == VisualSyncKind.PROMPT_CARDS ||
                         item.kind == VisualSyncKind.CHAT_SESSIONS
                     val isBidirectional = item.kind == VisualSyncKind.MODIFIED_IMAGE ||
                         item.kind == VisualSyncKind.METADATA_BUNDLE ||
@@ -2358,6 +2365,9 @@ internal object VisualCloudSyncDialog {
                     VisualSyncKind.TAGS_PROMPTS -> intArrayOf(
                         0xFF281B36.toInt(), 0xFF161520.toInt(), 0x55BF5AF2, 0xFFDA8FFF.toInt()
                     )
+                    VisualSyncKind.PROMPT_CARDS -> intArrayOf(
+                        0xFF1A2238.toInt(), 0xFF131622.toInt(), 0x555E9EFF, 0xFF7AB8FF.toInt()
+                    )
                     VisualSyncKind.CHAT_SESSIONS -> intArrayOf(
                         0xFF152E24.toInt(), 0xFF121819.toInt(), 0x5530D158, 0xFF30D158.toInt()
                     )
@@ -2405,6 +2415,14 @@ internal object VisualCloudSyncDialog {
                         canvas.drawPath(tagPath, fillPaint)
                         canvas.drawPath(tagPath, strokePaint)
                         canvas.drawCircle(16.2f, 6.8f, 1.4f, strokePaint)
+                    }
+                    VisualSyncKind.PROMPT_CARDS -> {
+                        canvas.drawRoundRect(5f, 4f, 19f, 16f, 2.2f, 2.2f, strokePaint)
+                        fillPaint.color = (accentColor and 0x00FFFFFF) or 0x33000000
+                        canvas.drawRoundRect(5f, 4f, 19f, 16f, 2.2f, 2.2f, fillPaint)
+                        canvas.drawLine(8f, 8.5f, 16f, 8.5f, strokePaint)
+                        canvas.drawLine(8f, 12f, 14f, 12f, strokePaint)
+                        canvas.drawLine(7f, 19f, 17f, 19f, strokePaint)
                     }
                     VisualSyncKind.CHAT_SESSIONS -> {
                         val bubble = Path().apply {
@@ -2517,6 +2535,7 @@ internal object VisualCloudSyncDialog {
             if (
                 item.kind == VisualSyncKind.METADATA_BUNDLE ||
                 item.kind == VisualSyncKind.TAGS_PROMPTS ||
+                item.kind == VisualSyncKind.PROMPT_CARDS ||
                 item.kind == VisualSyncKind.CHAT_SESSIONS
             ) {
                 Glide.with(iv).clear(iv)

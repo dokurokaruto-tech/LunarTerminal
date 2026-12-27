@@ -1267,6 +1267,7 @@ class ChatAdapter(
 
     /** 再生成を押されてから結果が返るまでのノードID。この間はローディング表示にする。 */
     var retryingSuggestionNodeId: String? = null
+    var retryingSuggestionStatus: String? = null
     companion object {
         const val PAYLOAD_STREAM = "stream"
     }
@@ -1619,7 +1620,11 @@ class ChatAdapter(
                 holder.layoutSuggestLoading.visibility = View.VISIBLE
                 holder.layoutSuggestChoices.visibility = View.GONE
                 holder.btnSuggestRetry.visibility = View.GONE
-                holder.tvSuggestLoading.text = ChatSuggestionUiPolicy.LOADING_LABEL
+                holder.tvSuggestLoading.text = if (retryingSuggestionNodeId == node.id && !retryingSuggestionStatus.isNullOrBlank()) {
+                    retryingSuggestionStatus
+                } else {
+                    ChatSuggestionUiPolicy.LOADING_LABEL
+                }
                 startSuggestPulse(holder)
             }
             ChatSuggestionUiPolicy.Phase.FAILED -> {
@@ -3912,7 +3917,18 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         )
         val token = ++firstUserLineGenerationToken
         isGeneratingFirstUserLine = true
+        if (::chatInput.isInitialized && chatInput.text.isNullOrEmpty()) {
+            chatInput.hint = "最初のセリフを生成中…"
+        }
         updateSendButtonForGeneration()
+
+        val onFirstLineRetryProgress: (String, Int, Int) -> Unit = { reason, nextAttempt, maxRetries ->
+            runOnUiThread {
+                if (token == firstUserLineGenerationToken && isGeneratingFirstUserLine && ::chatInput.isInitialized) {
+                    chatInput.hint = "$reason のため自動再試行中 ($nextAttempt/$maxRetries)…"
+                }
+            }
+        }
 
         firstUserLineGenerationJob = coroutineScope.launch {
             try {
@@ -3934,17 +3950,24 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     context = this@ChatOverlayActivity,
                     systemPrompt = systemPrompt,
                     history = history,
-                    request = request
+                    request = request,
+                    onRetryProgress = onFirstLineRetryProgress
                 )
                 if (ChatFirstUserLinePolicy.cleanGeneratedLine(raw) == null &&
                     ChatSuggestionRetry.getRetryModelId(prefs).isNotEmpty()
                 ) {
+                    runOnUiThread {
+                        if (token == firstUserLineGenerationToken && isGeneratingFirstUserLine && ::chatInput.isInitialized) {
+                            chatInput.hint = "${ChatSuggestionRetry.formatRetryModelSummary(prefs)} で再生成中…"
+                        }
+                    }
                     raw = ChatSuggestionRetry.generateRaw(
                         context = this@ChatOverlayActivity,
                         systemPrompt = systemPrompt,
                         history = history,
                         request = request,
-                        useRetryModelOverride = true
+                        useRetryModelOverride = true,
+                        onRetryProgress = onFirstLineRetryProgress
                     )
                 }
                 updateCounter()
@@ -3987,6 +4010,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 if (token == firstUserLineGenerationToken) {
                     firstUserLineGenerationJob = null
                     isGeneratingFirstUserLine = false
+                    if (::chatInput.isInitialized) {
+                        chatInput.hint = defaultChatInputHint
+                    }
                     updateSendButtonForGeneration()
                 }
             }
@@ -4029,6 +4055,9 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         firstUserLineGenerationJob?.cancel()
         firstUserLineGenerationJob = null
         isGeneratingFirstUserLine = false
+        if (::chatInput.isInitialized) {
+            chatInput.hint = defaultChatInputHint
+        }
         updateSendButtonForGeneration()
     }
 
@@ -11144,30 +11173,48 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             "\n" + getUserPersonaPrompt()
 
         adapter.retryingSuggestionNodeId = node.id
+        adapter.retryingSuggestionStatus = null
         refreshSuggestionRow(node.id)
 
         coroutineScope.launch {
-            val raw = ChatSuggestionRetry.generate(this@ChatOverlayActivity, systemPrompt, history, rules)
-            updateCounter()
-            val parsed = ChatSuggestionRetry.parse(raw)
-            if (parsed != null) {
-                node.suggestionA = parsed.suggestionA
-                node.suggestionB = parsed.suggestionB
-                node.suggestionC = parsed.suggestionC
-                currentChatId?.let { ChatSessionManager.saveSessionData(this@ChatOverlayActivity, it, chatTree) }
-            } else {
-                val retryId = ChatSuggestionRetry.getRetryModelId(prefs)
-                val reason = ChatSuggestionRetry.lastFailureReason?.takeIf { it.isNotBlank() }
-                val baseFailMsg = if (retryId.isNotEmpty()) {
-                    "${ChatSuggestionUiPolicy.FAILED_TOAST}（${ChatSuggestionRetry.formatRetryModelSummary(prefs)}）"
+            try {
+                val raw = ChatSuggestionRetry.generate(
+                    context = this@ChatOverlayActivity,
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    rules = rules,
+                    onRetryProgress = { reason, nextAttempt, maxRetries ->
+                        runOnUiThread {
+                            if (adapter.retryingSuggestionNodeId == node.id) {
+                                adapter.retryingSuggestionStatus = "$reason のため自動再試行中 ($nextAttempt/$maxRetries)…"
+                                refreshSuggestionRow(node.id)
+                            }
+                        }
+                    }
+                )
+                updateCounter()
+                val parsed = ChatSuggestionRetry.parse(raw)
+                if (parsed != null) {
+                    node.suggestionA = parsed.suggestionA
+                    node.suggestionB = parsed.suggestionB
+                    node.suggestionC = parsed.suggestionC
+                    currentChatId?.let { ChatSessionManager.saveSessionData(this@ChatOverlayActivity, it, chatTree) }
                 } else {
-                    ChatSuggestionUiPolicy.FAILED_TOAST
+                    val retryId = ChatSuggestionRetry.getRetryModelId(prefs)
+                    val reason = ChatSuggestionRetry.lastFailureReason?.takeIf { it.isNotBlank() }
+                    val baseFailMsg = if (retryId.isNotEmpty()) {
+                        "${ChatSuggestionUiPolicy.FAILED_TOAST}（${ChatSuggestionRetry.formatRetryModelSummary(prefs)}）"
+                    } else {
+                        ChatSuggestionUiPolicy.FAILED_TOAST
+                    }
+                    val failMsg = if (reason != null) "$baseFailMsg（$reason）" else baseFailMsg
+                    Toast.makeText(this@ChatOverlayActivity, failMsg, Toast.LENGTH_LONG).show()
                 }
-                val failMsg = if (reason != null) "$baseFailMsg（$reason）" else baseFailMsg
-                Toast.makeText(this@ChatOverlayActivity, failMsg, Toast.LENGTH_LONG).show()
+            } finally {
+                adapter.retryingSuggestionNodeId = null
+                adapter.retryingSuggestionStatus = null
+                refreshSuggestionRow(node.id)
             }
-            adapter.retryingSuggestionNodeId = null
-            refreshSuggestionRow(node.id)
         }
     }
 

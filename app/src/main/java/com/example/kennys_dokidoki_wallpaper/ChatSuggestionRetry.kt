@@ -19,9 +19,12 @@ import kotlin.coroutines.resume
 
 /**
  * 返信本文はあるのにサジェストだけ欠けたとき、会話履歴を渡して候補だけ作り直す。
+ * また、最初のユーザーセリフ（最初のサジェスト）生成などの単発ヘルパー呼び出しも担う。
  *
  * - 専用のリトライモデル（OpenRouter の無料モデル等）を設定している場合はそちらを優先使用する。
  * - 未設定（空）の場合は現在チャットで使用中のメインモデルをそのまま使用する。
+ * - サーバー混雑（HTTP 429/502/503/504/529 等）・空レスポンス・一時的な通信エラー時は、
+ *   通常チャットと同じ「エラー時の自動再試行回数（ChatGenerationManager.getMaxAutoRetries）」設定に従って自動再試行する。
  */
 internal object ChatSuggestionRetry {
     private const val TAG = "ChatSuggestionRetry"
@@ -41,10 +44,10 @@ internal object ChatSuggestionRetry {
     private const val SUGGEST_RETRY_MAX_TOKENS = 2048
     private const val DEFAULT_HELPER_MAX_TOKENS = 2048
     private const val MAX_REASONING_FALLBACK_TOKENS = 4096
-    private const val MAX_CLOUD_ATTEMPTS = 3
     private const val CONNECT_TIMEOUT_MS = 20_000
     private const val READ_TIMEOUT_MS = 45_000
-    private const val MAX_RETRY_DELAY_MS = 8_000L
+    private const val MAX_RETRY_DELAY_MS = 15_000L
+    private val RETRY_BACKOFFS_MS = longArrayOf(2_000L, 4_000L, 7_000L)
 
     @Volatile
     var lastFailureReason: String? = null
@@ -95,7 +98,8 @@ internal object ChatSuggestionRetry {
         context: Context,
         systemPrompt: String,
         history: List<ChatNode>,
-        rules: String
+        rules: String,
+        onRetryProgress: ((reason: String, attempt: Int, maxRetries: Int) -> Unit)? = null
     ): String? {
         val cleanedHistory = history.takeLast(MAX_RETRY_HISTORY_MESSAGES).map { node ->
             val cleanedText = if (node.isUser) {
@@ -111,7 +115,8 @@ internal object ChatSuggestionRetry {
             history = cleanedHistory,
             request = RETRY_INSTRUCTION,
             maxTokens = SUGGEST_RETRY_MAX_TOKENS,
-            useRetryModelOverride = true
+            useRetryModelOverride = true,
+            onRetryProgress = onRetryProgress
         )
     }
 
@@ -122,7 +127,8 @@ internal object ChatSuggestionRetry {
         history: List<ChatNode>,
         request: String,
         maxTokens: Int = DEFAULT_HELPER_MAX_TOKENS,
-        useRetryModelOverride: Boolean = false
+        useRetryModelOverride: Boolean = false,
+        onRetryProgress: ((reason: String, attempt: Int, maxRetries: Int) -> Unit)? = null
     ): String? {
         lastFailureReason = null
         val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -133,7 +139,7 @@ internal object ChatSuggestionRetry {
             if (!hasRetryOverride && engine == "LOCAL") {
                 local(prefs, systemPrompt, messages)
             } else {
-                cloud(context, systemPrompt, messages, maxTokens, useRetryModelOverride)
+                cloud(context, systemPrompt, messages, maxTokens, useRetryModelOverride, onRetryProgress)
             }
         } catch (cancel: CancellationException) {
             throw cancel
@@ -154,12 +160,33 @@ internal object ChatSuggestionRetry {
         return parsed.takeIf { it.hasSuggestions }
     }
 
+    private fun isRetryableHttpCode(code: Int): Boolean =
+        code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504 || code == 529
+
+    private fun formatHttpReason(code: Int): String = when (code) {
+        429 -> "レート制限 (HTTP 429)"
+        502, 503, 504, 529 -> "サーバー混雑 (HTTP $code)"
+        408, 500 -> "サーバー一時エラー (HTTP $code)"
+        else -> "HTTP $code"
+    }
+
+    private fun isRetryableErrorMessage(message: String): Boolean {
+        val lower = message.lowercase()
+        return lower.contains("rate limit") ||
+            lower.contains("overloaded") ||
+            lower.contains("capacity") ||
+            lower.contains("temporarily unavailable") ||
+            lower.contains("busy") ||
+            lower.contains("timeout")
+    }
+
     private suspend fun cloud(
         context: Context,
         system: String,
         messages: List<ChatNode>,
         maxTokens: Int,
-        useRetryModelOverride: Boolean
+        useRetryModelOverride: Boolean,
+        onRetryProgress: ((reason: String, attempt: Int, maxRetries: Int) -> Unit)?
     ): String? = withContext(Dispatchers.IO) {
         val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
         val retryModelId = if (useRetryModelOverride) getRetryModelId(prefs) else ""
@@ -200,10 +227,13 @@ internal object ChatSuggestionRetry {
             model = "grok-2-1212"
         }
 
+        val maxAutoRetries = ChatGenerationManager.getMaxAutoRetries(context)
         var stripReasoningParam = false
+        var reasoningFallbackUsed = false
         var currentMaxTokens = maxTokens.coerceAtLeast(DEFAULT_HELPER_MAX_TOKENS)
+        var retryAttempt = 0
 
-        for (attempt in 1..MAX_CLOUD_ATTEMPTS) {
+        while (true) {
             val body = JSONObject().apply {
                 put("model", model)
                 put("stream", false)
@@ -237,6 +267,9 @@ internal object ChatSuggestionRetry {
             }
             val sentReasoningParam = body.has("reasoning")
 
+            var retryReason: String? = null
+            var retryAfterMs: Long? = null
+
             val conn = URL(apiUrl).openConnection() as HttpURLConnection
             try {
                 conn.connectTimeout = CONNECT_TIMEOUT_MS
@@ -256,82 +289,116 @@ internal object ChatSuggestionRetry {
                     val errText = runCatching {
                         conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
                     }.getOrDefault("")
-                    Log.w(TAG, "cloud attempt $attempt/$MAX_CLOUD_ATTEMPTS failed HTTP $code model=$model err=${errText.take(300)}")
+                    Log.w(TAG, "cloud retry=$retryAttempt/$maxAutoRetries failed HTTP $code model=$model err=${errText.take(300)}")
 
-                    // 推論必須モデルが reasoning.enabled=false を拒否した場合は外して再試行
+                    // 推論必須モデルが reasoning.enabled=false を拒否した場合は自動再試行回数を消費せず外して再送
                     if (provider == "OPENROUTER" &&
                         (code == 400 || code == 422) &&
                         sentReasoningParam &&
                         !stripReasoningParam &&
-                        attempt < MAX_CLOUD_ATTEMPTS
+                        !reasoningFallbackUsed
                     ) {
                         stripReasoningParam = true
+                        reasoningFallbackUsed = true
                         currentMaxTokens = currentMaxTokens.coerceAtLeast(MAX_REASONING_FALLBACK_TOKENS)
                         continue
                     }
 
-                    lastFailureReason = when (code) {
-                        429 -> "レート制限 (HTTP 429)"
-                        502, 503, 504 -> "サーバー混雑 (HTTP $code)"
-                        else -> "HTTP $code"
+                    val reason = formatHttpReason(code)
+                    val retryHeaderSec = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+                    if (retryHeaderSec != null && retryHeaderSec in 1L..15L) {
+                        retryAfterMs = (retryHeaderSec * 1000L).coerceIn(500L, MAX_RETRY_DELAY_MS)
                     }
-                    if ((code == 429 || code == 502 || code == 503 || code == 504) && attempt < MAX_CLOUD_ATTEMPTS) {
-                        val retryAfterSec = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
-                        val waitMs = ((retryAfterSec?.times(1000L)) ?: (1200L * attempt))
-                            .coerceIn(500L, MAX_RETRY_DELAY_MS)
-                        delay(waitMs)
-                        continue
+                    if (isRetryableHttpCode(code) && retryAttempt < maxAutoRetries) {
+                        retryReason = reason
+                    } else {
+                        val retryNote = if (retryAttempt > 0) "（自動再試行${retryAttempt}回後）" else ""
+                        lastFailureReason = "$reason$retryNote"
+                        return@withContext null
                     }
-                    return@withContext null
-                }
-
-                val text = conn.inputStream.bufferedReader().use { it.readText() }
-                val choice = JSONObject(text).optJSONArray("choices")?.optJSONObject(0)
-                val finishReason = choice?.optString("finish_reason", "").orEmpty()
-                val msgObj = choice?.optJSONObject("message")
-                val rawContent = if (msgObj == null || msgObj.isNull("content")) {
-                    ""
                 } else {
-                    msgObj.optString("content", "")
-                }
-                val cleaned = ChatReasoningPolicy.stripThinkBlocks(rawContent).trim()
-                if (cleaned.isNotEmpty()) {
-                    if (provider == "OPENROUTER") {
-                        OpenRouterManager.countFreeUsage(context, apiKey, model)
-                    }
-                    lastFailureReason = null
-                    return@withContext cleaned
-                }
+                    val text = conn.inputStream.bufferedReader().use { it.readText() }
+                    val root = JSONObject(text)
+                    val choice = root.optJSONArray("choices")?.optJSONObject(0)
+                    if (choice == null && root.has("error")) {
+                        val errObj = root.optJSONObject("error")
+                        val errCode = errObj?.optInt("code", 0) ?: 0
+                        val errMsg = errObj?.optString("message", "").orEmpty()
+                        Log.w(TAG, "cloud retry=$retryAttempt/$maxAutoRetries body error code=$errCode model=$model msg=${errMsg.take(200)}")
+                        val reason = when {
+                            errCode != 0 -> formatHttpReason(errCode)
+                            errMsg.isNotBlank() -> "サーバー混雑"
+                            else -> "空レスポンス"
+                        }
+                        if ((isRetryableHttpCode(errCode) || isRetryableErrorMessage(errMsg)) && retryAttempt < maxAutoRetries) {
+                            retryReason = reason
+                        } else {
+                            val retryNote = if (retryAttempt > 0) "（自動再試行${retryAttempt}回後）" else ""
+                            lastFailureReason = "$reason$retryNote"
+                            return@withContext null
+                        }
+                    } else {
+                        val finishReason = choice?.optString("finish_reason", "").orEmpty()
+                        val msgObj = choice?.optJSONObject("message")
+                        val rawContent = if (msgObj == null || msgObj.isNull("content")) {
+                            ""
+                        } else {
+                            msgObj.optString("content", "")
+                        }
+                        val cleaned = ChatReasoningPolicy.stripThinkBlocks(rawContent).trim()
+                        if (cleaned.isNotEmpty()) {
+                            if (provider == "OPENROUTER") {
+                                OpenRouterManager.countFreeUsage(context, apiKey, model)
+                            }
+                            lastFailureReason = null
+                            return@withContext cleaned
+                        }
 
-                Log.w(
-                    TAG,
-                    "cloud attempt $attempt/$MAX_CLOUD_ATTEMPTS empty content model=$model finish_reason=$finishReason max_tokens=$currentMaxTokens"
-                )
-                lastFailureReason = if (finishReason == "length") "思考上限で本文が空" else "空レスポンス"
-                if (attempt < MAX_CLOUD_ATTEMPTS) {
-                    currentMaxTokens = MAX_REASONING_FALLBACK_TOKENS
-                    if (sentReasoningParam && !stripReasoningParam) {
-                        stripReasoningParam = true
+                        Log.w(
+                            TAG,
+                            "cloud retry=$retryAttempt/$maxAutoRetries empty content model=$model finish_reason=$finishReason max_tokens=$currentMaxTokens"
+                        )
+                        val reason = if (finishReason == "length") "思考上限で本文が空" else "空レスポンス"
+                        if (retryAttempt < maxAutoRetries) {
+                            currentMaxTokens = MAX_REASONING_FALLBACK_TOKENS
+                            if (sentReasoningParam && !stripReasoningParam) {
+                                stripReasoningParam = true
+                            }
+                            retryReason = reason
+                        } else {
+                            val retryNote = if (retryAttempt > 0) "（自動再試行${retryAttempt}回後）" else ""
+                            lastFailureReason = "$reason$retryNote"
+                            return@withContext null
+                        }
                     }
-                    delay(1000L * attempt)
-                    continue
                 }
-                return@withContext null
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                Log.w(TAG, "cloud attempt $attempt/$MAX_CLOUD_ATTEMPTS exception model=$model: ${error.message}")
-                lastFailureReason = "通信エラー"
-                if (attempt < MAX_CLOUD_ATTEMPTS) {
-                    delay(1200L * attempt)
-                    continue
+                Log.w(TAG, "cloud retry=$retryAttempt/$maxAutoRetries exception model=$model: ${error.message}")
+                val reason = "通信エラー (${error.javaClass.simpleName})"
+                if (retryAttempt < maxAutoRetries) {
+                    retryReason = reason
+                } else {
+                    val retryNote = if (retryAttempt > 0) "（自動再試行${retryAttempt}回後）" else ""
+                    lastFailureReason = "$reason$retryNote"
+                    return@withContext null
                 }
-                return@withContext null
             } finally {
                 conn.disconnect()
             }
+
+            if (retryReason != null && retryAttempt < maxAutoRetries) {
+                val waitMs = retryAfterMs ?: RETRY_BACKOFFS_MS[retryAttempt.coerceAtMost(RETRY_BACKOFFS_MS.lastIndex)]
+                val nextAttempt = retryAttempt + 1
+                lastFailureReason = retryReason
+                onRetryProgress?.invoke(retryReason, nextAttempt, maxAutoRetries)
+                retryAttempt = nextAttempt
+                delay(waitMs)
+            } else {
+                return@withContext null
+            }
         }
-        null
     }
 
     private suspend fun local(

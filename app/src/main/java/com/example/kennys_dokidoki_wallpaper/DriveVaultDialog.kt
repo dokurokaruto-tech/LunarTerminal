@@ -78,7 +78,9 @@ internal class DriveVaultDialog(
         cbAutoSync.isEnabled = false
         cbAutoSync.visibility = View.GONE
         btnFullBackup.setOnClickListener { runFullBackup() }
-        btnFullRestore.setOnClickListener { confirmFullRestore() }
+        // クラウドから完全復元は廃止（同期・復元はビジュアルクラウド同期へ一本化）
+        btnFullRestore.isEnabled = false
+        btnFullRestore.visibility = View.GONE
         btnConfig.setOnClickListener {
             MusicTrackEditDialog.showDriveConfigDialog(context) {
                 refreshStatus()
@@ -88,7 +90,7 @@ internal class DriveVaultDialog(
         val scaffold = AppleMusicSettingsUi.createFullScreenScaffold(
             context = context,
             title = "Google Drive クラウド Vault",
-            subtitle = "全データのバックアップと完全復元"
+            subtitle = "全データのバックアップ（同期・復元はビジュアルクラウド同期を使用）"
         )
         AppleMusicSettingsUi.applyAppleThemeToViewTree(view)
         scaffold.body.addView(view)
@@ -233,7 +235,7 @@ internal class DriveVaultDialog(
         layoutProgress.visibility = if (running) View.VISIBLE else View.GONE
         tvProgressMsg.text = message
         btnFullBackup.isEnabled = !running
-        btnFullRestore.isEnabled = !running
+        btnFullRestore.isEnabled = false
         btnConfig.isEnabled = !running
         cbAutoSync.isEnabled = !running
         dialog?.setCancelable(!running)
