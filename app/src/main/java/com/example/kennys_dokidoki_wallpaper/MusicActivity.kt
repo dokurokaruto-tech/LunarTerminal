@@ -933,7 +933,14 @@ class MusicActivity : AppCompatActivity() {
         }
         miniPlayer.visibility = View.VISIBLE
         tvMiniTitle.text = track.title
-        tvMiniArtist.text = track.artist
+        val miniArtist = MusicColorExtractor.normalizeDisplayArtist(track.artist, track.title)
+        if (miniArtist != null) {
+            tvMiniArtist.text = miniArtist
+            tvMiniArtist.visibility = View.VISIBLE
+        } else {
+            tvMiniArtist.text = ""
+            tvMiniArtist.visibility = View.GONE
+        }
         btnMiniPlayPause.setImageResource(
             if (st.isPlaying) R.drawable.ic_music_pause else R.drawable.ic_music_play
         )

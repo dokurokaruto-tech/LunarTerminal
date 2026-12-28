@@ -88,14 +88,16 @@ internal class MusicWallpaperRenderer {
                 .coerceIn(panelWidth / 2f, (w - panelWidth / 2f).coerceAtLeast(panelWidth / 2f))
             val controlsY = h * layout.controlsY.coerceIn(0.20f, 0.95f)
             val seekY = controlsY - unit * 0.095f
-            val titleY = seekY - unit * 0.064f
+            val titleY = seekY - unit * 0.088f
+            val artistY = seekY - unit * 0.044f
             val titleSize = unit * 0.042f
+            val artistSize = unit * 0.028f
             val hitHalfW = (panelWidth * 0.50f).coerceAtLeast(unit * 0.24f)
             return RectF(
                 (panelCenterX - hitHalfW).coerceAtLeast(0f),
                 (titleY - titleSize * 1.15f).coerceAtLeast(0f),
                 (panelCenterX + hitHalfW).coerceAtMost(w),
-                (titleY + titleSize * 0.48f).coerceAtMost(h)
+                (artistY + artistSize * 0.45f).coerceAtMost(h)
             )
         }
 
@@ -176,7 +178,6 @@ internal class MusicWallpaperRenderer {
                 .coerceIn(panelWidth / 2f, (w - panelWidth / 2f).coerceAtLeast(panelWidth / 2f))
             val controlsY = h * layout.controlsY.coerceIn(0.20f, 0.95f)
             val seekY = controlsY - unit * 0.095f
-            val titleY = seekY - unit * 0.064f
 
             val menuW = (panelWidth * 0.98f).coerceIn(unit * 0.58f, w * 0.90f)
             val menuLeft = (panelCenterX - menuW / 2f).coerceIn(w * 0.04f, (w - menuW - w * 0.04f).coerceAtLeast(w * 0.04f))
@@ -184,7 +185,7 @@ internal class MusicWallpaperRenderer {
             val padH = unit * 0.022f
             val rowH = unit * 0.104f
             val menuH = padV * 2f + rowH * rows.size
-            val preferredTop = titleY + unit * 0.024f
+            val preferredTop = seekY - unit * 0.024f
             val maxTop = (h - menuH - unit * 0.04f).coerceAtLeast(unit * 0.06f)
             val menuTop = preferredTop.coerceAtMost(maxTop)
 
@@ -386,6 +387,10 @@ internal class MusicWallpaperRenderer {
     private val eqPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        textAlign = Paint.Align.CENTER
+    }
+    private val artistPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         textAlign = Paint.Align.CENTER
     }
     private val timePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -593,7 +598,7 @@ internal class MusicWallpaperRenderer {
         val key = if (externalSession != null) {
             "$cw:$ch:EXT:${externalSession.artworkKey}:${externalSession.appLabel}:${externalSession.title}:${externalSession.artist}:$showSwitchIcon:$layout"
         } else {
-            "$cw:$ch:${track?.id}:${track?.artPath}:${track?.thumbPath}:${track?.title}:${track?.bgColorArgb}:$showSwitchIcon:$layout"
+            "$cw:$ch:${track?.id}:${track?.artPath}:${track?.thumbPath}:${track?.title}:${track?.artist}:${track?.bgColorArgb}:$showSwitchIcon:$layout"
         }
         val existingBmp = staticCacheBitmap
         val existingTheme = staticCacheTheme
@@ -674,7 +679,7 @@ internal class MusicWallpaperRenderer {
         }
         val cornerPx = (layout.cornerRadiusDp * (unit / 360f)).coerceAtLeast(0f)
         drawAlbumArt(canvas, art, artRect, cornerPx, layout, theme, fitUnCropped = (externalSession != null))
-        drawStaticTitle(canvas, w, h, unit, layout, track, theme, externalSession)
+        drawStaticTitle(canvas, w, h, unit, layout, track, theme, externalSession, isFluid = !drawSolidBg)
     }
 
     private fun drawStaticTitle(
@@ -685,7 +690,8 @@ internal class MusicWallpaperRenderer {
         layout: MusicWallpaperLayout,
         track: MusicTrack?,
         theme: MusicThemeColors,
-        externalSession: ExternalMediaSessionInfo? = null
+        externalSession: ExternalMediaSessionInfo? = null,
+        isFluid: Boolean = false
     ) {
         val safeMargin = w * layout.controlsMarginX.coerceIn(0.04f, 0.30f)
         val panelWidth = (w - safeMargin * 2f).coerceAtLeast(unit * 0.38f)
@@ -693,17 +699,19 @@ internal class MusicWallpaperRenderer {
             .coerceIn(panelWidth / 2f, (w - panelWidth / 2f).coerceAtLeast(panelWidth / 2f))
         val controlsY = h * layout.controlsY.coerceIn(0.20f, 0.95f)
         val seekY = controlsY - unit * 0.095f
-        val titleY = seekY - unit * 0.064f
+
+        val titleText = externalSession?.title?.ifBlank { externalSession.appLabel }
+            ?: track?.title?.ifBlank { "No Title" }
+            ?: "No Songs"
+        val artistText = MusicColorExtractor.normalizeDisplayArtist(
+            externalSession?.artist ?: track?.artist,
+            titleText
+        )
+        val artistY = seekY - unit * 0.044f
+        val titleY = if (artistText != null) seekY - unit * 0.088f else seekY - unit * 0.064f
 
         if (externalSession != null) {
-            val badgeLabel = buildString {
-                append("● ")
-                append(externalSession.appLabel)
-                if (externalSession.artist.isNotBlank() && externalSession.artist != externalSession.title) {
-                    append(" · ")
-                    append(externalSession.artist)
-                }
-            }
+            val badgeLabel = "● ${externalSession.appLabel}"
             extBadgeTextPaint.textSize = unit * 0.026f
             extBadgeTextPaint.color = theme.foregroundArgb
             val maxBadgeW = panelWidth * 0.88f
@@ -732,9 +740,6 @@ internal class MusicWallpaperRenderer {
 
         titlePaint.color = theme.foregroundArgb
         titlePaint.textSize = unit * 0.042f
-        val titleText = externalSession?.title?.ifBlank { externalSession.appLabel }
-            ?: track?.title?.ifBlank { "No Title" }
-            ?: "No Songs"
         val showSwitchIcon = hasSwitchableExternalMedia(ExternalMediaHub.state.value, externalSession)
         if (showSwitchIcon) {
             val iconSize = unit * 0.048f
@@ -785,6 +790,19 @@ internal class MusicWallpaperRenderer {
                 TextUtils.TruncateAt.END
             ).toString()
             canvas.drawText(ellipsizedTitle, panelCenterX, titleY, titlePaint)
+        }
+
+        if (artistText != null) {
+            artistPaint.color = MusicColorExtractor.resolveArtistTextColor(theme, isFluid = isFluid)
+            artistPaint.textSize = unit * 0.028f
+            val maxArtistW = (panelWidth - unit * 0.024f).coerceAtLeast(unit * 0.22f)
+            val ellipsizedArtist = TextUtils.ellipsize(
+                artistText,
+                artistPaint,
+                maxArtistW,
+                TextUtils.TruncateAt.END
+            ).toString()
+            canvas.drawText(ellipsizedArtist, panelCenterX, artistY, artistPaint)
         }
     }
 

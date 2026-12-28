@@ -193,6 +193,53 @@ internal object MusicColorExtractor {
         )
     }
 
+    /** 表示用のアーティスト名を正規化する（空文字・Unknown系・曲名重複は非表示対象として null） */
+    fun normalizeDisplayArtist(raw: String?, title: String? = null): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.equals("<unknown>", ignoreCase = true) ||
+            trimmed.equals("unknown", ignoreCase = true) ||
+            trimmed.equals("unknown artist", ignoreCase = true)
+        ) {
+            return null
+        }
+        val titleTrimmed = title?.trim()
+        if (!titleTrimmed.isNullOrEmpty() && trimmed.equals(titleTrimmed, ignoreCase = true)) {
+            return null
+        }
+        return trimmed
+    }
+
+    /**
+     * 曲名（白または濃色）と明確に見分けがつき、かつ背景上でも読みやすい
+     * アーティスト名専用の文字色をジャケットのテーマアクセントから生成する。
+     */
+    fun resolveArtistTextColor(theme: MusicThemeColors, isFluid: Boolean = false): Int {
+        val isLightBg = !isFluid && relativeLuminance(theme.backgroundArgb) >= LIGHT_LUMA_THRESHOLD
+        val hsv = FloatArray(3)
+        Color.colorToHSV(theme.accentArgb, hsv)
+        val hasChroma = hsv[1] >= 0.14f
+        return if (isLightBg) {
+            if (!hasChroma) {
+                0xEA434D7A.toInt()
+            } else {
+                val sat = hsv[1].coerceIn(0.55f, 0.78f)
+                val value = 0.42f
+                val rgb = Color.HSVToColor(floatArrayOf(hsv[0], sat, value))
+                (rgb and 0x00FFFFFF) or (0xEA shl 24)
+            }
+        } else {
+            if (!hasChroma) {
+                0xEBD0BCFF.toInt()
+            } else {
+                val sat = hsv[1].coerceIn(0.32f, 0.56f)
+                val value = 0.98f
+                val rgb = Color.HSVToColor(floatArrayOf(hsv[0], sat, value))
+                (rgb and 0x00FFFFFF) or (0xEB shl 24)
+            }
+        }
+    }
+
     private fun extractBaseColors(cacheKey: String?, bitmap: Bitmap?): Pair<Int, Int> {
         if (bitmap == null || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
             return DEFAULT_BG to DEFAULT_ACCENT

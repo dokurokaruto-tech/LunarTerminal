@@ -169,7 +169,14 @@ internal class MusicNowPlayingDialog(
                     return@collect
                 }
                 tvTitle.text = track.title
-                tvArtist.text = track.artist
+                val displayArtist = MusicColorExtractor.normalizeDisplayArtist(track.artist, track.title)
+                if (displayArtist != null) {
+                    tvArtist.text = displayArtist
+                    tvArtist.visibility = View.VISIBLE
+                } else {
+                    tvArtist.text = ""
+                    tvArtist.visibility = View.GONE
+                }
 
                 if (lastArtPath != track.artPath) {
                     lastArtPath = track.artPath
@@ -189,14 +196,16 @@ internal class MusicNowPlayingDialog(
                             "${track.id}:${track.artPath ?: track.thumbPath ?: "none"}",
                             bmp
                         )
+                        val baseTheme = MusicColorExtractor.resolve(track, bmp)
                         bmp?.recycle()
                         fluidBgView.setPalette(palette)
                         fluidBgView.visibility = View.VISIBLE
                         root.setBackgroundColor(Color.TRANSPARENT)
                         val fg = Color.WHITE
                         val muted = 0xB8FFFFFF.toInt()
+                        val artistColor = MusicColorExtractor.resolveArtistTextColor(baseTheme, isFluid = true)
                         tvTitle.setTextColor(fg)
-                        tvArtist.setTextColor(muted)
+                        tvArtist.setTextColor(artistColor)
                         tvElapsed.setTextColor(muted)
                         tvDuration.setTextColor(muted)
                         btnDismiss.setColorFilter(fg)
@@ -210,8 +219,9 @@ internal class MusicNowPlayingDialog(
                         bmp?.recycle()
                         fluidBgView.visibility = View.GONE
                         root.setBackgroundColor(theme.backgroundArgb)
+                        val artistColor = MusicColorExtractor.resolveArtistTextColor(theme, isFluid = false)
                         tvTitle.setTextColor(theme.foregroundArgb)
-                        tvArtist.setTextColor(theme.mutedForegroundArgb)
+                        tvArtist.setTextColor(artistColor)
                         tvElapsed.setTextColor(theme.mutedForegroundArgb)
                         tvDuration.setTextColor(theme.mutedForegroundArgb)
                         btnDismiss.setColorFilter(theme.foregroundArgb)
