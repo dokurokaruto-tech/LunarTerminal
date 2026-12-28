@@ -44,9 +44,15 @@ enum class MusicAudioEngineMode(
 ) {
     SHARED_STAGE(
         key = "shared_stage",
-        badge = "共有ステージ",
-        label = "共有オーディオステージ（案A・最速）",
-        subtitle = "3台先読み＋単一常設ステージ＋先読みPCM即時切替＋タップ音同時合成"
+        badge = "共有・低遅延",
+        label = "共有オーディオステージ（低遅延・最速）",
+        subtitle = "3台先読み＋単一常設ステージ(低遅延経路)＋先読みPCM即時切替＋タップ音同時合成"
+    ),
+    SHARED_STAGE_STANDARD(
+        key = "shared_stage_standard",
+        badge = "共有・標準",
+        label = "共有オーディオステージ（標準経路・干渉軽減）",
+        subtitle = "共有ステージのシームレス切替を維持しつつ標準AudioTrack経路で再生（Dolby Atmos等の干渉を軽減）"
     ),
     SINGLE_PLAYER(
         key = "single_player",
@@ -60,6 +66,12 @@ enum class MusicAudioEngineMode(
         label = "従来の3台個別プレーヤー（旧方式）",
         subtitle = "3台先読み＋各ExoPlayer標準出力＋SoundPoolタップ音"
     );
+
+    val usesSharedStage: Boolean
+        get() = this == SHARED_STAGE || this == SHARED_STAGE_STANDARD
+
+    val usesLowLatencyTrack: Boolean
+        get() = this == SHARED_STAGE
 
     companion object {
         fun fromKey(raw: String?): MusicAudioEngineMode {
@@ -183,7 +195,7 @@ internal object MusicSharedAudioStage {
             if (legacyEnabled) MusicAudioEngineMode.SHARED_STAGE else MusicAudioEngineMode.LEGACY_TRIPLE
         }
         engineModeCached = resolvedEngine
-        enabledCached = (resolvedEngine == MusicAudioEngineMode.SHARED_STAGE)
+        enabledCached = resolvedEngine.usesSharedStage
         artworkSyncModeCached = MusicArtworkSyncMode.fromKey(prefs.getString(KEY_ARTWORK_SYNC_MODE, null))
         prefsLoaded = true
     }
@@ -195,7 +207,8 @@ internal object MusicSharedAudioStage {
 
     fun setEngineMode(context: Context, mode: MusicAudioEngineMode) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val useShared = (mode == MusicAudioEngineMode.SHARED_STAGE)
+        val prevMode = engineModeCached
+        val useShared = mode.usesSharedStage
         prefs.edit()
             .putString(KEY_AUDIO_ENGINE_MODE, mode.key)
             .putBoolean(KEY_SHARED_STAGE_ENABLED, useShared)
@@ -203,7 +216,7 @@ internal object MusicSharedAudioStage {
         engineModeCached = mode
         enabledCached = useShared
         prefsLoaded = true
-        if (!useShared) {
+        if (!useShared || prevMode != mode) {
             release()
         }
     }
@@ -225,7 +238,7 @@ internal object MusicSharedAudioStage {
     }
 
     fun isEnabled(context: Context): Boolean {
-        return getEngineMode(context) == MusicAudioEngineMode.SHARED_STAGE
+        return getEngineMode(context).usesSharedStage
     }
 
     fun setEnabled(context: Context, enabled: Boolean) {
@@ -404,8 +417,10 @@ internal object MusicSharedAudioStage {
             Log.e(TAG, "Invalid AudioTrack minBufferSize=$minBufBytes")
             return null
         }
-        // 切替レスポンス最優先の 20ms 下限（端末の minBufferSize が大きければそちらを尊重）
-        val targetBufBytes = max(minBufBytes, MIX_FRAME_COUNT * BYTES_PER_STAGE_FRAME * 4)
+        val useLowLatency = engineModeCached.usesLowLatencyTrack
+        // 低遅延モードは 20ms 下限、標準経路モードは 40ms 下限（端末の minBufferSize が大きければそちらを尊重）
+        val bufMultiplier = if (useLowLatency) 4 else 8
+        val targetBufBytes = max(minBufBytes, MIX_FRAME_COUNT * BYTES_PER_STAGE_FRAME * bufMultiplier)
 
         val attrs = AndroidAudioAttributes.Builder()
             .setUsage(AndroidAudioAttributes.USAGE_MEDIA)
@@ -422,7 +437,10 @@ internal object MusicSharedAudioStage {
             .setAudioFormat(format)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(targetBufBytes)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .setPerformanceMode(
+                if (useLowLatency) AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+                else AudioTrack.PERFORMANCE_MODE_NONE
+            )
 
         val sid = sharedSessionId
         if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {

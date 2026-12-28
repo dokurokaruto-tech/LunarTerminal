@@ -1185,7 +1185,7 @@ class MusicActivity : AppCompatActivity() {
             context = this,
             title = "LunarTune 設定・ツール",
             items = listOf(
-                AppleMenuItem("オーディオ再生エンジン", "共有ステージ / 1台統合 / 従来3台の3方式を切替", badge = audioEngineBadge) {
+                AppleMenuItem("オーディオ再生エンジン", "共有(低遅延・標準) / 1台統合 / 従来3台の4方式を切替", badge = audioEngineBadge) {
                     showAudioEngineDialog()
                 },
                 AppleMenuItem("ジャケット切替タイミング", "速度優先 / 音とジャケット同期を切替", badge = artworkSyncBadge) {
