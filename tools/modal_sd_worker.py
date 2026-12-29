@@ -222,6 +222,8 @@ class LunarSDXLWorker:
         self.compel = None
         self.loaded_checkpoint: str | None = None
         self.loaded_loras: tuple[tuple[str, float], ...] = ()
+        self.loaded_adapter_map: OrderedDict[str, str] = OrderedDict()
+        self._adapter_seq: int = 0
         self.loras_fused: bool = False
         self.idle_timeout_sec: int = 60
         self.last_activity_ts: float = time.monotonic()
@@ -291,6 +293,11 @@ class LunarSDXLWorker:
         import torch
         from diffusers import StableDiffusionXLPipeline
 
+        requested = checkpoint_name.strip() if checkpoint_name else ""
+        if self.pipe is not None and self.loaded_checkpoint:
+            if not requested or requested == self.loaded_checkpoint:
+                return self.loaded_checkpoint
+
         volume.reload()
         available = _list_safetensors(CHECKPOINTS_DIR)
         if not available:
@@ -299,7 +306,7 @@ class LunarSDXLWorker:
                 "Upload a .safetensors model with: modal volume put lunar-sd-models <file> /checkpoints/"
             )
 
-        target = checkpoint_name.strip() if checkpoint_name else available[0]
+        target = requested if requested else available[0]
         if target not in available:
             raise FileNotFoundError(f"Checkpoint not found in Volume: {target}")
 
@@ -327,6 +334,7 @@ class LunarSDXLWorker:
             pass
         self.loaded_checkpoint = target
         self.loaded_loras = ()
+        self.loaded_adapter_map.clear()
         self.loras_fused = False
 
         try:
@@ -399,53 +407,124 @@ class LunarSDXLWorker:
             return stats
 
         stats["switched"] = True
-        t_unload = time.perf_counter()
-        if self.loaded_loras:
-            if self.loras_fused:
-                try:
-                    self.pipe.unfuse_lora()
-                except Exception as exc:
-                    print(f"[LunarSDXLWorker] unfuse_lora warning: {exc}")
-                self.loras_fused = False
-            self.pipe.unload_lora_weights()
-            self.loaded_loras = ()
-        stats["load_sec"] += time.perf_counter() - t_unload
+        max_cached_adapters = 12
+        t_unfuse = time.perf_counter()
+        if self.loras_fused:
+            try:
+                self.pipe.unfuse_lora()
+            except Exception as exc:
+                print(f"[LunarSDXLWorker] unfuse_lora warning: {exc}")
+            self.loras_fused = False
+        stats["load_sec"] += time.perf_counter() - t_unfuse
 
         if not normalized:
+            try:
+                if self.loaded_adapter_map:
+                    self.pipe.disable_lora()
+            except Exception:
+                self.pipe.unload_lora_weights()
+                self.loaded_adapter_map.clear()
+            self.loaded_loras = ()
             stats["fused"] = False
             return stats
 
-        adapter_names: list[str] = []
-        adapter_weights: list[float] = []
-        for idx, (name, weight) in enumerate(normalized):
-            lora_dir, weight_name, copy_sec, cache_hit = self._get_local_lora_source(name)
-            stats["cache_copy_sec"] += copy_sec
-            if cache_hit:
-                stats["cache_hits"] += 1
-            else:
-                stats["cache_misses"] += 1
-            adapter_name = f"lora_{idx}"
-            t_ld = time.perf_counter()
-            self.pipe.load_lora_weights(lora_dir, weight_name=weight_name, adapter_name=adapter_name)
-            stats["load_sec"] += time.perf_counter() - t_ld
-            adapter_names.append(adapter_name)
-            adapter_weights.append(weight)
-
-        t_set = time.perf_counter()
-        self.pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
-        stats["load_sec"] += time.perf_counter() - t_set
-
-        t_fuse = time.perf_counter()
         try:
-            self.pipe.fuse_lora(lora_scale=1.0)
-            self.loras_fused = True
-        except Exception as exc:
-            print(f"[LunarSDXLWorker] fuse_lora skipped (continuing unfused): {exc}")
+            needed_names = {name for name, _ in normalized}
+            adapter_names: list[str] = []
+            adapter_weights: list[float] = []
+
+            for name, weight in normalized:
+                if name in self.loaded_adapter_map:
+                    # Adapter already in GPU/RAM memory -> 0.00s load!
+                    self.loaded_adapter_map.move_to_end(name)
+                    adapter_name = self.loaded_adapter_map[name]
+                    stats["cache_hits"] += 1
+                else:
+                    # Evict LRU unused adapter(s) if cache is full
+                    while len(self.loaded_adapter_map) >= max_cached_adapters:
+                        evict_key = next(
+                            (k for k in self.loaded_adapter_map.keys() if k not in needed_names),
+                            None,
+                        )
+                        if evict_key is None:
+                            break
+                        evict_adapter = self.loaded_adapter_map.pop(evict_key)
+                        try:
+                            self.pipe.delete_adapters([evict_adapter])
+                        except Exception:
+                            pass
+
+                    lora_dir, weight_name, copy_sec, _disk_hit = self._get_local_lora_source(name)
+                    stats["cache_copy_sec"] += copy_sec
+                    stats["cache_misses"] += 1
+                    self._adapter_seq += 1
+                    adapter_name = f"lora_{self._adapter_seq}"
+                    t_ld = time.perf_counter()
+                    self.pipe.load_lora_weights(lora_dir, weight_name=weight_name, adapter_name=adapter_name)
+                    stats["load_sec"] += time.perf_counter() - t_ld
+                    self.loaded_adapter_map[name] = adapter_name
+
+                adapter_names.append(adapter_name)
+                adapter_weights.append(weight)
+
+            t_set = time.perf_counter()
+            try:
+                self.pipe.enable_lora()
+            except Exception:
+                pass
+            self.pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
+            stats["load_sec"] += time.perf_counter() - t_set
+
+            t_fuse = time.perf_counter()
+            try:
+                self.pipe.fuse_lora(lora_scale=1.0)
+                self.loras_fused = True
+            except Exception as exc:
+                print(f"[LunarSDXLWorker] fuse_lora skipped (continuing unfused): {exc}")
+                self.loras_fused = False
+            stats["fuse_sec"] = time.perf_counter() - t_fuse
+            stats["fused"] = bool(self.loras_fused)
+            self.loaded_loras = normalized
+            return stats
+        except Exception as diff_exc:
+            print(f"[LunarSDXLWorker] Differential LoRA switch failed, falling back to clean reload: {diff_exc}")
+            try:
+                if self.loras_fused:
+                    self.pipe.unfuse_lora()
+            except Exception:
+                pass
             self.loras_fused = False
-        stats["fuse_sec"] = time.perf_counter() - t_fuse
-        stats["fused"] = bool(self.loras_fused)
-        self.loaded_loras = normalized
-        return stats
+            self.pipe.unload_lora_weights()
+            self.loaded_adapter_map.clear()
+            self.loaded_loras = ()
+
+            adapter_names = []
+            adapter_weights = []
+            for name, weight in normalized:
+                lora_dir, weight_name, copy_sec, _ = self._get_local_lora_source(name)
+                stats["cache_copy_sec"] += copy_sec
+                self._adapter_seq += 1
+                adapter_name = f"lora_{self._adapter_seq}"
+                t_ld = time.perf_counter()
+                self.pipe.load_lora_weights(lora_dir, weight_name=weight_name, adapter_name=adapter_name)
+                stats["load_sec"] += time.perf_counter() - t_ld
+                self.loaded_adapter_map[name] = adapter_name
+                adapter_names.append(adapter_name)
+                adapter_weights.append(weight)
+
+            t_set = time.perf_counter()
+            self.pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
+            stats["load_sec"] += time.perf_counter() - t_set
+            t_fuse = time.perf_counter()
+            try:
+                self.pipe.fuse_lora(lora_scale=1.0)
+                self.loras_fused = True
+            except Exception:
+                self.loras_fused = False
+            stats["fuse_sec"] = time.perf_counter() - t_fuse
+            stats["fused"] = bool(self.loras_fused)
+            self.loaded_loras = normalized
+            return stats
 
     def _run_pipe_chunk(
         self,
@@ -670,17 +749,24 @@ class LunarSDXLWorker:
                 unet_vae_sec_total += unet_vae_sec
                 if used_compel:
                     used_compel_any = True
+                img_fmt = str(payload.get("image_format") or "webp").strip().lower()
+                use_webp = (img_fmt != "png")
                 t_enc0 = time.perf_counter()
                 for offset, img in enumerate(out.images):
                     orig_idx = sub_indices[offset]
                     cur_seed = chunk_seeds[offset]
                     buf = io.BytesIO()
-                    img.save(buf, format="PNG")
+                    if use_webp:
+                        img.save(buf, format="WEBP", quality=94, method=4)
+                        ext = "webp"
+                    else:
+                        img.save(buf, format="PNG")
+                        ext = "png"
                     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
                     images_by_idx[orig_idx] = {
                         "base64": b64,
                         "seed": cur_seed,
-                        "filename": f"modal_{cur_seed}_{orig_idx}.png",
+                        "filename": f"modal_{cur_seed}_{orig_idx}.{ext}",
                     }
                 png_encode_sec_total += time.perf_counter() - t_enc0
             inference_sec_total += time.perf_counter() - t_i0

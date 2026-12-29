@@ -1007,33 +1007,62 @@ class ModalVisualBridge(
             val gridPreviewBmp: Bitmap? = withContext(Dispatchers.Default) {
                 composePipPreviewBitmap(response.images.map { it.pngBytes })
             }
-            val driveUploadStartNs = System.nanoTime()
-            response.images.forEachIndexed { idx, imgBytes ->
-                val prepared = chunkPrepared.getOrElse(idx) { chunkPrepared.first() }
-                val seqIdx = completedBefore + idx + 1
-                if (modalSettings.autoSaveToGallery) {
-                    val uploadedId = DriveGeneratedLibraryClient.uploadGeneratedImage(
-                        context = activity,
-                        pngBytes = imgBytes.pngBytes,
-                        prepared = prepared,
-                        width = snapshot.width,
-                        height = snapshot.height,
-                        steps = snapshot.steps,
-                        sampler = snapshot.sampler,
-                        seed = imgBytes.seed,
-                        sequenceIndex = seqIdx
-                    )
-                    if (uploadedId != null) {
-                        savedInChunk++
-                    }
-                } else {
-                    savedInChunk++
-                }
-            }
-            val driveUploadSec = kotlin.math.round(((System.nanoTime() - driveUploadStartNs) / 1_000_000_000.0) * 1000.0) / 1000.0
+            savedInChunk = response.images.size
+            val imagesToUpload = response.images.toList()
+            val preparedListCopy = chunkPrepared.toList()
+            val autoSaveFlag = modalSettings.autoSaveToGallery
+            val selectedCkptCopy = modalSettings.selectedCheckpoint
+            val responseSnapshot = response
 
-            val savedCountSnapshot = savedInChunk
+            // Offload WebP->PNG transcode + Drive upload + folder refresh to background IO
+            // so the next Modal batch fires immediately without 6s idle GPU billing!
             scope.launch(Dispatchers.IO) {
+                val driveUploadStartNs = System.nanoTime()
+                var uploadedCount = 0
+                imagesToUpload.forEachIndexed { idx, imgBytes ->
+                    val prepared = preparedListCopy.getOrElse(idx) { preparedListCopy.first() }
+                    val seqIdx = completedBefore + idx + 1
+                    if (autoSaveFlag) {
+                        val uploadBytes = ensurePngBytes(imgBytes.pngBytes)
+                        val uploadedId = runCatching {
+                            DriveGeneratedLibraryClient.uploadGeneratedImage(
+                                context = activity,
+                                pngBytes = uploadBytes,
+                                prepared = prepared,
+                                width = snapshot.width,
+                                height = snapshot.height,
+                                steps = snapshot.steps,
+                                sampler = snapshot.sampler,
+                                seed = imgBytes.seed,
+                                sequenceIndex = seqIdx
+                            )
+                        }.getOrNull()
+                        if (uploadedId != null) {
+                            uploadedCount++
+                        }
+                    } else {
+                        uploadedCount++
+                    }
+                }
+                val driveUploadSec = kotlin.math.round(((System.nanoTime() - driveUploadStartNs) / 1_000_000_000.0) * 1000.0) / 1000.0
+
+                if (uploadedCount > 0) {
+                    runCatching {
+                        val fetched = DriveGeneratedLibraryClient.fetchFolders(activity)
+                        activity.getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                            .putString(
+                                GeneratedFolderCachePolicy.KEY,
+                                GeneratedFolderCachePolicy.encode(
+                                    fetched.map { GeneratedFolderCachePolicy.Entry(it.date, it.count, it.thumbnailUrl) }
+                                )
+                            )
+                            .apply()
+                    }
+                    withContext(Dispatchers.Main) {
+                        onNotifyBuilder("generated_folders")
+                    }
+                }
+
                 val perfEntry = JSONObject().apply {
                     put("timestampMs", System.currentTimeMillis())
                     put(
@@ -1041,55 +1070,38 @@ class ModalVisualBridge(
                         java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US)
                             .format(java.util.Date())
                     )
-                    put("gpu", response.gpu)
-                    put("checkpoint", modalSettings.selectedCheckpoint)
+                    put("gpu", responseSnapshot.gpu)
+                    put("checkpoint", selectedCkptCopy)
                     put("width", snapshot.width)
                     put("height", snapshot.height)
                     put("steps", snapshot.steps)
                     put("sampler", snapshot.sampler)
-                    put("cfgScale", chunkPrepared.first().cfgScale.toDouble())
-                    put("batchSize", response.batchSize)
+                    put("cfgScale", preparedListCopy.first().cfgScale.toDouble())
+                    put("batchSize", responseSnapshot.batchSize)
                     put("chunkOffset", completedBefore)
                     put("overallTotal", overallTotal)
-                    put("savedCount", savedCountSnapshot)
-                    put("wasColdStart", response.wasColdStart)
-                    put("loraGroups", response.loraGroups)
-                    put("usedCompel", response.usedCompel)
-                    put("appliedLoras", JSONArray(response.appliedLoras))
-                    put("missingLoras", JSONArray(response.missingLoras))
+                    put("savedCount", uploadedCount)
+                    put("wasColdStart", responseSnapshot.wasColdStart)
+                    put("loraGroups", responseSnapshot.loraGroups)
+                    put("usedCompel", responseSnapshot.usedCompel)
+                    put("appliedLoras", JSONArray(responseSnapshot.appliedLoras))
+                    put("missingLoras", JSONArray(responseSnapshot.missingLoras))
                     put("elapsedSec", elapsed)
                     put("inferenceSec", infSec)
                     put("modelLoadSec", loadSec)
-                    if (response.httpRoundTripSec != null) {
-                        put("httpRoundTripSec", response.httpRoundTripSec)
+                    if (responseSnapshot.httpRoundTripSec != null) {
+                        put("httpRoundTripSec", responseSnapshot.httpRoundTripSec)
                     }
                     put("driveUploadSec", driveUploadSec)
-                    put("warmTtlSec", response.warmTtlSec)
-                    response.timingsJson?.let { rawTimings ->
+                    put("asyncDriveUpload", true)
+                    put("warmTtlSec", responseSnapshot.warmTtlSec)
+                    responseSnapshot.timingsJson?.let { rawTimings ->
                         runCatching { JSONObject(rawTimings) }.getOrNull()?.let { obj ->
                             put("serverTimings", obj)
                         }
                     }
                 }
                 ModalImageGenClient.appendPerfLogToDrive(activity, perfEntry)
-            }
-
-            if (savedInChunk > 0) {
-                // Refresh Drive date folders so `完成イラスト` immediately shows today's folder
-                runCatching {
-                    val fetched = DriveGeneratedLibraryClient.fetchFolders(activity)
-                    activity.getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
-                        .putString(
-                            GeneratedFolderCachePolicy.KEY,
-                            GeneratedFolderCachePolicy.encode(
-                                fetched.map { GeneratedFolderCachePolicy.Entry(it.date, it.count, it.thumbnailUrl) }
-                            )
-                        )
-                        .apply()
-                }
-                withContext(Dispatchers.Main) {
-                    onNotifyBuilder("generated_folders")
-                }
             }
 
             val elapsedLabel = String.format(Locale.US, "%.1fs", elapsed)
@@ -1133,6 +1145,25 @@ class ModalVisualBridge(
      * 並列生成で返ってきた 1〜4 枚の PNG から PiP プレビュー用の軽量 Bitmap を生成する。
      * 1枚なら縮小単体、2枚なら横並び、3〜4枚なら 2×2 グリッドに合成して一目で全枚数を確認できるようにする。
      */
+    private fun ensurePngBytes(rawBytes: ByteArray): ByteArray {
+        // Fast check for PNG magic header (89 50 4E 47)
+        if (rawBytes.size >= 4 &&
+            rawBytes[0] == 0x89.toByte() &&
+            rawBytes[1] == 0x50.toByte() &&
+            rawBytes[2] == 0x4E.toByte() &&
+            rawBytes[3] == 0x47.toByte()
+        ) {
+            return rawBytes
+        }
+        return runCatching {
+            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return rawBytes
+            val baos = java.io.ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+            bmp.recycle()
+            baos.toByteArray()
+        }.getOrDefault(rawBytes)
+    }
+
     private fun composePipPreviewBitmap(pngList: List<ByteArray>): Bitmap? {
         if (pngList.isEmpty()) return null
         val count = pngList.size.coerceAtMost(4)
