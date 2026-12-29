@@ -1,0 +1,42 @@
+name: Deploy Modal SDXL Worker
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "tools/modal_sd_worker.py"
+      - ".github/workflows/deploy-modal.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-modal-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-modal:
+    name: Deploy Modal Worker
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Modal CLI
+        run: python -m pip install --upgrade pip modal
+
+      - name: Deploy tools/modal_sd_worker.py to Modal
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          if [ -z "$MODAL_TOKEN_ID" ] || [ -z "$MODAL_TOKEN_SECRET" ]; then
+            echo "ERROR: MODAL_TOKEN_ID or MODAL_TOKEN_SECRET is not set in GitHub Repository Secrets."
+            exit 1
+          fi
+          python -m modal deploy tools/modal_sd_worker.py
