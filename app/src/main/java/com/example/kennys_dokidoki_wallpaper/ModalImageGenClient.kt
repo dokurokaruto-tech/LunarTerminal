@@ -270,13 +270,16 @@ object ModalImageGenClient {
         )
         val startedNs = System.nanoTime()
         runCatching {
-            val req = buildRequest(url, settings.apiToken)
+            val httpClient = buildClient(timeoutSec = settings.timeoutSeconds)
+            val req = Request.Builder()
+                .url(url)
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .applyAuth(settings.apiToken)
                 .build()
-            client(settings.timeoutSeconds).newCall(req).execute().use { res ->
+            httpClient.newCall(req).execute().use { res ->
                 val raw = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
-                    throw IllegalStateException("Modal 生成失敗 (HTTP ${res.code}): ${raw.take(200)}")
+                    throw IOException("Modal 生成失敗 (HTTP ${res.code}): ${raw.take(200).ifBlank { res.message }}")
                 }
                 val json = JSONObject(raw)
                 val parsed = ModalImageGenProtocol.parseGenerateResponseJson(json)
