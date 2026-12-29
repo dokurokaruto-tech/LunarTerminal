@@ -508,11 +508,11 @@ object ModalImageGenClient {
                     )
                 }.getOrNull()
 
-                if (existingFile != null && existingFile.id.isNotBlank()) {
+                if (existingFile != null && existingFile.fileId.isNotBlank()) {
                     runCatching {
                         val httpClient = buildClient(timeoutSec = 30)
                         val req = Request.Builder()
-                            .url("https://www.googleapis.com/drive/v3/files/${existingFile.id}?alt=media")
+                            .url("https://www.googleapis.com/drive/v3/files/${existingFile.fileId}?alt=media")
                             .get()
                             .header("Authorization", "Bearer ${session.accessToken}")
                             .build()
