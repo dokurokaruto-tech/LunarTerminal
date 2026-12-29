@@ -183,7 +183,8 @@ object ModalImageGenClient {
             seed = seed,
             checkpoint = settings.selectedCheckpoint,
             loras = settings.activeLoras,
-            batchCount = batchCount
+            batchCount = batchCount,
+            idleTimeoutSeconds = settings.idleShutdownSeconds
         )
         runCatching {
             val client = buildClient(timeoutSec = settings.timeoutSeconds)
@@ -266,7 +267,8 @@ object ModalImageGenClient {
             cfgScale = cfgScale,
             sampler = sampler,
             checkpoint = settings.selectedCheckpoint,
-            loras = settings.selectedLoras
+            loras = settings.selectedLoras,
+            idleTimeoutSeconds = settings.idleShutdownSeconds
         )
         val startedNs = System.nanoTime()
         runCatching {
@@ -326,6 +328,38 @@ object ModalImageGenClient {
      * Modal から受け取った PNG バイト列を LunarTerminal の管理フォルダ (visual/images) に保存し、
      * プロンプト・カード状態・タグを紐づけて DataManager とクラウド差分同期へ登録する。
      */
+    /** POST {baseUrl}/sleep で起動中の Modal GPU コンテナを即座に終了（課金停止）する。 */
+    suspend fun sleepGpuNow(context: Context): Result<String> = withContext(Dispatchers.IO) {
+        val settings = ModalImageGenStore.load(context)
+        if (!settings.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
+        }
+        val url = "${settings.baseUrl}/sleep"
+        runCatching {
+            val httpClient = buildClient(timeoutSec = 30)
+            val req = Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .applyAuth(settings.apiToken)
+                .build()
+            httpClient.newCall(req).execute().use { res ->
+                val raw = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    throw IOException("HTTP ${res.code}: ${raw.take(180).ifBlank { res.message }}")
+                }
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                val stopped = json?.optBoolean("stopped", true) ?: true
+                val msg = json?.optString("message", "").orEmpty().ifBlank {
+                    if (stopped) "L40S を即停止しました（課金 ¥0）。" else "生成中のため停止できませんでした。"
+                }
+                if (stopped) {
+                    ModalImageGenStore.markGpuSleptNow(context)
+                }
+                msg
+            }
+        }
+    }
+
     suspend fun saveGeneratedPngToLibrary(
         context: Context,
         pngBytes: ByteArray,

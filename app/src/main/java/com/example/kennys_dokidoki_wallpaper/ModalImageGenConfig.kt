@@ -216,7 +216,8 @@ data class ModalImageGenSettings(
     val parallelBatchSize: Int = 4,
     val batchRandomMode: ModalBatchRandomMode = ModalBatchRandomMode.EACH_RANDOM,
     val triggerMode: ModalGenTriggerMode = ModalGenTriggerMode.GACHA_TAP,
-    val localBaselineSecPerImage: Float = 18.0f
+    val localBaselineSecPerImage: Float = 18.0f,
+    val idleShutdownSeconds: Int = 60
 ) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank()
@@ -297,7 +298,8 @@ object ModalImageGenProtocol {
         seed: Long?,
         checkpoint: String,
         loras: List<ModalLoraSpec>,
-        batchCount: Int = 1
+        batchCount: Int = 1,
+        idleTimeoutSeconds: Int = 60
     ): JSONObject {
         val activeLoras = loras.filter { it.enabled && it.name.isNotBlank() }.map { it.normalized() }
         val finalPrompt = mergePromptWithLoraTriggers(prompt, activeLoras)
@@ -311,6 +313,7 @@ object ModalImageGenProtocol {
             put("cfg_scale", cfgScale.coerceIn(1.0f, 30.0f).toDouble())
             put("sampler", sampler.trim().ifEmpty { "Euler a" })
             put("batch_count", batchCount.coerceIn(1, 8))
+            put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(15, 180))
             if (seed != null && seed >= 0L) {
                 put("seed", seed)
             }
@@ -339,7 +342,8 @@ object ModalImageGenProtocol {
         cfgScale: Float,
         sampler: String,
         checkpoint: String,
-        loras: List<ModalLoraSpec>
+        loras: List<ModalLoraSpec>,
+        idleTimeoutSeconds: Int = 60
     ): JSONObject {
         val activeLoras = loras.filter { it.enabled && it.name.isNotBlank() }.map { it.normalized() }
         val safePrompts = prompts.ifEmpty { listOf("") }.take(8).map {
@@ -366,6 +370,7 @@ object ModalImageGenProtocol {
             put("cfg_scale", cfgScale.coerceIn(1.0f, 30.0f).toDouble())
             put("sampler", sampler.trim().ifEmpty { "Euler a" })
             put("batch_count", safePrompts.size)
+            put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(15, 180))
             safeSeeds.firstOrNull()?.let { put("seed", it) }
             if (checkpoint.isNotBlank()) {
                 put("checkpoint", checkpoint.trim())
@@ -482,6 +487,7 @@ object ModalImageGenStore {
     private const val KEY_TRIGGER_MODE = "modal_gen_trigger_mode"
     private const val KEY_LOCAL_BASELINE_SEC = "modal_gen_local_baseline_sec"
     private const val KEY_EFFICIENCY_STATS = "modal_gen_efficiency_stats_json"
+    private const val KEY_IDLE_SHUTDOWN_SEC = "modal_gen_idle_shutdown_sec"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -500,7 +506,8 @@ object ModalImageGenStore {
             parallelBatchSize = p.getInt(KEY_PARALLEL_BATCH_SIZE, 4).coerceIn(1, 4),
             batchRandomMode = ModalBatchRandomMode.fromPref(p.getString(KEY_BATCH_RANDOM_MODE, null)),
             triggerMode = ModalGenTriggerMode.fromPref(p.getString(KEY_TRIGGER_MODE, null)),
-            localBaselineSecPerImage = p.getFloat(KEY_LOCAL_BASELINE_SEC, 18.0f).coerceIn(2.0f, 120.0f)
+            localBaselineSecPerImage = p.getFloat(KEY_LOCAL_BASELINE_SEC, 18.0f).coerceIn(2.0f, 120.0f),
+            idleShutdownSeconds = p.getInt(KEY_IDLE_SHUTDOWN_SEC, 60).coerceIn(15, 180)
         )
     }
 
@@ -523,6 +530,7 @@ object ModalImageGenStore {
             .putString(KEY_BATCH_RANDOM_MODE, settings.batchRandomMode.prefValue)
             .putString(KEY_TRIGGER_MODE, settings.triggerMode.prefValue)
             .putFloat(KEY_LOCAL_BASELINE_SEC, settings.localBaselineSecPerImage.coerceIn(2.0f, 120.0f))
+            .putInt(KEY_IDLE_SHUTDOWN_SEC, settings.idleShutdownSeconds.coerceIn(15, 180))
             .apply()
     }
 
@@ -567,6 +575,14 @@ object ModalImageGenStore {
 
     fun resetStats(context: Context) {
         prefs(context).edit().remove(KEY_EFFICIENCY_STATS).apply()
+    }
+
+    fun markGpuSleptNow(context: Context) {
+        val cur = loadStats(context)
+        val updated = cur.copy(lastFinishedAtMs = 0L)
+        prefs(context).edit()
+            .putString(KEY_EFFICIENCY_STATS, updated.toJson().toString())
+            .apply()
     }
 
     fun getBackend(context: Context): ImageGenBackend =

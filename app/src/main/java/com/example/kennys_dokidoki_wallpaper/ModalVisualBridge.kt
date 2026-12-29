@@ -103,6 +103,7 @@ class ModalVisualBridge(
                 put("batchRandomMode", settings.batchRandomMode.prefValue)
                 put("triggerMode", settings.triggerMode.prefValue)
                 put("localBaselineSecPerImage", settings.localBaselineSecPerImage.toDouble())
+                put("idleShutdownSeconds", settings.idleShutdownSeconds)
                 put("selectedCheckpoint", settings.selectedCheckpoint)
                 put("selectedLoras", JSONArray().apply {
                     settings.selectedLoras.forEach { put(it.normalized().toJson()) }
@@ -180,6 +181,41 @@ class ModalVisualBridge(
         } catch (e: Exception) {
             Log.e(TAG, "setCloudGenMode failed", e)
             false
+        }
+    }
+
+    @JavascriptInterface
+    fun setIdleShutdownSeconds(seconds: Int): Boolean {
+        return try {
+            val cur = ModalImageGenStore.load(activity)
+            val clamped = seconds.coerceIn(15, 180)
+            ModalImageGenStore.save(activity, cur.copy(idleShutdownSeconds = clamped))
+            onNotifyModal("idle_timeout_changed")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "setIdleShutdownSeconds failed", e)
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun sleepModalGpuNow(showToast: Boolean) {
+        scope.launch {
+            val res = ModalImageGenClient.sleepGpuNow(activity)
+            onNotifyModal("gpu_slept")
+            if (showToast) {
+                withContext(Dispatchers.Main) {
+                    res.onSuccess { msg ->
+                        Toast.makeText(activity, "🧊 $msg", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            activity,
+                            "GPU停止エラー: ${err.message ?: err.javaClass.simpleName}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
         }
     }
 

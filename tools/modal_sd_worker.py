@@ -24,6 +24,7 @@ import base64
 import io
 import os
 import random
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -68,7 +69,7 @@ def _list_safetensors(directory: Path) -> list[str]:
 @app.cls(
     gpu="L40S",
     volumes={str(MODELS_ROOT): volume},
-    scaledown_window=120,
+    scaledown_window=180,
     timeout=300,
 )
 class LunarSDXLWorker:
@@ -77,6 +78,45 @@ class LunarSDXLWorker:
         self.pipe = None
         self.loaded_checkpoint: str | None = None
         self.loaded_loras: list[tuple[str, float]] = []
+        self.idle_timeout_sec: int = 60
+        self.last_activity_ts: float = time.monotonic()
+        self.is_busy: bool = False
+        self._start_idle_watchdog()
+
+    def _start_idle_watchdog(self) -> None:
+        def _loop() -> None:
+            while True:
+                time.sleep(2.0)
+                if not self.is_busy:
+                    idle_for = time.monotonic() - self.last_activity_ts
+                    if idle_for >= max(15, min(180, int(self.idle_timeout_sec))):
+                        print(f"[LunarSDXLWorker] Idle {idle_for:.1f}s >= {self.idle_timeout_sec}s -> exiting GPU container cleanly")
+                        os._exit(0)
+
+        t = threading.Thread(target=_loop, daemon=True, name="lunar-idle-watchdog")
+        t.start()
+
+    @modal.method()
+    def shutdown_now(self, force: bool = False) -> dict[str, Any]:
+        if self.is_busy and not force:
+            return {
+                "status": "busy",
+                "gpu": "L40S",
+                "stopped": False,
+                "message": "画像生成中のため、完了後に停止してください。",
+            }
+
+        def _exit_soon() -> None:
+            print("[LunarSDXLWorker] Manual sleep requested -> exiting GPU container immediately")
+            os._exit(0)
+
+        threading.Timer(0.35, _exit_soon).start()
+        return {
+            "status": "sleeping",
+            "gpu": "L40S",
+            "stopped": True,
+            "message": "GPU コンテナを即座に停止しました（課金 ¥0）。",
+        }
         CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
         LORAS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -177,6 +217,7 @@ class LunarSDXLWorker:
             "checkpoint_count": len(_list_safetensors(CHECKPOINTS_DIR)),
             "lora_count": len(_list_safetensors(LORAS_DIR)),
             "loaded_checkpoint": self.loaded_checkpoint,
+            "warm_ttl_sec": self.idle_timeout_sec,
         }
 
     @modal.method()
@@ -192,6 +233,21 @@ class LunarSDXLWorker:
     def generate(self, payload: dict[str, Any]) -> dict[str, Any]:
         import torch
 
+        raw_idle = payload.get("idle_timeout_sec")
+        if raw_idle is not None:
+            try:
+                self.idle_timeout_sec = max(15, min(180, int(raw_idle)))
+            except Exception:
+                pass
+        self.is_busy = True
+        self.last_activity_ts = time.monotonic()
+        try:
+            return self._generate_inner(payload, torch)
+        finally:
+            self.is_busy = False
+            self.last_activity_ts = time.monotonic()
+
+    def _generate_inner(self, payload: dict[str, Any], torch: Any) -> dict[str, Any]:
         t0 = time.perf_counter()
         was_cold = self.loaded_checkpoint is None
         checkpoint = self._ensure_checkpoint(payload.get("checkpoint"))
@@ -288,7 +344,7 @@ class LunarSDXLWorker:
             "inference_sec": inference_sec,
             "was_cold_start": was_cold,
             "batch_size": total_n,
-            "warm_ttl_sec": 120,
+            "warm_ttl_sec": self.idle_timeout_sec,
             "seed": seeds_list[0] if seeds_list else base_seed,
             "images": images_out,
         }
@@ -329,5 +385,43 @@ def web():
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @api.post("/sleep")
+    async def sleep_now(request: Request, authorization: str | None = Header(default=None)):
+        _verify_auth(authorization)
+        force = False
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                force = bool(body.get("force", False))
+        except Exception:
+            pass
+
+        # Never wake a sleeping GPU container just to stop it
+        try:
+            stats = worker.generate.get_current_stats()
+            if getattr(stats, "num_total_runners", 1) == 0:
+                return {
+                    "status": "already_asleep",
+                    "gpu": "L40S",
+                    "stopped": True,
+                    "message": "GPU はすでに停止中（課金 ¥0）です。",
+                }
+        except Exception:
+            pass
+
+        try:
+            return worker.shutdown_now.remote(force=force)
+        except Exception as exc:
+            # If the container exited while responding, treat as stopped cleanly
+            msg = str(exc)
+            if "terminated" in msg.lower() or "exit" in msg.lower():
+                return {
+                    "status": "sleeping",
+                    "gpu": "L40S",
+                    "stopped": True,
+                    "message": "GPU コンテナを停止しました。",
+                }
+            raise HTTPException(status_code=500, detail=msg) from exc
 
     return api
