@@ -57,15 +57,47 @@ image = (
     .pip_install(
         "fastapi[standard]>=0.115.0",
         "pydantic>=2.7.0",
-        "torch>=2.4.0",
+        "torch>=2.7.0",
         "diffusers>=0.31.0",
         "transformers>=4.44.0",
         "accelerate>=0.34.0",
         "safetensors>=0.4.5",
         "peft>=0.13.0",
-        "compel>=2.0.3",
         "Pillow>=10.4.0",
     )
+)
+
+# Isolated CUDA 13.1+ image for NVIDIA B300 (Blackwell Ultra) so standard GPUs remain untouched
+b300_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install(
+        "torch>=2.7.0",
+        extra_index_url="https://download.pytorch.org/whl/cu131",
+    )
+    .pip_install(
+        "fastapi[standard]>=0.115.0",
+        "pydantic>=2.7.0",
+        "diffusers>=0.31.0",
+        "transformers>=4.44.0",
+        "accelerate>=0.34.0",
+        "safetensors>=0.4.5",
+        "peft>=0.13.0",
+        "Pillow>=10.4.0",
+    )
+)
+
+ALL_GPU_TIERS: tuple[str, ...] = (
+    "T4",
+    "L4",
+    "A10G",
+    "L40S",
+    "A100-40GB",
+    "A100-80GB",
+    "RTX-PRO-6000",
+    "H100",
+    "H200",
+    "B200",
+    "B300",
 )
 
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
@@ -340,21 +372,45 @@ class LunarSDXLWorker:
         self._start_idle_watchdog()
 
     def _detect_gpu_profile(self) -> None:
+        self.use_fp16 = False
         try:
             import torch
             if torch.cuda.is_available():
                 name = str(torch.cuda.get_device_name(0) or "").upper()
-                if "L40" in name:
-                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "L40S", 1.95, 4
+                vram_gb = 0.0
+                try:
+                    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
+                except Exception:
+                    pass
+                if "B300" in name:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "B300", 8.99, 16
+                elif "B200" in name:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "B200", 7.49, 16
+                elif "H200" in name:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "H200", 4.99, 16
+                elif "H100" in name:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "H100", 4.29, 8
+                elif "PRO 6000" in name or "RTX PRO 6000" in name or "6000" in name:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "RTX-PRO-6000", 3.39, 8
+                elif "A100" in name:
+                    if vram_gb >= 60.0 or "80GB" in name:
+                        self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "A100-80GB", 2.69, 8
+                    else:
+                        self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "A100-40GB", 2.19, 4
+                elif "L40" in name:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "L40S", 1.99, 4
                 elif "A10" in name:
-                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "A10G", 1.10, 2
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "A10G", 0.99, 2
                 elif "L4" in name:
-                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "L4", 0.80, 2
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "L4", 0.74, 2
+                elif "T4" in name:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "T4", 0.54, 1
+                    self.use_fp16 = True
                 else:
-                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = name[:16] or "GPU", 1.95, 2
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = name[:16] or "GPU", 1.99, 2
                 print(
-                    f"[LunarSDXLWorker] Detected GPU={name} -> label={self.GPU_LABEL}, "
-                    f"rate=${self.GPU_HOURLY_USD}/h, max_parallel={self.MAX_PARALLEL_CHUNK}"
+                    f"[LunarSDXLWorker] Detected GPU={name} ({vram_gb:.1f}GB) -> label={self.GPU_LABEL}, "
+                    f"rate=${self.GPU_HOURLY_USD}/h, max_parallel={self.MAX_PARALLEL_CHUNK}, fp16={self.use_fp16}"
                 )
         except Exception as exc:
             print(f"[LunarSDXLWorker] GPU detection skipped: {exc}")
@@ -427,16 +483,22 @@ class LunarSDXLWorker:
             torch.cuda.empty_cache()
 
         ckpt_path = CHECKPOINTS_DIR / target
-        # L40S (Ada Lovelace) natively accelerates bfloat16 and eliminates SDXL FP16 VAE NaN/black-image issues
+        # Turing (T4) lacks native BF16 -> use FP16 + FP32 VAE; all Ampere/Ada/Hopper/Blackwell use BF16
+        pipe_dtype = torch.float16 if getattr(self, "use_fp16", False) else torch.bfloat16
         self.pipe = StableDiffusionXLPipeline.from_single_file(
             str(ckpt_path),
-            torch_dtype=torch.bfloat16,
+            torch_dtype=pipe_dtype,
             use_safetensors=True,
         )
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
-        self.pipe.to("cuda", dtype=torch.bfloat16)
+        self.pipe.to("cuda", dtype=pipe_dtype)
+        if pipe_dtype == torch.float16:
+            try:
+                self.pipe.vae.to(dtype=torch.float32)
+            except Exception:
+                pass
         try:
             # Optimize Conv2d layout for Full HD (1080x1920) Tensor Core throughput
             self.pipe.unet.to(memory_format=torch.channels_last)
@@ -848,10 +910,10 @@ class LunarSDXLWorker:
 
         raw_prompts = payload.get("prompts")
         if isinstance(raw_prompts, list) and len(raw_prompts) > 0:
-            prompts_list = [str(p or "").strip() for p in raw_prompts][:8]
+            prompts_list = [str(p or "").strip() for p in raw_prompts][:16]
         else:
             single_prompt = str(payload.get("prompt", "")).strip()
-            batch_count = max(1, min(8, int(payload.get("batch_count", 1))))
+            batch_count = max(1, min(16, int(payload.get("batch_count", 1))))
             prompts_list = [single_prompt] * batch_count
 
         total_n = len(prompts_list)
@@ -1015,7 +1077,7 @@ class LunarSDXLWorker:
         est_gpu_cost_usd = round(elapsed * (self.GPU_HOURLY_USD / 3600.0), 6)
         return {
             "gpu": self.GPU_LABEL,
-            "dtype": "bfloat16",
+            "dtype": "float16" if getattr(self, "use_fp16", False) else "bfloat16",
             "used_compel": used_compel_any,
             "checkpoint": checkpoint,
             "elapsed_sec": elapsed,
@@ -1050,12 +1112,29 @@ class LunarSDXLWorker:
 
 
 def _normalize_gpu_tier(raw: Any) -> str:
-    val = str(raw or "L40S").strip().upper()
-    if val == "L4":
-        return "L4"
-    if val in {"A10", "A10G"}:
-        return "A10G"
-    return "L40S"
+    val = str(raw or "L40S").strip().upper().replace(" ", "-")
+    aliases = {
+        "T4": "T4",
+        "L4": "L4",
+        "A10": "A10G",
+        "A10G": "A10G",
+        "L40S": "L40S",
+        "A100": "A100-40GB",
+        "A100-40GB": "A100-40GB",
+        "A100-40": "A100-40GB",
+        "A100-80GB": "A100-80GB",
+        "A100-80": "A100-80GB",
+        "RTX-PRO-6000": "RTX-PRO-6000",
+        "RTXPRO6000": "RTX-PRO-6000",
+        "PRO6000": "RTX-PRO-6000",
+        "H100": "H100",
+        "H100!": "H100",
+        "H200": "H200",
+        "B200": "B200",
+        "B200+": "B200",
+        "B300": "B300",
+    }
+    return aliases.get(val, "L40S")
 
 
 @app.function(
@@ -1068,9 +1147,17 @@ def web():
 
     api = FastAPI(title="LunarTerminal Modal SDXL Multi-GPU Worker")
     workers = {
+        "T4": LunarSDXLWorker.with_options(gpu="T4")(),
         "L4": LunarSDXLWorker.with_options(gpu="L4")(),
         "A10G": LunarSDXLWorker.with_options(gpu="A10G")(),
         "L40S": LunarSDXLWorker(),
+        "A100-40GB": LunarSDXLWorker.with_options(gpu="A100-40GB")(),
+        "A100-80GB": LunarSDXLWorker.with_options(gpu="A100-80GB")(),
+        "RTX-PRO-6000": LunarSDXLWorker.with_options(gpu="RTX-PRO-6000")(),
+        "H100": LunarSDXLWorker.with_options(gpu="H100")(),
+        "H200": LunarSDXLWorker.with_options(gpu="H200")(),
+        "B200": LunarSDXLWorker.with_options(gpu="B200")(),
+        "B300": LunarSDXLWorker.with_options(gpu="B300", image=b300_image)(),
     }
     active_calls_lock = threading.Lock()
     active_calls: dict[str, Any] = {}
@@ -1097,7 +1184,7 @@ def web():
         return runners > 0
 
     def _get_warm_tiers() -> list[str]:
-        return [t for t in ("L4", "A10G", "L40S") if _is_tier_warm(t)]
+        return [t for t in ALL_GPU_TIERS if _is_tier_warm(t)]
 
     def _cancel_active_call(tier: str) -> bool:
         with active_calls_lock:

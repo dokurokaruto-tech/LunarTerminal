@@ -3,6 +3,8 @@ package com.example.kennys_dokidoki_wallpaper
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
+import android.util.JsonReader
+import android.util.JsonToken
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -344,80 +346,19 @@ object ModalImageGenClient {
             activeGenerateCall = call
             try {
             call.execute().use { res ->
-                val raw = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
+                    val raw = res.body?.string().orEmpty()
                     throw IOException("Modal 生成失敗 (HTTP ${res.code}): ${raw.take(4000).ifBlank { res.message }}")
                 }
-                val json = JSONObject(raw)
-                val parsed = ModalImageGenProtocol.parseGenerateResponseJson(json)
-                if (parsed.isEmpty()) {
+                val body = res.body ?: throw IllegalStateException("Modal 応答ボディが空です。")
+                // Stream-parse JSON directly so 8x/16x Full HD batches never hold a giant JSON string in Java heap.
+                val parsedRes = JsonReader(body.charStream().buffered()).use { reader ->
+                    parseGenerateResponseStream(reader, startedNs)
+                }
+                if (parsedRes.images.isEmpty()) {
                     throw IllegalStateException("Modal 応答に画像データが含まれていません。")
                 }
-                val decoded = parsed.mapNotNull { item ->
-                    val bytes = runCatching { Base64.decode(item.base64Png, Base64.DEFAULT) }.getOrNull()
-                    if (bytes == null || bytes.isEmpty()) null else ModalGeneratedImageBytes(
-                        pngBytes = bytes,
-                        seed = item.seed,
-                        filename = item.filename
-                    )
-                }
-                if (decoded.isEmpty()) {
-                    throw IllegalStateException("Modal 画像 Base64 のデコードに失敗しました。")
-                }
-                val wallSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 1000.0) / 1000.0
-                val gpu = json.optString("gpu", "L40S").ifBlank { "L40S" }
-                val elapsed = if (json.has("elapsed_sec") && !json.isNull("elapsed_sec")) {
-                    json.optDouble("elapsed_sec", Double.NaN).takeIf { !it.isNaN() }
-                } else wallSec
-                val infSec = if (json.has("inference_sec") && !json.isNull("inference_sec")) {
-                    json.optDouble("inference_sec", Double.NaN).takeIf { !it.isNaN() }
-                } else null
-                val loadSec = if (json.has("model_load_sec") && !json.isNull("model_load_sec")) {
-                    json.optDouble("model_load_sec", Double.NaN).takeIf { !it.isNaN() }
-                } else null
-                val appliedList = mutableListOf<String>()
-                val appliedArr = json.optJSONArray("applied_loras")
-                if (appliedArr != null) {
-                    for (i in 0 until appliedArr.length()) {
-                        val obj = appliedArr.optJSONObject(i)
-                        if (obj != null) {
-                            val name = obj.optString("name", "").trim()
-                            val w = obj.optDouble("weight", 0.8)
-                            if (name.isNotEmpty()) {
-                                val shortName = name.removeSuffix(".safetensors").removeSuffix(".ckpt")
-                                appliedList.add("$shortName (${String.format(java.util.Locale.US, "%.2f", w)})")
-                            }
-                        } else {
-                            val rawName = appliedArr.optString(i, "").trim()
-                            if (rawName.isNotEmpty()) appliedList.add(rawName)
-                        }
-                    }
-                }
-                val missingList = mutableListOf<String>()
-                val missingArr = json.optJSONArray("missing_loras")
-                if (missingArr != null) {
-                    for (i in 0 until missingArr.length()) {
-                        val rawName = missingArr.optString(i, "").trim()
-                        if (rawName.isNotEmpty()) missingList.add(rawName)
-                    }
-                }
-                val timingsStr = json.optJSONObject("timings")?.toString()
-                ModalGenerateResponse(
-                    images = decoded,
-                    gpu = gpu,
-                    elapsedSec = elapsed,
-                    inferenceSec = infSec,
-                    modelLoadSec = loadSec,
-                    wasColdStart = json.optBoolean("was_cold_start", false),
-                    batchSize = json.optInt("batch_size", decoded.size),
-                    warmTtlSec = json.optInt("warm_ttl_sec", 60).coerceIn(15, 600),
-                    loraGroups = json.optInt("lora_groups", 1).coerceAtLeast(1),
-                    appliedLoras = appliedList,
-                    missingLoras = missingList,
-                    usedCompel = json.optBoolean("used_compel", false),
-                    httpRoundTripSec = wallSec,
-                    timingsJson = timingsStr
-                )
+                parsedRes
             }
             } finally {
                 if (activeGenerateCall === call) {
@@ -649,5 +590,198 @@ object ModalImageGenClient {
         }.onFailure { err ->
             Log.e(TAG, "Failed to save Modal generated PNG to library", err)
         }.getOrNull()
+    }
+
+    private fun stripDataUriPrefixLocal(raw: String): String {
+        val trimmed = raw.trim()
+        val commaIdx = trimmed.indexOf(',')
+        return if (trimmed.startsWith("data:", ignoreCase = true) && commaIdx in 1..128) {
+            trimmed.substring(commaIdx + 1).trim()
+        } else {
+            trimmed
+        }
+    }
+
+    private fun readJsonObjectToOrgJson(reader: JsonReader): JSONObject {
+        val obj = JSONObject()
+        reader.beginObject()
+        while (reader.hasNext()) {
+            val k = reader.nextName()
+            when (reader.peek()) {
+                JsonToken.NULL -> { reader.nextNull(); obj.put(k, JSONObject.NULL) }
+                JsonToken.BOOLEAN -> obj.put(k, reader.nextBoolean())
+                JsonToken.NUMBER -> {
+                    val numStr = reader.nextString()
+                    val asLong = numStr.toLongOrNull()
+                    if (asLong != null) obj.put(k, asLong) else obj.put(k, numStr.toDoubleOrNull() ?: numStr)
+                }
+                JsonToken.STRING -> obj.put(k, reader.nextString())
+                JsonToken.BEGIN_OBJECT -> obj.put(k, readJsonObjectToOrgJson(reader))
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+        return obj
+    }
+
+    private fun parseGenerateResponseStream(reader: JsonReader, startedNs: Long): ModalGenerateResponse {
+        val decoded = mutableListOf<ModalGeneratedImageBytes>()
+        var gpu = "L40S"
+        var elapsed: Double? = null
+        var infSec: Double? = null
+        var loadSec: Double? = null
+        var wasColdStart = false
+        var batchSize: Int? = null
+        var warmTtlSec = 60
+        var loraGroups = 1
+        var usedCompel = false
+        var topSeed: Long? = null
+        val appliedList = mutableListOf<String>()
+        val missingList = mutableListOf<String>()
+        var timingsStr: String? = null
+
+        reader.beginObject()
+        while (reader.hasNext()) {
+            val name = reader.nextName()
+            when (name) {
+                "gpu" -> if (reader.peek() == JsonToken.STRING) gpu = reader.nextString().ifBlank { "L40S" } else reader.skipValue()
+                "elapsed_sec" -> if (reader.peek() == JsonToken.NUMBER) elapsed = reader.nextDouble() else reader.skipValue()
+                "inference_sec" -> if (reader.peek() == JsonToken.NUMBER) infSec = reader.nextDouble() else reader.skipValue()
+                "model_load_sec" -> if (reader.peek() == JsonToken.NUMBER) loadSec = reader.nextDouble() else reader.skipValue()
+                "was_cold_start" -> if (reader.peek() == JsonToken.BOOLEAN) wasColdStart = reader.nextBoolean() else reader.skipValue()
+                "batch_size" -> if (reader.peek() == JsonToken.NUMBER) batchSize = reader.nextInt() else reader.skipValue()
+                "warm_ttl_sec" -> if (reader.peek() == JsonToken.NUMBER) warmTtlSec = reader.nextInt().coerceIn(15, 600) else reader.skipValue()
+                "lora_groups" -> if (reader.peek() == JsonToken.NUMBER) loraGroups = reader.nextInt().coerceAtLeast(1) else reader.skipValue()
+                "used_compel" -> if (reader.peek() == JsonToken.BOOLEAN) usedCompel = reader.nextBoolean() else reader.skipValue()
+                "seed" -> if (reader.peek() == JsonToken.NUMBER) topSeed = reader.nextLong() else reader.skipValue()
+                "timings" -> if (reader.peek() == JsonToken.BEGIN_OBJECT) timingsStr = readJsonObjectToOrgJson(reader).toString() else reader.skipValue()
+                "applied_loras" -> {
+                    if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            when (reader.peek()) {
+                                JsonToken.BEGIN_OBJECT -> {
+                                    var lName = ""
+                                    var lWeight = 0.8
+                                    reader.beginObject()
+                                    while (reader.hasNext()) {
+                                        when (reader.nextName()) {
+                                            "name" -> if (reader.peek() == JsonToken.STRING) lName = reader.nextString().trim() else reader.skipValue()
+                                            "weight" -> if (reader.peek() == JsonToken.NUMBER) lWeight = reader.nextDouble() else reader.skipValue()
+                                            else -> reader.skipValue()
+                                        }
+                                    }
+                                    reader.endObject()
+                                    if (lName.isNotEmpty()) {
+                                        val shortName = lName.removeSuffix(".safetensors").removeSuffix(".ckpt")
+                                        appliedList.add("$shortName (${String.format(java.util.Locale.US, "%.2f", lWeight)})")
+                                    }
+                                }
+                                JsonToken.STRING -> {
+                                    val rawName = reader.nextString().trim()
+                                    if (rawName.isNotEmpty()) appliedList.add(rawName)
+                                }
+                                else -> reader.skipValue()
+                            }
+                        }
+                        reader.endArray()
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+                "missing_loras" -> {
+                    if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            if (reader.peek() == JsonToken.STRING) {
+                                val rawName = reader.nextString().trim()
+                                if (rawName.isNotEmpty()) missingList.add(rawName)
+                            } else {
+                                reader.skipValue()
+                            }
+                        }
+                        reader.endArray()
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+                "images" -> {
+                    if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            when (reader.peek()) {
+                                JsonToken.STRING -> {
+                                    val cleaned = stripDataUriPrefixLocal(reader.nextString())
+                                    val bytes = runCatching { Base64.decode(cleaned, Base64.DEFAULT) }.getOrNull()
+                                    if (bytes != null && bytes.isNotEmpty()) {
+                                        decoded.add(ModalGeneratedImageBytes(pngBytes = bytes, seed = topSeed, filename = null))
+                                    }
+                                }
+                                JsonToken.BEGIN_OBJECT -> {
+                                    var imgBytes: ByteArray? = null
+                                    var imgSeed: Long? = null
+                                    var imgFilename: String? = null
+                                    reader.beginObject()
+                                    while (reader.hasNext()) {
+                                        when (reader.nextName()) {
+                                            "base64", "image_base64" -> {
+                                                if (reader.peek() == JsonToken.STRING) {
+                                                    val cleaned = stripDataUriPrefixLocal(reader.nextString())
+                                                    val bytes = runCatching { Base64.decode(cleaned, Base64.DEFAULT) }.getOrNull()
+                                                    if (bytes != null && bytes.isNotEmpty()) imgBytes = bytes
+                                                } else {
+                                                    reader.skipValue()
+                                                }
+                                            }
+                                            "seed" -> if (reader.peek() == JsonToken.NUMBER) imgSeed = reader.nextLong() else reader.skipValue()
+                                            "filename" -> if (reader.peek() == JsonToken.STRING) imgFilename = reader.nextString().ifBlank { null } else reader.skipValue()
+                                            else -> reader.skipValue()
+                                        }
+                                    }
+                                    reader.endObject()
+                                    imgBytes?.let { b ->
+                                        decoded.add(ModalGeneratedImageBytes(pngBytes = b, seed = imgSeed ?: topSeed, filename = imgFilename))
+                                    }
+                                }
+                                else -> reader.skipValue()
+                            }
+                        }
+                        reader.endArray()
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+                "image_base64", "base64" -> {
+                    if (reader.peek() == JsonToken.STRING && decoded.isEmpty()) {
+                        val cleaned = stripDataUriPrefixLocal(reader.nextString())
+                        val bytes = runCatching { Base64.decode(cleaned, Base64.DEFAULT) }.getOrNull()
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            decoded.add(ModalGeneratedImageBytes(pngBytes = bytes, seed = topSeed, filename = null))
+                        }
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+        val wallSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 1000.0) / 1000.0
+        return ModalGenerateResponse(
+            images = decoded,
+            gpu = gpu,
+            elapsedSec = elapsed ?: wallSec,
+            inferenceSec = infSec,
+            modelLoadSec = loadSec,
+            wasColdStart = wasColdStart,
+            batchSize = batchSize ?: decoded.size,
+            warmTtlSec = warmTtlSec,
+            loraGroups = loraGroups,
+            appliedLoras = appliedList,
+            missingLoras = missingList,
+            usedCompel = usedCompel,
+            httpRoundTripSec = wallSec,
+            timingsJson = timingsStr
+        )
     }
 }

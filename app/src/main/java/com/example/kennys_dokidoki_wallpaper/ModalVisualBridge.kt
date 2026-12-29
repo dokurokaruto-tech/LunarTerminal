@@ -213,7 +213,7 @@ class ModalVisualBridge(
         return try {
             val cur = ModalImageGenStore.load(activity)
             val updated = cur.copy(
-                parallelBatchSize = parallelBatchSize.coerceIn(1, 4),
+                parallelBatchSize = parallelBatchSize.coerceIn(1, 16),
                 batchRandomMode = ModalBatchRandomMode.fromPref(randomModePref),
                 triggerMode = ModalGenTriggerMode.fromPref(triggerModePref)
             )
@@ -246,7 +246,7 @@ class ModalVisualBridge(
                 onNotifyModal("gpu_tier_unchanged")
                 return true
             }
-            val adjustedParallel = cur.parallelBatchSize.coerceAtMost(target.maxSafeParallel).coerceIn(1, 4)
+            val adjustedParallel = cur.parallelBatchSize.coerceAtMost(target.maxSafeParallel).coerceIn(1, 16)
             ModalImageGenStore.save(
                 activity,
                 cur.copy(
@@ -621,7 +621,7 @@ class ModalVisualBridge(
             return JSONObject().put("ok", false).put("reason", "no_cards").toString()
         }
 
-        val batchSize = settings.parallelBatchSize.coerceIn(1, 4)
+        val batchSize = settings.parallelBatchSize.coerceIn(1, 16)
         val snapshot = buildCurrentBuilderSnapshot(batchSize)
         val (preparedList, seedsList) = buildPreparedForParallelBatch(
             snapshot = snapshot,
@@ -712,7 +712,7 @@ class ModalVisualBridge(
         count: Int,
         randomMode: ModalBatchRandomMode
     ): Pair<List<GeneratedImageTagBinding.PreparedImage>, List<Long?>> {
-        val safeCount = count.coerceIn(1, 4)
+        val safeCount = count.coerceIn(1, 16)
         return if (randomMode == ModalBatchRandomMode.SAME_DRAW && safeCount > 1) {
             val single = GeneratedImageTagBinding.buildPreparedImages(
                 snapshot.copy(batchCount = 1),
@@ -830,7 +830,7 @@ class ModalVisualBridge(
             return
         }
 
-        val chunkSize = modalSettings.parallelBatchSize.coerceIn(1, 4)
+        val chunkSize = modalSettings.parallelBatchSize.coerceIn(1, 16)
         val effectivePrepared = if (modalSettings.batchRandomMode == ModalBatchRandomMode.SAME_DRAW && preparedImages.isNotEmpty()) {
             // Apply SAME_DRAW per parallel chunk so each 4-image chunk draws 1 fresh combination at full parallel speed
             preparedImages.chunked(chunkSize).flatMap { chunk ->

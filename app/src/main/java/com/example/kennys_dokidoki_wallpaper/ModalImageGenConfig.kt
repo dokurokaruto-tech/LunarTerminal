@@ -19,15 +19,30 @@ enum class ModalGpuTier(
     val usdPerSec: Double,
     val hourlyHint: String
 ) {
-    L4("L4", "L4 (節約・24GB)", "L4", 24, 2, 0.80 / 3600.0, "約$0.80/h"),
-    A10G("A10G", "A10G (中間・24GB)", "A10G", 24, 2, 1.10 / 3600.0, "約$1.10/h"),
-    L40S("L40S", "L40S (爆速・48GB)", "L40S", 48, 4, 1.95 / 3600.0, "約$1.95/h");
+    T4("T4", "T4 (16GB・最安)", "T4", 16, 1, 0.000150, "約$0.54/h"),
+    L4("L4", "L4 (24GB・節約)", "L4", 24, 2, 0.000206, "約$0.74/h"),
+    A10G("A10G", "A10G (24GB・定番)", "A10G", 24, 2, 0.000275, "約$0.99/h"),
+    L40S("L40S", "L40S (48GB・標準)", "L40S", 48, 4, 0.000553, "約$1.99/h"),
+    A100_40GB("A100-40GB", "A100 40GB", "A100-40", 40, 4, 0.000608, "約$2.19/h"),
+    A100_80GB("A100-80GB", "A100 80GB", "A100-80", 80, 8, 0.000747, "約$2.69/h"),
+    RTX_PRO_6000("RTX-PRO-6000", "RTX PRO 6000 (96GB)", "PRO6000", 96, 8, 0.000942, "約$3.39/h"),
+    H100("H100", "H100 SXM5 (80GB)", "H100", 80, 8, 0.001192, "約$4.29/h"),
+    H200("H200", "H200 SXM (141GB)", "H200", 141, 16, 0.001386, "約$4.99/h"),
+    B200("B200", "B200 (192GB・爆速)", "B200", 192, 16, 0.002081, "約$7.49/h"),
+    B300("B300", "B300 Ultra (288GB)", "B300", 288, 16, 0.002497, "約$8.99/h");
 
     companion object {
         fun fromApi(raw: String?): ModalGpuTier {
-            val cleaned = raw?.trim()?.uppercase() ?: return L40S
-            if (cleaned == "A10") return A10G
-            return entries.firstOrNull { it.apiValue.equals(cleaned, ignoreCase = true) } ?: L40S
+            val cleaned = raw?.trim()?.uppercase()?.replace(" ", "-") ?: return L40S
+            return when (cleaned) {
+                "A10" -> A10G
+                "A100", "A100-40" -> A100_40GB
+                "A100-80" -> A100_80GB
+                "RTXPRO6000", "PRO6000" -> RTX_PRO_6000
+                "H100!" -> H100
+                "B200+" -> B200
+                else -> entries.firstOrNull { it.apiValue.equals(cleaned, ignoreCase = true) } ?: L40S
+            }
         }
     }
 }
@@ -343,7 +358,7 @@ object ModalImageGenProtocol {
             put("steps", steps.coerceIn(1, 100))
             put("cfg_scale", cfgScale.coerceIn(1.0f, 30.0f).toDouble())
             put("sampler", sampler.trim().ifEmpty { "Euler a" })
-            put("batch_count", batchCount.coerceIn(1, 8))
+            put("batch_count", batchCount.coerceIn(1, 16))
             put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(15, 180))
             put("gpu", gpuTier.apiValue)
             if (seed != null && seed >= 0L) {
@@ -379,7 +394,7 @@ object ModalImageGenProtocol {
         gpuTier: ModalGpuTier = ModalGpuTier.L40S
     ): JSONObject {
         val activeLoras = loras.filter { it.enabled && it.name.isNotBlank() }.map { it.normalized() }
-        val safePrompts = prompts.ifEmpty { listOf("") }.take(8).map {
+        val safePrompts = prompts.ifEmpty { listOf("") }.take(16).map {
             mergePromptWithLoraTriggers(it, activeLoras)
         }
         val safeNegs = safePrompts.indices.map { i ->
@@ -538,7 +553,7 @@ object ModalImageGenStore {
             timeoutSeconds = p.getInt(KEY_TIMEOUT_SEC, ModalImageGenSettings.DEFAULT_TIMEOUT_SECONDS)
                 .coerceIn(ModalImageGenSettings.MIN_TIMEOUT_SECONDS, ModalImageGenSettings.MAX_TIMEOUT_SECONDS),
             autoSaveToGallery = p.getBoolean(KEY_AUTO_SAVE, true),
-            parallelBatchSize = p.getInt(KEY_PARALLEL_BATCH_SIZE, 4).coerceIn(1, 4),
+            parallelBatchSize = p.getInt(KEY_PARALLEL_BATCH_SIZE, 4).coerceIn(1, 16),
             batchRandomMode = ModalBatchRandomMode.fromPref(p.getString(KEY_BATCH_RANDOM_MODE, null)),
             triggerMode = ModalGenTriggerMode.fromPref(p.getString(KEY_TRIGGER_MODE, null)),
             localBaselineSecPerImage = p.getFloat(KEY_LOCAL_BASELINE_SEC, 18.0f).coerceIn(2.0f, 120.0f),
@@ -562,7 +577,7 @@ object ModalImageGenStore {
                 )
             )
             .putBoolean(KEY_AUTO_SAVE, settings.autoSaveToGallery)
-            .putInt(KEY_PARALLEL_BATCH_SIZE, settings.parallelBatchSize.coerceIn(1, 4))
+            .putInt(KEY_PARALLEL_BATCH_SIZE, settings.parallelBatchSize.coerceIn(1, 16))
             .putString(KEY_BATCH_RANDOM_MODE, settings.batchRandomMode.prefValue)
             .putString(KEY_TRIGGER_MODE, settings.triggerMode.prefValue)
             .putFloat(KEY_LOCAL_BASELINE_SEC, settings.localBaselineSecPerImage.coerceIn(2.0f, 120.0f))
