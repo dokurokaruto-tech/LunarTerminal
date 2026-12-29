@@ -16,6 +16,8 @@ Endpoints (matching LunarTerminal ModalImageGenClient.kt):
     GET  /health   -> GPU & model/LoRA counts
     GET  /models   -> Lists /models/checkpoints/*.safetensors and /models/loras/*.safetensors
     POST /generate -> Generates PNG(s) with dynamic checkpoint + multi-LoRA loading
+                      (supports both explicit `loras` stack and inline `<lora:name:weight>` tags)
+    POST /sleep    -> Immediately shuts down a warm GPU container without waking a sleeping one
 """
 
 from __future__ import annotations
@@ -24,8 +26,10 @@ import base64
 import io
 import os
 import random
+import re
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +40,11 @@ VOLUME_NAME = "lunar-sd-models"
 MODELS_ROOT = Path("/models")
 CHECKPOINTS_DIR = MODELS_ROOT / "checkpoints"
 LORAS_DIR = MODELS_ROOT / "loras"
+
+INLINE_LORA_RE = re.compile(
+    r"<\s*(?:lora|lyco)\s*:([^:>]+?)(?::([^:>]+?))?(?::[^>]*)?\s*>",
+    re.IGNORECASE,
+)
 
 image = (
     modal.Image.debian_slim(python_version="3.11")
@@ -66,6 +75,98 @@ def _list_safetensors(directory: Path) -> list[str]:
     )
 
 
+def _normalize_lora_key(text: str) -> str:
+    return re.sub(r"[\s_\-]+", "", text.strip().lower())
+
+
+def _build_lora_lookup(available_loras: list[str]) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    exact_lower: dict[str, str] = {}
+    stem_lower: dict[str, str] = {}
+    fuzzy: dict[str, str] = {}
+    for fname in available_loras:
+        lower = fname.lower()
+        stem = Path(fname).stem.lower()
+        exact_lower[lower] = fname
+        stem_lower.setdefault(stem, fname)
+        fuzzy.setdefault(_normalize_lora_key(stem), fname)
+    return exact_lower, stem_lower, fuzzy
+
+
+def _resolve_lora_filename(
+    raw_name: str,
+    available_loras: list[str],
+    lookup: tuple[dict[str, str], dict[str, str], dict[str, str]] | None = None,
+) -> str | None:
+    cleaned = raw_name.strip().replace("\\", "/")
+    if not cleaned:
+        return None
+    if cleaned in available_loras:
+        return cleaned
+
+    basename = cleaned.rsplit("/", 1)[-1].strip()
+    if basename in available_loras:
+        return basename
+
+    exact_lower, stem_lower, fuzzy = lookup if lookup is not None else _build_lora_lookup(available_loras)
+    low = basename.lower()
+    if low in exact_lower:
+        return exact_lower[low]
+
+    stem = Path(basename).stem.lower() if Path(basename).suffix.lower() in {".safetensors", ".ckpt"} else low
+    if stem in stem_lower:
+        return stem_lower[stem]
+
+    norm = _normalize_lora_key(stem)
+    if norm in fuzzy:
+        return fuzzy[norm]
+    return None
+
+
+def _extract_inline_loras(prompt: str) -> tuple[str, list[tuple[str, float]]]:
+    """
+    Parse WebUI/Forge style `<lora:name:weight>` (and `<lyco:name:weight>`) tags from a prompt.
+    Returns `(cleaned_prompt, [(raw_name, clamped_weight), ...])`.
+    """
+    if not prompt or "<" not in prompt:
+        return prompt.strip(), []
+
+    found: list[tuple[str, float]] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        raw_name = (match.group(1) or "").strip()
+        raw_weight = (match.group(2) or "").strip()
+        if raw_name:
+            weight = 1.0
+            if raw_weight:
+                try:
+                    weight = float(raw_weight)
+                except ValueError:
+                    weight = 1.0
+            weight = max(0.05, min(2.0, round(weight, 4)))
+            found.append((raw_name, weight))
+        return " "
+
+    cleaned = INLINE_LORA_RE.sub(_collect, prompt)
+    # Tidy leftover empty commas / excess spaces after removing <lora:...> tags
+    cleaned = re.sub(r"\s*,\s*(?:,\s*)+", ", ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = cleaned.strip(" ,\t\r\n")
+    return cleaned, found
+
+
+def _merge_lora_specs(
+    base_stack: list[tuple[str, float]],
+    inline_resolved: list[tuple[str, float]],
+) -> tuple[tuple[str, float], ...]:
+    merged: OrderedDict[str, float] = OrderedDict()
+    for name, weight in base_stack:
+        merged[name] = weight
+    for name, weight in inline_resolved:
+        # Inline prompt card LoRA overrides weight if the same LoRA is already in stack
+        merged[name] = weight
+    return tuple((k, round(v, 4)) for k, v in merged.items())
+
+
 @app.cls(
     gpu="L40S",
     volumes={str(MODELS_ROOT): volume},
@@ -75,9 +176,11 @@ def _list_safetensors(directory: Path) -> list[str]:
 class LunarSDXLWorker:
     @modal.enter()
     def setup(self) -> None:
+        CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
+        LORAS_DIR.mkdir(parents=True, exist_ok=True)
         self.pipe = None
         self.loaded_checkpoint: str | None = None
-        self.loaded_loras: list[tuple[str, float]] = []
+        self.loaded_loras: tuple[tuple[str, float], ...] = ()
         self.idle_timeout_sec: int = 60
         self.last_activity_ts: float = time.monotonic()
         self.is_busy: bool = False
@@ -90,7 +193,10 @@ class LunarSDXLWorker:
                 if not self.is_busy:
                     idle_for = time.monotonic() - self.last_activity_ts
                     if idle_for >= max(15, min(180, int(self.idle_timeout_sec))):
-                        print(f"[LunarSDXLWorker] Idle {idle_for:.1f}s >= {self.idle_timeout_sec}s -> exiting GPU container cleanly")
+                        print(
+                            f"[LunarSDXLWorker] Idle {idle_for:.1f}s >= {self.idle_timeout_sec}s "
+                            "-> exiting GPU container cleanly"
+                        )
                         os._exit(0)
 
         t = threading.Thread(target=_loop, daemon=True, name="lunar-idle-watchdog")
@@ -117,8 +223,6 @@ class LunarSDXLWorker:
             "stopped": True,
             "message": "GPU コンテナを即座に停止しました（課金 ¥0）。",
         }
-        CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
-        LORAS_DIR.mkdir(parents=True, exist_ok=True)
 
     def _ensure_checkpoint(self, checkpoint_name: str | None) -> str:
         import torch
@@ -151,7 +255,7 @@ class LunarSDXLWorker:
         )
         self.pipe.to("cuda")
         self.loaded_checkpoint = target
-        self.loaded_loras = []
+        self.loaded_loras = ()
         return target
 
     def _apply_sampler(self, sampler_name: str) -> None:
@@ -175,21 +279,13 @@ class LunarSDXLWorker:
         else:
             self.pipe.scheduler = EulerDiscreteScheduler.from_config(cfg)
 
-    def _sync_loras(self, requested_loras: list[dict[str, Any]]) -> None:
-        normalized: list[tuple[str, float]] = []
-        for item in requested_loras:
-            name = str(item.get("name", "")).strip()
-            if not name:
-                continue
-            weight = float(item.get("weight", 0.8))
-            normalized.append((name, max(0.05, min(2.0, weight))))
-
+    def _sync_loras_tuple(self, normalized: tuple[tuple[str, float], ...]) -> None:
         if normalized == self.loaded_loras:
             return
 
         if self.loaded_loras:
             self.pipe.unload_lora_weights()
-            self.loaded_loras = []
+            self.loaded_loras = ()
 
         if not normalized:
             return
@@ -252,9 +348,23 @@ class LunarSDXLWorker:
         was_cold = self.loaded_checkpoint is None
         checkpoint = self._ensure_checkpoint(payload.get("checkpoint"))
         self._apply_sampler(str(payload.get("sampler", "Euler a")))
-        self._sync_loras(payload.get("loras") or [])
-        t_ready = time.perf_counter()
-        model_load_sec = round(t_ready - t0, 3)
+        available_loras = _list_safetensors(LORAS_DIR)
+        lora_lookup = _build_lora_lookup(available_loras)
+
+        # Resolve explicit LoRA stack from UI (if any)
+        base_stack: list[tuple[str, float]] = []
+        for item in payload.get("loras") or []:
+            raw_name = str(item.get("name", "")).strip()
+            if not raw_name:
+                continue
+            resolved = _resolve_lora_filename(raw_name, available_loras, lora_lookup)
+            if not resolved:
+                raise FileNotFoundError(f"LoRA not found in Volume: {raw_name}")
+            weight = max(0.05, min(2.0, round(float(item.get("weight", 0.8)), 4)))
+            base_stack.append((resolved, weight))
+
+        t_ckpt_ready = time.perf_counter()
+        model_load_sec_total = t_ckpt_ready - t0
 
         width = max(256, min(2048, int(payload.get("width", 1024))))
         height = max(256, min(2048, int(payload.get("height", 1024))))
@@ -278,13 +388,20 @@ class LunarSDXLWorker:
         raw_negs = payload.get("negative_prompts")
         fallback_neg = str(payload.get("negative_prompt", "")).strip()
         if isinstance(raw_negs, list) and len(raw_negs) > 0:
-            negs_list = [str(raw_negs[i] if i < len(raw_negs) else fallback_neg).strip() for i in range(total_n)]
+            negs_list = [
+                str(raw_negs[i] if i < len(raw_negs) else fallback_neg).strip()
+                for i in range(total_n)
+            ]
         else:
             negs_list = [fallback_neg] * total_n
 
         raw_seeds = payload.get("seeds")
         raw_seed = payload.get("seed")
-        base_seed = int(raw_seed) if raw_seed is not None and int(raw_seed) >= 0 else random.randint(1, 2**31 - 1)
+        base_seed = (
+            int(raw_seed)
+            if raw_seed is not None and int(raw_seed) >= 0
+            else random.randint(1, 2**31 - 1)
+        )
         seeds_list: list[int] = []
         for idx in range(total_n):
             chosen = None
@@ -299,51 +416,91 @@ class LunarSDXLWorker:
                 chosen = base_seed + idx
             seeds_list.append(chosen)
 
-        # Run true VRAM-48GB parallel inference in chunks of up to 4 images per GPU forward pass
-        images_out: list[dict[str, Any]] = []
-        t_inf0 = time.perf_counter()
+        # Extract inline `<lora:name:weight>` per prompt and group items by effective LoRA signature
+        cleaned_prompts: list[str] = []
+        missing_inline_loras: list[str] = []
+        applied_lora_names: OrderedDict[str, float] = OrderedDict()
+        groups: OrderedDict[tuple[tuple[str, float], ...], list[int]] = OrderedDict()
+
+        for idx, raw_p in enumerate(prompts_list):
+            cleaned_p, inline_tags = _extract_inline_loras(raw_p)
+            cleaned_prompts.append(cleaned_p)
+            inline_resolved: list[tuple[str, float]] = []
+            for raw_lora_name, weight in inline_tags:
+                resolved = _resolve_lora_filename(raw_lora_name, available_loras, lora_lookup)
+                if resolved:
+                    inline_resolved.append((resolved, weight))
+                else:
+                    if raw_lora_name not in missing_inline_loras:
+                        missing_inline_loras.append(raw_lora_name)
+                    print(
+                        f"[LunarSDXLWorker] Inline LoRA not found in Volume (skipped): {raw_lora_name}"
+                    )
+            lora_sig = _merge_lora_specs(base_stack, inline_resolved)
+            for lname, lweight in lora_sig:
+                applied_lora_names[lname] = lweight
+            groups.setdefault(lora_sig, []).append(idx)
+
+        # Process the already-loaded LoRA group first to avoid an unnecessary swap
+        ordered_group_keys = list(groups.keys())
+        if self.loaded_loras in groups and len(ordered_group_keys) > 1:
+            ordered_group_keys.remove(self.loaded_loras)
+            ordered_group_keys.insert(0, self.loaded_loras)
+
+        # Run true VRAM-48GB parallel inference per LoRA group in chunks of up to 4 images
+        images_by_idx: list[dict[str, Any] | None] = [None] * total_n
+        inference_sec_total = 0.0
         max_parallel_chunk = 4
-        for start in range(0, total_n, max_parallel_chunk):
-            end = min(total_n, start + max_parallel_chunk)
-            chunk_prompts = prompts_list[start:end]
-            chunk_negs = negs_list[start:end]
-            chunk_seeds = seeds_list[start:end]
-            generators = [torch.Generator(device="cuda").manual_seed(s) for s in chunk_seeds]
-            has_any_neg = any(bool(n) for n in chunk_negs)
-            out = self.pipe(
-                prompt=chunk_prompts,
-                negative_prompt=chunk_negs if has_any_neg else None,
-                width=width,
-                height=height,
-                num_inference_steps=steps,
-                guidance_scale=cfg_scale,
-                generator=generators,
-            )
-            for offset, img in enumerate(out.images):
-                cur_idx = start + offset
-                cur_seed = chunk_seeds[offset]
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                images_out.append(
-                    {
+
+        for lora_sig in ordered_group_keys:
+            t_l0 = time.perf_counter()
+            self._sync_loras_tuple(lora_sig)
+            model_load_sec_total += time.perf_counter() - t_l0
+
+            group_indices = groups[lora_sig]
+            t_i0 = time.perf_counter()
+            for start in range(0, len(group_indices), max_parallel_chunk):
+                sub_indices = group_indices[start : start + max_parallel_chunk]
+                chunk_prompts = [cleaned_prompts[i] for i in sub_indices]
+                chunk_negs = [negs_list[i] for i in sub_indices]
+                chunk_seeds = [seeds_list[i] for i in sub_indices]
+                generators = [torch.Generator(device="cuda").manual_seed(s) for s in chunk_seeds]
+                has_any_neg = any(bool(n) for n in chunk_negs)
+                out = self.pipe(
+                    prompt=chunk_prompts,
+                    negative_prompt=chunk_negs if has_any_neg else None,
+                    width=width,
+                    height=height,
+                    num_inference_steps=steps,
+                    guidance_scale=cfg_scale,
+                    generator=generators,
+                )
+                for offset, img in enumerate(out.images):
+                    orig_idx = sub_indices[offset]
+                    cur_seed = chunk_seeds[offset]
+                    buf = io.BytesIO()
+                    img.save(buf, format="PNG")
+                    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                    images_by_idx[orig_idx] = {
                         "base64": b64,
                         "seed": cur_seed,
-                        "filename": f"modal_{cur_seed}_{cur_idx}.png",
+                        "filename": f"modal_{cur_seed}_{orig_idx}.png",
                     }
-                )
+            inference_sec_total += time.perf_counter() - t_i0
 
-        t_inf1 = time.perf_counter()
-        inference_sec = round(t_inf1 - t_inf0, 3)
-        elapsed = round(t_inf1 - t0, 3)
+        images_out = [item for item in images_by_idx if item is not None]
+        elapsed = round(time.perf_counter() - t0, 3)
         return {
             "gpu": "L40S",
             "checkpoint": checkpoint,
             "elapsed_sec": elapsed,
-            "model_load_sec": model_load_sec,
-            "inference_sec": inference_sec,
+            "model_load_sec": round(model_load_sec_total, 3),
+            "inference_sec": round(inference_sec_total, 3),
             "was_cold_start": was_cold,
             "batch_size": total_n,
+            "lora_groups": len(ordered_group_keys),
+            "applied_loras": [{"name": k, "weight": v} for k, v in applied_lora_names.items()],
+            "missing_loras": missing_inline_loras,
             "warm_ttl_sec": self.idle_timeout_sec,
             "seed": seeds_list[0] if seeds_list else base_seed,
             "images": images_out,
