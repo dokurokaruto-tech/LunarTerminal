@@ -30,6 +30,7 @@ import shutil
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -434,7 +435,14 @@ class LunarSDXLWorker:
         )
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
         self.pipe.to("cuda", dtype=torch.bfloat16)
+        try:
+            # Optimize Conv2d layout for Full HD (1080x1920) Tensor Core throughput
+            self.pipe.unet.to(memory_format=torch.channels_last)
+            self.pipe.vae.to(memory_format=torch.channels_last)
+        except Exception as exc:
+            print(f"[LunarSDXLWorker] channels_last skipped: {exc}")
         try:
             self.pipe.enable_vae_slicing()
         except Exception:
@@ -443,20 +451,7 @@ class LunarSDXLWorker:
         self.loaded_loras = ()
         self.loaded_adapter_map.clear()
         self.loras_fused = False
-
-        try:
-            from compel import Compel, ReturnedEmbeddingsType
-
-            self.compel = Compel(
-                tokenizer=[self.pipe.tokenizer, self.pipe.tokenizer_2],
-                text_encoder=[self.pipe.text_encoder, self.pipe.text_encoder_2],
-                returned_embeddings_type=ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED,
-                requires_pooled=[False, True],
-                truncate_long_prompts=False,
-            )
-        except Exception as exc:
-            print(f"[LunarSDXLWorker] Compel init skipped (fallback to standard prompt): {exc}")
-            self.compel = None
+        self.compel = None
 
         return target
 
@@ -481,24 +476,45 @@ class LunarSDXLWorker:
         else:
             self.pipe.scheduler = EulerDiscreteScheduler.from_config(cfg)
 
+    def _get_lora_lock(self, name: str) -> threading.Lock:
+        guard = getattr(self, "_lora_locks_guard", None)
+        if guard is None:
+            guard = threading.Lock()
+            self._lora_locks_guard = guard
+            self._lora_copy_locks: dict[str, threading.Lock] = {}
+        with guard:
+            lock = self._lora_copy_locks.get(name)
+            if lock is None:
+                lock = threading.Lock()
+                self._lora_copy_locks[name] = lock
+            return lock
+
     def _get_local_lora_source(self, name: str) -> tuple[str, str, float, bool]:
-        """Copy LoRA .safetensors from Network Volume to local container NVMe once for fast reload."""
+        """Thread-safe copy of LoRA .safetensors from Network Volume to local container NVMe."""
         vol_path = LORAS_DIR / name
         if not vol_path.is_file():
             raise FileNotFoundError(f"LoRA not found in Volume: {name}")
+        lock = self._get_lora_lock(name)
+        t_wait = time.perf_counter()
+        with lock:
+            try:
+                local_path = LORA_LOCAL_CACHE_DIR / name
+                if not local_path.is_file() or local_path.stat().st_size != vol_path.stat().st_size:
+                    local_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = local_path.with_suffix(f"{local_path.suffix}.{threading.get_ident()}.tmp")
+                    shutil.copyfile(vol_path, tmp_path)
+                    tmp_path.replace(local_path)
+                    return str(LORA_LOCAL_CACHE_DIR), name, time.perf_counter() - t_wait, False
+                return str(LORA_LOCAL_CACHE_DIR), name, time.perf_counter() - t_wait, True
+            except Exception as exc:
+                print(f"[LunarSDXLWorker] Local LoRA cache skipped for {name}: {exc}")
+                return str(LORAS_DIR), name, 0.0, False
+
+    def _prefetch_lora_silent(self, name: str) -> None:
         try:
-            local_path = LORA_LOCAL_CACHE_DIR / name
-            if not local_path.is_file() or local_path.stat().st_size != vol_path.stat().st_size:
-                t_cp = time.perf_counter()
-                local_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path = local_path.with_suffix(local_path.suffix + ".tmp")
-                shutil.copy2(vol_path, tmp_path)
-                tmp_path.replace(local_path)
-                return str(LORA_LOCAL_CACHE_DIR), name, time.perf_counter() - t_cp, False
-            return str(LORA_LOCAL_CACHE_DIR), name, 0.0, True
-        except Exception as exc:
-            print(f"[LunarSDXLWorker] Local LoRA cache skipped for {name}: {exc}")
-            return str(LORAS_DIR), name, 0.0, False
+            self._get_local_lora_source(name)
+        except Exception:
+            pass
 
     def _sync_loras_tuple(self, normalized: tuple[tuple[str, float], ...]) -> dict[str, Any]:
         stats: dict[str, Any] = {
@@ -514,7 +530,9 @@ class LunarSDXLWorker:
             return stats
 
         stats["switched"] = True
-        max_cached_adapters = 12
+        # Keep PEFT ModuleDict minimal (shared style LoRA + active char LoRA only).
+        # Holding 12+ dead adapters in PEFT causes load_lora_weights/set_adapters to slow down ~3x.
+        max_cached_adapters = max(2, len({name for name, _ in normalized}))
         t_unfuse = time.perf_counter()
         if self.loras_fused:
             try:
@@ -916,62 +934,81 @@ class LunarSDXLWorker:
         used_compel_any = False
         max_parallel_chunk = self.MAX_PARALLEL_CHUNK
 
-        for lora_sig in ordered_group_keys:
-            t_l0 = time.perf_counter()
-            lstats = self._sync_loras_tuple(lora_sig)
-            model_load_sec_total += time.perf_counter() - t_l0
-            lora_cache_copy_sec += float(lstats.get("cache_copy_sec", 0.0))
-            lora_load_sec += float(lstats.get("load_sec", 0.0))
-            lora_fuse_sec += float(lstats.get("fuse_sec", 0.0))
-            if lstats.get("switched"):
-                lora_switches += 1
-            lora_cache_hits += int(lstats.get("cache_hits", 0))
-            lora_cache_misses += int(lstats.get("cache_misses", 0))
-            if lstats.get("fused"):
-                lora_fused_any = True
+        prefetch_pool: ThreadPoolExecutor | None = None
+        if len(ordered_group_keys) > 1:
+            upcoming_loras: list[str] = []
+            seen_prefetch: set[str] = set()
+            for future_sig in ordered_group_keys[1:]:
+                for lname, _ in future_sig:
+                    if lname not in seen_prefetch and lname not in self.loaded_adapter_map:
+                        seen_prefetch.add(lname)
+                        upcoming_loras.append(lname)
+            if upcoming_loras:
+                prefetch_pool = ThreadPoolExecutor(max_workers=2)
+                for lname in upcoming_loras:
+                    prefetch_pool.submit(self._prefetch_lora_silent, lname)
 
-            group_indices = groups[lora_sig]
-            t_i0 = time.perf_counter()
-            for start in range(0, len(group_indices), max_parallel_chunk):
-                sub_indices = group_indices[start : start + max_parallel_chunk]
-                chunk_prompts = [cleaned_prompts[i] for i in sub_indices]
-                chunk_negs = [negs_list[i] for i in sub_indices]
-                chunk_seeds = [seeds_list[i] for i in sub_indices]
-                generators = [torch.Generator(device="cuda").manual_seed(s) for s in chunk_seeds]
-                out, used_compel, compel_sec, unet_vae_sec = self._run_pipe_chunk(
-                    chunk_prompts=chunk_prompts,
-                    chunk_negs=chunk_negs,
-                    width=width,
-                    height=height,
-                    steps=steps,
-                    cfg_scale=cfg_scale,
-                    generators=generators,
-                )
-                compel_sec_total += compel_sec
-                unet_vae_sec_total += unet_vae_sec
-                if used_compel:
-                    used_compel_any = True
-                img_fmt = str(payload.get("image_format") or "webp").strip().lower()
-                use_webp = (img_fmt != "png")
-                t_enc0 = time.perf_counter()
-                for offset, img in enumerate(out.images):
-                    orig_idx = sub_indices[offset]
-                    cur_seed = chunk_seeds[offset]
-                    buf = io.BytesIO()
-                    if use_webp:
-                        img.save(buf, format="WEBP", quality=94, method=4)
-                        ext = "webp"
-                    else:
-                        img.save(buf, format="PNG")
-                        ext = "png"
-                    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                    images_by_idx[orig_idx] = {
-                        "base64": b64,
-                        "seed": cur_seed,
-                        "filename": f"modal_{cur_seed}_{orig_idx}.{ext}",
-                    }
-                png_encode_sec_total += time.perf_counter() - t_enc0
-            inference_sec_total += time.perf_counter() - t_i0
+        try:
+            for lora_sig in ordered_group_keys:
+                t_l0 = time.perf_counter()
+                lstats = self._sync_loras_tuple(lora_sig)
+                model_load_sec_total += time.perf_counter() - t_l0
+                lora_cache_copy_sec += float(lstats.get("cache_copy_sec", 0.0))
+                lora_load_sec += float(lstats.get("load_sec", 0.0))
+                lora_fuse_sec += float(lstats.get("fuse_sec", 0.0))
+                if lstats.get("switched"):
+                    lora_switches += 1
+                lora_cache_hits += int(lstats.get("cache_hits", 0))
+                lora_cache_misses += int(lstats.get("cache_misses", 0))
+                if lstats.get("fused"):
+                    lora_fused_any = True
+
+                group_indices = groups[lora_sig]
+                t_i0 = time.perf_counter()
+                for start in range(0, len(group_indices), max_parallel_chunk):
+                    sub_indices = group_indices[start : start + max_parallel_chunk]
+                    chunk_prompts = [cleaned_prompts[i] for i in sub_indices]
+                    chunk_negs = [negs_list[i] for i in sub_indices]
+                    chunk_seeds = [seeds_list[i] for i in sub_indices]
+                    generators = [torch.Generator(device="cuda").manual_seed(s) for s in chunk_seeds]
+                    out, used_compel, compel_sec, unet_vae_sec = self._run_pipe_chunk(
+                        chunk_prompts=chunk_prompts,
+                        chunk_negs=chunk_negs,
+                        width=width,
+                        height=height,
+                        steps=steps,
+                        cfg_scale=cfg_scale,
+                        generators=generators,
+                    )
+                    compel_sec_total += compel_sec
+                    unet_vae_sec_total += unet_vae_sec
+                    if used_compel:
+                        used_compel_any = True
+                    img_fmt = str(payload.get("image_format") or "webp").strip().lower()
+                    use_webp = (img_fmt != "png")
+                    t_enc0 = time.perf_counter()
+                    for offset, img in enumerate(out.images):
+                        orig_idx = sub_indices[offset]
+                        cur_seed = chunk_seeds[offset]
+                        buf = io.BytesIO()
+                        if use_webp:
+                            img.save(buf, format="WEBP", quality=94, method=4)
+                            ext = "webp"
+                        else:
+                            img.save(buf, format="PNG")
+                            ext = "png"
+                        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                        images_by_idx[orig_idx] = {
+                            "base64": b64,
+                            "seed": cur_seed,
+                            "filename": f"modal_{cur_seed}_{orig_idx}.{ext}",
+                        }
+                    png_encode_sec_total += time.perf_counter() - t_enc0
+                inference_sec_total += time.perf_counter() - t_i0
+
+        finally:
+            if prefetch_pool is not None:
+                prefetch_pool.shutdown(wait=False)
 
         images_out = [item for item in images_by_idx if item is not None]
         elapsed = round(time.perf_counter() - t0, 3)

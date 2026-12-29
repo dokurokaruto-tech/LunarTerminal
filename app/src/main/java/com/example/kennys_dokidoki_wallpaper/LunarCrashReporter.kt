@@ -8,6 +8,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.util.TypedValue
 import android.widget.HorizontalScrollView
@@ -69,12 +71,61 @@ internal object LunarCrashReporter {
             }
             previous?.uncaughtException(thread, throwable)
         }
+        installMainLooperOsBugGuard()
         // 次回起動時に ANR / ネイティブクラッシュ / メモリ不足終了を回収し、未送信ログを Drive へ自動送信
         scope.launch {
             delay(1_500L)
             runCatching { harvestSystemExitLogs(appContext) }
             runCatching { uploadPendingCrashes(appContext) }
         }
+    }
+
+    /**
+     * Android 12 (API 31) 系の既知 OS フレームワーク不具合
+     * (ViewRootImpl.relayoutWindow -> IWindowSession.relayout -> Parcel.readTypedArray: bad array lengths)
+     * による突発的なプロセス終了のみを限定的に吸収し、通常のアプリバグはそのままクラッシュ報告へ流す。
+     */
+    private fun installMainLooperOsBugGuard() {
+        val recentCatchTimestamps = ArrayDeque<Long>()
+        Handler(Looper.getMainLooper()).post {
+            while (true) {
+                try {
+                    Looper.loop()
+                } catch (t: Throwable) {
+                    if (isKnownRelayoutBadArrayLengthsBug(t)) {
+                        val now = System.currentTimeMillis()
+                        while (recentCatchTimestamps.isNotEmpty() && now - recentCatchTimestamps.first() > 10_000L) {
+                            recentCatchTimestamps.removeFirst()
+                        }
+                        if (recentCatchTimestamps.size < 3) {
+                            recentCatchTimestamps.addLast(now)
+                            Log.w(TAG, "Recovered from transient Android ViewRootImpl.relayoutWindow bad array lengths OS bug", t)
+                            continue
+                        }
+                    }
+                    throw t
+                }
+            }
+        }
+    }
+
+    private fun isKnownRelayoutBadArrayLengthsBug(t: Throwable): Boolean {
+        if (t !is RuntimeException) return false
+        val msg = t.message ?: return false
+        if (!msg.contains("bad array lengths", ignoreCase = true)) return false
+        val frames = t.stackTrace ?: return false
+        var hasParcelReadTypedArray = false
+        var hasRelayoutProxy = false
+        var hasRelayoutWindow = false
+        for (frame in frames) {
+            val cls = frame.className
+            val method = frame.methodName
+            if (cls.startsWith("com.example.kennys_dokidoki_wallpaper")) return false
+            if (cls == "android.os.Parcel" && method == "readTypedArray") hasParcelReadTypedArray = true
+            if (cls.contains("IWindowSession") && method == "relayout") hasRelayoutProxy = true
+            if (cls == "android.view.ViewRootImpl" && method == "relayoutWindow") hasRelayoutWindow = true
+        }
+        return hasParcelReadTypedArray && hasRelayoutProxy && hasRelayoutWindow
     }
 
     private fun pendingDir(appContext: Context): File =
