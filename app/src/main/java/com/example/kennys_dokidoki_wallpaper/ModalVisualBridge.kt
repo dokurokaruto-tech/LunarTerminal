@@ -1139,8 +1139,7 @@ class ModalVisualBridge(
                 err.cause?.let { c ->
                     appendLine("Cause: ${c.javaClass.name}: ${c.message ?: "(no message)"}")
                 }
-                val topFrames = err.stackTrace.take(6).joinToString("
-") { "  at $it" }
+                val topFrames = err.stackTrace.take(6).joinToString("\n") { "  at $it" }
                 if (topFrames.isNotBlank()) {
                     appendLine("StackTrace:")
                     append(topFrames)
