@@ -1761,6 +1761,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     return@launch
                 }
 
+                if (ModalImageGenStore.isModalActive(this@MainActivity)) {
+                    runModalGenerationBatch(startSnapshot, preparedImages)
+                    return@launch
+                }
+
                 val probe = GenerationAgentClient.probe(this@MainActivity)
                 if (probe.code == AgentConnectionClassifier.OK ||
                     probe.code == AgentConnectionClassifier.SD_DOWN
@@ -2717,6 +2722,17 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                             showServerUrlDialog()
                         },
                         SettingsRowSpec(
+                            "Modal クラウドGPU生成設定",
+                            ModalImageGenStore.buildSummaryLabel(this)
+                        ) {
+                            ModalImageGenSettingsUi.showSettingsDialog(this, fullScreen = true) {
+                                SettingsHubBuilder.refreshRootView(settingsLayout)
+                                if (isPromptBuilderAppleUiReady) {
+                                    promptBuilderAppleUi.refreshState()
+                                }
+                            }
+                        },
+                        SettingsRowSpec(
                             "生成画像の参照フォルダ（Google Drive）",
                             DriveGeneratedLibraryClient.getDriveFolderName(this)
                         ) {
@@ -3335,6 +3351,124 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             DocumentFile.fromTreeUri(this, Uri.parse(currentThumbFolderUri))?.name ?: "設定済み"
         } else {
             "未設定 (タップして選択)"
+        }
+    }
+
+    private suspend fun runModalGenerationBatch(
+        startSnapshot: GeneratedImageTagBinding.Snapshot,
+        preparedImages: List<GeneratedImageTagBinding.PreparedImage>
+    ) {
+        val modalSettings = ModalImageGenStore.load(this)
+        if (!modalSettings.isConfigured) {
+            GenerationProgressManager.endGeneration(force = true)
+            Toast.makeText(
+                this,
+                "Modal エンドポイント URL が未設定です。設定画面から登録してください。",
+                Toast.LENGTH_LONG
+            ).show()
+            ModalImageGenSettingsUi.showSettingsDialog(this, fullScreen = false) {
+                if (isPromptBuilderAppleUiReady) promptBuilderAppleUi.refreshState()
+            }
+            return
+        }
+
+        val total = preparedImages.size.coerceAtLeast(1)
+        var savedCount = 0
+        var lastError: String? = null
+        try {
+            for ((idx, prepared) in preparedImages.withIndex()) {
+                if (GenerationProgressManager.shouldInterrupt) break
+                val humanIdx = idx + 1
+                GenerationProgressManager.updateBatchProgress(humanIdx, total, completedCount = idx)
+                GenerationProgressManager.updateState(
+                    isGenerating = true,
+                    progress = idx.toFloat() / total.toFloat(),
+                    currentImage = GenerationProgressManager.state.value.currentImage,
+                    statusText = "Modal L40S で生成中... ($humanIdx/$total)",
+                    currentImageProgress = 0.2f,
+                    completedCount = idx
+                )
+
+                val result = ModalImageGenClient.generate(
+                    context = this,
+                    prompt = prepared.prompt,
+                    negativePrompt = prepared.negativePrompt,
+                    width = startSnapshot.width,
+                    height = startSnapshot.height,
+                    steps = startSnapshot.steps,
+                    cfgScale = prepared.cfgScale,
+                    sampler = startSnapshot.sampler,
+                    seed = prepared.seed,
+                    batchCount = 1
+                )
+
+                result.onSuccess { response ->
+                    val first = response.images.firstOrNull()
+                    if (first != null) {
+                        val previewBmp = withContext(Dispatchers.Default) {
+                            runCatching {
+                                android.graphics.BitmapFactory.decodeByteArray(first.pngBytes, 0, first.pngBytes.size)
+                            }.getOrNull()
+                        }
+                        if (modalSettings.autoSaveToGallery) {
+                            val savedUri = ModalImageGenClient.saveGeneratedPngToLibrary(
+                                context = this,
+                                pngBytes = first.pngBytes,
+                                prepared = prepared,
+                                width = startSnapshot.width,
+                                height = startSnapshot.height,
+                                steps = startSnapshot.steps,
+                                sampler = startSnapshot.sampler,
+                                seed = first.seed,
+                                sequenceIndex = humanIdx
+                            )
+                            if (savedUri != null) {
+                                savedCount++
+                                if (::allImagesAdapter.isInitialized) {
+                                    allImagesAdapter.notifyDataSetChanged()
+                                }
+                            }
+                        } else {
+                            savedCount++
+                        }
+                        val elapsedLabel = response.elapsedSec?.let { String.format(java.util.Locale.US, "%.1fs", it) } ?: ""
+                        GenerationProgressManager.updateState(
+                            isGenerating = true,
+                            progress = humanIdx.toFloat() / total.toFloat(),
+                            currentImage = previewBmp,
+                            statusText = "Modal (${response.gpu}) $humanIdx/$total 完了 $elapsedLabel".trim(),
+                            currentImageProgress = 1.0f,
+                            completedCount = humanIdx
+                        )
+                    }
+                }.onFailure { err ->
+                    lastError = err.message ?: err.javaClass.simpleName
+                    Log.e("Generation", "Modal image #$humanIdx failed", err)
+                }
+
+                if (GenerationProgressManager.shouldStopGracefully) break
+            }
+        } catch (err: Exception) {
+            if (err is CancellationException) throw err
+            lastError = err.message ?: err.javaClass.simpleName
+            Log.e("Generation", "Modal batch failed", err)
+        } finally {
+            GenerationProgressManager.endGeneration(force = true)
+        }
+
+        if (savedCount > 0) {
+            val suffix = if (lastError != null) "（一部エラーあり）" else ""
+            Toast.makeText(
+                this,
+                "Modal生成完了: $savedCount/${preparedImages.size}枚$suffix（ギャラリーに保存しました）",
+                Toast.LENGTH_LONG
+            ).show()
+        } else {
+            Toast.makeText(
+                this,
+                "Modal生成に失敗しました: ${lastError ?: "不明なエラー"}",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 

@@ -272,7 +272,11 @@ class PromptBuilderAppleUi(
     }
 
     private fun refreshEngineBar() {
+        val modalActive = ModalImageGenStore.isModalActive(activity)
+        val modalSettings = if (modalActive) ModalImageGenStore.load(activity) else null
+
         val dotColor = when {
+            modalActive && modalSettings?.isConfigured == false -> colorAmber
             isProbing -> colorAmber
             lastEngineReachable == true -> colorOnline
             lastEngineReachable == false -> colorOffline
@@ -280,14 +284,28 @@ class PromptBuilderAppleUi(
         }
         (statusDotView?.background as? GradientDrawable)?.setColor(dotColor)
 
-        statusLabelView?.text = when {
-            isProbing -> "PC 接続中…"
-            lastEngineReachable == true -> "PC 接続OK"
-            lastEngineReachable == false -> "PC オフライン（タップで再接続）"
-            else -> "PC 接続準備中…"
+        statusLabelView?.text = if (modalActive) {
+            when {
+                modalSettings?.isConfigured == false -> "Modal 未設定（タップで設定）"
+                isProbing -> "Modal L40S 接続確認中…"
+                lastEngineReachable == true -> {
+                    val loraCount = modalSettings?.activeLoras?.size ?: 0
+                    if (loraCount > 0) "Modal L40S 接続OK · LoRA ${loraCount}" else "Modal L40S 接続OK"
+                }
+                lastEngineReachable == false -> "Modal オフライン（タップで再診断）"
+                else -> "Modal L40S 待機中（タップで接続確認）"
+            }
+        } else {
+            when {
+                isProbing -> "PC 接続中…"
+                lastEngineReachable == true -> "PC 接続OK"
+                lastEngineReachable == false -> "PC オフライン（タップで再接続）"
+                else -> "PC 接続準備中…"
+            }
         }
         statusLabelView?.setTextColor(
             when {
+                modalActive && modalSettings?.isConfigured == false -> colorAmber
                 isProbing -> colorAmber
                 lastEngineReachable == true -> colorTextPrimary
                 lastEngineReachable == false -> colorOffline
@@ -394,6 +412,37 @@ class PromptBuilderAppleUi(
 
     fun probeActiveEngine(showToast: Boolean) {
         if (isProbing && !showToast) return
+        if (ModalImageGenStore.isModalActive(activity)) {
+            val modalSettings = ModalImageGenStore.load(activity)
+            if (!modalSettings.isConfigured) {
+                lastEngineReachable = null
+                refreshEngineBar()
+                if (showToast) {
+                    ModalImageGenSettingsUi.showSettingsDialog(activity, fullScreen = false) {
+                        refreshEngineBar()
+                    }
+                }
+                return
+            }
+            isProbing = true
+            lastAutoProbeMs = System.currentTimeMillis()
+            refreshEngineBar()
+            activity.lifecycleScope.launch {
+                try {
+                    val res = ModalImageGenClient.probe(activity)
+                    lastEngineReachable = res.ok
+                    if (showToast) {
+                        val msg = if (res.ok) "Modal (${res.gpu}) に接続しました" else "Modal 接続失敗: ${res.message}"
+                        Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                    }
+                } finally {
+                    isProbing = false
+                    refreshEngineBar()
+                }
+            }
+            return
+        }
+
         isProbing = true
         lastAutoProbeMs = System.currentTimeMillis()
         refreshEngineBar()
@@ -462,24 +511,64 @@ class PromptBuilderAppleUi(
             headRow.addView(makeChip("閉じる", active = false) { dialog.dismiss() })
             root.addView(headRow)
 
-            // 1. 生成エンジン（PC Forge 専用）
-            root.addView(makeSectionTitle("接続先"))
+            // 1. 生成エンジン（PC Forge / Modal GPU 切替）
+            val modalActive = ModalImageGenStore.isModalActive(activity)
+            val modalSettings = ModalImageGenStore.load(activity)
+            root.addView(makeSectionTitle("接続先・生成エンジン"))
             val engineRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(16)
+                    bottomMargin = dp(10)
                 }
             }
-            val pcStatusText = when {
-                isProbing -> "PC 接続中…"
-                lastEngineReachable == true -> "PC Forge 接続OK"
-                else -> "PC Forge 再接続"
-            }
-            engineRow.addView(makeChip(pcStatusText, active = lastEngineReachable == true) {
+            engineRow.addView(makeChip("PC Forge", active = !modalActive) {
+                if (modalActive) {
+                    ModalImageGenStore.setBackend(activity, ImageGenBackend.PC_FORGE)
+                    lastEngineReachable = null
+                    refreshEngineBar()
+                    renderContent()
+                } else {
+                    dialog.dismiss()
+                    probeActiveEngine(showToast = true)
+                }
+            })
+            engineRow.addView(makeChip("Modal GPU (L40S)", active = modalActive) {
+                if (!modalActive) {
+                    ModalImageGenStore.setBackend(activity, ImageGenBackend.MODAL_SERVERLESS)
+                    lastEngineReachable = null
+                    refreshEngineBar()
+                    renderContent()
+                } else {
+                    dialog.dismiss()
+                    probeActiveEngine(showToast = true)
+                }
+            })
+            engineRow.addView(makeChip("Modal 設定", active = false) {
                 dialog.dismiss()
-                probeActiveEngine(showToast = true)
+                ModalImageGenSettingsUi.showSettingsDialog(activity, fullScreen = false) {
+                    lastEngineReachable = null
+                    refreshEngineBar()
+                }
             })
             root.addView(engineRow)
+            if (modalActive) {
+                val ckptLabel = modalSettings.selectedCheckpoint.ifBlank { "ワーカー既定モデル" }
+                val loraLabel = if (modalSettings.activeLoras.isEmpty()) {
+                    "LoRA なし"
+                } else {
+                    "LoRA ${modalSettings.activeLoras.size}件"
+                }
+                root.addView(TextView(activity).apply {
+                    text = if (modalSettings.isConfigured) {
+                        "Modal 選択中: $ckptLabel · $loraLabel"
+                    } else {
+                        "Modal エンドポイント未設定（「Modal 設定」から URL を登録してください）"
+                    }
+                    textSize = 11.5f
+                    setTextColor(if (modalSettings.isConfigured) colorTextSecondary else colorAmber)
+                    setPadding(dp(2), 0, dp(2), dp(14))
+                })
+            }
 
             // 2. 解像度プリセット
             val prefs = activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -697,7 +786,7 @@ class PromptBuilderAppleUi(
                 }
             }
             val genBtn = TextView(activity).apply {
-                text = "✦ PCで生成 ($curBatch 枚)"
+                text = if (modalActive) "✦ Modalで生成 ($curBatch 枚)" else "✦ PCで生成 ($curBatch 枚)"
                 textSize = 15f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)

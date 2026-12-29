@@ -1,0 +1,277 @@
+package com.example.kennys_dokidoki_wallpaper
+
+import android.content.Context
+import android.net.Uri
+import android.util.Base64
+import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+data class ModalProbeResult(
+    val ok: Boolean,
+    val statusCode: Int,
+    val gpu: String = "L40S",
+    val checkpointCount: Int = 0,
+    val loraCount: Int = 0,
+    val message: String,
+    val latencyMs: Long = 0L
+)
+
+data class ModalGeneratedImageBytes(
+    val pngBytes: ByteArray,
+    val seed: Long? = null,
+    val filename: String? = null
+)
+
+data class ModalGenerateResponse(
+    val images: List<ModalGeneratedImageBytes>,
+    val gpu: String = "L40S",
+    val elapsedSec: Double? = null
+)
+
+/**
+ * Modal サーバーレス GPU ワーカー（GET /health, GET /models, POST /generate）と通信し、
+ * 生成された PNG を LunarTerminal の管理ギャラリー（Visual Storage + DataManager + クラウド同期）へ保存するクライアント。
+ */
+object ModalImageGenClient {
+
+    private const val TAG = "ModalImageGenClient"
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+    private fun buildClient(timeoutSec: Int): OkHttpClient {
+        val readSec = timeoutSec.coerceIn(
+            ModalImageGenSettings.MIN_TIMEOUT_SECONDS,
+            ModalImageGenSettings.MAX_TIMEOUT_SECONDS
+        ).toLong()
+        return OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(readSec, TimeUnit.SECONDS)
+            .callTimeout(readSec + 30L, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun Request.Builder.applyAuth(token: String): Request.Builder {
+        if (token.isNotBlank()) {
+            header("Authorization", "Bearer $token")
+        }
+        return this
+    }
+
+    /** GET {baseUrl}/health で接続・GPU・モデル数を診断する。 */
+    suspend fun probe(context: Context): ModalProbeResult = withContext(Dispatchers.IO) {
+        val settings = ModalImageGenStore.load(context)
+        if (!settings.isConfigured) {
+            return@withContext ModalProbeResult(
+                ok = false,
+                statusCode = 0,
+                message = "Modal エンドポイント URL が未設定です。"
+            )
+        }
+        val url = "${settings.baseUrl}/health"
+        val started = System.currentTimeMillis()
+        try {
+            val client = buildClient(timeoutSec = 30)
+            val request = Request.Builder()
+                .url(url)
+                .get()
+                .applyAuth(settings.apiToken)
+                .build()
+            client.newCall(request).execute().use { response ->
+                val latency = System.currentTimeMillis() - started
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext ModalProbeResult(
+                        ok = false,
+                        statusCode = response.code,
+                        message = "HTTP ${response.code}: ${body.take(160).ifBlank { response.message }}",
+                        latencyMs = latency
+                    )
+                }
+                val json = runCatching { JSONObject(body) }.getOrNull()
+                val gpu = json?.optString("gpu", "L40S")?.takeIf { it.isNotBlank() } ?: "L40S"
+                val ckptCount = json?.optInt("checkpoint_count", 0) ?: 0
+                val loraCount = json?.optInt("lora_count", 0) ?: 0
+                ModalProbeResult(
+                    ok = true,
+                    statusCode = response.code,
+                    gpu = gpu,
+                    checkpointCount = ckptCount,
+                    loraCount = loraCount,
+                    message = "接続OK ($gpu / ${latency}ms)",
+                    latencyMs = latency
+                )
+            }
+        } catch (e: Exception) {
+            val latency = System.currentTimeMillis() - started
+            Log.w(TAG, "Modal probe failed: $url", e)
+            ModalProbeResult(
+                ok = false,
+                statusCode = 0,
+                message = e.message ?: e.javaClass.simpleName,
+                latencyMs = latency
+            )
+        }
+    }
+
+    /** GET {baseUrl}/models で Modal Volume 内の Checkpoint / LoRA 一覧を取得しキャッシュする。 */
+    suspend fun fetchCatalog(context: Context): Result<ModalCatalog> = withContext(Dispatchers.IO) {
+        val settings = ModalImageGenStore.load(context)
+        if (!settings.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
+        }
+        val url = "${settings.baseUrl}/models"
+        runCatching {
+            val client = buildClient(timeoutSec = 60)
+            val request = Request.Builder()
+                .url(url)
+                .get()
+                .applyAuth(settings.apiToken)
+                .build()
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code}: ${body.take(200).ifBlank { response.message }}")
+                }
+                val json = JSONObject(body)
+                val catalog = ModalImageGenProtocol.parseCatalogJson(json)
+                ModalImageGenStore.saveCachedCatalog(context, catalog)
+                catalog
+            }
+        }
+    }
+
+    /** POST {baseUrl}/generate で 1 リクエスト分の画像生成を実行する。 */
+    suspend fun generate(
+        context: Context,
+        prompt: String,
+        negativePrompt: String,
+        width: Int,
+        height: Int,
+        steps: Int,
+        cfgScale: Float,
+        sampler: String,
+        seed: Long?,
+        batchCount: Int = 1
+    ): Result<ModalGenerateResponse> = withContext(Dispatchers.IO) {
+        val settings = ModalImageGenStore.load(context)
+        if (!settings.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
+        }
+        val url = "${settings.baseUrl}/generate"
+        val payload = ModalImageGenProtocol.buildGenerateRequestJson(
+            prompt = prompt,
+            negativePrompt = negativePrompt,
+            width = width,
+            height = height,
+            steps = steps,
+            cfgScale = cfgScale,
+            sampler = sampler,
+            seed = seed,
+            checkpoint = settings.selectedCheckpoint,
+            loras = settings.activeLoras,
+            batchCount = batchCount
+        )
+        runCatching {
+            val client = buildClient(timeoutSec = settings.timeoutSeconds)
+            val request = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .applyAuth(settings.apiToken)
+                .build()
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code}: ${body.take(240).ifBlank { response.message }}")
+                }
+                val json = JSONObject(body)
+                val encodedImages = ModalImageGenProtocol.parseGenerateResponseJson(json)
+                if (encodedImages.isEmpty()) {
+                    throw IOException("Modal レスポンスに画像データが含まれていません。")
+                }
+                val decoded = encodedImages.map { item ->
+                    val bytes = Base64.decode(item.base64Png, Base64.DEFAULT)
+                    if (bytes.isEmpty()) {
+                        throw IOException("Base64 画像のデコード結果が空です。")
+                    }
+                    ModalGeneratedImageBytes(
+                        pngBytes = bytes,
+                        seed = item.seed,
+                        filename = item.filename
+                    )
+                }
+                val gpu = json.optString("gpu", "L40S").ifBlank { "L40S" }
+                val elapsed = if (json.has("elapsed_sec") && !json.isNull("elapsed_sec")) {
+                    json.optDouble("elapsed_sec", Double.NaN).takeIf { !it.isNaN() }
+                } else {
+                    null
+                }
+                ModalGenerateResponse(
+                    images = decoded,
+                    gpu = gpu,
+                    elapsedSec = elapsed
+                )
+            }
+        }
+    }
+
+    /**
+     * Modal から受け取った PNG バイト列を LunarTerminal の管理フォルダ (visual/images) に保存し、
+     * プロンプト・カード状態・タグを紐づけて DataManager とクラウド差分同期へ登録する。
+     */
+    suspend fun saveGeneratedPngToLibrary(
+        context: Context,
+        pngBytes: ByteArray,
+        prepared: GeneratedImageTagBinding.PreparedImage,
+        width: Int,
+        height: Int,
+        steps: Int,
+        sampler: String,
+        seed: Long?,
+        sequenceIndex: Int
+    ): Uri? = withContext(Dispatchers.IO) {
+        runCatching {
+            val visualRoot = PersistentStorageResolver.visualImagesDir(context).apply { mkdirs() }
+            val prefix = ImageTimestampPolicy.formatPrefix(System.currentTimeMillis())
+            val safeFile = File(visualRoot, "${prefix}_MODAL_${sequenceIndex}.png")
+            safeFile.writeBytes(pngBytes)
+            val localUri = Uri.fromFile(safeFile)
+
+            withContext(Dispatchers.Main.immediate) {
+                GeneratedImageDraftStore.seedGeneratedSource(
+                    context = context,
+                    uri = localUri,
+                    generatedTags = TagManager.minimizeTags(prepared.tags.toSet()),
+                    cardStates = prepared.cardStates,
+                    width = width,
+                    height = height,
+                    steps = steps,
+                    sampler = sampler,
+                    prompt = prepared.prompt,
+                    randomPickedIds = prepared.randomPickedIds,
+                    randomEnabledCategories = prepared.randomEnabledCategories,
+                    seed = seed ?: prepared.seed,
+                    negativePrompt = prepared.negativePrompt
+                )
+                val imported = GeneratedImageDraftStore.migrateOnImport(context, localUri, localUri)
+                val existing = DataManager.allImages.find { it.uri == localUri }
+                if (existing == null) {
+                    DataManager.allImages.add(0, imported)
+                }
+                DataManager.saveData(context)
+                VisualCloudDiffSync.enqueueAutoSyncSavedImage(context.applicationContext, localUri)
+            }
+            localUri
+        }.onFailure { err ->
+            Log.e(TAG, "Failed to save Modal generated PNG to library", err)
+        }.getOrNull()
+    }
+}
