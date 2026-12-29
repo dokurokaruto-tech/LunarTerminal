@@ -2000,12 +2000,32 @@ class VisualThemeActivity : AppCompatActivity() {
         }
 
 
+        @Volatile
+        private var lastGoodBuilderDataJson: String = "{}"
+
         @JavascriptInterface
         fun getBuilderDataJson(): String {
+            return try {
+                val json = runOnUiThreadBlocking {
+                    buildBuilderDataJsonOnMain()
+                }
+                if (!json.isNullOrBlank()) {
+                    lastGoodBuilderDataJson = json
+                    json
+                } else {
+                    lastGoodBuilderDataJson
+                }
+            } catch (t: Throwable) {
+                Log.e("VisualTheme", "getBuilderDataJson failed; returning cached snapshot", t)
+                lastGoodBuilderDataJson
+            }
+        }
+
+        private fun buildBuilderDataJsonOnMain(): String {
             val root = JSONObject()
 
             val modelsArr = JSONArray()
-            BaseModelManager.models.forEach { m ->
+            BaseModelManager.models.toList().forEach { m ->
                 modelsArr.put(JSONObject().apply {
                     put("name", m.name)
                     put("displayName", BaseModelManager.displayName(m.name))
@@ -2019,7 +2039,7 @@ class VisualThemeActivity : AppCompatActivity() {
             })
 
             val presetsArr = JSONArray()
-            PresetManager.presets.forEach { p ->
+            PresetManager.presets.toList().forEach { p ->
                 val statesObj = JSONObject()
                 p.activePromptStates.forEach { (k, v) -> statesObj.put(k, v) }
                 val randArr = JSONArray()
@@ -2043,7 +2063,7 @@ class VisualThemeActivity : AppCompatActivity() {
             root.put("presetCollapsed", JSONArray(PresetManager.collapsedCategories.toList()))
 
             val cardsArr = JSONArray()
-            PromptCardManager.promptCards.forEach { c ->
+            PromptCardManager.promptCards.toList().forEach { c ->
                 cardsArr.put(JSONObject().apply {
                     put("id", c.id)
                     put("label", c.label)
@@ -2061,7 +2081,7 @@ class VisualThemeActivity : AppCompatActivity() {
             root.put("cardCollapsed", JSONArray(PromptCardManager.collapsedCategories.toList()))
 
             val levelsObj = JSONObject()
-            PromptCardManager.selectionLevels.forEach { (id, lv) ->
+            PromptCardManager.selectionLevels.entries.toList().forEach { (id, lv) ->
                 if (lv > 0) levelsObj.put(id, lv)
             }
             root.put("selectionLevels", levelsObj)
@@ -2078,7 +2098,7 @@ class VisualThemeActivity : AppCompatActivity() {
                 put("steps", gen.steps)
                 put("batchCount", gen.batch)
                 put("sampler", gen.sampler)
-                put("cfgScale", cfgScale.toDouble())
+                put("cfgScale", if (cfgScale.isFinite()) cfgScale.toDouble() else 7.0)
                 put("seedLock", seedLock ?: -1L)
                 put("baseNegativePrompt", baseNegative)
             })

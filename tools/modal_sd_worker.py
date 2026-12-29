@@ -203,6 +203,113 @@ def _merge_lora_specs(
     return tuple((k, round(v, 4)) for k, v in merged.items())
 
 
+_RE_ATTENTION = re.compile(
+    r"""\\\(|\\\)|\\\[|\\\]|\\\\|\\|\(|\[|:([+-]?[.\d]+)\)|\)|\]|[^\\()\[\]:]+|:""",
+    re.X,
+)
+
+
+def _parse_webui_prompt_attention(text: str) -> list[tuple[str, float]]:
+    """Exact A1111 / SD WebUI Forge prompt attention parser: (word:1.25), ((word)), [word], \(, BREAK."""
+    res: list[list[Any]] = []
+    round_brackets: list[int] = []
+    square_brackets: list[int] = []
+    round_bracket_multiplier = 1.1
+    square_bracket_multiplier = 1.0 / 1.1
+
+    def multiply_range(start_position: int, multiplier: float) -> None:
+        for p in range(start_position, len(res)):
+            res[p][1] *= multiplier
+
+    for m in _RE_ATTENTION.finditer(text or ""):
+        token = m.group(0)
+        weight = m.group(1)
+        if token.startswith("\\"):
+            res.append([token[1:], 1.0])
+        elif token == "(":
+            round_brackets.append(len(res))
+        elif token == "[":
+            square_brackets.append(len(res))
+        elif weight is not None and round_brackets:
+            try:
+                w = float(weight)
+            except ValueError:
+                w = 1.0
+            multiply_range(round_brackets.pop(), w)
+        elif token == ")" and round_brackets:
+            multiply_range(round_brackets.pop(), round_bracket_multiplier)
+        elif token == "]" and square_brackets:
+            multiply_range(square_brackets.pop(), square_bracket_multiplier)
+        else:
+            res.append([token, 1.0])
+
+    for pos in round_brackets:
+        multiply_range(pos, round_bracket_multiplier)
+    for pos in square_brackets:
+        multiply_range(pos, square_bracket_multiplier)
+
+    if not res:
+        return [("", 1.0)]
+
+    merged: list[tuple[str, float]] = []
+    for seg, w in res:
+        if merged and abs(merged[-1][1] - w) < 1e-6:
+            merged[-1] = (merged[-1][0] + seg, w)
+        else:
+            merged.append((seg, w))
+    return merged
+
+
+def _tokenize_webui_chunks(
+    tokenizer: Any,
+    prompt: str,
+    pad_with_eos: bool,
+) -> tuple[list[list[int]], list[list[float]], int]:
+    """Tokenize arbitrarily long WebUI prompt into 77-token chunks (BOS + 75 tokens + EOS) with BREAK support."""
+    bos_id = tokenizer.bos_token_id
+    eos_id = tokenizer.eos_token_id
+    pad_id = eos_id if pad_with_eos else (tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
+    chunk_body = 75
+
+    # Split on explicit BREAK keyword (standalone word)
+    break_parts = re.split(r"\bBREAK\b", prompt or "")
+    all_token_chunks: list[list[int]] = []
+    all_weight_chunks: list[list[float]] = []
+    total_tokens = 0
+
+    for part in break_parts:
+        parsed = _parse_webui_prompt_attention(part.strip())
+        part_ids: list[int] = []
+        part_ws: list[float] = []
+        for seg_text, weight in parsed:
+            if not seg_text:
+                continue
+            toks = tokenizer(seg_text, add_special_tokens=False).input_ids
+            if not toks:
+                continue
+            part_ids.extend(toks)
+            part_ws.extend([weight] * len(toks))
+        total_tokens += len(part_ids)
+        if not part_ids:
+            if not all_token_chunks:
+                all_token_chunks.append([bos_id] + [eos_id] + [pad_id] * (chunk_body))
+                all_weight_chunks.append([1.0] * (chunk_body + 2))
+            continue
+        for start in range(0, len(part_ids), chunk_body):
+            sub_ids = part_ids[start : start + chunk_body]
+            sub_ws = part_ws[start : start + chunk_body]
+            rem = chunk_body - len(sub_ids)
+            ids_77 = [bos_id] + sub_ids + [eos_id] + [pad_id] * rem
+            ws_77 = [1.0] + sub_ws + [1.0] + [1.0] * rem
+            all_token_chunks.append(ids_77)
+            all_weight_chunks.append(ws_77)
+
+    if not all_token_chunks:
+        all_token_chunks.append([bos_id, eos_id] + [pad_id] * chunk_body)
+        all_weight_chunks.append([1.0] * (chunk_body + 2))
+    return all_token_chunks, all_weight_chunks, total_tokens
+
+
 @app.cls(
     gpu="L40S",
     volumes={str(MODELS_ROOT): volume},
@@ -526,6 +633,97 @@ class LunarSDXLWorker:
             self.loaded_loras = normalized
             return stats
 
+    def _encode_sdxl_long_weighted(
+        self,
+        prompts: list[str],
+        neg_prompts: list[str],
+    ) -> tuple[Any, Any, Any, Any, int]:
+        """Encode unlimited-length WebUI-weighted SDXL prompts (CLIP-L + OpenCLIP-G, penultimate hidden state)."""
+        import torch
+
+        device = self.pipe._execution_device
+        dtype = self.pipe.text_encoder.dtype
+
+        def _encode_single_encoder(
+            tokenizer: Any,
+            text_encoder: Any,
+            texts: list[str],
+            pad_with_eos: bool,
+            target_chunks: int,
+            want_pooled: bool,
+        ) -> tuple[Any, Any | None, int]:
+            bos_id = tokenizer.bos_token_id
+            eos_id = tokenizer.eos_token_id
+            pad_id = eos_id if pad_with_eos else (tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
+            empty_ids = [bos_id, eos_id] + [pad_id] * 75
+            empty_ws = [1.0] * 77
+
+            batch_chunks: list[list[list[int]]] = []
+            batch_ws: list[list[list[float]]] = []
+            max_toks = 0
+            for t in texts:
+                c_ids, c_ws, n_toks = _tokenize_webui_chunks(tokenizer, t, pad_with_eos=pad_with_eos)
+                max_toks = max(max_toks, n_toks)
+                while len(c_ids) < target_chunks:
+                    c_ids.append(empty_ids)
+                    c_ws.append(empty_ws)
+                batch_chunks.append(c_ids)
+                batch_ws.append(c_ws)
+
+            chunk_embeds: list[Any] = []
+            pooled_out = None
+            with torch.no_grad():
+                for c_idx in range(target_chunks):
+                    ids_tensor = torch.tensor(
+                        [batch_chunks[b][c_idx] for b in range(len(texts))],
+                        dtype=torch.long,
+                        device=device,
+                    )
+                    w_tensor = torch.tensor(
+                        [batch_ws[b][c_idx] for b in range(len(texts))],
+                        dtype=torch.float32,
+                        device=device,
+                    ).unsqueeze(-1)
+
+                    enc_out = text_encoder(ids_tensor, output_hidden_states=True)
+                    if want_pooled and c_idx == 0:
+                        pooled_out = enc_out[0].to(dtype=dtype)
+                    hidden = enc_out.hidden_states[-2].to(dtype=torch.float32)
+
+                    # Mean-preserving Forge/A1111 weighting
+                    orig_mean = hidden.mean(dim=(-2, -1), keepdim=True)
+                    weighted = hidden * w_tensor
+                    new_mean = weighted.mean(dim=(-2, -1), keepdim=True)
+                    weighted = weighted * (orig_mean / new_mean.clamp(min=1e-6))
+                    chunk_embeds.append(weighted.to(dtype=dtype))
+
+            return torch.cat(chunk_embeds, dim=1), pooled_out, max_toks
+
+        # Determine unified chunk count across both encoders and both pos/neg
+        max_chunks = 1
+        for text_list in (prompts, neg_prompts):
+            for t in text_list:
+                c1, _, _ = _tokenize_webui_chunks(self.pipe.tokenizer, t, pad_with_eos=True)
+                c2, _, _ = _tokenize_webui_chunks(self.pipe.tokenizer_2, t, pad_with_eos=False)
+                max_chunks = max(max_chunks, len(c1), len(c2))
+
+        pos_1, _, max_toks_1 = _encode_single_encoder(
+            self.pipe.tokenizer, self.pipe.text_encoder, prompts, True, max_chunks, False
+        )
+        pos_2, pos_pooled, max_toks_2 = _encode_single_encoder(
+            self.pipe.tokenizer_2, self.pipe.text_encoder_2, prompts, False, max_chunks, True
+        )
+        neg_1, _, _ = _encode_single_encoder(
+            self.pipe.tokenizer, self.pipe.text_encoder, neg_prompts, True, max_chunks, False
+        )
+        neg_2, neg_pooled, _ = _encode_single_encoder(
+            self.pipe.tokenizer_2, self.pipe.text_encoder_2, neg_prompts, False, max_chunks, True
+        )
+
+        pos_embeds = torch.cat([pos_1, pos_2], dim=-1)
+        neg_embeds = torch.cat([neg_1, neg_2], dim=-1)
+        return pos_embeds, pos_pooled, neg_embeds, neg_pooled, max(max_toks_1, max_toks_2)
+
     def _run_pipe_chunk(
         self,
         chunk_prompts: list[str],
@@ -536,34 +734,35 @@ class LunarSDXLWorker:
         cfg_scale: float,
         generators: list[Any],
     ) -> tuple[Any, bool, float, float]:
-        """Run SDXL inference using Compel (long prompts + WebUI weights) with automatic safe fallback."""
+        """Run SDXL inference using Forge-faithful unlimited-length weighted prompt encoding with safe fallback."""
         has_any_neg = any(bool(n) for n in chunk_negs)
-        if self.compel is not None:
-            try:
-                t_c0 = time.perf_counter()
-                compel_pos = [_convert_webui_weights_to_compel(p) for p in chunk_prompts]
-                compel_neg = [_convert_webui_weights_to_compel(n) for n in chunk_negs]
-                cond, pooled = self.compel(compel_pos)
-                neg_cond, neg_pooled = self.compel(compel_neg)
-                cond, neg_cond = self.compel.pad_conditioning_tensors_to_same_length([cond, neg_cond])
-                compel_sec = time.perf_counter() - t_c0
+        try:
+            t_c0 = time.perf_counter()
+            cond, pooled, neg_cond, neg_pooled, max_toks = self._encode_sdxl_long_weighted(
+                chunk_prompts, chunk_negs
+            )
+            compel_sec = time.perf_counter() - t_c0
+            print(
+                f"[LunarSDXLWorker] Long-weighted prompt encoded: max_tokens={max_toks}, "
+                f"embeds_shape={tuple(cond.shape)}, encode_sec={compel_sec:.3f}s"
+            )
 
-                t_u0 = time.perf_counter()
-                out = self.pipe(
-                    prompt_embeds=cond,
-                    pooled_prompt_embeds=pooled,
-                    negative_prompt_embeds=neg_cond,
-                    negative_pooled_prompt_embeds=neg_pooled,
-                    width=width,
-                    height=height,
-                    num_inference_steps=steps,
-                    guidance_scale=cfg_scale,
-                    generator=generators,
-                )
-                unet_vae_sec = time.perf_counter() - t_u0
-                return out, True, compel_sec, unet_vae_sec
-            except Exception as exc:
-                print(f"[LunarSDXLWorker] Compel encoding failed; falling back to standard prompt: {exc}")
+            t_u0 = time.perf_counter()
+            out = self.pipe(
+                prompt_embeds=cond,
+                pooled_prompt_embeds=pooled,
+                negative_prompt_embeds=neg_cond,
+                negative_pooled_prompt_embeds=neg_pooled,
+                width=width,
+                height=height,
+                num_inference_steps=steps,
+                guidance_scale=cfg_scale,
+                generator=generators,
+            )
+            unet_vae_sec = time.perf_counter() - t_u0
+            return out, True, compel_sec, unet_vae_sec
+        except Exception as exc:
+            print(f"[LunarSDXLWorker] Long-weighted encoder failed (falling back to standard pipe): {exc}")
 
         t_u0 = time.perf_counter()
         out = self.pipe(
