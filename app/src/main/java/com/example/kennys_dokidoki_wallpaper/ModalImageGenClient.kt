@@ -107,10 +107,7 @@ object ModalImageGenClient {
                 .get()
                 .applyAuth(settings.apiToken)
                 .build()
-            val call = client.newCall(request)
-            activeGenerateCall = call
-            try {
-                call.execute().use { response ->
+            client.newCall(request).execute().use { response ->
                 val latency = System.currentTimeMillis() - started
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
@@ -215,7 +212,10 @@ object ModalImageGenClient {
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .applyAuth(settings.apiToken)
                 .build()
-            client.newCall(request).execute().use { response ->
+            val call = client.newCall(request)
+            activeGenerateCall = call
+            try {
+                call.execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     throw IOException("HTTP ${response.code}: ${body.take(240).ifBlank { response.message }}")
