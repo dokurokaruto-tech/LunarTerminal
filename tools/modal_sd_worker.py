@@ -13,10 +13,10 @@ Optional API token protection:
     modal secret create lunar-sd-secret MODAL_SD_API_TOKEN=<your-secret-token>
 
 Endpoints (matching LunarTerminal ModalImageGenClient.kt):
-    GET  /health   -> GPU & model/LoRA counts
-    GET  /models   -> Lists /models/checkpoints/*.safetensors and /models/loras/*.safetensors
-    POST /generate -> Generates PNG(s) with dynamic checkpoint + multi-LoRA loading
-                      (supports both explicit `loras` stack and inline `<lora:name:weight>` tags)
+    GET  /health   -> CPU-only check (never wakes L40S GPU) + GPU warm status + model/LoRA counts
+    GET  /models   -> CPU-only listing of /models/checkpoints and /models/loras (never wakes L40S GPU)
+    POST /generate -> Generates PNG(s) on L40S (bfloat16, Compel long-prompt/weighting,
+                      explicit LoRA stack + automatic inline `<lora:name:weight>` extraction & grouping)
     POST /sleep    -> Immediately shuts down a warm GPU container without waking a sleeping one
 """
 
@@ -45,6 +45,10 @@ INLINE_LORA_RE = re.compile(
     r"<\s*(?:lora|lyco)\s*:([^:>]+?)(?::([^:>]+?))?(?::[^>]*)?\s*>",
     re.IGNORECASE,
 )
+# WebUI weighted emphasis `(phrase:1.25)` -> Compel `(phrase)1.25`
+WEBUI_WEIGHT_RE = re.compile(r"\(([^()]+?):([0-9]+(?:\.[0-9]+)?)\)")
+# WebUI bracket de-emphasis `[phrase]` -> Compel `(phrase)0.9`
+WEBUI_BRACKET_RE = re.compile(r"\[([^\[\]]+?)\]")
 
 image = (
     modal.Image.debian_slim(python_version="3.11")
@@ -57,6 +61,7 @@ image = (
         "accelerate>=0.34.0",
         "safetensors>=0.4.5",
         "peft>=0.13.0",
+        "compel>=2.0.3",
         "Pillow>=10.4.0",
     )
 )
@@ -79,7 +84,9 @@ def _normalize_lora_key(text: str) -> str:
     return re.sub(r"[\s_\-]+", "", text.strip().lower())
 
 
-def _build_lora_lookup(available_loras: list[str]) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+def _build_lora_lookup(
+    available_loras: list[str],
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     exact_lower: dict[str, str] = {}
     stem_lower: dict[str, str] = {}
     fuzzy: dict[str, str] = {}
@@ -107,12 +114,18 @@ def _resolve_lora_filename(
     if basename in available_loras:
         return basename
 
-    exact_lower, stem_lower, fuzzy = lookup if lookup is not None else _build_lora_lookup(available_loras)
+    exact_lower, stem_lower, fuzzy = (
+        lookup if lookup is not None else _build_lora_lookup(available_loras)
+    )
     low = basename.lower()
     if low in exact_lower:
         return exact_lower[low]
 
-    stem = Path(basename).stem.lower() if Path(basename).suffix.lower() in {".safetensors", ".ckpt"} else low
+    stem = (
+        Path(basename).stem.lower()
+        if Path(basename).suffix.lower() in {".safetensors", ".ckpt"}
+        else low
+    )
     if stem in stem_lower:
         return stem_lower[stem]
 
@@ -147,11 +160,34 @@ def _extract_inline_loras(prompt: str) -> tuple[str, list[tuple[str, float]]]:
         return " "
 
     cleaned = INLINE_LORA_RE.sub(_collect, prompt)
-    # Tidy leftover empty commas / excess spaces after removing <lora:...> tags
     cleaned = re.sub(r"\s*,\s*(?:,\s*)+", ", ", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
     cleaned = cleaned.strip(" ,\t\r\n")
     return cleaned, found
+
+
+def _convert_webui_weights_to_compel(prompt: str) -> str:
+    """
+    Convert common A1111/Forge weighting syntax to Compel syntax:
+      `(phrase:1.25)` -> `(phrase)1.25`
+      `[phrase]`      -> `(phrase)0.9`
+    Preserves escaped `\\(` / `\\)`.
+    """
+    if not prompt:
+        return ""
+    out = prompt
+    # Convert [phrase] -> (phrase)0.9
+    out = WEBUI_BRACKET_RE.sub(lambda m: f"({m.group(1).strip()})0.9", out)
+    # Iteratively convert (phrase:weight) from innermost outward
+    for _ in range(4):
+        updated = WEBUI_WEIGHT_RE.sub(
+            lambda m: f"({m.group(1).strip()}){max(0.1, min(2.0, float(m.group(2)))):.3g}",
+            out,
+        )
+        if updated == out:
+            break
+        out = updated
+    return out
 
 
 def _merge_lora_specs(
@@ -162,7 +198,6 @@ def _merge_lora_specs(
     for name, weight in base_stack:
         merged[name] = weight
     for name, weight in inline_resolved:
-        # Inline prompt card LoRA overrides weight if the same LoRA is already in stack
         merged[name] = weight
     return tuple((k, round(v, 4)) for k, v in merged.items())
 
@@ -179,6 +214,7 @@ class LunarSDXLWorker:
         CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
         LORAS_DIR.mkdir(parents=True, exist_ok=True)
         self.pipe = None
+        self.compel = None
         self.loaded_checkpoint: str | None = None
         self.loaded_loras: tuple[tuple[str, float], ...] = ()
         self.idle_timeout_sec: int = 60
@@ -245,17 +281,34 @@ class LunarSDXLWorker:
 
         if self.pipe is not None:
             del self.pipe
+            self.compel = None
             torch.cuda.empty_cache()
 
         ckpt_path = CHECKPOINTS_DIR / target
+        # L40S (Ada Lovelace) natively accelerates bfloat16 and eliminates SDXL FP16 VAE NaN/black-image issues
         self.pipe = StableDiffusionXLPipeline.from_single_file(
             str(ckpt_path),
-            torch_dtype=torch.float16,
+            torch_dtype=torch.bfloat16,
             use_safetensors=True,
         )
-        self.pipe.to("cuda")
+        self.pipe.to("cuda", dtype=torch.bfloat16)
         self.loaded_checkpoint = target
         self.loaded_loras = ()
+
+        try:
+            from compel import Compel, ReturnedEmbeddingsType
+
+            self.compel = Compel(
+                tokenizer=[self.pipe.tokenizer, self.pipe.tokenizer_2],
+                text_encoder=[self.pipe.text_encoder, self.pipe.text_encoder_2],
+                returned_embeddings_type=ReturnedEmbeddingsType.PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED,
+                requires_pooled=[False, True],
+                truncate_long_prompts=False,
+            )
+        except Exception as exc:
+            print(f"[LunarSDXLWorker] Compel init skipped (fallback to standard prompt): {exc}")
+            self.compel = None
+
         return target
 
     def _apply_sampler(self, sampler_name: str) -> None:
@@ -304,26 +357,50 @@ class LunarSDXLWorker:
         self.pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
         self.loaded_loras = normalized
 
-    @modal.method()
-    def health(self) -> dict[str, Any]:
-        volume.reload()
-        return {
-            "status": "ok",
-            "gpu": "L40S",
-            "checkpoint_count": len(_list_safetensors(CHECKPOINTS_DIR)),
-            "lora_count": len(_list_safetensors(LORAS_DIR)),
-            "loaded_checkpoint": self.loaded_checkpoint,
-            "warm_ttl_sec": self.idle_timeout_sec,
-        }
+    def _run_pipe_chunk(
+        self,
+        chunk_prompts: list[str],
+        chunk_negs: list[str],
+        width: int,
+        height: int,
+        steps: int,
+        cfg_scale: float,
+        generators: list[Any],
+    ) -> tuple[Any, bool]:
+        """Run SDXL inference using Compel (long prompts + WebUI weights) with automatic safe fallback."""
+        has_any_neg = any(bool(n) for n in chunk_negs)
+        if self.compel is not None:
+            try:
+                compel_pos = [_convert_webui_weights_to_compel(p) for p in chunk_prompts]
+                compel_neg = [_convert_webui_weights_to_compel(n) for n in chunk_negs]
+                cond, pooled = self.compel(compel_pos)
+                neg_cond, neg_pooled = self.compel(compel_neg)
+                cond, neg_cond = self.compel.pad_conditioning_tensors_to_same_length([cond, neg_cond])
+                out = self.pipe(
+                    prompt_embeds=cond,
+                    pooled_prompt_embeds=pooled,
+                    negative_prompt_embeds=neg_cond,
+                    negative_pooled_prompt_embeds=neg_pooled,
+                    width=width,
+                    height=height,
+                    num_inference_steps=steps,
+                    guidance_scale=cfg_scale,
+                    generator=generators,
+                )
+                return out, True
+            except Exception as exc:
+                print(f"[LunarSDXLWorker] Compel encoding failed; falling back to standard prompt: {exc}")
 
-    @modal.method()
-    def models(self) -> dict[str, Any]:
-        volume.reload()
-        return {
-            "gpu": "L40S",
-            "checkpoints": _list_safetensors(CHECKPOINTS_DIR),
-            "loras": _list_safetensors(LORAS_DIR),
-        }
+        out = self.pipe(
+            prompt=chunk_prompts,
+            negative_prompt=chunk_negs if has_any_neg else None,
+            width=width,
+            height=height,
+            num_inference_steps=steps,
+            guidance_scale=cfg_scale,
+            generator=generators,
+        )
+        return out, False
 
     @modal.method()
     def generate(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -368,13 +445,11 @@ class LunarSDXLWorker:
 
         width = max(256, min(2048, int(payload.get("width", 1024))))
         height = max(256, min(2048, int(payload.get("height", 1024))))
-        # SDXL requires dimensions divisible by 8
         width = (width // 8) * 8
         height = (height // 8) * 8
         steps = max(1, min(100, int(payload.get("steps", 28))))
         cfg_scale = max(1.0, min(30.0, float(payload.get("cfg_scale", 7.0))))
 
-        # Support multi-prompt parallel batch (`prompts: [...]`) as well as legacy single `prompt` + `batch_count`
         raw_prompts = payload.get("prompts")
         if isinstance(raw_prompts, list) and len(raw_prompts) > 0:
             prompts_list = [str(p or "").strip() for p in raw_prompts][:8]
@@ -441,15 +516,14 @@ class LunarSDXLWorker:
                 applied_lora_names[lname] = lweight
             groups.setdefault(lora_sig, []).append(idx)
 
-        # Process the already-loaded LoRA group first to avoid an unnecessary swap
         ordered_group_keys = list(groups.keys())
         if self.loaded_loras in groups and len(ordered_group_keys) > 1:
             ordered_group_keys.remove(self.loaded_loras)
             ordered_group_keys.insert(0, self.loaded_loras)
 
-        # Run true VRAM-48GB parallel inference per LoRA group in chunks of up to 4 images
         images_by_idx: list[dict[str, Any] | None] = [None] * total_n
         inference_sec_total = 0.0
+        used_compel_any = False
         max_parallel_chunk = 4
 
         for lora_sig in ordered_group_keys:
@@ -465,16 +539,17 @@ class LunarSDXLWorker:
                 chunk_negs = [negs_list[i] for i in sub_indices]
                 chunk_seeds = [seeds_list[i] for i in sub_indices]
                 generators = [torch.Generator(device="cuda").manual_seed(s) for s in chunk_seeds]
-                has_any_neg = any(bool(n) for n in chunk_negs)
-                out = self.pipe(
-                    prompt=chunk_prompts,
-                    negative_prompt=chunk_negs if has_any_neg else None,
+                out, used_compel = self._run_pipe_chunk(
+                    chunk_prompts=chunk_prompts,
+                    chunk_negs=chunk_negs,
                     width=width,
                     height=height,
-                    num_inference_steps=steps,
-                    guidance_scale=cfg_scale,
-                    generator=generators,
+                    steps=steps,
+                    cfg_scale=cfg_scale,
+                    generators=generators,
                 )
+                if used_compel:
+                    used_compel_any = True
                 for offset, img in enumerate(out.images):
                     orig_idx = sub_indices[offset]
                     cur_seed = chunk_seeds[offset]
@@ -492,6 +567,8 @@ class LunarSDXLWorker:
         elapsed = round(time.perf_counter() - t0, 3)
         return {
             "gpu": "L40S",
+            "dtype": "bfloat16",
+            "used_compel": used_compel_any,
             "checkpoint": checkpoint,
             "elapsed_sec": elapsed,
             "model_load_sec": round(model_load_sec_total, 3),
@@ -507,7 +584,10 @@ class LunarSDXLWorker:
         }
 
 
-@app.function(secrets=[modal.Secret.from_name("lunar-sd-secret")])
+@app.function(
+    secrets=[modal.Secret.from_name("lunar-sd-secret")],
+    volumes={str(MODELS_ROOT): volume},
+)
 @modal.asgi_app()
 def web():
     from fastapi import FastAPI, Header, HTTPException, Request
@@ -524,13 +604,35 @@ def web():
 
     @api.get("/health")
     def health(authorization: str | None = Header(default=None)):
+        """CPU-only health check: reads Volume directly without waking the L40S GPU container."""
         _verify_auth(authorization)
-        return worker.health.remote()
+        volume.reload()
+        gpu_warm = False
+        try:
+            stats = worker.generate.get_current_stats()
+            gpu_warm = getattr(stats, "num_total_runners", 0) > 0
+        except Exception:
+            gpu_warm = False
+        return {
+            "status": "ok",
+            "gpu": "L40S",
+            "gpu_warm": gpu_warm,
+            "cpu_probe": True,
+            "checkpoint_count": len(_list_safetensors(CHECKPOINTS_DIR)),
+            "lora_count": len(_list_safetensors(LORAS_DIR)),
+        }
 
     @api.get("/models")
     def models(authorization: str | None = Header(default=None)):
+        """CPU-only catalog listing: reads Volume directly without waking the L40S GPU container."""
         _verify_auth(authorization)
-        return worker.models.remote()
+        volume.reload()
+        return {
+            "gpu": "L40S",
+            "cpu_probe": True,
+            "checkpoints": _list_safetensors(CHECKPOINTS_DIR),
+            "loras": _list_safetensors(LORAS_DIR),
+        }
 
     @api.post("/generate")
     async def generate(request: Request, authorization: str | None = Header(default=None)):
@@ -570,7 +672,6 @@ def web():
         try:
             return worker.shutdown_now.remote(force=force)
         except Exception as exc:
-            # If the container exited while responding, treat as stopped cleanly
             msg = str(exc)
             if "terminated" in msg.lower() or "exit" in msg.lower():
                 return {

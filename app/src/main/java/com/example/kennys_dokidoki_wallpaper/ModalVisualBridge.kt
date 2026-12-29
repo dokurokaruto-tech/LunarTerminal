@@ -67,6 +67,18 @@ class ModalVisualBridge(
     @Volatile
     private var totalQueuedInBurst: Int = 0
 
+    @Volatile
+    private var lastAppliedLoras: List<String> = emptyList()
+
+    @Volatile
+    private var lastMissingLoras: List<String> = emptyList()
+
+    @Volatile
+    private var lastLoraGroups: Int = 1
+
+    @Volatile
+    private var lastUsedCompel: Boolean = false
+
     private var probeJob: Job? = null
     private var catalogJob: Job? = null
     private var queueWorkerJob: Job? = null
@@ -140,6 +152,10 @@ class ModalVisualBridge(
                 put("completedInBurst", completedInBurst)
                 put("totalQueuedInBurst", totalQueuedInBurst)
                 put("stats", stats.toJson())
+                put("lastAppliedLoras", JSONArray(lastAppliedLoras))
+                put("lastMissingLoras", JSONArray(lastMissingLoras))
+                put("lastLoraGroups", lastLoraGroups)
+                put("lastUsedCompel", lastUsedCompel)
                 lastElapsedSec?.let { put("lastElapsedSec", it) }
             }.toString()
         } catch (e: Exception) {
@@ -636,8 +652,11 @@ class ModalVisualBridge(
 
         val chunkSize = modalSettings.parallelBatchSize.coerceIn(1, 4)
         val effectivePrepared = if (modalSettings.batchRandomMode == ModalBatchRandomMode.SAME_DRAW && preparedImages.isNotEmpty()) {
-            val first = preparedImages.first()
-            List(preparedImages.size) { first }
+            // Apply SAME_DRAW per parallel chunk so each 4-image chunk draws 1 fresh combination at full parallel speed
+            preparedImages.chunked(chunkSize).flatMap { chunk ->
+                val lead = chunk.first()
+                List(chunk.size) { lead }
+            }
         } else {
             preparedImages
         }
@@ -756,6 +775,10 @@ class ModalVisualBridge(
             val infSec = response.inferenceSec ?: elapsed
             val loadSec = response.modelLoadSec ?: 0.0
             lastElapsedSec = elapsed
+            lastAppliedLoras = response.appliedLoras
+            lastMissingLoras = response.missingLoras
+            lastLoraGroups = response.loraGroups
+            lastUsedCompel = response.usedCompel
 
             ModalImageGenStore.recordGenerationTelemetry(
                 context = activity,

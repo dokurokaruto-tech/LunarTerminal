@@ -39,7 +39,11 @@ data class ModalGenerateResponse(
     val modelLoadSec: Double? = null,
     val wasColdStart: Boolean = false,
     val batchSize: Int = images.size,
-    val warmTtlSec: Int = 120
+    val warmTtlSec: Int = 60,
+    val loraGroups: Int = 1,
+    val appliedLoras: List<String> = emptyList(),
+    val missingLoras: List<String> = emptyList(),
+    val usedCompel: Boolean = false
 )
 
 /**
@@ -226,6 +230,32 @@ object ModalImageGenClient {
                 val loadSec = if (json.has("model_load_sec") && !json.isNull("model_load_sec")) {
                     json.optDouble("model_load_sec", Double.NaN).takeIf { !it.isNaN() }
                 } else null
+                val appliedList = mutableListOf<String>()
+                val appliedArr = json.optJSONArray("applied_loras")
+                if (appliedArr != null) {
+                    for (i in 0 until appliedArr.length()) {
+                        val obj = appliedArr.optJSONObject(i)
+                        if (obj != null) {
+                            val name = obj.optString("name", "").trim()
+                            val w = obj.optDouble("weight", 0.8)
+                            if (name.isNotEmpty()) {
+                                val shortName = name.removeSuffix(".safetensors").removeSuffix(".ckpt")
+                                appliedList.add("$shortName (${String.format(java.util.Locale.US, "%.2f", w)})")
+                            }
+                        } else {
+                            val rawName = appliedArr.optString(i, "").trim()
+                            if (rawName.isNotEmpty()) appliedList.add(rawName)
+                        }
+                    }
+                }
+                val missingList = mutableListOf<String>()
+                val missingArr = json.optJSONArray("missing_loras")
+                if (missingArr != null) {
+                    for (i in 0 until missingArr.length()) {
+                        val rawName = missingArr.optString(i, "").trim()
+                        if (rawName.isNotEmpty()) missingList.add(rawName)
+                    }
+                }
                 ModalGenerateResponse(
                     images = decoded,
                     gpu = gpu,
@@ -234,7 +264,11 @@ object ModalImageGenClient {
                     modelLoadSec = loadSec,
                     wasColdStart = json.optBoolean("was_cold_start", false),
                     batchSize = json.optInt("batch_size", decoded.size),
-                    warmTtlSec = json.optInt("warm_ttl_sec", 120).coerceIn(30, 600)
+                    warmTtlSec = json.optInt("warm_ttl_sec", 60).coerceIn(15, 600),
+                    loraGroups = json.optInt("lora_groups", 1).coerceAtLeast(1),
+                    appliedLoras = appliedList,
+                    missingLoras = missingList,
+                    usedCompel = json.optBoolean("used_compel", false)
                 )
             }
         }
