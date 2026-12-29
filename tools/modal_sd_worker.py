@@ -559,6 +559,88 @@ class LunarSDXLWorker:
         except Exception:
             pass
 
+    def _set_adapters_safely(
+        self,
+        adapter_names: list[str],
+        adapter_weights: list[float],
+    ) -> bool:
+        """Activate adapters across UNet/TextEncoders even if a LoRA only targets a subset of components."""
+        if not adapter_names:
+            return False
+        try:
+            present_by_comp = self.pipe.get_list_adapters() or {}
+        except Exception:
+            present_by_comp = {}
+
+        any_present: set[str] = set()
+        for comp_list in present_by_comp.values():
+            if comp_list:
+                any_present.update(comp_list)
+
+        if any_present:
+            valid_pairs = [
+                (n, w) for n, w in zip(adapter_names, adapter_weights) if n in any_present
+            ]
+            skipped = [n for n in adapter_names if n not in any_present]
+            if skipped:
+                print(f"[LunarSDXLWorker] Skipping LoRA adapter(s) with 0 loaded layers: {skipped}")
+            if not valid_pairs:
+                return False
+            valid_names = [n for n, _ in valid_pairs]
+            valid_weights = [w for _, w in valid_pairs]
+        else:
+            valid_names = list(adapter_names)
+            valid_weights = list(adapter_weights)
+
+        # Fast path when all requested adapters exist in every component that has adapters
+        all_uniform = bool(present_by_comp) and all(
+            set(valid_names).issubset(set(comp_list))
+            for comp_list in present_by_comp.values()
+            if comp_list
+        )
+        if all_uniform or not present_by_comp:
+            try:
+                self.pipe.set_adapters(valid_names, adapter_weights=valid_weights)
+                return True
+            except Exception as exc:
+                print(f"[LunarSDXLWorker] Unified set_adapters failed, falling back to per-component: {exc}")
+
+        # Per-component activation (handles UNet-only / TextEncoder-only / partial LoRAs safely)
+        try:
+            from diffusers.utils.peft_utils import set_weights_and_activate_adapters
+        except Exception:
+            set_weights_and_activate_adapters = None
+
+        activated_any = False
+        for comp_name in ("unet", "text_encoder", "text_encoder_2"):
+            comp = getattr(self.pipe, comp_name, None)
+            if comp is None:
+                continue
+            comp_present = set(present_by_comp.get(comp_name, []) or [])
+            if not comp_present:
+                continue
+            c_pairs = [(n, w) for n, w in zip(valid_names, valid_weights) if n in comp_present]
+            if not c_pairs:
+                try:
+                    if hasattr(comp, "disable_adapters"):
+                        comp.disable_adapters()
+                except Exception:
+                    pass
+                continue
+            c_names = [n for n, _ in c_pairs]
+            c_weights = [w for _, w in c_pairs]
+            try:
+                if set_weights_and_activate_adapters is not None:
+                    set_weights_and_activate_adapters(comp, c_names, c_weights)
+                elif hasattr(comp, "set_adapters"):
+                    comp.set_adapters(c_names)
+                if hasattr(comp, "enable_adapters"):
+                    comp.enable_adapters()
+                activated_any = True
+            except Exception as comp_exc:
+                print(f"[LunarSDXLWorker] Per-component adapter set skipped on {comp_name}: {comp_exc}")
+        return activated_any
+
     def _sync_loras_tuple(self, normalized: tuple[tuple[str, float], ...]) -> dict[str, Any]:
         stats: dict[str, Any] = {
             "switched": False,
@@ -628,7 +710,12 @@ class LunarSDXLWorker:
                     self._adapter_seq += 1
                     adapter_name = f"lora_{self._adapter_seq}"
                     t_ld = time.perf_counter()
-                    self.pipe.load_lora_weights(lora_dir, weight_name=weight_name, adapter_name=adapter_name)
+                    try:
+                        self.pipe.load_lora_weights(lora_dir, weight_name=weight_name, adapter_name=adapter_name)
+                    except Exception as ld_exc:
+                        print(f"[LunarSDXLWorker] Skipping incompatible LoRA {name}: {ld_exc}")
+                        stats["load_sec"] += time.perf_counter() - t_ld
+                        continue
                     stats["load_sec"] += time.perf_counter() - t_ld
                     self.loaded_adapter_map[name] = adapter_name
 
@@ -640,7 +727,7 @@ class LunarSDXLWorker:
                 self.pipe.enable_lora()
             except Exception:
                 pass
-            self.pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
+            self._set_adapters_safely(adapter_names, adapter_weights)
             stats["load_sec"] += time.perf_counter() - t_set
 
             t_fuse = time.perf_counter()
@@ -674,14 +761,19 @@ class LunarSDXLWorker:
                 self._adapter_seq += 1
                 adapter_name = f"lora_{self._adapter_seq}"
                 t_ld = time.perf_counter()
-                self.pipe.load_lora_weights(lora_dir, weight_name=weight_name, adapter_name=adapter_name)
+                try:
+                    self.pipe.load_lora_weights(lora_dir, weight_name=weight_name, adapter_name=adapter_name)
+                except Exception as ld_exc:
+                    print(f"[LunarSDXLWorker] Skipping incompatible LoRA {name} (clean reload): {ld_exc}")
+                    stats["load_sec"] += time.perf_counter() - t_ld
+                    continue
                 stats["load_sec"] += time.perf_counter() - t_ld
                 self.loaded_adapter_map[name] = adapter_name
                 adapter_names.append(adapter_name)
                 adapter_weights.append(weight)
 
             t_set = time.perf_counter()
-            self.pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
+            self._set_adapters_safely(adapter_names, adapter_weights)
             stats["load_sec"] += time.perf_counter() - t_set
             t_fuse = time.perf_counter()
             try:
