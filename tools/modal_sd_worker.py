@@ -26,6 +26,7 @@ import io
 import os
 import random
 import re
+import shutil
 import threading
 import time
 from collections import OrderedDict
@@ -39,6 +40,7 @@ VOLUME_NAME = "lunar-sd-models"
 MODELS_ROOT = Path("/models")
 CHECKPOINTS_DIR = MODELS_ROOT / "checkpoints"
 LORAS_DIR = MODELS_ROOT / "loras"
+LORA_LOCAL_CACHE_DIR = Path("/tmp/lunar_lora_cache")
 
 INLINE_LORA_RE = re.compile(
     r"<\s*(?:lora|lyco)\s*:([^:>]+?)(?::([^:>]+?))?(?::[^>]*)?\s*>",
@@ -216,6 +218,7 @@ class LunarSDXLWorker:
         self.compel = None
         self.loaded_checkpoint: str | None = None
         self.loaded_loras: tuple[tuple[str, float], ...] = ()
+        self.loras_fused: bool = False
         self.idle_timeout_sec: int = 60
         self.last_activity_ts: float = time.monotonic()
         self.is_busy: bool = False
@@ -290,9 +293,16 @@ class LunarSDXLWorker:
             torch_dtype=torch.bfloat16,
             use_safetensors=True,
         )
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         self.pipe.to("cuda", dtype=torch.bfloat16)
+        try:
+            self.pipe.enable_vae_slicing()
+        except Exception:
+            pass
         self.loaded_checkpoint = target
         self.loaded_loras = ()
+        self.loras_fused = False
 
         try:
             from compel import Compel, ReturnedEmbeddingsType
@@ -331,11 +341,34 @@ class LunarSDXLWorker:
         else:
             self.pipe.scheduler = EulerDiscreteScheduler.from_config(cfg)
 
+    def _get_local_lora_source(self, name: str) -> tuple[str, str]:
+        """Copy LoRA .safetensors from Network Volume to local container NVMe once for fast reload."""
+        vol_path = LORAS_DIR / name
+        if not vol_path.is_file():
+            raise FileNotFoundError(f"LoRA not found in Volume: {name}")
+        try:
+            local_path = LORA_LOCAL_CACHE_DIR / name
+            if not local_path.is_file() or local_path.stat().st_size != vol_path.stat().st_size:
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = local_path.with_suffix(local_path.suffix + ".tmp")
+                shutil.copy2(vol_path, tmp_path)
+                tmp_path.replace(local_path)
+            return str(LORA_LOCAL_CACHE_DIR), name
+        except Exception as exc:
+            print(f"[LunarSDXLWorker] Local LoRA cache skipped for {name}: {exc}")
+            return str(LORAS_DIR), name
+
     def _sync_loras_tuple(self, normalized: tuple[tuple[str, float], ...]) -> None:
         if normalized == self.loaded_loras:
             return
 
         if self.loaded_loras:
+            if self.loras_fused:
+                try:
+                    self.pipe.unfuse_lora()
+                except Exception as exc:
+                    print(f"[LunarSDXLWorker] unfuse_lora warning: {exc}")
+                self.loras_fused = False
             self.pipe.unload_lora_weights()
             self.loaded_loras = ()
 
@@ -345,15 +378,19 @@ class LunarSDXLWorker:
         adapter_names: list[str] = []
         adapter_weights: list[float] = []
         for idx, (name, weight) in enumerate(normalized):
-            lora_path = LORAS_DIR / name
-            if not lora_path.is_file():
-                raise FileNotFoundError(f"LoRA not found in Volume: {name}")
+            lora_dir, weight_name = self._get_local_lora_source(name)
             adapter_name = f"lora_{idx}"
-            self.pipe.load_lora_weights(str(LORAS_DIR), weight_name=name, adapter_name=adapter_name)
+            self.pipe.load_lora_weights(lora_dir, weight_name=weight_name, adapter_name=adapter_name)
             adapter_names.append(adapter_name)
             adapter_weights.append(weight)
 
         self.pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
+        try:
+            self.pipe.fuse_lora(lora_scale=1.0)
+            self.loras_fused = True
+        except Exception as exc:
+            print(f"[LunarSDXLWorker] fuse_lora skipped (continuing unfused): {exc}")
+            self.loras_fused = False
         self.loaded_loras = normalized
 
     def _run_pipe_chunk(

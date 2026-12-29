@@ -702,6 +702,15 @@ class ModalVisualBridge(
      * 通常バッチモード用（Prism の生成ボタン `startPcGeneration` から委譲される）。
      * 設定された並列サイズ（1〜4枚）でチャンク分割し、L40S 並列バッチで実行する。
      */
+    private fun extractLoraSignatureKey(prompt: String): String {
+        val matches = INLINE_LORA_REGEX.findAll(prompt).map { m ->
+            val name = m.groupValues[1].trim().lowercase(Locale.US)
+            val weight = m.groupValues[2].trim().ifEmpty { "0.8" }
+            "$name:$weight"
+        }.sorted().toList()
+        return matches.joinToString("|")
+    }
+
     suspend fun runModalGenerationBatch(
         startSnapshot: GeneratedImageTagBinding.Snapshot,
         preparedImages: List<GeneratedImageTagBinding.PreparedImage>
@@ -728,6 +737,10 @@ class ModalVisualBridge(
                 val lead = chunk.first()
                 List(chunk.size) { lead }
             }
+        } else if (preparedImages.size > chunkSize) {
+            // Group across the full batch by LoRA signature before 4-image chunking
+            // so Modal runs true 4-image GPU batches with minimal LoRA switches.
+            preparedImages.sortedBy { extractLoraSignatureKey(it.prompt) }
         } else {
             preparedImages
         }
@@ -782,7 +795,7 @@ class ModalVisualBridge(
                 val suffix = if (lastError != null) "（一部エラーあり）" else ""
                 Toast.makeText(
                     activity,
-                    "Modal並列生成完了: $savedCount/${effectivePrepared.size}枚$suffix（ギャラリーに保存しました）",
+                    "Modal並列生成完了: $savedCount/${effectivePrepared.size}枚$suffix（完成イラストへ保存しました）",
                     Toast.LENGTH_LONG
                 ).show()
             } else {
@@ -875,7 +888,7 @@ class ModalVisualBridge(
                     }
                 }
                 if (modalSettings.autoSaveToGallery) {
-                    val savedUri = ModalImageGenClient.saveGeneratedPngToLibrary(
+                    val uploadedId = DriveGeneratedLibraryClient.uploadGeneratedImage(
                         context = activity,
                         pngBytes = imgBytes.pngBytes,
                         prepared = prepared,
@@ -886,7 +899,7 @@ class ModalVisualBridge(
                         seed = imgBytes.seed,
                         sequenceIndex = seqIdx
                     )
-                    if (savedUri != null) {
+                    if (uploadedId != null) {
                         savedInChunk++
                     }
                 } else {
@@ -895,8 +908,20 @@ class ModalVisualBridge(
             }
 
             if (savedInChunk > 0) {
+                // Refresh Drive date folders so `完成イラスト` immediately shows today's folder
+                runCatching {
+                    val fetched = DriveGeneratedLibraryClient.fetchFolders(activity)
+                    activity.getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                        .putString(
+                            GeneratedFolderCachePolicy.KEY,
+                            GeneratedFolderCachePolicy.encode(
+                                fetched.map { GeneratedFolderCachePolicy.Entry(it.date, it.count, it.thumbnailUrl) }
+                            )
+                        )
+                        .apply()
+                }
                 withContext(Dispatchers.Main) {
-                    onLibraryUpdated()
+                    onNotifyBuilder("generated_folders")
                 }
             }
 
@@ -933,5 +958,6 @@ class ModalVisualBridge(
 
     companion object {
         private const val TAG = "ModalVisualBridge"
+        private val INLINE_LORA_REGEX = Regex("""<lora:([^:>]+)(?::([^>]+))?>""", RegexOption.IGNORE_CASE)
     }
 }

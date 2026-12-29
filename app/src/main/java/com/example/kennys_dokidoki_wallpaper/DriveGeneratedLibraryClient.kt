@@ -6,9 +6,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -37,6 +40,7 @@ object DriveGeneratedLibraryClient {
 
     private val dateFolderIdCache = ConcurrentHashMap<String, String>()
     private val metadataIndexCache = ConcurrentHashMap<String, CachedMetadataIndex>()
+    private val metadataUploadMutex = Mutex()
     @Volatile
     private var metadataRootIdCache: String? = null
     @Volatile
@@ -433,6 +437,146 @@ object DriveGeneratedLibraryClient {
             cursor = page.nextCursor
         } while (cursor != null && all.size < 1000)
         all
+    }
+
+
+    /**
+     * Modal クラウドGPU等で生成したPNG画像とメタデータ（タグ・カード・プロンプト・シード等）を
+     * Google Drive の `AI Generated Images/YYYY-MM-DD/` と `.metadata/YYYY-MM-DD/_index.json` へ直接保存する。
+     * これにより PC版と同じ「完成イラスト（日付別）」一覧へ表示され、ユーザーが保存する画像を選べるようになる。
+     */
+    suspend fun uploadGeneratedImage(
+        context: Context,
+        pngBytes: ByteArray,
+        prepared: GeneratedImageTagBinding.PreparedImage,
+        width: Int,
+        height: Int,
+        steps: Int,
+        sampler: String,
+        seed: Long?,
+        sequenceIndex: Int,
+        dateStr: String = GenerationPipExpandPolicy.todayDate()
+    ): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanDate = dateStr.trim().ifEmpty { GenerationPipExpandPolicy.todayDate() }
+            val prefix = ImageTimestampPolicy.formatPrefix(System.currentTimeMillis())
+            val fileName = "${prefix}_MODAL_${sequenceIndex}.png"
+
+            withDriveToken(context) { accessToken ->
+                val rootId = resolveRootFolderId(context, accessToken)
+                val dateFolderId = dateFolderIdCache[cleanDate]
+                    ?: GoogleDriveClient.ensureSubfolderDirect(accessToken, rootId, cleanDate).also {
+                        dateFolderIdCache[cleanDate] = it
+                    }
+
+                val uploadedId = GoogleDriveClient.uploadFileDirect(
+                    accessToken = accessToken,
+                    folderId = dateFolderId,
+                    fileName = fileName,
+                    mimeType = "image/png",
+                    bytes = pngBytes
+                ).trim()
+                if (uploadedId.isEmpty()) {
+                    throw IOException("Google Drive への生成画像アップロードに失敗しました: $fileName")
+                }
+
+                // .metadata/YYYY-MM-DD/_index.json へメタデータを追記（競合防止のため Mutex で直列化）
+                runCatching {
+                    metadataUploadMutex.withLock {
+                        val metaRootId = metadataRootIdCache
+                            ?: GoogleDriveClient.ensureSubfolderDirect(accessToken, rootId, ".metadata").also {
+                                metadataRootIdCache = it
+                                metadataRootChecked = true
+                            }
+                        val dateMetaFolderId = GoogleDriveClient.ensureSubfolderDirect(
+                            accessToken,
+                            metaRootId,
+                            cleanDate
+                        )
+                        val safeDateMeta = dateMetaFolderId.replace("'", "\'")
+                        val indexQuery = URLEncoder.encode(
+                            "'$safeDateMeta' in parents and trashed = false and name = '_index.json'",
+                            "UTF-8"
+                        )
+                        val indexRes = getDriveJson(
+                            accessToken,
+                            "https://www.googleapis.com/drive/v3/files?q=$indexQuery&fields=files(id)&pageSize=1"
+                        )
+                        val existingIndexId = indexRes.optJSONArray("files")
+                            ?.optJSONObject(0)?.optString("id")?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+
+                        val indexObj = if (existingIndexId != null) {
+                            runCatching {
+                                getDriveJson(
+                                    accessToken,
+                                    "https://www.googleapis.com/drive/v3/files/$existingIndexId?alt=media"
+                                )
+                            }.getOrElse { JSONObject() }
+                        } else {
+                            JSONObject()
+                        }
+
+                        val entry = JSONObject().apply {
+                            val tagsArr = JSONArray()
+                            TagManager.minimizeTags(prepared.tags.toSet()).forEach { tagsArr.put(it) }
+                            put("tags", tagsArr)
+
+                            val cardsObj = JSONObject()
+                            prepared.cardStates.forEach { (cardId, lv) ->
+                                if (cardId.isNotBlank() && lv != 0) cardsObj.put(cardId, lv)
+                            }
+                            put("card_states", cardsObj)
+
+                            if (prepared.randomPickedIds.isNotEmpty()) {
+                                val rpArr = JSONArray()
+                                prepared.randomPickedIds.forEach { rpArr.put(it) }
+                                put("random_picked_ids", rpArr)
+                            }
+                            if (prepared.randomEnabledCategories.isNotEmpty()) {
+                                val rcArr = JSONArray()
+                                prepared.randomEnabledCategories.forEach { rcArr.put(it) }
+                                put("random_categories", rcArr)
+                            }
+
+                            put("parameters", JSONObject().apply {
+                                put("width", width)
+                                put("height", height)
+                                put("steps", steps)
+                                put("sampler_name", sampler)
+                                put("prompt", prepared.prompt)
+                                put("negative_prompt", prepared.negativePrompt)
+                                (seed ?: prepared.seed)?.takeIf { it >= 0L }?.let { put("seed", it) }
+                            })
+                        }
+                        indexObj.put(fileName, entry)
+                        val indexBytes = indexObj.toString().toByteArray(Charsets.UTF_8)
+                        if (existingIndexId != null) {
+                            GoogleDriveClient.overwriteFileDirect(
+                                accessToken = accessToken,
+                                fileId = existingIndexId,
+                                fileName = "_index.json",
+                                mimeType = "application/json",
+                                bytes = indexBytes
+                            )
+                        } else {
+                            GoogleDriveClient.uploadFileDirect(
+                                accessToken = accessToken,
+                                folderId = dateMetaFolderId,
+                                fileName = "_index.json",
+                                mimeType = "application/json",
+                                bytes = indexBytes
+                            )
+                        }
+                        metadataIndexCache.remove(cleanDate)
+                    }
+                }
+                uploadedId
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            android.util.Log.e("DriveGeneratedLibrary", "Failed to upload Modal PNG to Drive date folder", err)
+        }.getOrNull()
     }
 
     suspend fun deleteImage(context: Context, fileId: String): Boolean = withContext(Dispatchers.IO) {
