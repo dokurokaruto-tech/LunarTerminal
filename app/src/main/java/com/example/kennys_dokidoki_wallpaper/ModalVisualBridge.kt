@@ -364,7 +364,9 @@ class ModalVisualBridge(
     private fun recordModalError(action: String, detail: String, extra: Map<String, Any?> = emptyMap()) {
         val settings = ModalImageGenStore.load(activity)
         val stats = ModalImageGenStore.loadStats(activity)
-        val warmRem = stats.remainingWarmSeconds()
+        val warmRem = if (stats.lastFinishedAtMs > 0L) {
+            ((stats.warmTtlSec * 1000L - (System.currentTimeMillis() - stats.lastFinishedAtMs)) / 1000L).coerceAtLeast(0L)
+        } else 0L
         val activeLoras = settings.selectedLoras.filter { it.enabled }.joinToString(", ") { "${it.name}:${it.weight}" }
         val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
         val formatted = buildString {
