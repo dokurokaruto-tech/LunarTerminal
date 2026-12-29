@@ -9,9 +9,32 @@ import org.json.JSONObject
  * - PC_FORGE: 従来の自宅PC（LunarHub / Stable Diffusion Forge）
  * - MODAL_SERVERLESS: Modal サーバーレス GPU（L40S + Modal Volume）
  */
+/** Modal サーバーレス GPU の選択ティア（単価・VRAM・安全並列上限）。 */
+enum class ModalGpuTier(
+    val apiValue: String,
+    val displayLabel: String,
+    val shortBadge: String,
+    val vramGb: Int,
+    val maxSafeParallel: Int,
+    val usdPerSec: Double,
+    val hourlyHint: String
+) {
+    L4("L4", "L4 (節約・24GB)", "L4", 24, 2, 0.80 / 3600.0, "約$0.80/h"),
+    A10G("A10G", "A10G (中間・24GB)", "A10G", 24, 2, 1.10 / 3600.0, "約$1.10/h"),
+    L40S("L40S", "L40S (爆速・48GB)", "L40S", 48, 4, 1.95 / 3600.0, "約$1.95/h");
+
+    companion object {
+        fun fromApi(raw: String?): ModalGpuTier {
+            val cleaned = raw?.trim()?.uppercase() ?: return L40S
+            if (cleaned == "A10") return A10G
+            return entries.firstOrNull { it.apiValue.equals(cleaned, ignoreCase = true) } ?: L40S
+        }
+    }
+}
+
 enum class ImageGenBackend(val prefValue: String, val displayLabel: String) {
     PC_FORGE("pc_forge", "PC Forge"),
-    MODAL_SERVERLESS("modal_serverless", "Modal GPU (L40S)");
+    MODAL_SERVERLESS("modal_serverless", "Modal GPU");
 
     companion object {
         fun fromPref(raw: String?): ImageGenBackend {
@@ -60,10 +83,12 @@ data class ModalEfficiencyStats(
     val lastBatchSize: Int = 0,
     val lastWasColdStart: Boolean = false,
     val lastFinishedAtMs: Long = 0L,
-    val warmTtlSec: Int = 120
+    val warmTtlSec: Int = 120,
+    val totalEstimatedCostUsd: Double = 0.0,
+    val lastGpuTier: String = "L40S"
 ) {
     val estimatedCostUsd: Double
-        get() = totalGpuSec * L40S_USD_PER_SEC
+        get() = if (totalEstimatedCostUsd > 0.0) totalEstimatedCostUsd else totalGpuSec * L40S_USD_PER_SEC
 
     val avgSecPerImage: Double
         get() = if (totalImages > 0) totalGpuSec / totalImages.toDouble() else 0.0
@@ -87,6 +112,8 @@ data class ModalEfficiencyStats(
         put("lastWasColdStart", lastWasColdStart)
         put("lastFinishedAtMs", lastFinishedAtMs)
         put("warmTtlSec", warmTtlSec)
+        put("totalEstimatedCostUsd", totalEstimatedCostUsd)
+        put("lastGpuTier", lastGpuTier)
         put("estimatedCostUsd", estimatedCostUsd)
         put("avgSecPerImage", avgSecPerImage)
         put("warmHitRatePct", warmHitRatePct)
@@ -109,7 +136,9 @@ data class ModalEfficiencyStats(
             lastBatchSize = obj.optInt("lastBatchSize", 0).coerceAtLeast(0),
             lastWasColdStart = obj.optBoolean("lastWasColdStart", false),
             lastFinishedAtMs = obj.optLong("lastFinishedAtMs", 0L),
-            warmTtlSec = obj.optInt("warmTtlSec", 120).coerceIn(30, 600)
+            warmTtlSec = obj.optInt("warmTtlSec", 120).coerceIn(15, 600),
+            totalEstimatedCostUsd = obj.optDouble("totalEstimatedCostUsd", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            lastGpuTier = obj.optString("lastGpuTier", "L40S").ifBlank { "L40S" }
         )
     }
 }
@@ -217,7 +246,8 @@ data class ModalImageGenSettings(
     val batchRandomMode: ModalBatchRandomMode = ModalBatchRandomMode.EACH_RANDOM,
     val triggerMode: ModalGenTriggerMode = ModalGenTriggerMode.GACHA_TAP,
     val localBaselineSecPerImage: Float = 18.0f,
-    val idleShutdownSeconds: Int = 60
+    val idleShutdownSeconds: Int = 60,
+    val gpuTier: ModalGpuTier = ModalGpuTier.L40S
 ) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank()
@@ -299,7 +329,8 @@ object ModalImageGenProtocol {
         checkpoint: String,
         loras: List<ModalLoraSpec>,
         batchCount: Int = 1,
-        idleTimeoutSeconds: Int = 60
+        idleTimeoutSeconds: Int = 60,
+        gpuTier: ModalGpuTier = ModalGpuTier.L40S
     ): JSONObject {
         val activeLoras = loras.filter { it.enabled && it.name.isNotBlank() }.map { it.normalized() }
         val finalPrompt = mergePromptWithLoraTriggers(prompt, activeLoras)
@@ -314,6 +345,7 @@ object ModalImageGenProtocol {
             put("sampler", sampler.trim().ifEmpty { "Euler a" })
             put("batch_count", batchCount.coerceIn(1, 8))
             put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(15, 180))
+            put("gpu", gpuTier.apiValue)
             if (seed != null && seed >= 0L) {
                 put("seed", seed)
             }
@@ -343,7 +375,8 @@ object ModalImageGenProtocol {
         sampler: String,
         checkpoint: String,
         loras: List<ModalLoraSpec>,
-        idleTimeoutSeconds: Int = 60
+        idleTimeoutSeconds: Int = 60,
+        gpuTier: ModalGpuTier = ModalGpuTier.L40S
     ): JSONObject {
         val activeLoras = loras.filter { it.enabled && it.name.isNotBlank() }.map { it.normalized() }
         val safePrompts = prompts.ifEmpty { listOf("") }.take(8).map {
@@ -371,6 +404,7 @@ object ModalImageGenProtocol {
             put("sampler", sampler.trim().ifEmpty { "Euler a" })
             put("batch_count", safePrompts.size)
             put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(15, 180))
+            put("gpu", gpuTier.apiValue)
             safeSeeds.firstOrNull()?.let { put("seed", it) }
             if (checkpoint.isNotBlank()) {
                 put("checkpoint", checkpoint.trim())
@@ -488,6 +522,7 @@ object ModalImageGenStore {
     private const val KEY_LOCAL_BASELINE_SEC = "modal_gen_local_baseline_sec"
     private const val KEY_EFFICIENCY_STATS = "modal_gen_efficiency_stats_json"
     private const val KEY_IDLE_SHUTDOWN_SEC = "modal_gen_idle_shutdown_sec"
+    private const val KEY_GPU_TIER = "modal_gen_gpu_tier"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -507,7 +542,8 @@ object ModalImageGenStore {
             batchRandomMode = ModalBatchRandomMode.fromPref(p.getString(KEY_BATCH_RANDOM_MODE, null)),
             triggerMode = ModalGenTriggerMode.fromPref(p.getString(KEY_TRIGGER_MODE, null)),
             localBaselineSecPerImage = p.getFloat(KEY_LOCAL_BASELINE_SEC, 18.0f).coerceIn(2.0f, 120.0f),
-            idleShutdownSeconds = p.getInt(KEY_IDLE_SHUTDOWN_SEC, 60).coerceIn(15, 180)
+            idleShutdownSeconds = p.getInt(KEY_IDLE_SHUTDOWN_SEC, 60).coerceIn(15, 180),
+            gpuTier = ModalGpuTier.fromApi(p.getString(KEY_GPU_TIER, null))
         )
     }
 
@@ -531,6 +567,7 @@ object ModalImageGenStore {
             .putString(KEY_TRIGGER_MODE, settings.triggerMode.prefValue)
             .putFloat(KEY_LOCAL_BASELINE_SEC, settings.localBaselineSecPerImage.coerceIn(2.0f, 120.0f))
             .putInt(KEY_IDLE_SHUTDOWN_SEC, settings.idleShutdownSeconds.coerceIn(15, 180))
+            .putString(KEY_GPU_TIER, settings.gpuTier.apiValue)
             .apply()
     }
 
@@ -548,11 +585,14 @@ object ModalImageGenStore {
         inferenceSec: Double,
         modelLoadSec: Double,
         wasColdStart: Boolean,
-        warmTtlSec: Int
+        warmTtlSec: Int,
+        gpuTier: ModalGpuTier = ModalGpuTier.L40S
     ): ModalEfficiencyStats {
         val cur = loadStats(context)
         val safeElapsed = elapsedSec.coerceAtLeast(0.0)
         val safeInf = inferenceSec.coerceAtLeast(0.0)
+        val prevCost = cur.estimatedCostUsd
+        val addedCost = safeElapsed * gpuTier.usdPerSec
         val updated = cur.copy(
             totalImages = cur.totalImages + imagesCount.coerceAtLeast(0),
             totalBatches = cur.totalBatches + 1,
@@ -565,7 +605,9 @@ object ModalImageGenStore {
             lastBatchSize = imagesCount.coerceAtLeast(0),
             lastWasColdStart = wasColdStart,
             lastFinishedAtMs = System.currentTimeMillis(),
-            warmTtlSec = warmTtlSec.coerceIn(30, 600)
+            warmTtlSec = warmTtlSec.coerceIn(15, 600),
+            totalEstimatedCostUsd = prevCost + addedCost,
+            lastGpuTier = gpuTier.apiValue
         )
         prefs(context).edit()
             .putString(KEY_EFFICIENCY_STATS, updated.toJson().toString())

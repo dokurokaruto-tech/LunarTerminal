@@ -10,6 +10,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -43,7 +44,9 @@ data class ModalGenerateResponse(
     val loraGroups: Int = 1,
     val appliedLoras: List<String> = emptyList(),
     val missingLoras: List<String> = emptyList(),
-    val usedCompel: Boolean = false
+    val usedCompel: Boolean = false,
+    val httpRoundTripSec: Double? = null,
+    val timingsJson: String? = null
 )
 
 /**
@@ -85,7 +88,7 @@ object ModalImageGenClient {
                 message = "Modal エンドポイント URL が未設定です。"
             )
         }
-        val url = "${settings.baseUrl}/health"
+        val url = "${settings.baseUrl}/health?gpu=${settings.gpuTier.apiValue}"
         val started = System.currentTimeMillis()
         try {
             val client = buildClient(timeoutSec = 30)
@@ -188,8 +191,10 @@ object ModalImageGenClient {
             checkpoint = settings.selectedCheckpoint,
             loras = settings.activeLoras,
             batchCount = batchCount,
-            idleTimeoutSeconds = settings.idleShutdownSeconds
+            idleTimeoutSeconds = settings.idleShutdownSeconds,
+            gpuTier = settings.gpuTier
         )
+        val startedNs = System.nanoTime()
         runCatching {
             val client = buildClient(timeoutSec = settings.timeoutSeconds)
             val request = Request.Builder()
@@ -256,6 +261,8 @@ object ModalImageGenClient {
                         if (rawName.isNotEmpty()) missingList.add(rawName)
                     }
                 }
+                val wallSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 1000.0) / 1000.0
+                val timingsStr = json.optJSONObject("timings")?.toString()
                 ModalGenerateResponse(
                     images = decoded,
                     gpu = gpu,
@@ -268,7 +275,9 @@ object ModalImageGenClient {
                     loraGroups = json.optInt("lora_groups", 1).coerceAtLeast(1),
                     appliedLoras = appliedList,
                     missingLoras = missingList,
-                    usedCompel = json.optBoolean("used_compel", false)
+                    usedCompel = json.optBoolean("used_compel", false),
+                    httpRoundTripSec = wallSec,
+                    timingsJson = timingsStr
                 )
             }
         }
@@ -302,7 +311,8 @@ object ModalImageGenClient {
             sampler = sampler,
             checkpoint = settings.selectedCheckpoint,
             loras = settings.selectedLoras,
-            idleTimeoutSeconds = settings.idleShutdownSeconds
+            idleTimeoutSeconds = settings.idleShutdownSeconds,
+            gpuTier = settings.gpuTier
         )
         val startedNs = System.nanoTime()
         runCatching {
@@ -333,7 +343,7 @@ object ModalImageGenClient {
                 if (decoded.isEmpty()) {
                     throw IllegalStateException("Modal 画像 Base64 のデコードに失敗しました。")
                 }
-                val wallSec = (System.nanoTime() - startedNs) / 1_000_000_000.0
+                val wallSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 1000.0) / 1000.0
                 val gpu = json.optString("gpu", "L40S").ifBlank { "L40S" }
                 val elapsed = if (json.has("elapsed_sec") && !json.isNull("elapsed_sec")) {
                     json.optDouble("elapsed_sec", Double.NaN).takeIf { !it.isNaN() }
@@ -344,6 +354,33 @@ object ModalImageGenClient {
                 val loadSec = if (json.has("model_load_sec") && !json.isNull("model_load_sec")) {
                     json.optDouble("model_load_sec", Double.NaN).takeIf { !it.isNaN() }
                 } else null
+                val appliedList = mutableListOf<String>()
+                val appliedArr = json.optJSONArray("applied_loras")
+                if (appliedArr != null) {
+                    for (i in 0 until appliedArr.length()) {
+                        val obj = appliedArr.optJSONObject(i)
+                        if (obj != null) {
+                            val name = obj.optString("name", "").trim()
+                            val w = obj.optDouble("weight", 0.8)
+                            if (name.isNotEmpty()) {
+                                val shortName = name.removeSuffix(".safetensors").removeSuffix(".ckpt")
+                                appliedList.add("$shortName (${String.format(java.util.Locale.US, "%.2f", w)})")
+                            }
+                        } else {
+                            val rawName = appliedArr.optString(i, "").trim()
+                            if (rawName.isNotEmpty()) appliedList.add(rawName)
+                        }
+                    }
+                }
+                val missingList = mutableListOf<String>()
+                val missingArr = json.optJSONArray("missing_loras")
+                if (missingArr != null) {
+                    for (i in 0 until missingArr.length()) {
+                        val rawName = missingArr.optString(i, "").trim()
+                        if (rawName.isNotEmpty()) missingList.add(rawName)
+                    }
+                }
+                val timingsStr = json.optJSONObject("timings")?.toString()
                 ModalGenerateResponse(
                     images = decoded,
                     gpu = gpu,
@@ -352,7 +389,13 @@ object ModalImageGenClient {
                     modelLoadSec = loadSec,
                     wasColdStart = json.optBoolean("was_cold_start", false),
                     batchSize = json.optInt("batch_size", decoded.size),
-                    warmTtlSec = json.optInt("warm_ttl_sec", 120).coerceIn(30, 600)
+                    warmTtlSec = json.optInt("warm_ttl_sec", 60).coerceIn(15, 600),
+                    loraGroups = json.optInt("lora_groups", 1).coerceAtLeast(1),
+                    appliedLoras = appliedList,
+                    missingLoras = missingList,
+                    usedCompel = json.optBoolean("used_compel", false),
+                    httpRoundTripSec = wallSec,
+                    timingsJson = timingsStr
                 )
             }
         }
@@ -363,17 +406,18 @@ object ModalImageGenClient {
      * プロンプト・カード状態・タグを紐づけて DataManager とクラウド差分同期へ登録する。
      */
     /** POST {baseUrl}/sleep で起動中の Modal GPU コンテナを即座に終了（課金停止）する。 */
-    suspend fun sleepGpuNow(context: Context): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun sleepGpuNow(context: Context, targetGpu: String = "ALL"): Result<String> = withContext(Dispatchers.IO) {
         val settings = ModalImageGenStore.load(context)
         if (!settings.isConfigured) {
             return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
         }
         val url = "${settings.baseUrl}/sleep"
+        val sleepBody = JSONObject().put("gpu", targetGpu.ifBlank { "ALL" }).toString()
         runCatching {
             val httpClient = buildClient(timeoutSec = 30)
             val req = Request.Builder()
                 .url(url)
-                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .post(sleepBody.toRequestBody(JSON_MEDIA_TYPE))
                 .applyAuth(settings.apiToken)
                 .build()
             httpClient.newCall(req).execute().use { res ->
@@ -436,6 +480,95 @@ object ModalImageGenClient {
             Log.w(TAG, "Failed to auto-upload modal error log to Drive: ${err.message}")
         }.getOrDefault(false)
     }
+
+    /**
+     * Modal 生成ごとのフェーズ別所要時間・推定コストを Google ドライブ（user_data/modal_perf_log.json）へ追記する。
+     * 直近 40 チャンク分をローリング保持し、ボトルネック分析や GPU 選定（L40S / L4 等）に活用する。
+     */
+    suspend fun appendPerfLogToDrive(
+        context: Context,
+        entry: JSONObject
+    ): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val app = context.applicationContext
+            val (webAppUrl, token) = MusicLibraryStore.loadDriveSyncConfigRaw(app)
+            if (webAppUrl.isBlank() || token.isBlank()) return@runCatching false
+
+            val maxEntries = 40
+            DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
+                val diaryFolderId = session.folderIds[VaultMediaCategory.DIARY].orEmpty()
+                if (diaryFolderId.isBlank()) return@withValidSession false
+
+                val existingEntries = mutableListOf<JSONObject>()
+                val existingFile = runCatching {
+                    GoogleDriveClient.findUserDataJsonDirect(
+                        accessToken = session.accessToken,
+                        diaryMediaFolderId = diaryFolderId,
+                        fileName = "modal_perf_log.json"
+                    )
+                }.getOrNull()
+
+                if (existingFile != null && existingFile.id.isNotBlank()) {
+                    runCatching {
+                        val httpClient = buildClient(timeoutSec = 30)
+                        val req = Request.Builder()
+                            .url("https://www.googleapis.com/drive/v3/files/${existingFile.id}?alt=media")
+                            .get()
+                            .header("Authorization", "Bearer ${session.accessToken}")
+                            .build()
+                        httpClient.newCall(req).execute().use { res ->
+                            if (res.isSuccessful) {
+                                val rawText = res.body?.string().orEmpty()
+                                if (rawText.isNotBlank()) {
+                                    val prevRoot = JSONObject(rawText)
+                                    val prevArr = prevRoot.optJSONArray("entries")
+                                    if (prevArr != null) {
+                                        for (i in 0 until prevArr.length()) {
+                                            prevArr.optJSONObject(i)?.let { existingEntries.add(it) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }.onFailure { err ->
+                        Log.w(TAG, "Failed to read existing modal_perf_log.json: ${err.message}")
+                    }
+                }
+
+                existingEntries.add(entry)
+                val trimmed = if (existingEntries.size > maxEntries) {
+                    existingEntries.takeLast(maxEntries)
+                } else {
+                    existingEntries
+                }
+
+                val entriesArr = JSONArray()
+                trimmed.forEach { entriesArr.put(it) }
+                val root = JSONObject().apply {
+                    put("version", 1)
+                    put("updatedAtMs", System.currentTimeMillis())
+                    put(
+                        "updatedAtIso",
+                        java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US)
+                            .format(java.util.Date())
+                    )
+                    put("entryCount", entriesArr.length())
+                    put("entries", entriesArr)
+                }
+
+                val uploaded = GoogleDriveClient.upsertUserDataJsonDirect(
+                    accessToken = session.accessToken,
+                    diaryMediaFolderId = diaryFolderId,
+                    fileName = "modal_perf_log.json",
+                    jsonText = root.toString(2)
+                )
+                uploaded != null
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to append modal perf log to Drive: ${err.message}")
+        }.getOrDefault(false)
+    }
+
 
     suspend fun saveGeneratedPngToLibrary(
         context: Context,

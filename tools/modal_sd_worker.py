@@ -203,13 +203,10 @@ def _merge_lora_specs(
     return tuple((k, round(v, 4)) for k, v in merged.items())
 
 
-@app.cls(
-    gpu="L40S",
-    volumes={str(MODELS_ROOT): volume},
-    scaledown_window=180,
-    timeout=300,
-)
-class LunarSDXLWorker:
+class _BaseLunarSDXLWorker:
+    GPU_LABEL: str = "L40S"
+    GPU_HOURLY_USD: float = 1.95
+    MAX_PARALLEL_CHUNK: int = 4
     @modal.enter()
     def setup(self) -> None:
         CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -245,21 +242,21 @@ class LunarSDXLWorker:
         if self.is_busy and not force:
             return {
                 "status": "busy",
-                "gpu": "L40S",
+                "gpu": self.GPU_LABEL,
                 "stopped": False,
-                "message": "画像生成中のため、完了後に停止してください。",
+                "message": f"{self.GPU_LABEL} は画像生成中のため、完了後に停止してください。",
             }
 
         def _exit_soon() -> None:
-            print("[LunarSDXLWorker] Manual sleep requested -> exiting GPU container immediately")
+            print(f"[LunarSDXLWorker:{self.GPU_LABEL}] Manual sleep requested -> exiting GPU container immediately")
             os._exit(0)
 
         threading.Timer(0.35, _exit_soon).start()
         return {
             "status": "sleeping",
-            "gpu": "L40S",
+            "gpu": self.GPU_LABEL,
             "stopped": True,
-            "message": "GPU コンテナを即座に停止しました（課金 ¥0）。",
+            "message": f"{self.GPU_LABEL} コンテナを即座に停止しました（課金 ¥0）。",
         }
 
     def _ensure_checkpoint(self, checkpoint_name: str | None) -> str:
@@ -341,7 +338,7 @@ class LunarSDXLWorker:
         else:
             self.pipe.scheduler = EulerDiscreteScheduler.from_config(cfg)
 
-    def _get_local_lora_source(self, name: str) -> tuple[str, str]:
+    def _get_local_lora_source(self, name: str) -> tuple[str, str, float, bool]:
         """Copy LoRA .safetensors from Network Volume to local container NVMe once for fast reload."""
         vol_path = LORAS_DIR / name
         if not vol_path.is_file():
@@ -349,19 +346,32 @@ class LunarSDXLWorker:
         try:
             local_path = LORA_LOCAL_CACHE_DIR / name
             if not local_path.is_file() or local_path.stat().st_size != vol_path.stat().st_size:
+                t_cp = time.perf_counter()
                 local_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_path = local_path.with_suffix(local_path.suffix + ".tmp")
                 shutil.copy2(vol_path, tmp_path)
                 tmp_path.replace(local_path)
-            return str(LORA_LOCAL_CACHE_DIR), name
+                return str(LORA_LOCAL_CACHE_DIR), name, time.perf_counter() - t_cp, False
+            return str(LORA_LOCAL_CACHE_DIR), name, 0.0, True
         except Exception as exc:
             print(f"[LunarSDXLWorker] Local LoRA cache skipped for {name}: {exc}")
-            return str(LORAS_DIR), name
+            return str(LORAS_DIR), name, 0.0, False
 
-    def _sync_loras_tuple(self, normalized: tuple[tuple[str, float], ...]) -> None:
+    def _sync_loras_tuple(self, normalized: tuple[tuple[str, float], ...]) -> dict[str, Any]:
+        stats: dict[str, Any] = {
+            "switched": False,
+            "cache_copy_sec": 0.0,
+            "cache_hits": 0,
+            "cache_misses": 0,
+            "load_sec": 0.0,
+            "fuse_sec": 0.0,
+            "fused": bool(self.loras_fused),
+        }
         if normalized == self.loaded_loras:
-            return
+            return stats
 
+        stats["switched"] = True
+        t_unload = time.perf_counter()
         if self.loaded_loras:
             if self.loras_fused:
                 try:
@@ -371,27 +381,43 @@ class LunarSDXLWorker:
                 self.loras_fused = False
             self.pipe.unload_lora_weights()
             self.loaded_loras = ()
+        stats["load_sec"] += time.perf_counter() - t_unload
 
         if not normalized:
-            return
+            stats["fused"] = False
+            return stats
 
         adapter_names: list[str] = []
         adapter_weights: list[float] = []
         for idx, (name, weight) in enumerate(normalized):
-            lora_dir, weight_name = self._get_local_lora_source(name)
+            lora_dir, weight_name, copy_sec, cache_hit = self._get_local_lora_source(name)
+            stats["cache_copy_sec"] += copy_sec
+            if cache_hit:
+                stats["cache_hits"] += 1
+            else:
+                stats["cache_misses"] += 1
             adapter_name = f"lora_{idx}"
+            t_ld = time.perf_counter()
             self.pipe.load_lora_weights(lora_dir, weight_name=weight_name, adapter_name=adapter_name)
+            stats["load_sec"] += time.perf_counter() - t_ld
             adapter_names.append(adapter_name)
             adapter_weights.append(weight)
 
+        t_set = time.perf_counter()
         self.pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
+        stats["load_sec"] += time.perf_counter() - t_set
+
+        t_fuse = time.perf_counter()
         try:
             self.pipe.fuse_lora(lora_scale=1.0)
             self.loras_fused = True
         except Exception as exc:
             print(f"[LunarSDXLWorker] fuse_lora skipped (continuing unfused): {exc}")
             self.loras_fused = False
+        stats["fuse_sec"] = time.perf_counter() - t_fuse
+        stats["fused"] = bool(self.loras_fused)
         self.loaded_loras = normalized
+        return stats
 
     def _run_pipe_chunk(
         self,
@@ -402,16 +428,20 @@ class LunarSDXLWorker:
         steps: int,
         cfg_scale: float,
         generators: list[Any],
-    ) -> tuple[Any, bool]:
+    ) -> tuple[Any, bool, float, float]:
         """Run SDXL inference using Compel (long prompts + WebUI weights) with automatic safe fallback."""
         has_any_neg = any(bool(n) for n in chunk_negs)
         if self.compel is not None:
             try:
+                t_c0 = time.perf_counter()
                 compel_pos = [_convert_webui_weights_to_compel(p) for p in chunk_prompts]
                 compel_neg = [_convert_webui_weights_to_compel(n) for n in chunk_negs]
                 cond, pooled = self.compel(compel_pos)
                 neg_cond, neg_pooled = self.compel(compel_neg)
                 cond, neg_cond = self.compel.pad_conditioning_tensors_to_same_length([cond, neg_cond])
+                compel_sec = time.perf_counter() - t_c0
+
+                t_u0 = time.perf_counter()
                 out = self.pipe(
                     prompt_embeds=cond,
                     pooled_prompt_embeds=pooled,
@@ -423,10 +453,12 @@ class LunarSDXLWorker:
                     guidance_scale=cfg_scale,
                     generator=generators,
                 )
-                return out, True
+                unet_vae_sec = time.perf_counter() - t_u0
+                return out, True, compel_sec, unet_vae_sec
             except Exception as exc:
                 print(f"[LunarSDXLWorker] Compel encoding failed; falling back to standard prompt: {exc}")
 
+        t_u0 = time.perf_counter()
         out = self.pipe(
             prompt=chunk_prompts,
             negative_prompt=chunk_negs if has_any_neg else None,
@@ -436,7 +468,8 @@ class LunarSDXLWorker:
             guidance_scale=cfg_scale,
             generator=generators,
         )
-        return out, False
+        unet_vae_sec = time.perf_counter() - t_u0
+        return out, False, 0.0, unet_vae_sec
 
     @modal.method()
     def generate(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -557,15 +590,36 @@ class LunarSDXLWorker:
             ordered_group_keys.remove(self.loaded_loras)
             ordered_group_keys.insert(0, self.loaded_loras)
 
+        ckpt_load_sec = model_load_sec_total
+        lora_cache_copy_sec = 0.0
+        lora_load_sec = 0.0
+        lora_fuse_sec = 0.0
+        lora_switches = 0
+        lora_cache_hits = 0
+        lora_cache_misses = 0
+        lora_fused_any = False
+        compel_sec_total = 0.0
+        unet_vae_sec_total = 0.0
+        png_encode_sec_total = 0.0
+
         images_by_idx: list[dict[str, Any] | None] = [None] * total_n
         inference_sec_total = 0.0
         used_compel_any = False
-        max_parallel_chunk = 4
+        max_parallel_chunk = self.MAX_PARALLEL_CHUNK
 
         for lora_sig in ordered_group_keys:
             t_l0 = time.perf_counter()
-            self._sync_loras_tuple(lora_sig)
+            lstats = self._sync_loras_tuple(lora_sig)
             model_load_sec_total += time.perf_counter() - t_l0
+            lora_cache_copy_sec += float(lstats.get("cache_copy_sec", 0.0))
+            lora_load_sec += float(lstats.get("load_sec", 0.0))
+            lora_fuse_sec += float(lstats.get("fuse_sec", 0.0))
+            if lstats.get("switched"):
+                lora_switches += 1
+            lora_cache_hits += int(lstats.get("cache_hits", 0))
+            lora_cache_misses += int(lstats.get("cache_misses", 0))
+            if lstats.get("fused"):
+                lora_fused_any = True
 
             group_indices = groups[lora_sig]
             t_i0 = time.perf_counter()
@@ -575,7 +629,7 @@ class LunarSDXLWorker:
                 chunk_negs = [negs_list[i] for i in sub_indices]
                 chunk_seeds = [seeds_list[i] for i in sub_indices]
                 generators = [torch.Generator(device="cuda").manual_seed(s) for s in chunk_seeds]
-                out, used_compel = self._run_pipe_chunk(
+                out, used_compel, compel_sec, unet_vae_sec = self._run_pipe_chunk(
                     chunk_prompts=chunk_prompts,
                     chunk_negs=chunk_negs,
                     width=width,
@@ -584,8 +638,11 @@ class LunarSDXLWorker:
                     cfg_scale=cfg_scale,
                     generators=generators,
                 )
+                compel_sec_total += compel_sec
+                unet_vae_sec_total += unet_vae_sec
                 if used_compel:
                     used_compel_any = True
+                t_enc0 = time.perf_counter()
                 for offset, img in enumerate(out.images):
                     orig_idx = sub_indices[offset]
                     cur_seed = chunk_seeds[offset]
@@ -597,12 +654,14 @@ class LunarSDXLWorker:
                         "seed": cur_seed,
                         "filename": f"modal_{cur_seed}_{orig_idx}.png",
                     }
+                png_encode_sec_total += time.perf_counter() - t_enc0
             inference_sec_total += time.perf_counter() - t_i0
 
         images_out = [item for item in images_by_idx if item is not None]
         elapsed = round(time.perf_counter() - t0, 3)
+        est_gpu_cost_usd = round(elapsed * (self.GPU_HOURLY_USD / 3600.0), 6)
         return {
-            "gpu": "L40S",
+            "gpu": self.GPU_LABEL,
             "dtype": "bfloat16",
             "used_compel": used_compel_any,
             "checkpoint": checkpoint,
@@ -616,8 +675,73 @@ class LunarSDXLWorker:
             "missing_loras": missing_inline_loras,
             "warm_ttl_sec": self.idle_timeout_sec,
             "seed": seeds_list[0] if seeds_list else base_seed,
+            "timings": {
+                "ckpt_load_sec": round(ckpt_load_sec, 3),
+                "lora_cache_copy_sec": round(lora_cache_copy_sec, 3),
+                "lora_load_sec": round(lora_load_sec, 3),
+                "lora_fuse_sec": round(lora_fuse_sec, 3),
+                "lora_switches": lora_switches,
+                "lora_cache_hits": lora_cache_hits,
+                "lora_cache_misses": lora_cache_misses,
+                "lora_fused": bool(lora_fused_any or self.loras_fused),
+                "compel_sec": round(compel_sec_total, 3),
+                "unet_vae_sec": round(unet_vae_sec_total, 3),
+                "png_encode_sec": round(png_encode_sec_total, 3),
+                "total_server_sec": elapsed,
+                "gpu_hourly_usd": self.GPU_HOURLY_USD,
+                "max_parallel_chunk": self.MAX_PARALLEL_CHUNK,
+                "est_gpu_cost_usd": est_gpu_cost_usd,
+            },
             "images": images_out,
         }
+
+
+@app.cls(
+    gpu="L4",
+    volumes={str(MODELS_ROOT): volume},
+    scaledown_window=180,
+    timeout=300,
+    max_containers=1,
+)
+class LunarSDXLWorkerL4(_BaseLunarSDXLWorker):
+    GPU_LABEL: str = "L4"
+    GPU_HOURLY_USD: float = 0.80
+    MAX_PARALLEL_CHUNK: int = 2
+
+
+@app.cls(
+    gpu="A10G",
+    volumes={str(MODELS_ROOT): volume},
+    scaledown_window=180,
+    timeout=300,
+    max_containers=1,
+)
+class LunarSDXLWorkerA10G(_BaseLunarSDXLWorker):
+    GPU_LABEL: str = "A10G"
+    GPU_HOURLY_USD: float = 1.10
+    MAX_PARALLEL_CHUNK: int = 2
+
+
+@app.cls(
+    gpu="L40S",
+    volumes={str(MODELS_ROOT): volume},
+    scaledown_window=180,
+    timeout=300,
+    max_containers=1,
+)
+class LunarSDXLWorkerL40S(_BaseLunarSDXLWorker):
+    GPU_LABEL: str = "L40S"
+    GPU_HOURLY_USD: float = 1.95
+    MAX_PARALLEL_CHUNK: int = 4
+
+
+def _normalize_gpu_tier(raw: Any) -> str:
+    val = str(raw or "L40S").strip().upper()
+    if val == "L4":
+        return "L4"
+    if val in {"A10", "A10G"}:
+        return "A10G"
+    return "L40S"
 
 
 @app.function(
@@ -628,8 +752,12 @@ class LunarSDXLWorker:
 def web():
     from fastapi import FastAPI, Header, HTTPException, Request
 
-    api = FastAPI(title="LunarTerminal Modal SDXL Worker")
-    worker = LunarSDXLWorker()
+    api = FastAPI(title="LunarTerminal Modal SDXL Multi-GPU Worker")
+    workers = {
+        "L4": LunarSDXLWorkerL4(),
+        "A10G": LunarSDXLWorkerA10G(),
+        "L40S": LunarSDXLWorkerL40S(),
+    }
 
     def _verify_auth(authorization: str | None) -> None:
         expected = os.environ.get("MODAL_SD_API_TOKEN", "").strip()
@@ -638,33 +766,70 @@ def web():
         if not authorization or authorization.strip() != f"Bearer {expected}":
             raise HTTPException(status_code=401, detail="Invalid or missing Bearer token")
 
+    def _is_tier_warm(tier: str) -> bool:
+        """Check whether a GPU tier has active runners WITHOUT waking a sleeping GPU."""
+        try:
+            stats = workers[tier].generate.get_current_stats()
+            return getattr(stats, "num_total_runners", 0) > 0
+        except Exception:
+            return False
+
+    def _get_warm_tiers() -> list[str]:
+        return [t for t in ("L4", "A10G", "L40S") if _is_tier_warm(t)]
+
+    def _sleep_tier_if_warm(tier: str, force: bool = False) -> dict[str, Any]:
+        """Never wake a sleeping GPU container just to stop it."""
+        if not _is_tier_warm(tier):
+            return {
+                "status": "already_asleep",
+                "gpu": tier,
+                "stopped": True,
+                "message": f"{tier} はすでに停止中（課金 ¥0）です。",
+            }
+        try:
+            return workers[tier].shutdown_now.remote(force=force)
+        except Exception as exc:
+            msg = str(exc)
+            if "terminated" in msg.lower() or "exit" in msg.lower():
+                return {
+                    "status": "sleeping",
+                    "gpu": tier,
+                    "stopped": True,
+                    "message": f"{tier} コンテナを停止しました。",
+                }
+            return {
+                "status": "error",
+                "gpu": tier,
+                "stopped": False,
+                "message": msg,
+            }
+
     @api.get("/health")
-    def health(authorization: str | None = Header(default=None)):
-        """CPU-only health check: reads Volume directly without waking the L40S GPU container."""
+    def health(gpu: str = "L40S", authorization: str | None = Header(default=None)):
+        """CPU-only health check: reads Volume & runner stats without waking any GPU container."""
         _verify_auth(authorization)
         volume.reload()
-        gpu_warm = False
-        try:
-            stats = worker.generate.get_current_stats()
-            gpu_warm = getattr(stats, "num_total_runners", 0) > 0
-        except Exception:
-            gpu_warm = False
+        requested_gpu = _normalize_gpu_tier(gpu)
+        warm_gpus = _get_warm_tiers()
         return {
             "status": "ok",
-            "gpu": "L40S",
-            "gpu_warm": gpu_warm,
+            "gpu": requested_gpu,
+            "gpu_warm": len(warm_gpus) > 0,
+            "warm_gpus": warm_gpus,
+            "available_gpus": ["L4", "A10G", "L40S"],
             "cpu_probe": True,
             "checkpoint_count": len(_list_safetensors(CHECKPOINTS_DIR)),
             "lora_count": len(_list_safetensors(LORAS_DIR)),
         }
 
     @api.get("/models")
-    def models(authorization: str | None = Header(default=None)):
-        """CPU-only catalog listing: reads Volume directly without waking the L40S GPU container."""
+    def models(gpu: str = "L40S", authorization: str | None = Header(default=None)):
+        """CPU-only catalog listing: reads Volume directly without waking any GPU container."""
         _verify_auth(authorization)
         volume.reload()
         return {
-            "gpu": "L40S",
+            "gpu": _normalize_gpu_tier(gpu),
+            "available_gpus": ["L4", "A10G", "L40S"],
             "cpu_probe": True,
             "checkpoints": _list_safetensors(CHECKPOINTS_DIR),
             "loras": _list_safetensors(LORAS_DIR),
@@ -674,8 +839,25 @@ def web():
     async def generate(request: Request, authorization: str | None = Header(default=None)):
         _verify_auth(authorization)
         payload = await request.json()
+        target_gpu = _normalize_gpu_tier(payload.get("gpu"))
+
+        # Anti-double-billing guardrail: ensure NO other GPU tier stays warm or runs concurrently
+        for other_gpu in ("L4", "A10G", "L40S"):
+            if other_gpu == target_gpu:
+                continue
+            if _is_tier_warm(other_gpu):
+                sleep_res = _sleep_tier_if_warm(other_gpu, force=False)
+                if sleep_res.get("status") == "busy" or not sleep_res.get("stopped", False):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"他のGPU ({other_gpu}) が生成中のため、二重課金防止ガードにより "
+                            f"{target_gpu} の起動をブロックしました。完了後に再実行してください。"
+                        ),
+                    )
+
         try:
-            return worker.generate.remote(payload)
+            return workers[target_gpu].generate.remote(payload)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -685,37 +867,52 @@ def web():
     async def sleep_now(request: Request, authorization: str | None = Header(default=None)):
         _verify_auth(authorization)
         force = False
+        target_raw = "ALL"
         try:
             body = await request.json()
             if isinstance(body, dict):
                 force = bool(body.get("force", False))
+                if body.get("gpu"):
+                    target_raw = str(body.get("gpu")).strip().upper()
         except Exception:
             pass
 
-        # Never wake a sleeping GPU container just to stop it
-        try:
-            stats = worker.generate.get_current_stats()
-            if getattr(stats, "num_total_runners", 1) == 0:
+        if target_raw == "ALL":
+            results = []
+            stopped_names = []
+            busy_names = []
+            for tier in ("L4", "A10G", "L40S"):
+                r = _sleep_tier_if_warm(tier, force=force)
+                results.append(r)
+                if r.get("status") == "sleeping":
+                    stopped_names.append(tier)
+                elif r.get("status") == "busy":
+                    busy_names.append(tier)
+            if busy_names:
                 return {
-                    "status": "already_asleep",
-                    "gpu": "L40S",
-                    "stopped": True,
-                    "message": "GPU はすでに停止中（課金 ¥0）です。",
+                    "status": "busy",
+                    "gpu": ",".join(busy_names),
+                    "stopped": False,
+                    "details": results,
+                    "message": f"{', '.join(busy_names)} は生成中のため停止できませんでした。",
                 }
-        except Exception:
-            pass
-
-        try:
-            return worker.shutdown_now.remote(force=force)
-        except Exception as exc:
-            msg = str(exc)
-            if "terminated" in msg.lower() or "exit" in msg.lower():
+            if stopped_names:
                 return {
                     "status": "sleeping",
-                    "gpu": "L40S",
+                    "gpu": ",".join(stopped_names),
                     "stopped": True,
-                    "message": "GPU コンテナを停止しました。",
+                    "details": results,
+                    "message": f"{', '.join(stopped_names)} を即座に停止しました（課金 ¥0）。",
                 }
-            raise HTTPException(status_code=500, detail=msg) from exc
+            return {
+                "status": "already_asleep",
+                "gpu": "ALL",
+                "stopped": True,
+                "details": results,
+                "message": "すべてのGPUはすでに停止中（課金 ¥0）です。",
+            }
+
+        tier = _normalize_gpu_tier(target_raw)
+        return _sleep_tier_if_warm(tier, force=force)
 
     return api

@@ -134,6 +134,11 @@ class ModalVisualBridge(
                 put("triggerMode", settings.triggerMode.prefValue)
                 put("localBaselineSecPerImage", settings.localBaselineSecPerImage.toDouble())
                 put("idleShutdownSeconds", settings.idleShutdownSeconds)
+                put("gpuTier", settings.gpuTier.apiValue)
+                put("gpuTierLabel", settings.gpuTier.displayLabel)
+                put("gpuMaxSafeParallel", settings.gpuTier.maxSafeParallel)
+                put("gpuUsdPerSec", settings.gpuTier.usdPerSec)
+                put("gpuHourlyHint", settings.gpuTier.hourlyHint)
                 put("selectedCheckpoint", settings.selectedCheckpoint)
                 put("selectedLoras", JSONArray().apply {
                     settings.selectedLoras.forEach { put(it.normalized().toJson()) }
@@ -217,6 +222,59 @@ class ModalVisualBridge(
             true
         } catch (e: Exception) {
             Log.e(TAG, "setCloudGenMode failed", e)
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun setModalGpuTier(tierRaw: String): Boolean {
+        return try {
+            val isRunning = GenerationProgressManager.state.value.isGenerating || (queueWorkerJob?.isActive == true)
+            if (isRunning) {
+                activity.runOnUiThread {
+                    Toast.makeText(
+                        activity,
+                        "生成中はGPUを切り替えられません（完了後に切り替えてください）",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                return false
+            }
+            val cur = ModalImageGenStore.load(activity)
+            val target = ModalGpuTier.fromApi(tierRaw)
+            if (target == cur.gpuTier) {
+                onNotifyModal("gpu_tier_unchanged")
+                return true
+            }
+            val adjustedParallel = cur.parallelBatchSize.coerceAtMost(target.maxSafeParallel).coerceIn(1, 4)
+            ModalImageGenStore.save(
+                activity,
+                cur.copy(
+                    gpuTier = target,
+                    parallelBatchSize = adjustedParallel
+                )
+            )
+            // 二重課金防止ガード：切り替え前のGPUが稼働していれば即スリープ送信（停止中なら課金ゼロのまま）
+            ModalImageGenStore.markGpuSleptNow(activity)
+            val prevTier = cur.gpuTier.apiValue
+            if (cur.isConfigured) {
+                scope.launch {
+                    runCatching { ModalImageGenClient.sleepGpuNow(activity, targetGpu = prevTier) }
+                }
+            }
+            onNotifyModal("gpu_tier_changed")
+            onNotifyBuilder("modal_gpu_tier")
+            activity.runOnUiThread {
+                val parallelNote = if (adjustedParallel != cur.parallelBatchSize) " · ${adjustedParallel}枚並列へ調整" else ""
+                Toast.makeText(
+                    activity,
+                    "⚡ GPUを ${target.apiValue} (${target.hourlyHint}) へ切替${parallelNote}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "setModalGpuTier failed", e)
             false
         }
     }
@@ -835,7 +893,7 @@ class ModalVisualBridge(
         val modelHint = if (ckptShort.isNotBlank()) " · $ckptShort" else ""
         val parallelLabel = if (n > 1) "${n}枚並列" else "1枚"
 
-        val statusGeneratingText = "⚡ Modal L40S $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
+        val statusGeneratingText = "⚡ Modal ${modalSettings.gpuTier.apiValue} $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
         withContext(Dispatchers.Main.immediate) {
             GenerationProgressManager.updateBatchProgress(humanStart, overallTotal, completedCount = completedBefore)
             GenerationProgressManager.updateState(
@@ -907,12 +965,14 @@ class ModalVisualBridge(
                 inferenceSec = infSec,
                 modelLoadSec = loadSec,
                 wasColdStart = response.wasColdStart,
-                warmTtlSec = response.warmTtlSec
+                warmTtlSec = response.warmTtlSec,
+                gpuTier = ModalGpuTier.fromApi(response.gpu)
             )
 
             val gridPreviewBmp: Bitmap? = withContext(Dispatchers.Default) {
                 composePipPreviewBitmap(response.images.map { it.pngBytes })
             }
+            val driveUploadStartNs = System.nanoTime()
             response.images.forEachIndexed { idx, imgBytes ->
                 val prepared = chunkPrepared.getOrElse(idx) { chunkPrepared.first() }
                 val seqIdx = completedBefore + idx + 1
@@ -934,6 +994,49 @@ class ModalVisualBridge(
                 } else {
                     savedInChunk++
                 }
+            }
+            val driveUploadSec = kotlin.math.round(((System.nanoTime() - driveUploadStartNs) / 1_000_000_000.0) * 1000.0) / 1000.0
+
+            val savedCountSnapshot = savedInChunk
+            scope.launch(Dispatchers.IO) {
+                val perfEntry = JSONObject().apply {
+                    put("timestampMs", System.currentTimeMillis())
+                    put(
+                        "timestampIso",
+                        java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US)
+                            .format(java.util.Date())
+                    )
+                    put("gpu", response.gpu)
+                    put("checkpoint", modalSettings.selectedCheckpoint)
+                    put("width", snapshot.width)
+                    put("height", snapshot.height)
+                    put("steps", snapshot.steps)
+                    put("sampler", snapshot.sampler)
+                    put("cfgScale", chunkPrepared.first().cfgScale.toDouble())
+                    put("batchSize", response.batchSize)
+                    put("chunkOffset", completedBefore)
+                    put("overallTotal", overallTotal)
+                    put("savedCount", savedCountSnapshot)
+                    put("wasColdStart", response.wasColdStart)
+                    put("loraGroups", response.loraGroups)
+                    put("usedCompel", response.usedCompel)
+                    put("appliedLoras", JSONArray(response.appliedLoras))
+                    put("missingLoras", JSONArray(response.missingLoras))
+                    put("elapsedSec", elapsed)
+                    put("inferenceSec", infSec)
+                    put("modelLoadSec", loadSec)
+                    if (response.httpRoundTripSec != null) {
+                        put("httpRoundTripSec", response.httpRoundTripSec)
+                    }
+                    put("driveUploadSec", driveUploadSec)
+                    put("warmTtlSec", response.warmTtlSec)
+                    response.timingsJson?.let { rawTimings ->
+                        runCatching { JSONObject(rawTimings) }.getOrNull()?.let { obj ->
+                            put("serverTimings", obj)
+                        }
+                    }
+                }
+                ModalImageGenClient.appendPerfLogToDrive(activity, perfEntry)
             }
 
             if (savedInChunk > 0) {
