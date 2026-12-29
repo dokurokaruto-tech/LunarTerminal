@@ -203,7 +203,14 @@ def _merge_lora_specs(
     return tuple((k, round(v, 4)) for k, v in merged.items())
 
 
-class _BaseLunarSDXLWorker:
+@app.cls(
+    gpu="L40S",
+    volumes={str(MODELS_ROOT): volume},
+    scaledown_window=180,
+    timeout=300,
+    max_containers=1,
+)
+class LunarSDXLWorker:
     GPU_LABEL: str = "L40S"
     GPU_HOURLY_USD: float = 1.95
     MAX_PARALLEL_CHUNK: int = 4
@@ -219,7 +226,28 @@ class _BaseLunarSDXLWorker:
         self.idle_timeout_sec: int = 60
         self.last_activity_ts: float = time.monotonic()
         self.is_busy: bool = False
+        self._detect_gpu_profile()
         self._start_idle_watchdog()
+
+    def _detect_gpu_profile(self) -> None:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                name = str(torch.cuda.get_device_name(0) or "").upper()
+                if "L40" in name:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "L40S", 1.95, 4
+                elif "A10" in name:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "A10G", 1.10, 2
+                elif "L4" in name:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = "L4", 0.80, 2
+                else:
+                    self.GPU_LABEL, self.GPU_HOURLY_USD, self.MAX_PARALLEL_CHUNK = name[:16] or "GPU", 1.95, 2
+                print(
+                    f"[LunarSDXLWorker] Detected GPU={name} -> label={self.GPU_LABEL}, "
+                    f"rate=${self.GPU_HOURLY_USD}/h, max_parallel={self.MAX_PARALLEL_CHUNK}"
+                )
+        except Exception as exc:
+            print(f"[LunarSDXLWorker] GPU detection skipped: {exc}")
 
     def _start_idle_watchdog(self) -> None:
         def _loop() -> None:
@@ -696,45 +724,6 @@ class _BaseLunarSDXLWorker:
         }
 
 
-@app.cls(
-    gpu="L4",
-    volumes={str(MODELS_ROOT): volume},
-    scaledown_window=180,
-    timeout=300,
-    max_containers=1,
-)
-class LunarSDXLWorkerL4(_BaseLunarSDXLWorker):
-    GPU_LABEL: str = "L4"
-    GPU_HOURLY_USD: float = 0.80
-    MAX_PARALLEL_CHUNK: int = 2
-
-
-@app.cls(
-    gpu="A10G",
-    volumes={str(MODELS_ROOT): volume},
-    scaledown_window=180,
-    timeout=300,
-    max_containers=1,
-)
-class LunarSDXLWorkerA10G(_BaseLunarSDXLWorker):
-    GPU_LABEL: str = "A10G"
-    GPU_HOURLY_USD: float = 1.10
-    MAX_PARALLEL_CHUNK: int = 2
-
-
-@app.cls(
-    gpu="L40S",
-    volumes={str(MODELS_ROOT): volume},
-    scaledown_window=180,
-    timeout=300,
-    max_containers=1,
-)
-class LunarSDXLWorkerL40S(_BaseLunarSDXLWorker):
-    GPU_LABEL: str = "L40S"
-    GPU_HOURLY_USD: float = 1.95
-    MAX_PARALLEL_CHUNK: int = 4
-
-
 def _normalize_gpu_tier(raw: Any) -> str:
     val = str(raw or "L40S").strip().upper()
     if val == "L4":
@@ -750,14 +739,16 @@ def _normalize_gpu_tier(raw: Any) -> str:
 )
 @modal.asgi_app()
 def web():
-    from fastapi import FastAPI, Header, HTTPException, Request
+    from fastapi import Body, FastAPI, Header, HTTPException
 
     api = FastAPI(title="LunarTerminal Modal SDXL Multi-GPU Worker")
     workers = {
-        "L4": LunarSDXLWorkerL4(),
-        "A10G": LunarSDXLWorkerA10G(),
-        "L40S": LunarSDXLWorkerL40S(),
+        "L4": LunarSDXLWorker.with_options(gpu="L4")(),
+        "A10G": LunarSDXLWorker.with_options(gpu="A10G")(),
+        "L40S": LunarSDXLWorker(),
     }
+    active_calls_lock = threading.Lock()
+    active_calls: dict[str, Any] = {}
 
     def _verify_auth(authorization: str | None) -> None:
         expected = os.environ.get("MODAL_SD_API_TOKEN", "").strip()
@@ -766,19 +757,38 @@ def web():
         if not authorization or authorization.strip() != f"Bearer {expected}":
             raise HTTPException(status_code=401, detail="Invalid or missing Bearer token")
 
-    def _is_tier_warm(tier: str) -> bool:
-        """Check whether a GPU tier has active runners WITHOUT waking a sleeping GPU."""
+    def _get_tier_stats(tier: str) -> tuple[int, int]:
+        """Return (num_total_runners, backlog) WITHOUT waking a sleeping GPU."""
         try:
             stats = workers[tier].generate.get_current_stats()
-            return getattr(stats, "num_total_runners", 0) > 0
+            runners = int(getattr(stats, "num_total_runners", 0) or 0)
+            backlog = int(getattr(stats, "backlog", 0) or 0)
+            return runners, backlog
         except Exception:
-            return False
+            return 0, 0
+
+    def _is_tier_warm(tier: str) -> bool:
+        runners, _ = _get_tier_stats(tier)
+        return runners > 0
 
     def _get_warm_tiers() -> list[str]:
         return [t for t in ("L4", "A10G", "L40S") if _is_tier_warm(t)]
 
+    def _cancel_active_call(tier: str) -> bool:
+        with active_calls_lock:
+            c = active_calls.pop(tier, None)
+        if c is None:
+            return False
+        try:
+            c.cancel()
+            return True
+        except Exception:
+            return False
+
     def _sleep_tier_if_warm(tier: str, force: bool = False) -> dict[str, Any]:
         """Never wake a sleeping GPU container just to stop it."""
+        if force:
+            _cancel_active_call(tier)
         if not _is_tier_warm(tier):
             return {
                 "status": "already_asleep",
@@ -811,11 +821,14 @@ def web():
         volume.reload()
         requested_gpu = _normalize_gpu_tier(gpu)
         warm_gpus = _get_warm_tiers()
+        runners, backlog = _get_tier_stats(requested_gpu)
         return {
             "status": "ok",
             "gpu": requested_gpu,
             "gpu_warm": len(warm_gpus) > 0,
             "warm_gpus": warm_gpus,
+            "runners": runners,
+            "backlog": backlog,
             "available_gpus": ["L4", "A10G", "L40S"],
             "cpu_probe": True,
             "checkpoint_count": len(_list_safetensors(CHECKPOINTS_DIR)),
@@ -836,9 +849,8 @@ def web():
         }
 
     @api.post("/generate")
-    async def generate(request: Request, authorization: str | None = Header(default=None)):
+    def generate(payload: dict[str, Any] = Body(...), authorization: str | None = Header(default=None)):
         _verify_auth(authorization)
-        payload = await request.json()
         target_gpu = _normalize_gpu_tier(payload.get("gpu"))
 
         # Anti-double-billing guardrail: ensure NO other GPU tier stays warm or runs concurrently
@@ -856,20 +868,56 @@ def web():
                         ),
                     )
 
+        call = None
         try:
-            return workers[target_gpu].generate.remote(payload)
+            call = workers[target_gpu].generate.spawn(payload)
+            with active_calls_lock:
+                active_calls[target_gpu] = call
+            return call.get(timeout=120)
+        except TimeoutError as exc:
+            runners, backlog = _get_tier_stats(target_gpu)
+            if call is not None:
+                try:
+                    call.cancel()
+                except Exception:
+                    pass
+            raise HTTPException(
+                status_code=504,
+                detail=(
+                    f"Modal {target_gpu} が120秒以内に応答しませんでした "
+                    f"(runners={runners}, backlog={backlog})。ジョブを自動キャンセルしました。"
+                ),
+            ) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
+            if "timeout" in exc.__class__.__name__.lower():
+                runners, backlog = _get_tier_stats(target_gpu)
+                if call is not None:
+                    try:
+                        call.cancel()
+                    except Exception:
+                        pass
+                raise HTTPException(
+                    status_code=504,
+                    detail=(
+                        f"Modal {target_gpu} が120秒以内に応答しませんでした "
+                        f"(runners={runners}, backlog={backlog})。ジョブを自動キャンセルしました。"
+                    ),
+                ) from exc
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            if call is not None:
+                with active_calls_lock:
+                    if active_calls.get(target_gpu) is call:
+                        active_calls.pop(target_gpu, None)
 
     @api.post("/sleep")
-    async def sleep_now(request: Request, authorization: str | None = Header(default=None)):
+    def sleep_now(body: dict[str, Any] | None = Body(default=None), authorization: str | None = Header(default=None)):
         _verify_auth(authorization)
         force = False
         target_raw = "ALL"
         try:
-            body = await request.json()
             if isinstance(body, dict):
                 force = bool(body.get("force", False))
                 if body.get("gpu"):

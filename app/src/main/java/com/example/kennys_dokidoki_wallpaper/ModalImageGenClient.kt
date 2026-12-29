@@ -58,6 +58,16 @@ object ModalImageGenClient {
     private const val TAG = "ModalImageGenClient"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+    @Volatile
+    private var activeGenerateCall: okhttp3.Call? = null
+
+    /** 実行中の Modal /generate HTTP リクエストを即座にキャンセルする。 */
+    fun cancelActiveGeneration() {
+        val call = activeGenerateCall
+        activeGenerateCall = null
+        runCatching { call?.cancel() }
+    }
+
     private fun buildClient(timeoutSec: Int): OkHttpClient {
         val readSec = timeoutSec.coerceIn(
             ModalImageGenSettings.MIN_TIMEOUT_SECONDS,
@@ -280,6 +290,11 @@ object ModalImageGenClient {
                     timingsJson = timingsStr
                 )
             }
+            } finally {
+                if (activeGenerateCall === call) {
+                    activeGenerateCall = null
+                }
+            }
         }
     }
 
@@ -322,7 +337,10 @@ object ModalImageGenClient {
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .applyAuth(settings.apiToken)
                 .build()
-            httpClient.newCall(req).execute().use { res ->
+            val call = httpClient.newCall(req)
+            activeGenerateCall = call
+            try {
+            call.execute().use { res ->
                 val raw = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
                     throw IOException("Modal 生成失敗 (HTTP ${res.code}): ${raw.take(4000).ifBlank { res.message }}")
@@ -406,13 +424,20 @@ object ModalImageGenClient {
      * プロンプト・カード状態・タグを紐づけて DataManager とクラウド差分同期へ登録する。
      */
     /** POST {baseUrl}/sleep で起動中の Modal GPU コンテナを即座に終了（課金停止）する。 */
-    suspend fun sleepGpuNow(context: Context, targetGpu: String = "ALL"): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun sleepGpuNow(
+        context: Context,
+        targetGpu: String = "ALL",
+        force: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
         val settings = ModalImageGenStore.load(context)
         if (!settings.isConfigured) {
             return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
         }
         val url = "${settings.baseUrl}/sleep"
-        val sleepBody = JSONObject().put("gpu", targetGpu.ifBlank { "ALL" }).toString()
+        val sleepBody = JSONObject()
+            .put("gpu", targetGpu.ifBlank { "ALL" })
+            .put("force", force)
+            .toString()
         runCatching {
             val httpClient = buildClient(timeoutSec = 30)
             val req = Request.Builder()

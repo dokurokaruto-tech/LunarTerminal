@@ -294,6 +294,41 @@ class ModalVisualBridge(
     }
 
     @JavascriptInterface
+    fun cancelModalGenerationNow(stopGpuToo: Boolean): Boolean {
+        return try {
+            synchronized(queueLock) {
+                burstQueue.clear()
+                queuedBatchesCount = 0
+            }
+            GenerationProgressManager.shouldInterrupt = true
+            GenerationProgressManager.shouldStopGracefully = true
+            ModalImageGenClient.cancelActiveGeneration()
+            queueWorkerJob?.cancel()
+            queueWorkerJob = null
+            GenerationProgressManager.endGeneration(force = true)
+            if (stopGpuToo) {
+                ModalImageGenStore.markGpuSleptNow(activity)
+                scope.launch {
+                    runCatching { ModalImageGenClient.sleepGpuNow(activity, targetGpu = "ALL", force = true) }
+                }
+            }
+            onNotifyModal("gen_cancelled")
+            onNotifyBuilder("gen_done")
+            activity.runOnUiThread {
+                Toast.makeText(
+                    activity,
+                    if (stopGpuToo) "⏹ クラウド生成を強制中止し、GPU停止を送信しました" else "⏹ クラウド生成を中止しました",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "cancelModalGenerationNow failed", e)
+            false
+        }
+    }
+
+    @JavascriptInterface
     fun sleepModalGpuNow(showToast: Boolean) {
         scope.launch {
             val res = ModalImageGenClient.sleepGpuNow(activity)
@@ -1072,6 +1107,10 @@ class ModalVisualBridge(
                 )
             }
         }.onFailure { err ->
+            if (GenerationProgressManager.shouldInterrupt || err is CancellationException) {
+                Log.i(TAG, "Modal parallel chunk cancelled by user")
+                return 0 to null
+            }
             errMsg = err.message ?: err.javaClass.simpleName
             Log.e(TAG, "Modal parallel chunk failed", err)
             recordModalError(
