@@ -347,7 +347,7 @@ def _tokenize_webui_chunks(
     gpu="L40S",
     volumes={str(MODELS_ROOT): volume},
     scaledown_window=180,
-    timeout=300,
+    timeout=420,
     max_containers=1,
 )
 class LunarSDXLWorker:
@@ -1241,7 +1241,7 @@ def web():
             "warm_gpus": warm_gpus,
             "runners": runners,
             "backlog": backlog,
-            "available_gpus": ["L4", "A10G", "L40S"],
+            "available_gpus": list(ALL_GPU_TIERS),
             "cpu_probe": True,
             "checkpoint_count": len(_list_safetensors(CHECKPOINTS_DIR)),
             "lora_count": len(_list_safetensors(LORAS_DIR)),
@@ -1254,7 +1254,7 @@ def web():
         volume.reload()
         return {
             "gpu": _normalize_gpu_tier(gpu),
-            "available_gpus": ["L4", "A10G", "L40S"],
+            "available_gpus": list(ALL_GPU_TIERS),
             "cpu_probe": True,
             "checkpoints": _list_safetensors(CHECKPOINTS_DIR),
             "loras": _list_safetensors(LORAS_DIR),
@@ -1266,7 +1266,7 @@ def web():
         target_gpu = _normalize_gpu_tier(payload.get("gpu"))
 
         # Anti-double-billing guardrail: ensure NO other GPU tier stays warm or runs concurrently
-        for other_gpu in ("L4", "A10G", "L40S"):
+        for other_gpu in ALL_GPU_TIERS:
             if other_gpu == target_gpu:
                 continue
             if _is_tier_warm(other_gpu):
@@ -1285,7 +1285,7 @@ def web():
             call = workers[target_gpu].generate.spawn(payload)
             with active_calls_lock:
                 active_calls[target_gpu] = call
-            return call.get(timeout=120)
+            return call.get(timeout=240)
         except TimeoutError as exc:
             runners, backlog = _get_tier_stats(target_gpu)
             if call is not None:
@@ -1296,7 +1296,7 @@ def web():
             raise HTTPException(
                 status_code=504,
                 detail=(
-                    f"Modal {target_gpu} が120秒以内に応答しませんでした "
+                    f"Modal {target_gpu} が240秒以内に応答しませんでした "
                     f"(runners={runners}, backlog={backlog})。ジョブを自動キャンセルしました。"
                 ),
             ) from exc
@@ -1313,7 +1313,7 @@ def web():
                 raise HTTPException(
                     status_code=504,
                     detail=(
-                        f"Modal {target_gpu} が120秒以内に応答しませんでした "
+                        f"Modal {target_gpu} が240秒以内に応答しませんでした "
                         f"(runners={runners}, backlog={backlog})。ジョブを自動キャンセルしました。"
                     ),
                 ) from exc
@@ -1341,7 +1341,7 @@ def web():
             results = []
             stopped_names = []
             busy_names = []
-            for tier in ("L4", "A10G", "L40S"):
+            for tier in ALL_GPU_TIERS:
                 r = _sleep_tier_if_warm(tier, force=force)
                 results.append(r)
                 if r.get("status") == "sleeping":

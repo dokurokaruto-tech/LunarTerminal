@@ -363,13 +363,20 @@ class ModalVisualBridge(
 
     private fun recordModalError(action: String, detail: String, extra: Map<String, Any?> = emptyMap()) {
         val settings = ModalImageGenStore.load(activity)
+        val stats = ModalImageGenStore.loadStats(activity)
+        val warmRem = stats.remainingWarmSeconds()
+        val activeLoras = settings.selectedLoras.filter { it.enabled }.joinToString(", ") { "${it.name}:${it.weight}" }
         val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
         val formatted = buildString {
             appendLine("=== LunarTerminal Modal Error ===")
             appendLine("Time: $ts")
             appendLine("Action: $action")
+            appendLine("GPU: ${settings.gpuTier.apiValue} (${settings.gpuTier.hourlyHint}, maxSafe=${settings.gpuTier.maxSafeParallel})")
+            appendLine("WarmState: ${if (warmRem > 0) "WARM (${warmRem}s left)" else "COLD"}")
+            appendLine("TimeoutSetting: ${settings.timeoutSeconds}s (idleShutdown=${settings.idleShutdownSeconds}s)")
             appendLine("Endpoint: ${settings.baseUrl}")
             appendLine("Checkpoint: ${settings.selectedCheckpoint.ifBlank { "(auto)" }}")
+            appendLine("Loras: ${activeLoras.ifBlank { "(none)" }}")
             appendLine("Batch: ${settings.parallelBatchSize} (${settings.batchRandomMode.prefValue} / ${settings.triggerMode.prefValue})")
             extra.forEach { (k, v) -> if (v != null) appendLine("$k: $v") }
             appendLine("--- Detail ---")
@@ -1125,9 +1132,21 @@ class ModalVisualBridge(
             }
             errMsg = err.message ?: err.javaClass.simpleName
             Log.e(TAG, "Modal parallel chunk failed", err)
+            val detailedError = buildString {
+                appendLine("Exception: ${err.javaClass.name}: ${err.message ?: "(no message)"}")
+                err.cause?.let { c ->
+                    appendLine("Cause: ${c.javaClass.name}: ${c.message ?: "(no message)"}")
+                }
+                val topFrames = err.stackTrace.take(6).joinToString("
+") { "  at $it" }
+                if (topFrames.isNotBlank()) {
+                    appendLine("StackTrace:")
+                    append(topFrames)
+                }
+            }
             recordModalError(
                 action = "generate_batch",
-                detail = errMsg ?: "unknown",
+                detail = detailedError,
                 extra = mapOf(
                     "chunkSize" to chunkPrepared.size,
                     "width" to snapshot.width,

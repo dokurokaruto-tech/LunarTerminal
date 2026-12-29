@@ -79,7 +79,7 @@ object ModalImageGenClient {
             .connectTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .readTimeout(readSec, TimeUnit.SECONDS)
-            .callTimeout(readSec + 30L, TimeUnit.SECONDS)
+            .callTimeout(readSec + 60L, TimeUnit.SECONDS)
             .build()
     }
 
@@ -336,7 +336,8 @@ object ModalImageGenClient {
         )
         val startedNs = System.nanoTime()
         runCatching {
-            val httpClient = buildClient(timeoutSec = settings.timeoutSeconds)
+            val effectiveTimeoutSec = if (prompts.size >= 8) maxOf(settings.timeoutSeconds, 240) else maxOf(settings.timeoutSeconds, 180)
+            val httpClient = buildClient(timeoutSec = effectiveTimeoutSec)
             val req = Request.Builder()
                 .url(url)
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
@@ -346,20 +347,34 @@ object ModalImageGenClient {
             activeGenerateCall = call
             try {
             call.execute().use { res ->
+                val elapsedNowSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 10.0) / 10.0
                 if (!res.isSuccessful) {
                     val raw = res.body?.string().orEmpty()
-                    throw IOException("Modal 生成失敗 (HTTP ${res.code}): ${raw.take(4000).ifBlank { res.message }}")
+                    throw IOException("Modal 生成失敗 (HTTP ${res.code}, GPU=${settings.gpuTier.apiValue}, batch=${prompts.size}, elapsed=${elapsedNowSec}s, timeout=${effectiveTimeoutSec}s): ${raw.take(4000).ifBlank { res.message }}")
                 }
-                val body = res.body ?: throw IllegalStateException("Modal 応答ボディが空です。")
+                val body = res.body ?: throw IllegalStateException("Modal 応答ボディが空です (GPU=${settings.gpuTier.apiValue}, elapsed=${elapsedNowSec}s)。")
                 // Stream-parse JSON directly so 8x/16x Full HD batches never hold a giant JSON string in Java heap.
                 val parsedRes = JsonReader(body.charStream().buffered()).use { reader ->
                     parseGenerateResponseStream(reader, startedNs)
                 }
                 if (parsedRes.images.isEmpty()) {
-                    throw IllegalStateException("Modal 応答に画像データが含まれていません。")
+                    throw IllegalStateException("Modal 応答に画像データが含まれていません (GPU=${settings.gpuTier.apiValue}, elapsed=${elapsedNowSec}s)。")
                 }
                 parsedRes
             }
+            } catch (e: Exception) {
+                val elapsedNowSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 10.0) / 10.0
+                if (e.message?.contains("elapsed=") == true) throw e
+                val hint = when {
+                    e is java.net.SocketTimeoutException -> "クライアント応答待ちタイムアウト（コールドスタートまたは高ステップ並列生成で ${effectiveTimeoutSec}s 超過）"
+                    e is java.net.UnknownHostException -> "DNS名前解決失敗（通信状態を確認）"
+                    e is java.net.ConnectException -> "サーバー接続失敗"
+                    else -> e.javaClass.simpleName
+                }
+                throw IOException(
+                    "${e.javaClass.simpleName}: ${e.message ?: "(no message)"} | $hint | GPU=${settings.gpuTier.apiValue}, batch=${prompts.size}, elapsed=${elapsedNowSec}s, clientTimeout=${effectiveTimeoutSec}s",
+                    e
+                )
             } finally {
                 if (activeGenerateCall === call) {
                     activeGenerateCall = null

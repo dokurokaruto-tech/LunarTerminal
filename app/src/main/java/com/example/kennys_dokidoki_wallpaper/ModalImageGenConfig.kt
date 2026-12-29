@@ -271,7 +271,7 @@ data class ModalImageGenSettings(
         get() = selectedLoras.filter { it.enabled && it.name.isNotBlank() }
 
     companion object {
-        const val DEFAULT_TIMEOUT_SECONDS = 180
+        const val DEFAULT_TIMEOUT_SECONDS = 240
         const val MIN_TIMEOUT_SECONDS = 30
         const val MAX_TIMEOUT_SECONDS = 600
     }
