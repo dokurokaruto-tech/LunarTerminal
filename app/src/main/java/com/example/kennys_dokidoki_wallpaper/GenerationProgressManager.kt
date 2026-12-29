@@ -104,7 +104,9 @@ object GenerationProgressManager {
     }
 
     private fun recycleIfUnused(previous: Bitmap?, next: Bitmap?) {
-        if (previous == null || previous === next || previous.isRecycled) return
-        previous.recycle()
+        // Android 8+ (API 26+) では Bitmap のネイティブメモリは GC (NativeAllocationRegistry) が安全に解放する。
+        // StateFlow 経由で UI スレッドの ImageView が直前フレームを描画中に同期 recycle() すると
+        // "Canvas: trying to use a recycled bitmap" クラッシュの原因になるため、ここでは参照解放のみ行う。
+        if (previous == null || previous === next) return
     }
 }

@@ -3,7 +3,13 @@ package com.example.kennys_dokidoki_wallpaper
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.widget.Toast
@@ -12,6 +18,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -828,28 +835,55 @@ class ModalVisualBridge(
         val modelHint = if (ckptShort.isNotBlank()) " · $ckptShort" else ""
         val parallelLabel = if (n > 1) "${n}枚並列" else "1枚"
 
-        GenerationProgressManager.updateBatchProgress(humanStart, overallTotal, completedCount = completedBefore)
-        GenerationProgressManager.updateState(
-            isGenerating = true,
-            progress = completedBefore.toFloat() / overallTotal.coerceAtLeast(1).toFloat(),
-            currentImage = GenerationProgressManager.state.value.currentImage,
-            statusText = "⚡ Modal L40S $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint",
-            currentImageProgress = 0.25f,
-            completedCount = completedBefore
-        )
+        val statusGeneratingText = "⚡ Modal L40S $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
+        withContext(Dispatchers.Main.immediate) {
+            GenerationProgressManager.updateBatchProgress(humanStart, overallTotal, completedCount = completedBefore)
+            GenerationProgressManager.updateState(
+                isGenerating = true,
+                progress = completedBefore.toFloat() / overallTotal.coerceAtLeast(1).toFloat(),
+                currentImage = GenerationProgressManager.state.value.currentImage,
+                statusText = statusGeneratingText,
+                currentImageProgress = 0.10f,
+                completedCount = completedBefore
+            )
+        }
         onNotifyModal("gen_progress")
 
-        val result = ModalImageGenClient.generateBatch(
-            context = activity,
-            prompts = chunkPrepared.map { it.prompt },
-            negativePrompts = chunkPrepared.map { it.negativePrompt },
-            seeds = chunkSeeds,
-            width = snapshot.width,
-            height = snapshot.height,
-            steps = snapshot.steps,
-            cfgScale = chunkPrepared.first().cfgScale,
-            sampler = snapshot.sampler
-        )
+        val expectedSec = (if (n > 1) 18.0 else 8.0)
+        val chunkStartMs = System.currentTimeMillis()
+        val progressTickerJob = scope.launch(Dispatchers.Main.immediate) {
+            while (true) {
+                delay(1_200L)
+                val elapsedSec = (System.currentTimeMillis() - chunkStartMs) / 1000.0
+                // Smooth asymptotic ease from 0.10 -> 0.90 while waiting for Modal batch response
+                val frac = (0.10 + 0.80 * (1.0 - kotlin.math.exp(-elapsedSec / expectedSec))).toFloat().coerceIn(0.10f, 0.90f)
+                val overallFrac = ((completedBefore + n * frac) / overallTotal.coerceAtLeast(1).toFloat()).coerceIn(0f, 0.98f)
+                GenerationProgressManager.updateState(
+                    isGenerating = true,
+                    progress = overallFrac,
+                    currentImage = GenerationProgressManager.state.value.currentImage,
+                    statusText = statusGeneratingText,
+                    currentImageProgress = frac,
+                    completedCount = completedBefore
+                )
+            }
+        }
+
+        val result = try {
+            ModalImageGenClient.generateBatch(
+                context = activity,
+                prompts = chunkPrepared.map { it.prompt },
+                negativePrompts = chunkPrepared.map { it.negativePrompt },
+                seeds = chunkSeeds,
+                width = snapshot.width,
+                height = snapshot.height,
+                steps = snapshot.steps,
+                cfgScale = chunkPrepared.first().cfgScale,
+                sampler = snapshot.sampler
+            )
+        } finally {
+            progressTickerJob.cancel()
+        }
 
         var savedInChunk = 0
         var errMsg: String? = null
@@ -876,17 +910,12 @@ class ModalVisualBridge(
                 warmTtlSec = response.warmTtlSec
             )
 
-            var lastPreviewBmp: android.graphics.Bitmap? = null
+            val gridPreviewBmp: Bitmap? = withContext(Dispatchers.Default) {
+                composePipPreviewBitmap(response.images.map { it.pngBytes })
+            }
             response.images.forEachIndexed { idx, imgBytes ->
                 val prepared = chunkPrepared.getOrElse(idx) { chunkPrepared.first() }
                 val seqIdx = completedBefore + idx + 1
-                if (idx == response.images.lastIndex) {
-                    lastPreviewBmp = withContext(Dispatchers.Default) {
-                        runCatching {
-                            BitmapFactory.decodeByteArray(imgBytes.pngBytes, 0, imgBytes.pngBytes.size)
-                        }.getOrNull()
-                    }
-                }
                 if (modalSettings.autoSaveToGallery) {
                     val uploadedId = DriveGeneratedLibraryClient.uploadGeneratedImage(
                         context = activity,
@@ -929,14 +958,16 @@ class ModalVisualBridge(
             val perImgLabel = if (response.images.isNotEmpty()) {
                 String.format(Locale.US, "%.2fs/枚", elapsed / response.images.size.toDouble())
             } else ""
-            GenerationProgressManager.updateState(
-                isGenerating = true,
-                progress = humanEnd.toFloat() / overallTotal.coerceAtLeast(1).toFloat(),
-                currentImage = lastPreviewBmp ?: GenerationProgressManager.state.value.currentImage,
-                statusText = "⚡ Modal (${response.gpu}) $humanEnd/$overallTotal 完了 $elapsedLabel ($perImgLabel)",
-                currentImageProgress = 1.0f,
-                completedCount = humanEnd
-            )
+            withContext(Dispatchers.Main.immediate) {
+                GenerationProgressManager.updateState(
+                    isGenerating = true,
+                    progress = humanEnd.toFloat() / overallTotal.coerceAtLeast(1).toFloat(),
+                    currentImage = gridPreviewBmp ?: GenerationProgressManager.state.value.currentImage,
+                    statusText = "⚡ Modal (${response.gpu}) $humanEnd/$overallTotal 完了 $elapsedLabel ($perImgLabel)",
+                    currentImageProgress = 1.0f,
+                    completedCount = humanEnd
+                )
+            }
         }.onFailure { err ->
             errMsg = err.message ?: err.javaClass.simpleName
             Log.e(TAG, "Modal parallel chunk failed", err)
@@ -954,6 +985,93 @@ class ModalVisualBridge(
         }
 
         return savedInChunk to errMsg
+    }
+
+    /**
+     * 並列生成で返ってきた 1〜4 枚の PNG から PiP プレビュー用の軽量 Bitmap を生成する。
+     * 1枚なら縮小単体、2枚なら横並び、3〜4枚なら 2×2 グリッドに合成して一目で全枚数を確認できるようにする。
+     */
+    private fun composePipPreviewBitmap(pngList: List<ByteArray>): Bitmap? {
+        if (pngList.isEmpty()) return null
+        val count = pngList.size.coerceAtMost(4)
+        val maxTileDim = if (count == 1) 768 else 420
+
+        fun decodeScaled(bytes: ByteArray): Bitmap? = runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val srcW = bounds.outWidth.coerceAtLeast(1)
+            val srcH = bounds.outHeight.coerceAtLeast(1)
+            var sample = 1
+            while ((srcW / (sample * 2)) >= maxTileDim && (srcH / (sample * 2)) >= maxTileDim) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        }.getOrNull()
+
+        if (count == 1) {
+            return decodeScaled(pngList.first())
+        }
+
+        val tiles = pngList.take(4).mapNotNull { decodeScaled(it) }
+        if (tiles.isEmpty()) return null
+        if (tiles.size == 1) return tiles.first()
+
+        var composed: Bitmap? = null
+        return try {
+            val cols = 2
+            val rows = if (tiles.size <= 2) 1 else 2
+            val gap = 6
+            val ref = tiles.first()
+            val aspect = (ref.height.toFloat() / ref.width.toFloat().coerceAtLeast(1f)).coerceIn(0.6f, 1.85f)
+            val tileW = 360
+            val tileH = (tileW * aspect).toInt().coerceIn(220, 640)
+            val outW = cols * tileW + (cols + 1) * gap
+            val outH = rows * tileH + (rows + 1) * gap
+
+            val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            canvas.drawColor(Color.parseColor("#101018"))
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+            tiles.forEachIndexed { idx, bmp ->
+                val col = idx % cols
+                val row = idx / cols
+                val left = gap + col * (tileW + gap)
+                val top = gap + row * (tileH + gap)
+                val dst = RectF(left.toFloat(), top.toFloat(), (left + tileW).toFloat(), (top + tileH).toFloat())
+
+                // Center-crop source rect to match tile aspect ratio cleanly
+                val srcAspect = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+                val dstAspect = tileW.toFloat() / tileH.toFloat()
+                val srcRect = if (srcAspect > dstAspect) {
+                    val cropW = (bmp.height * dstAspect).toInt().coerceAtMost(bmp.width)
+                    val x0 = ((bmp.width - cropW) / 2).coerceAtLeast(0)
+                    Rect(x0, 0, x0 + cropW, bmp.height)
+                } else {
+                    val cropH = (bmp.width / dstAspect).toInt().coerceAtMost(bmp.height)
+                    val y0 = ((bmp.height - cropH) / 2).coerceAtLeast(0)
+                    Rect(0, y0, bmp.width, y0 + cropH)
+                }
+                canvas.drawBitmap(bmp, srcRect, dst, paint)
+            }
+            composed = out
+            out
+        } catch (err: Exception) {
+            Log.w(TAG, "composePipPreviewBitmap failed, falling back to last tile", err)
+            val fallback = tiles.lastOrNull()
+            composed = fallback
+            fallback
+        } finally {
+            tiles.forEach { bmp ->
+                if (bmp !== composed && !bmp.isRecycled) {
+                    runCatching { bmp.recycle() }
+                }
+            }
+        }
     }
 
     companion object {
