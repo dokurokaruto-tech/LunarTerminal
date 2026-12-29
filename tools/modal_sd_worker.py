@@ -20,7 +20,6 @@ Endpoints (matching LunarTerminal ModalImageGenClient.kt):
     POST /sleep    -> Immediately shuts down a warm GPU container without waking a sleeping one
 """
 
-from __future__ import annotations
 
 import base64
 import io

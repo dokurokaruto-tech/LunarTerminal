@@ -1,5 +1,7 @@
 package com.example.kennys_dokidoki_wallpaper
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.util.Log
@@ -79,6 +81,15 @@ class ModalVisualBridge(
     @Volatile
     private var lastUsedCompel: Boolean = false
 
+    @Volatile
+    private var lastErrorText: String = ""
+
+    @Volatile
+    private var lastErrorUploadedToDrive: Boolean = false
+
+    @Volatile
+    private var lastErrorAtMs: Long = 0L
+
     private var probeJob: Job? = null
     private var catalogJob: Job? = null
     private var queueWorkerJob: Job? = null
@@ -156,6 +167,9 @@ class ModalVisualBridge(
                 put("lastMissingLoras", JSONArray(lastMissingLoras))
                 put("lastLoraGroups", lastLoraGroups)
                 put("lastUsedCompel", lastUsedCompel)
+                put("lastErrorText", lastErrorText)
+                put("lastErrorUploadedToDrive", lastErrorUploadedToDrive)
+                put("lastErrorAtMs", lastErrorAtMs)
                 lastElapsedSec?.let { put("lastElapsedSec", it) }
             }.toString()
         } catch (e: Exception) {
@@ -245,6 +259,63 @@ class ModalVisualBridge(
             Log.e(TAG, "resetEfficiencyStats failed", e)
             false
         }
+    }
+
+    private fun recordModalError(action: String, detail: String, extra: Map<String, Any?> = emptyMap()) {
+        val settings = ModalImageGenStore.load(activity)
+        val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        val formatted = buildString {
+            appendLine("=== LunarTerminal Modal Error ===")
+            appendLine("Time: $ts")
+            appendLine("Action: $action")
+            appendLine("Endpoint: ${settings.baseUrl}")
+            appendLine("Checkpoint: ${settings.selectedCheckpoint.ifBlank { "(auto)" }}")
+            appendLine("Batch: ${settings.parallelBatchSize} (${settings.batchRandomMode.prefValue} / ${settings.triggerMode.prefValue})")
+            extra.forEach { (k, v) -> if (v != null) appendLine("$k: $v") }
+            appendLine("--- Detail ---")
+            append(detail.trim())
+        }
+        lastErrorText = formatted
+        lastErrorAtMs = System.currentTimeMillis()
+        lastErrorUploadedToDrive = false
+        onNotifyModal("error_recorded")
+
+        scope.launch {
+            val ok = ModalImageGenClient.uploadErrorLogToDrive(
+                context = activity,
+                action = action,
+                endpointUrl = settings.baseUrl,
+                errorDetail = formatted,
+                extraInfo = extra
+            )
+            lastErrorUploadedToDrive = ok
+            onNotifyModal("error_uploaded")
+        }
+    }
+
+    @JavascriptInterface
+    fun copyModalLastError(): Boolean {
+        val text = lastErrorText
+        if (text.isBlank()) return false
+        return try {
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("LunarTerminal Modal Error", text))
+            activity.runOnUiThread {
+                Toast.makeText(activity, "📋 エラーログをコピーしました", Toast.LENGTH_SHORT).show()
+            }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "copyModalLastError failed", e)
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun clearModalLastError() {
+        lastErrorText = ""
+        lastErrorUploadedToDrive = false
+        lastErrorAtMs = 0L
+        onNotifyModal("error_cleared")
     }
 
     @JavascriptInterface
@@ -775,6 +846,8 @@ class ModalVisualBridge(
             val infSec = response.inferenceSec ?: elapsed
             val loadSec = response.modelLoadSec ?: 0.0
             lastElapsedSec = elapsed
+            lastErrorText = ""
+            lastErrorUploadedToDrive = false
             lastAppliedLoras = response.appliedLoras
             lastMissingLoras = response.missingLoras
             lastLoraGroups = response.loraGroups
@@ -842,6 +915,17 @@ class ModalVisualBridge(
         }.onFailure { err ->
             errMsg = err.message ?: err.javaClass.simpleName
             Log.e(TAG, "Modal parallel chunk failed", err)
+            recordModalError(
+                action = "generate_batch",
+                detail = errMsg ?: "unknown",
+                extra = mapOf(
+                    "chunkSize" to chunkPrepared.size,
+                    "width" to snapshot.width,
+                    "height" to snapshot.height,
+                    "steps" to snapshot.steps,
+                    "sampler" to snapshot.sampler
+                )
+            )
         }
 
         return savedInChunk to errMsg

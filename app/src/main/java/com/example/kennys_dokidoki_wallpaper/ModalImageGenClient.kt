@@ -148,7 +148,7 @@ object ModalImageGenClient {
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    throw IOException("HTTP ${response.code}: ${body.take(200).ifBlank { response.message }}")
+                    throw IOException("HTTP ${response.code}: ${body.take(4000).ifBlank { response.message }}")
                 }
                 val json = JSONObject(body)
                 val catalog = ModalImageGenProtocol.parseCatalogJson(json)
@@ -315,7 +315,7 @@ object ModalImageGenClient {
             httpClient.newCall(req).execute().use { res ->
                 val raw = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
-                    throw IOException("Modal 生成失敗 (HTTP ${res.code}): ${raw.take(200).ifBlank { res.message }}")
+                    throw IOException("Modal 生成失敗 (HTTP ${res.code}): ${raw.take(4000).ifBlank { res.message }}")
                 }
                 val json = JSONObject(raw)
                 val parsed = ModalImageGenProtocol.parseGenerateResponseJson(json)
@@ -379,7 +379,7 @@ object ModalImageGenClient {
             httpClient.newCall(req).execute().use { res ->
                 val raw = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
-                    throw IOException("HTTP ${res.code}: ${raw.take(180).ifBlank { res.message }}")
+                    throw IOException("HTTP ${res.code}: ${raw.take(4000).ifBlank { res.message }}")
                 }
                 val json = runCatching { JSONObject(raw) }.getOrNull()
                 val stopped = json?.optBoolean("stopped", true) ?: true
@@ -392,6 +392,49 @@ object ModalImageGenClient {
                 msg
             }
         }
+    }
+
+    /**
+     * Modal 関連のエラー詳細を Google ドライブ（user_data/modal_last_error.json）へ自動アップロードする。
+     * Gemini がそのまま最新の詳細ログを読めるようにするためのベストエフォート保存。
+     */
+    suspend fun uploadErrorLogToDrive(
+        context: Context,
+        action: String,
+        endpointUrl: String,
+        errorDetail: String,
+        extraInfo: Map<String, Any?> = emptyMap()
+    ): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val app = context.applicationContext
+            val (webAppUrl, token) = MusicLibraryStore.loadDriveSyncConfigRaw(app)
+            if (webAppUrl.isBlank() || token.isBlank()) return@runCatching false
+
+            val payload = JSONObject().apply {
+                put("timestampMs", System.currentTimeMillis())
+                put("timestampIso", java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()))
+                put("action", action)
+                put("endpointUrl", endpointUrl)
+                put("error", errorDetail.take(8000))
+                val extraObj = JSONObject()
+                extraInfo.forEach { (k, v) -> if (v != null) extraObj.put(k, v) }
+                put("extra", extraObj)
+            }
+
+            DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
+                val diaryFolderId = session.folderIds[VaultMediaCategory.DIARY].orEmpty()
+                if (diaryFolderId.isBlank()) return@withValidSession false
+                val uploaded = GoogleDriveClient.upsertUserDataJsonDirect(
+                    accessToken = session.accessToken,
+                    diaryMediaFolderId = diaryFolderId,
+                    fileName = "modal_last_error.json",
+                    jsonText = payload.toString(2)
+                )
+                uploaded != null
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to auto-upload modal error log to Drive: ${err.message}")
+        }.getOrDefault(false)
     }
 
     suspend fun saveGeneratedPngToLibrary(
