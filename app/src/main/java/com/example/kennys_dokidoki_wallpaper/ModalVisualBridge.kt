@@ -20,6 +20,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -47,6 +49,7 @@ class ModalVisualBridge(
     )
 
     private val queueLock = Any()
+    private val driveUploadMutex = Mutex()
     private val burstQueue = ArrayDeque<QueuedCloudBatch>()
 
     @Volatile
@@ -1024,33 +1027,36 @@ class ModalVisualBridge(
             val responseSnapshot = response
 
             // Offload WebP->PNG transcode + Drive upload + folder refresh to background IO
-            // so the next Modal batch fires immediately without 6s idle GPU billing!
+            // so the next Modal batch fires immediately without idle GPU billing,
+            // while FIFO driveUploadMutex guarantees each batch uploads contiguously without interleaving!
             scope.launch(Dispatchers.IO) {
                 val driveUploadStartNs = System.nanoTime()
                 var uploadedCount = 0
-                imagesToUpload.forEachIndexed { idx, imgBytes ->
-                    val prepared = preparedListCopy.getOrElse(idx) { preparedListCopy.first() }
-                    val seqIdx = completedBefore + idx + 1
-                    if (autoSaveFlag) {
-                        val uploadBytes = ensurePngBytes(imgBytes.pngBytes)
-                        val uploadedId = runCatching {
-                            DriveGeneratedLibraryClient.uploadGeneratedImage(
-                                context = activity,
-                                pngBytes = uploadBytes,
-                                prepared = prepared,
-                                width = snapshot.width,
-                                height = snapshot.height,
-                                steps = snapshot.steps,
-                                sampler = snapshot.sampler,
-                                seed = imgBytes.seed,
-                                sequenceIndex = seqIdx
-                            )
-                        }.getOrNull()
-                        if (uploadedId != null) {
+                driveUploadMutex.withLock {
+                    imagesToUpload.forEachIndexed { idx, imgBytes ->
+                        val prepared = preparedListCopy.getOrElse(idx) { preparedListCopy.first() }
+                        val seqIdx = completedBefore + idx + 1
+                        if (autoSaveFlag) {
+                            val uploadBytes = ensurePngBytes(imgBytes.pngBytes)
+                            val uploadedId = runCatching {
+                                DriveGeneratedLibraryClient.uploadGeneratedImage(
+                                    context = activity,
+                                    pngBytes = uploadBytes,
+                                    prepared = prepared,
+                                    width = snapshot.width,
+                                    height = snapshot.height,
+                                    steps = snapshot.steps,
+                                    sampler = snapshot.sampler,
+                                    seed = imgBytes.seed,
+                                    sequenceIndex = seqIdx
+                                )
+                            }.getOrNull()
+                            if (uploadedId != null) {
+                                uploadedCount++
+                            }
+                        } else {
                             uploadedCount++
                         }
-                    } else {
-                        uploadedCount++
                     }
                 }
                 val driveUploadSec = kotlin.math.round(((System.nanoTime() - driveUploadStartNs) / 1_000_000_000.0) * 1000.0) / 1000.0
