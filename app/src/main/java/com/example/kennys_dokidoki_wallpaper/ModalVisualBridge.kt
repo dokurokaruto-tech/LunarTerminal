@@ -1,5 +1,6 @@
 package com.example.kennys_dokidoki_wallpaper
 
+import android.content.Context
 import android.graphics.BitmapFactory
 import android.util.Log
 import android.webkit.JavascriptInterface
@@ -13,11 +14,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.ArrayDeque
 import java.util.Locale
+import kotlin.random.Random
 
 /**
  * Prism Gallery（VisualThemeActivity の WebView）から Modal サーバーレス GPU (L40S) の
- * エンジン切替・接続確認・Modal Volume モデル/LoRA取得・設定保存・画像生成を制御するための JS ブリッジ。
+ * エンジン切替・接続確認・Modal Volume モデル/LoRA取得・4枚並列バッチ・ガチャ連打キュー・効率可視化を制御する JS ブリッジ。
  *
  * WebView からは `window.LunarModal` として公開される。
  */
@@ -28,6 +31,15 @@ class ModalVisualBridge(
     private val onNotifyBuilder: (String) -> Unit,
     private val onLibraryUpdated: () -> Unit
 ) {
+    private data class QueuedCloudBatch(
+        val snapshot: GeneratedImageTagBinding.Snapshot,
+        val preparedImages: List<GeneratedImageTagBinding.PreparedImage>,
+        val seeds: List<Long?>
+    )
+
+    private val queueLock = Any()
+    private val burstQueue = ArrayDeque<QueuedCloudBatch>()
+
     @Volatile
     private var lastProbe: ModalProbeResult? = null
 
@@ -46,12 +58,27 @@ class ModalVisualBridge(
     @Volatile
     private var lastElapsedSec: Double? = null
 
+    @Volatile
+    private var queuedBatchesCount: Int = 0
+
+    @Volatile
+    private var completedInBurst: Int = 0
+
+    @Volatile
+    private var totalQueuedInBurst: Int = 0
+
     private var probeJob: Job? = null
     private var catalogJob: Job? = null
+    private var queueWorkerJob: Job? = null
 
     fun onDestroy() {
         probeJob?.cancel()
         catalogJob?.cancel()
+        queueWorkerJob?.cancel()
+        synchronized(queueLock) {
+            burstQueue.clear()
+            queuedBatchesCount = 0
+        }
     }
 
     @JavascriptInterface
@@ -59,6 +86,7 @@ class ModalVisualBridge(
         return try {
             val settings = ModalImageGenStore.load(activity)
             val catalog = ModalImageGenStore.loadCachedCatalog(activity)
+            val stats = ModalImageGenStore.loadStats(activity)
             val genState = GenerationProgressManager.state.value
             val probe = lastProbe
 
@@ -71,6 +99,10 @@ class ModalVisualBridge(
                 put("hasApiToken", settings.apiToken.isNotBlank())
                 put("timeoutSeconds", settings.timeoutSeconds)
                 put("autoSaveToGallery", settings.autoSaveToGallery)
+                put("parallelBatchSize", settings.parallelBatchSize)
+                put("batchRandomMode", settings.batchRandomMode.prefValue)
+                put("triggerMode", settings.triggerMode.prefValue)
+                put("localBaselineSecPerImage", settings.localBaselineSecPerImage.toDouble())
                 put("selectedCheckpoint", settings.selectedCheckpoint)
                 put("selectedLoras", JSONArray().apply {
                     settings.selectedLoras.forEach { put(it.normalized().toJson()) }
@@ -99,10 +131,14 @@ class ModalVisualBridge(
                 put("isProbing", isProbing)
                 put("isLoadingCatalog", isLoadingCatalog)
                 put("lastCatalogError", lastCatalogError)
-                put("isGenerating", genState.isGenerating)
+                put("isGenerating", genState.isGenerating || (queueWorkerJob?.isActive == true))
                 put("currentBatch", genState.currentBatch)
                 put("totalBatch", genState.totalBatch)
                 put("statusText", genState.statusText)
+                put("queuedBatches", queuedBatchesCount)
+                put("completedInBurst", completedInBurst)
+                put("totalQueuedInBurst", totalQueuedInBurst)
+                put("stats", stats.toJson())
                 lastElapsedSec?.let { put("lastElapsedSec", it) }
             }.toString()
         } catch (e: Exception) {
@@ -121,6 +157,40 @@ class ModalVisualBridge(
             true
         } catch (e: Exception) {
             Log.e(TAG, "setImageGenBackend failed", e)
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun setCloudGenMode(
+        parallelBatchSize: Int,
+        randomModePref: String,
+        triggerModePref: String
+    ): Boolean {
+        return try {
+            val cur = ModalImageGenStore.load(activity)
+            val updated = cur.copy(
+                parallelBatchSize = parallelBatchSize.coerceIn(1, 4),
+                batchRandomMode = ModalBatchRandomMode.fromPref(randomModePref),
+                triggerMode = ModalGenTriggerMode.fromPref(triggerModePref)
+            )
+            ModalImageGenStore.save(activity, updated)
+            onNotifyModal("cloud_mode_changed")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "setCloudGenMode failed", e)
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun resetEfficiencyStats(): Boolean {
+        return try {
+            ModalImageGenStore.resetStats(activity)
+            onNotifyModal("stats_reset")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "resetEfficiencyStats failed", e)
             false
         }
     }
@@ -278,17 +348,236 @@ class ModalVisualBridge(
     }
 
     @JavascriptInterface
+    fun clearBurstQueue(): Boolean {
+        synchronized(queueLock) {
+            val droppedImages = burstQueue.sumOf { it.preparedImages.size }
+            burstQueue.clear()
+            queuedBatchesCount = 0
+            totalQueuedInBurst = (totalQueuedInBurst - droppedImages).coerceAtLeast(completedInBurst)
+        }
+        onNotifyModal("queue_cleared")
+        return true
+    }
+
+    @JavascriptInterface
     fun cancelModalGeneration(graceful: Boolean) {
         if (graceful) {
+            clearBurstQueue()
             GenerationProgressManager.shouldStopGracefully = true
         } else {
+            clearBurstQueue()
             GenerationProgressManager.shouldInterrupt = true
         }
         onNotifyModal("cancel_requested")
     }
 
     /**
-     * Prism Gallery の生成ボタン（startPcGeneration）から Modal モード時に委譲されるバッチ生成処理。
+     * 連打ガチャモード用：タップするたびに並列バッチ（1/2/4枚）を即座にキューへ積む。
+     * 生成中でも画面遷移せずそのまま連打可能。
+     */
+    @JavascriptInterface
+    fun triggerGachaTap(): String {
+        val settings = ModalImageGenStore.load(activity)
+        if (!settings.isConfigured) {
+            onNotifyModal("config_required")
+            return JSONObject().put("ok", false).put("reason", "unconfigured").toString()
+        }
+
+        val selected = PromptCardManager.promptCards.mapNotNull { card ->
+            val lv = PromptCardManager.selectionLevels[card.id] ?: 0
+            if (lv > 0) card to lv else null
+        }
+        if (selected.isEmpty() && PromptCardManager.randomEnabledCategories.isEmpty()) {
+            activity.runOnUiThread {
+                Toast.makeText(
+                    activity,
+                    "プロンプトカードを選ぶか、カテゴリランダムをONにしてください。",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            return JSONObject().put("ok", false).put("reason", "no_cards").toString()
+        }
+
+        val batchSize = settings.parallelBatchSize.coerceIn(1, 4)
+        val snapshot = buildCurrentBuilderSnapshot(batchSize)
+        val (preparedList, seedsList) = buildPreparedForParallelBatch(
+            snapshot = snapshot,
+            count = batchSize,
+            randomMode = settings.batchRandomMode
+        )
+        if (preparedList.isEmpty()) {
+            return JSONObject().put("ok", false).put("reason", "empty_prompt").toString()
+        }
+
+        var newDepth = 0
+        var newTotal = 0
+        synchronized(queueLock) {
+            if (queueWorkerJob?.isActive != true) {
+                completedInBurst = 0
+                totalQueuedInBurst = 0
+            }
+            burstQueue.addLast(QueuedCloudBatch(snapshot, preparedList, seedsList))
+            queuedBatchesCount = burstQueue.size
+            totalQueuedInBurst += preparedList.size
+            newDepth = queuedBatchesCount
+            newTotal = totalQueuedInBurst
+            if (queueWorkerJob?.isActive != true) {
+                GenerationProgressManager.shouldInterrupt = false
+                GenerationProgressManager.shouldStopGracefully = false
+                GenerationProgressManager.startGeneration(batchMode = true, total = newTotal.coerceAtLeast(1))
+                queueWorkerJob = scope.launch { drainBurstQueue() }
+            } else {
+                GenerationProgressManager.updateBatchProgress(
+                    current = (completedInBurst + 1).coerceAtMost(newTotal),
+                    total = newTotal,
+                    completedCount = completedInBurst
+                )
+            }
+        }
+        onNotifyModal("gacha_enqueued")
+        onNotifyBuilder("gen_start")
+        return JSONObject()
+            .put("ok", true)
+            .put("addedImages", preparedList.size)
+            .put("queuedBatches", newDepth)
+            .put("totalQueued", newTotal)
+            .toString()
+    }
+
+    private fun buildCurrentBuilderSnapshot(batchCount: Int): GeneratedImageTagBinding.Snapshot {
+        val prefs = activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val gen = BuilderGenSettingPolicy.sanitize(
+            BuilderGenSettingPolicy.Settings(
+                width = prefs.getInt("gen_width", BuilderGenSettingPolicy.DEFAULT_WIDTH),
+                height = prefs.getInt("gen_height", BuilderGenSettingPolicy.DEFAULT_HEIGHT),
+                steps = prefs.getInt("gen_steps", BuilderGenSettingPolicy.DEFAULT_STEPS),
+                batch = batchCount,
+                sampler = prefs.getString("gen_sampler", BuilderGenSettingPolicy.DEFAULT_SAMPLER)
+                    ?: BuilderGenSettingPolicy.DEFAULT_SAMPLER
+            )
+        )
+        val cfgScale = prefs.getFloat("gen_cfg_scale", BuilderGenSettingPolicy.DEFAULT_CFG_SCALE)
+        val seedLock = if (prefs.contains("gen_seed_lock")) {
+            prefs.getLong("gen_seed_lock", -1L).takeIf { it >= 0L }
+        } else {
+            null
+        }
+        val baseNegative = prefs.getString("gen_base_negative", "") ?: ""
+        val selected = PromptCardManager.promptCards.mapNotNull { card ->
+            val lv = PromptCardManager.selectionLevels[card.id] ?: 0
+            if (lv > 0) card to lv else null
+        }
+        return GeneratedImageTagBinding.snapshotAtStart(
+            selected = selected,
+            roster = PromptCardManager.promptCards.toList(),
+            randomEnabledCategories = PromptCardManager.randomEnabledCategories.toSet(),
+            randomizerIncludedIds = PromptCardManager.randomizerIncludedIds.toSet(),
+            width = gen.width,
+            height = gen.height,
+            steps = gen.steps,
+            sampler = gen.sampler,
+            batchCount = batchCount,
+            cfgScale = cfgScale,
+            seed = seedLock,
+            baseNegativePrompt = baseNegative,
+            cardColorConfigs = PromptCardManager.cardColorConfigs.toMap()
+        )
+    }
+
+    private fun buildPreparedForParallelBatch(
+        snapshot: GeneratedImageTagBinding.Snapshot,
+        count: Int,
+        randomMode: ModalBatchRandomMode
+    ): Pair<List<GeneratedImageTagBinding.PreparedImage>, List<Long?>> {
+        val safeCount = count.coerceIn(1, 4)
+        return if (randomMode == ModalBatchRandomMode.SAME_DRAW && safeCount > 1) {
+            val single = GeneratedImageTagBinding.buildPreparedImages(
+                snapshot.copy(batchCount = 1),
+                chance = { Random.nextInt(100) },
+                pickIndex = { size -> Random.nextInt(size) }
+            ).firstOrNull() ?: return emptyList<GeneratedImageTagBinding.PreparedImage>() to emptyList()
+            val baseSeed = single.seed?.takeIf { it >= 0L } ?: Random.nextLong(1L, Int.MAX_VALUE.toLong())
+            val list = List(safeCount) { single }
+            val seeds = List(safeCount) { idx -> baseSeed + idx }
+            list to seeds
+        } else {
+            val list = GeneratedImageTagBinding.buildPreparedImages(
+                snapshot.copy(batchCount = safeCount),
+                chance = { Random.nextInt(100) },
+                pickIndex = { size -> Random.nextInt(size) }
+            )
+            val seeds = list.map { p ->
+                p.seed?.takeIf { it >= 0L } ?: Random.nextLong(1L, Int.MAX_VALUE.toLong())
+            }
+            list to seeds
+        }
+    }
+
+    private suspend fun drainBurstQueue() {
+        var totalSaved = 0
+        var lastError: String? = null
+        try {
+            while (true) {
+                if (GenerationProgressManager.shouldInterrupt) break
+                val next = synchronized(queueLock) {
+                    val item = if (burstQueue.isNotEmpty()) burstQueue.removeFirst() else null
+                    queuedBatchesCount = burstQueue.size
+                    item
+                } ?: break
+
+                onNotifyModal("queue_batch_start")
+                val outcome = executeParallelChunk(
+                    snapshot = next.snapshot,
+                    chunkPrepared = next.preparedImages,
+                    chunkSeeds = next.seeds,
+                    completedBefore = completedInBurst,
+                    overallTotal = totalQueuedInBurst.coerceAtLeast(completedInBurst + next.preparedImages.size)
+                )
+                totalSaved += outcome.first
+                if (outcome.second != null) lastError = outcome.second
+                completedInBurst += next.preparedImages.size
+                onNotifyModal("telemetry_updated")
+
+                if (GenerationProgressManager.shouldStopGracefully) {
+                    clearBurstQueue()
+                    break
+                }
+            }
+        } catch (err: Exception) {
+            if (err is CancellationException) throw err
+            lastError = err.message ?: err.javaClass.simpleName
+            Log.e(TAG, "Burst queue failed", err)
+        } finally {
+            synchronized(queueLock) {
+                burstQueue.clear()
+                queuedBatchesCount = 0
+            }
+            GenerationProgressManager.endGeneration(force = true)
+            onNotifyModal("gen_end")
+            onNotifyBuilder("gen_done")
+        }
+
+        withContext(Dispatchers.Main) {
+            if (totalSaved > 0) {
+                val suffix = if (lastError != null) "（一部エラーあり）" else ""
+                Toast.makeText(
+                    activity,
+                    "⚡ Modal並列生成完了: ${totalSaved}枚$suffix",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else if (lastError != null) {
+                Toast.makeText(
+                    activity,
+                    "Modal生成失敗: $lastError",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    /**
+     * 通常バッチモード用（Prism の生成ボタン `startPcGeneration` から委譲される）。
+     * 設定された並列サイズ（1〜4枚）でチャンク分割し、L40S 並列バッチで実行する。
      */
     suspend fun runModalGenerationBatch(
         startSnapshot: GeneratedImageTagBinding.Snapshot,
@@ -309,95 +598,47 @@ class ModalVisualBridge(
             return
         }
 
-        val total = preparedImages.size.coerceAtLeast(1)
+        val chunkSize = modalSettings.parallelBatchSize.coerceIn(1, 4)
+        val effectivePrepared = if (modalSettings.batchRandomMode == ModalBatchRandomMode.SAME_DRAW && preparedImages.isNotEmpty()) {
+            val first = preparedImages.first()
+            List(preparedImages.size) { first }
+        } else {
+            preparedImages
+        }
+
+        val total = effectivePrepared.size.coerceAtLeast(1)
+        completedInBurst = 0
+        totalQueuedInBurst = total
         var savedCount = 0
         var lastError: String? = null
-        val ckptShort = modalSettings.selectedCheckpoint
-            .substringAfterLast('/')
-            .substringAfterLast('\\')
-            .removeSuffix(".safetensors")
-            .removeSuffix(".ckpt")
-            .take(28)
-
         onNotifyModal("gen_start")
 
         try {
-            for ((idx, prepared) in preparedImages.withIndex()) {
+            var offset = 0
+            while (offset < effectivePrepared.size) {
                 if (GenerationProgressManager.shouldInterrupt) break
-                val humanIdx = idx + 1
-                GenerationProgressManager.updateBatchProgress(humanIdx, total, completedCount = idx)
-                val modelHint = if (ckptShort.isNotBlank()) " · $ckptShort" else ""
-                GenerationProgressManager.updateState(
-                    isGenerating = true,
-                    progress = idx.toFloat() / total.toFloat(),
-                    currentImage = GenerationProgressManager.state.value.currentImage,
-                    statusText = "Modal L40S で生成中... ($humanIdx/$total)$modelHint",
-                    currentImageProgress = 0.2f,
-                    completedCount = idx
-                )
-                onNotifyModal("gen_progress")
-
-                val result = ModalImageGenClient.generate(
-                    context = activity,
-                    prompt = prepared.prompt,
-                    negativePrompt = prepared.negativePrompt,
-                    width = startSnapshot.width,
-                    height = startSnapshot.height,
-                    steps = startSnapshot.steps,
-                    cfgScale = prepared.cfgScale,
-                    sampler = startSnapshot.sampler,
-                    seed = prepared.seed,
-                    batchCount = 1
-                )
-
-                result.onSuccess { response ->
-                    lastElapsedSec = response.elapsedSec
-                    val first = response.images.firstOrNull()
-                    if (first != null) {
-                        val previewBmp = withContext(Dispatchers.Default) {
-                            runCatching {
-                                BitmapFactory.decodeByteArray(first.pngBytes, 0, first.pngBytes.size)
-                            }.getOrNull()
-                        }
-                        if (modalSettings.autoSaveToGallery) {
-                            val savedUri = ModalImageGenClient.saveGeneratedPngToLibrary(
-                                context = activity,
-                                pngBytes = first.pngBytes,
-                                prepared = prepared,
-                                width = startSnapshot.width,
-                                height = startSnapshot.height,
-                                steps = startSnapshot.steps,
-                                sampler = startSnapshot.sampler,
-                                seed = first.seed,
-                                sequenceIndex = humanIdx
-                            )
-                            if (savedUri != null) {
-                                savedCount++
-                                withContext(Dispatchers.Main) {
-                                    onLibraryUpdated()
-                                }
-                            }
-                        } else {
-                            savedCount++
-                        }
-                        val elapsedLabel = response.elapsedSec?.let {
-                            String.format(Locale.US, "%.1fs", it)
-                        } ?: ""
-                        GenerationProgressManager.updateState(
-                            isGenerating = true,
-                            progress = humanIdx.toFloat() / total.toFloat(),
-                            currentImage = previewBmp,
-                            statusText = "Modal (${response.gpu}) $humanIdx/$total 完了 $elapsedLabel".trim(),
-                            currentImageProgress = 1.0f,
-                            completedCount = humanIdx
-                        )
-                        onNotifyModal("gen_image_done")
+                val end = (offset + chunkSize).coerceAtMost(effectivePrepared.size)
+                val chunk = effectivePrepared.subList(offset, end)
+                val baseSeed = chunk.first().seed?.takeIf { it >= 0L } ?: Random.nextLong(1L, Int.MAX_VALUE.toLong())
+                val seeds = chunk.mapIndexed { i, p ->
+                    if (modalSettings.batchRandomMode == ModalBatchRandomMode.SAME_DRAW) {
+                        baseSeed + offset + i
+                    } else {
+                        p.seed?.takeIf { it >= 0L } ?: Random.nextLong(1L, Int.MAX_VALUE.toLong())
                     }
-                }.onFailure { err ->
-                    lastError = err.message ?: err.javaClass.simpleName
-                    Log.e(TAG, "Modal image #$humanIdx failed", err)
                 }
-
+                val outcome = executeParallelChunk(
+                    snapshot = startSnapshot,
+                    chunkPrepared = chunk,
+                    chunkSeeds = seeds,
+                    completedBefore = offset,
+                    overallTotal = total
+                )
+                savedCount += outcome.first
+                if (outcome.second != null) lastError = outcome.second
+                offset = end
+                completedInBurst = offset
+                onNotifyModal("telemetry_updated")
                 if (GenerationProgressManager.shouldStopGracefully) break
             }
         } catch (err: Exception) {
@@ -415,7 +656,7 @@ class ModalVisualBridge(
                 val suffix = if (lastError != null) "（一部エラーあり）" else ""
                 Toast.makeText(
                     activity,
-                    "Modal生成完了: $savedCount/${preparedImages.size}枚$suffix（ギャラリーに保存しました）",
+                    "Modal並列生成完了: $savedCount/${effectivePrepared.size}枚$suffix（ギャラリーに保存しました）",
                     Toast.LENGTH_LONG
                 ).show()
             } else {
@@ -426,6 +667,125 @@ class ModalVisualBridge(
                 ).show()
             }
         }
+    }
+
+    private suspend fun executeParallelChunk(
+        snapshot: GeneratedImageTagBinding.Snapshot,
+        chunkPrepared: List<GeneratedImageTagBinding.PreparedImage>,
+        chunkSeeds: List<Long?>,
+        completedBefore: Int,
+        overallTotal: Int
+    ): Pair<Int, String?> {
+        val modalSettings = ModalImageGenStore.load(activity)
+        val n = chunkPrepared.size.coerceAtLeast(1)
+        val humanStart = completedBefore + 1
+        val humanEnd = (completedBefore + n).coerceAtMost(overallTotal)
+        val ckptShort = modalSettings.selectedCheckpoint
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .removeSuffix(".safetensors")
+            .removeSuffix(".ckpt")
+            .take(24)
+        val modelHint = if (ckptShort.isNotBlank()) " · $ckptShort" else ""
+        val parallelLabel = if (n > 1) "${n}枚並列" else "1枚"
+
+        GenerationProgressManager.updateBatchProgress(humanStart, overallTotal, completedCount = completedBefore)
+        GenerationProgressManager.updateState(
+            isGenerating = true,
+            progress = completedBefore.toFloat() / overallTotal.coerceAtLeast(1).toFloat(),
+            currentImage = GenerationProgressManager.state.value.currentImage,
+            statusText = "⚡ Modal L40S $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint",
+            currentImageProgress = 0.25f,
+            completedCount = completedBefore
+        )
+        onNotifyModal("gen_progress")
+
+        val result = ModalImageGenClient.generateBatch(
+            context = activity,
+            prompts = chunkPrepared.map { it.prompt },
+            negativePrompts = chunkPrepared.map { it.negativePrompt },
+            seeds = chunkSeeds,
+            width = snapshot.width,
+            height = snapshot.height,
+            steps = snapshot.steps,
+            cfgScale = chunkPrepared.first().cfgScale,
+            sampler = snapshot.sampler
+        )
+
+        var savedInChunk = 0
+        var errMsg: String? = null
+
+        result.onSuccess { response ->
+            val elapsed = response.elapsedSec ?: 0.0
+            val infSec = response.inferenceSec ?: elapsed
+            val loadSec = response.modelLoadSec ?: 0.0
+            lastElapsedSec = elapsed
+
+            ModalImageGenStore.recordGenerationTelemetry(
+                context = activity,
+                imagesCount = response.images.size,
+                elapsedSec = elapsed,
+                inferenceSec = infSec,
+                modelLoadSec = loadSec,
+                wasColdStart = response.wasColdStart,
+                warmTtlSec = response.warmTtlSec
+            )
+
+            var lastPreviewBmp: android.graphics.Bitmap? = null
+            response.images.forEachIndexed { idx, imgBytes ->
+                val prepared = chunkPrepared.getOrElse(idx) { chunkPrepared.first() }
+                val seqIdx = completedBefore + idx + 1
+                if (idx == response.images.lastIndex) {
+                    lastPreviewBmp = withContext(Dispatchers.Default) {
+                        runCatching {
+                            BitmapFactory.decodeByteArray(imgBytes.pngBytes, 0, imgBytes.pngBytes.size)
+                        }.getOrNull()
+                    }
+                }
+                if (modalSettings.autoSaveToGallery) {
+                    val savedUri = ModalImageGenClient.saveGeneratedPngToLibrary(
+                        context = activity,
+                        pngBytes = imgBytes.pngBytes,
+                        prepared = prepared,
+                        width = snapshot.width,
+                        height = snapshot.height,
+                        steps = snapshot.steps,
+                        sampler = snapshot.sampler,
+                        seed = imgBytes.seed,
+                        sequenceIndex = seqIdx
+                    )
+                    if (savedUri != null) {
+                        savedInChunk++
+                    }
+                } else {
+                    savedInChunk++
+                }
+            }
+
+            if (savedInChunk > 0) {
+                withContext(Dispatchers.Main) {
+                    onLibraryUpdated()
+                }
+            }
+
+            val elapsedLabel = String.format(Locale.US, "%.1fs", elapsed)
+            val perImgLabel = if (response.images.isNotEmpty()) {
+                String.format(Locale.US, "%.2fs/枚", elapsed / response.images.size.toDouble())
+            } else ""
+            GenerationProgressManager.updateState(
+                isGenerating = true,
+                progress = humanEnd.toFloat() / overallTotal.coerceAtLeast(1).toFloat(),
+                currentImage = lastPreviewBmp ?: GenerationProgressManager.state.value.currentImage,
+                statusText = "⚡ Modal (${response.gpu}) $humanEnd/$overallTotal 完了 $elapsedLabel ($perImgLabel)",
+                currentImageProgress = 1.0f,
+                completedCount = humanEnd
+            )
+        }.onFailure { err ->
+            errMsg = err.message ?: err.javaClass.simpleName
+            Log.e(TAG, "Modal parallel chunk failed", err)
+        }
+
+        return savedInChunk to errMsg
     }
 
     companion object {

@@ -193,12 +193,13 @@ class LunarSDXLWorker:
         import torch
 
         t0 = time.perf_counter()
+        was_cold = self.loaded_checkpoint is None
         checkpoint = self._ensure_checkpoint(payload.get("checkpoint"))
         self._apply_sampler(str(payload.get("sampler", "Euler a")))
         self._sync_loras(payload.get("loras") or [])
+        t_ready = time.perf_counter()
+        model_load_sec = round(t_ready - t0, 3)
 
-        prompt = str(payload.get("prompt", "")).strip()
-        negative_prompt = str(payload.get("negative_prompt", "")).strip()
         width = max(256, min(2048, int(payload.get("width", 1024))))
         height = max(256, min(2048, int(payload.get("height", 1024))))
         # SDXL requires dimensions divisible by 8
@@ -206,47 +207,94 @@ class LunarSDXLWorker:
         height = (height // 8) * 8
         steps = max(1, min(100, int(payload.get("steps", 28))))
         cfg_scale = max(1.0, min(30.0, float(payload.get("cfg_scale", 7.0))))
-        batch_count = max(1, min(8, int(payload.get("batch_count", 1))))
 
+        # Support multi-prompt parallel batch (`prompts: [...]`) as well as legacy single `prompt` + `batch_count`
+        raw_prompts = payload.get("prompts")
+        if isinstance(raw_prompts, list) and len(raw_prompts) > 0:
+            prompts_list = [str(p or "").strip() for p in raw_prompts][:8]
+        else:
+            single_prompt = str(payload.get("prompt", "")).strip()
+            batch_count = max(1, min(8, int(payload.get("batch_count", 1))))
+            prompts_list = [single_prompt] * batch_count
+
+        total_n = len(prompts_list)
+
+        raw_negs = payload.get("negative_prompts")
+        fallback_neg = str(payload.get("negative_prompt", "")).strip()
+        if isinstance(raw_negs, list) and len(raw_negs) > 0:
+            negs_list = [str(raw_negs[i] if i < len(raw_negs) else fallback_neg).strip() for i in range(total_n)]
+        else:
+            negs_list = [fallback_neg] * total_n
+
+        raw_seeds = payload.get("seeds")
         raw_seed = payload.get("seed")
         base_seed = int(raw_seed) if raw_seed is not None and int(raw_seed) >= 0 else random.randint(1, 2**31 - 1)
+        seeds_list: list[int] = []
+        for idx in range(total_n):
+            chosen = None
+            if isinstance(raw_seeds, list) and idx < len(raw_seeds) and raw_seeds[idx] is not None:
+                try:
+                    val = int(raw_seeds[idx])
+                    if val >= 0:
+                        chosen = val
+                except Exception:
+                    chosen = None
+            if chosen is None:
+                chosen = base_seed + idx
+            seeds_list.append(chosen)
 
+        # Run true VRAM-48GB parallel inference in chunks of up to 4 images per GPU forward pass
         images_out: list[dict[str, Any]] = []
-        for idx in range(batch_count):
-            cur_seed = base_seed + idx
-            generator = torch.Generator(device="cuda").manual_seed(cur_seed)
+        t_inf0 = time.perf_counter()
+        max_parallel_chunk = 4
+        for start in range(0, total_n, max_parallel_chunk):
+            end = min(total_n, start + max_parallel_chunk)
+            chunk_prompts = prompts_list[start:end]
+            chunk_negs = negs_list[start:end]
+            chunk_seeds = seeds_list[start:end]
+            generators = [torch.Generator(device="cuda").manual_seed(s) for s in chunk_seeds]
+            has_any_neg = any(bool(n) for n in chunk_negs)
             out = self.pipe(
-                prompt=prompt,
-                negative_prompt=negative_prompt or None,
+                prompt=chunk_prompts,
+                negative_prompt=chunk_negs if has_any_neg else None,
                 width=width,
                 height=height,
                 num_inference_steps=steps,
                 guidance_scale=cfg_scale,
-                generator=generator,
+                generator=generators,
             )
-            img = out.images[0]
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-            images_out.append(
-                {
-                    "base64": b64,
-                    "seed": cur_seed,
-                    "filename": f"modal_{cur_seed}_{idx}.png",
-                }
-            )
+            for offset, img in enumerate(out.images):
+                cur_idx = start + offset
+                cur_seed = chunk_seeds[offset]
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                images_out.append(
+                    {
+                        "base64": b64,
+                        "seed": cur_seed,
+                        "filename": f"modal_{cur_seed}_{cur_idx}.png",
+                    }
+                )
 
-        elapsed = round(time.perf_counter() - t0, 3)
+        t_inf1 = time.perf_counter()
+        inference_sec = round(t_inf1 - t_inf0, 3)
+        elapsed = round(t_inf1 - t0, 3)
         return {
             "gpu": "L40S",
             "checkpoint": checkpoint,
             "elapsed_sec": elapsed,
-            "seed": base_seed,
+            "model_load_sec": model_load_sec,
+            "inference_sec": inference_sec,
+            "was_cold_start": was_cold,
+            "batch_size": total_n,
+            "warm_ttl_sec": 120,
+            "seed": seeds_list[0] if seeds_list else base_seed,
             "images": images_out,
         }
 
 
-@app.function()
+@app.function(secrets=[modal.Secret.from_name("lunar-sd-secret")])
 @modal.asgi_app()
 def web():
     from fastapi import FastAPI, Header, HTTPException, Request

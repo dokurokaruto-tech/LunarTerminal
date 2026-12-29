@@ -21,6 +21,99 @@ enum class ImageGenBackend(val prefValue: String, val displayLabel: String) {
     }
 }
 
+/** 並列バッチ内のランダム抽選ルール。 */
+enum class ModalBatchRandomMode(val prefValue: String, val displayLabel: String) {
+    EACH_RANDOM("each_random", "各枚ランダム"),
+    SAME_DRAW("same_draw", "同じ抽選でシード違い");
+
+    companion object {
+        fun fromPref(raw: String?): ModalBatchRandomMode {
+            return entries.firstOrNull { it.prefValue.equals(raw?.trim(), ignoreCase = true) }
+                ?: EACH_RANDOM
+        }
+    }
+}
+
+/** クラウド生成ボタンの動作モード。 */
+enum class ModalGenTriggerMode(val prefValue: String, val displayLabel: String) {
+    GACHA_TAP("gacha_tap", "連打キュー"),
+    STANDARD_BATCH("standard_batch", "通常バッチ");
+
+    companion object {
+        fun fromPref(raw: String?): ModalGenTriggerMode {
+            return entries.firstOrNull { it.prefValue.equals(raw?.trim(), ignoreCase = true) }
+                ?: GACHA_TAP
+        }
+    }
+}
+
+/** クラウドGPUの生成効率テレメトリ（端末内集計）。 */
+data class ModalEfficiencyStats(
+    val totalImages: Int = 0,
+    val totalBatches: Int = 0,
+    val warmBatches: Int = 0,
+    val totalGpuSec: Double = 0.0,
+    val totalInferenceSec: Double = 0.0,
+    val lastElapsedSec: Double = 0.0,
+    val lastInferenceSec: Double = 0.0,
+    val lastModelLoadSec: Double = 0.0,
+    val lastBatchSize: Int = 0,
+    val lastWasColdStart: Boolean = false,
+    val lastFinishedAtMs: Long = 0L,
+    val warmTtlSec: Int = 120
+) {
+    val estimatedCostUsd: Double
+        get() = totalGpuSec * L40S_USD_PER_SEC
+
+    val avgSecPerImage: Double
+        get() = if (totalImages > 0) totalGpuSec / totalImages.toDouble() else 0.0
+
+    val warmHitRatePct: Int
+        get() = if (totalBatches > 0) ((warmBatches.toDouble() / totalBatches.toDouble()) * 100.0).toInt().coerceIn(0, 100) else 0
+
+    val monthlyFreeCreditPct: Double
+        get() = ((estimatedCostUsd / MONTHLY_FREE_CREDIT_USD) * 100.0).coerceIn(0.0, 100.0)
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("totalImages", totalImages)
+        put("totalBatches", totalBatches)
+        put("warmBatches", warmBatches)
+        put("totalGpuSec", totalGpuSec)
+        put("totalInferenceSec", totalInferenceSec)
+        put("lastElapsedSec", lastElapsedSec)
+        put("lastInferenceSec", lastInferenceSec)
+        put("lastModelLoadSec", lastModelLoadSec)
+        put("lastBatchSize", lastBatchSize)
+        put("lastWasColdStart", lastWasColdStart)
+        put("lastFinishedAtMs", lastFinishedAtMs)
+        put("warmTtlSec", warmTtlSec)
+        put("estimatedCostUsd", estimatedCostUsd)
+        put("avgSecPerImage", avgSecPerImage)
+        put("warmHitRatePct", warmHitRatePct)
+        put("monthlyFreeCreditPct", monthlyFreeCreditPct)
+    }
+
+    companion object {
+        const val L40S_USD_PER_SEC = 0.000542
+        const val MONTHLY_FREE_CREDIT_USD = 30.0
+
+        fun fromJson(obj: JSONObject): ModalEfficiencyStats = ModalEfficiencyStats(
+            totalImages = obj.optInt("totalImages", 0).coerceAtLeast(0),
+            totalBatches = obj.optInt("totalBatches", 0).coerceAtLeast(0),
+            warmBatches = obj.optInt("warmBatches", 0).coerceAtLeast(0),
+            totalGpuSec = obj.optDouble("totalGpuSec", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            totalInferenceSec = obj.optDouble("totalInferenceSec", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            lastElapsedSec = obj.optDouble("lastElapsedSec", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            lastInferenceSec = obj.optDouble("lastInferenceSec", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            lastModelLoadSec = obj.optDouble("lastModelLoadSec", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            lastBatchSize = obj.optInt("lastBatchSize", 0).coerceAtLeast(0),
+            lastWasColdStart = obj.optBoolean("lastWasColdStart", false),
+            lastFinishedAtMs = obj.optLong("lastFinishedAtMs", 0L),
+            warmTtlSec = obj.optInt("warmTtlSec", 120).coerceIn(30, 600)
+        )
+    }
+}
+
 /** Modal Volume 上の LoRA 指定（重みとトリガーワード付き）。 */
 data class ModalLoraSpec(
     val name: String,
@@ -119,7 +212,11 @@ data class ModalImageGenSettings(
     val selectedCheckpoint: String = "",
     val selectedLoras: List<ModalLoraSpec> = emptyList(),
     val timeoutSeconds: Int = DEFAULT_TIMEOUT_SECONDS,
-    val autoSaveToGallery: Boolean = true
+    val autoSaveToGallery: Boolean = true,
+    val parallelBatchSize: Int = 4,
+    val batchRandomMode: ModalBatchRandomMode = ModalBatchRandomMode.EACH_RANDOM,
+    val triggerMode: ModalGenTriggerMode = ModalGenTriggerMode.GACHA_TAP,
+    val localBaselineSecPerImage: Float = 18.0f
 ) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank()
@@ -231,6 +328,59 @@ object ModalImageGenProtocol {
         }
     }
 
+    /** 複数プロンプト（各枚ランダム／同じ抽選）を 1 回の GPU 並列推論で実行するリクエスト JSON を組み立てる。 */
+    fun buildBatchGenerateRequestJson(
+        prompts: List<String>,
+        negativePrompts: List<String>,
+        seeds: List<Long?>,
+        width: Int,
+        height: Int,
+        steps: Int,
+        cfgScale: Float,
+        sampler: String,
+        checkpoint: String,
+        loras: List<ModalLoraSpec>
+    ): JSONObject {
+        val activeLoras = loras.filter { it.enabled && it.name.isNotBlank() }.map { it.normalized() }
+        val safePrompts = prompts.ifEmpty { listOf("") }.take(8).map {
+            mergePromptWithLoraTriggers(it, activeLoras)
+        }
+        val safeNegs = safePrompts.indices.map { i ->
+            negativePrompts.getOrElse(i) { negativePrompts.firstOrNull().orEmpty() }.trim()
+        }
+        val safeSeeds = safePrompts.indices.map { i ->
+            seeds.getOrNull(i)?.takeIf { it >= 0L }
+        }
+
+        return JSONObject().apply {
+            put("prompt", safePrompts.first())
+            put("negative_prompt", safeNegs.first())
+            put("prompts", JSONArray(safePrompts))
+            put("negative_prompts", JSONArray(safeNegs))
+            put("seeds", JSONArray().apply {
+                safeSeeds.forEach { s -> if (s != null) put(s) else put(JSONObject.NULL) }
+            })
+            put("width", width.coerceIn(256, 2048))
+            put("height", height.coerceIn(256, 2048))
+            put("steps", steps.coerceIn(1, 100))
+            put("cfg_scale", cfgScale.coerceIn(1.0f, 30.0f).toDouble())
+            put("sampler", sampler.trim().ifEmpty { "Euler a" })
+            put("batch_count", safePrompts.size)
+            safeSeeds.firstOrNull()?.let { put("seed", it) }
+            if (checkpoint.isNotBlank()) {
+                put("checkpoint", checkpoint.trim())
+            }
+            val loraArray = JSONArray()
+            activeLoras.forEach { spec ->
+                loraArray.put(JSONObject().apply {
+                    put("name", spec.name)
+                    put("weight", spec.weight.toDouble())
+                })
+            }
+            put("loras", loraArray)
+        }
+    }
+
     fun parseCatalogJson(json: JSONObject, nowMs: Long = System.currentTimeMillis()): ModalCatalog {
         val parsed = ModalCatalog.fromJson(json)
         return if (parsed.fetchedAtMs > 0L) parsed else parsed.copy(fetchedAtMs = nowMs)
@@ -327,6 +477,11 @@ object ModalImageGenStore {
     private const val KEY_TIMEOUT_SEC = "modal_gen_timeout_sec"
     private const val KEY_AUTO_SAVE = "modal_gen_auto_save"
     private const val KEY_CATALOG_CACHE = "modal_gen_catalog_cache_json"
+    private const val KEY_PARALLEL_BATCH_SIZE = "modal_gen_parallel_batch_size"
+    private const val KEY_BATCH_RANDOM_MODE = "modal_gen_batch_random_mode"
+    private const val KEY_TRIGGER_MODE = "modal_gen_trigger_mode"
+    private const val KEY_LOCAL_BASELINE_SEC = "modal_gen_local_baseline_sec"
+    private const val KEY_EFFICIENCY_STATS = "modal_gen_efficiency_stats_json"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -341,7 +496,11 @@ object ModalImageGenStore {
             selectedLoras = ModalImageGenProtocol.decodeLorasJson(p.getString(KEY_LORAS_JSON, null)),
             timeoutSeconds = p.getInt(KEY_TIMEOUT_SEC, ModalImageGenSettings.DEFAULT_TIMEOUT_SECONDS)
                 .coerceIn(ModalImageGenSettings.MIN_TIMEOUT_SECONDS, ModalImageGenSettings.MAX_TIMEOUT_SECONDS),
-            autoSaveToGallery = p.getBoolean(KEY_AUTO_SAVE, true)
+            autoSaveToGallery = p.getBoolean(KEY_AUTO_SAVE, true),
+            parallelBatchSize = p.getInt(KEY_PARALLEL_BATCH_SIZE, 4).coerceIn(1, 4),
+            batchRandomMode = ModalBatchRandomMode.fromPref(p.getString(KEY_BATCH_RANDOM_MODE, null)),
+            triggerMode = ModalGenTriggerMode.fromPref(p.getString(KEY_TRIGGER_MODE, null)),
+            localBaselineSecPerImage = p.getFloat(KEY_LOCAL_BASELINE_SEC, 18.0f).coerceIn(2.0f, 120.0f)
         )
     }
 
@@ -360,7 +519,54 @@ object ModalImageGenStore {
                 )
             )
             .putBoolean(KEY_AUTO_SAVE, settings.autoSaveToGallery)
+            .putInt(KEY_PARALLEL_BATCH_SIZE, settings.parallelBatchSize.coerceIn(1, 4))
+            .putString(KEY_BATCH_RANDOM_MODE, settings.batchRandomMode.prefValue)
+            .putString(KEY_TRIGGER_MODE, settings.triggerMode.prefValue)
+            .putFloat(KEY_LOCAL_BASELINE_SEC, settings.localBaselineSecPerImage.coerceIn(2.0f, 120.0f))
             .apply()
+    }
+
+    fun loadStats(context: Context): ModalEfficiencyStats {
+        val raw = prefs(context).getString(KEY_EFFICIENCY_STATS, null) ?: return ModalEfficiencyStats()
+        return runCatching {
+            ModalEfficiencyStats.fromJson(JSONObject(raw))
+        }.getOrDefault(ModalEfficiencyStats())
+    }
+
+    fun recordGenerationTelemetry(
+        context: Context,
+        imagesCount: Int,
+        elapsedSec: Double,
+        inferenceSec: Double,
+        modelLoadSec: Double,
+        wasColdStart: Boolean,
+        warmTtlSec: Int
+    ): ModalEfficiencyStats {
+        val cur = loadStats(context)
+        val safeElapsed = elapsedSec.coerceAtLeast(0.0)
+        val safeInf = inferenceSec.coerceAtLeast(0.0)
+        val updated = cur.copy(
+            totalImages = cur.totalImages + imagesCount.coerceAtLeast(0),
+            totalBatches = cur.totalBatches + 1,
+            warmBatches = cur.warmBatches + if (!wasColdStart) 1 else 0,
+            totalGpuSec = cur.totalGpuSec + safeElapsed,
+            totalInferenceSec = cur.totalInferenceSec + safeInf,
+            lastElapsedSec = safeElapsed,
+            lastInferenceSec = safeInf,
+            lastModelLoadSec = modelLoadSec.coerceAtLeast(0.0),
+            lastBatchSize = imagesCount.coerceAtLeast(0),
+            lastWasColdStart = wasColdStart,
+            lastFinishedAtMs = System.currentTimeMillis(),
+            warmTtlSec = warmTtlSec.coerceIn(30, 600)
+        )
+        prefs(context).edit()
+            .putString(KEY_EFFICIENCY_STATS, updated.toJson().toString())
+            .apply()
+        return updated
+    }
+
+    fun resetStats(context: Context) {
+        prefs(context).edit().remove(KEY_EFFICIENCY_STATS).apply()
     }
 
     fun getBackend(context: Context): ImageGenBackend =

@@ -34,7 +34,12 @@ data class ModalGeneratedImageBytes(
 data class ModalGenerateResponse(
     val images: List<ModalGeneratedImageBytes>,
     val gpu: String = "L40S",
-    val elapsedSec: Double? = null
+    val elapsedSec: Double? = null,
+    val inferenceSec: Double? = null,
+    val modelLoadSec: Double? = null,
+    val wasColdStart: Boolean = false,
+    val batchSize: Int = images.size,
+    val warmTtlSec: Int = 120
 )
 
 /**
@@ -214,10 +219,101 @@ object ModalImageGenClient {
                 } else {
                     null
                 }
+                val infSec = if (json.has("inference_sec") && !json.isNull("inference_sec")) {
+                    json.optDouble("inference_sec", Double.NaN).takeIf { !it.isNaN() }
+                } else null
+                val loadSec = if (json.has("model_load_sec") && !json.isNull("model_load_sec")) {
+                    json.optDouble("model_load_sec", Double.NaN).takeIf { !it.isNaN() }
+                } else null
                 ModalGenerateResponse(
                     images = decoded,
                     gpu = gpu,
-                    elapsedSec = elapsed
+                    elapsedSec = elapsed,
+                    inferenceSec = infSec,
+                    modelLoadSec = loadSec,
+                    wasColdStart = json.optBoolean("was_cold_start", false),
+                    batchSize = json.optInt("batch_size", decoded.size),
+                    warmTtlSec = json.optInt("warm_ttl_sec", 120).coerceIn(30, 600)
+                )
+            }
+        }
+    }
+
+    /** POST {baseUrl}/generate で複数プロンプト（1〜4枚並列）を 1 回の GPU 推論で生成する。 */
+    suspend fun generateBatch(
+        context: Context,
+        prompts: List<String>,
+        negativePrompts: List<String>,
+        seeds: List<Long?>,
+        width: Int,
+        height: Int,
+        steps: Int,
+        cfgScale: Float,
+        sampler: String
+    ): Result<ModalGenerateResponse> = withContext(Dispatchers.IO) {
+        val settings = ModalImageGenStore.load(context)
+        if (!settings.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
+        }
+        val url = "${settings.baseUrl}/generate"
+        val payload = ModalImageGenProtocol.buildBatchGenerateRequestJson(
+            prompts = prompts,
+            negativePrompts = negativePrompts,
+            seeds = seeds,
+            width = width,
+            height = height,
+            steps = steps,
+            cfgScale = cfgScale,
+            sampler = sampler,
+            checkpoint = settings.selectedCheckpoint,
+            loras = settings.selectedLoras
+        )
+        val startedNs = System.nanoTime()
+        runCatching {
+            val req = buildRequest(url, settings.apiToken)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            client(settings.timeoutSeconds).newCall(req).execute().use { res ->
+                val raw = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    throw IllegalStateException("Modal 生成失敗 (HTTP ${res.code}): ${raw.take(200)}")
+                }
+                val json = JSONObject(raw)
+                val parsed = ModalImageGenProtocol.parseGenerateResponseJson(json)
+                if (parsed.isEmpty()) {
+                    throw IllegalStateException("Modal 応答に画像データが含まれていません。")
+                }
+                val decoded = parsed.mapNotNull { item ->
+                    val bytes = runCatching { Base64.decode(item.base64Png, Base64.DEFAULT) }.getOrNull()
+                    if (bytes == null || bytes.isEmpty()) null else ModalGeneratedImageBytes(
+                        pngBytes = bytes,
+                        seed = item.seed,
+                        filename = item.filename
+                    )
+                }
+                if (decoded.isEmpty()) {
+                    throw IllegalStateException("Modal 画像 Base64 のデコードに失敗しました。")
+                }
+                val wallSec = (System.nanoTime() - startedNs) / 1_000_000_000.0
+                val gpu = json.optString("gpu", "L40S").ifBlank { "L40S" }
+                val elapsed = if (json.has("elapsed_sec") && !json.isNull("elapsed_sec")) {
+                    json.optDouble("elapsed_sec", Double.NaN).takeIf { !it.isNaN() }
+                } else wallSec
+                val infSec = if (json.has("inference_sec") && !json.isNull("inference_sec")) {
+                    json.optDouble("inference_sec", Double.NaN).takeIf { !it.isNaN() }
+                } else null
+                val loadSec = if (json.has("model_load_sec") && !json.isNull("model_load_sec")) {
+                    json.optDouble("model_load_sec", Double.NaN).takeIf { !it.isNaN() }
+                } else null
+                ModalGenerateResponse(
+                    images = decoded,
+                    gpu = gpu,
+                    elapsedSec = elapsed,
+                    inferenceSec = infSec,
+                    modelLoadSec = loadSec,
+                    wasColdStart = json.optBoolean("was_cold_start", false),
+                    batchSize = json.optInt("batch_size", decoded.size),
+                    warmTtlSec = json.optInt("warm_ttl_sec", 120).coerceIn(30, 600)
                 )
             }
         }
