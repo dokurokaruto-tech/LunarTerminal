@@ -67,25 +67,6 @@ image = (
     )
 )
 
-# Isolated CUDA 13.1+ image for NVIDIA B300 (Blackwell Ultra) so standard GPUs remain untouched
-b300_image = (
-    modal.Image.debian_slim(python_version="3.11")
-    .pip_install(
-        "torch>=2.7.0",
-        extra_index_url="https://download.pytorch.org/whl/cu131",
-    )
-    .pip_install(
-        "fastapi[standard]>=0.115.0",
-        "pydantic>=2.7.0",
-        "diffusers>=0.31.0",
-        "transformers>=4.44.0",
-        "accelerate>=0.34.0",
-        "safetensors>=0.4.5",
-        "peft>=0.13.0",
-        "Pillow>=10.4.0",
-    )
-)
-
 ALL_GPU_TIERS: tuple[str, ...] = (
     "T4",
     "L4",
@@ -1146,19 +1127,14 @@ def web():
     from fastapi import Body, FastAPI, Header, HTTPException
 
     api = FastAPI(title="LunarTerminal Modal SDXL Multi-GPU Worker")
-    workers = {
-        "T4": LunarSDXLWorker.with_options(gpu="T4")(),
-        "L4": LunarSDXLWorker.with_options(gpu="L4")(),
-        "A10G": LunarSDXLWorker.with_options(gpu="A10G")(),
-        "L40S": LunarSDXLWorker(),
-        "A100-40GB": LunarSDXLWorker.with_options(gpu="A100-40GB")(),
-        "A100-80GB": LunarSDXLWorker.with_options(gpu="A100-80GB")(),
-        "RTX-PRO-6000": LunarSDXLWorker.with_options(gpu="RTX-PRO-6000")(),
-        "H100": LunarSDXLWorker.with_options(gpu="H100")(),
-        "H200": LunarSDXLWorker.with_options(gpu="H200")(),
-        "B200": LunarSDXLWorker.with_options(gpu="B200")(),
-        "B300": LunarSDXLWorker.with_options(gpu="B300", image=b300_image)(),
-    }
+    workers: dict[str, Any] = {"L40S": LunarSDXLWorker()}
+    for _tier in ALL_GPU_TIERS:
+        if _tier == "L40S":
+            continue
+        try:
+            workers[_tier] = LunarSDXLWorker.with_options(gpu=_tier)()
+        except Exception as _exc:
+            print(f"[LunarSDXLWeb] Skipping unavailable GPU tier {_tier}: {_exc}")
     active_calls_lock = threading.Lock()
     active_calls: dict[str, Any] = {}
 
@@ -1172,7 +1148,10 @@ def web():
     def _get_tier_stats(tier: str) -> tuple[int, int]:
         """Return (num_total_runners, backlog) WITHOUT waking a sleeping GPU."""
         try:
-            stats = workers[tier].generate.get_current_stats()
+            worker_obj = workers.get(tier)
+            if worker_obj is None:
+                return 0, 0
+            stats = worker_obj.generate.get_current_stats()
             runners = int(getattr(stats, "num_total_runners", 0) or 0)
             backlog = int(getattr(stats, "backlog", 0) or 0)
             return runners, backlog
@@ -1282,7 +1261,13 @@ def web():
 
         call = None
         try:
-            call = workers[target_gpu].generate.spawn(payload)
+            worker_obj = workers.get(target_gpu)
+            if worker_obj is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"GPU tier {target_gpu} は現在のModalワーカーで利用できません。別のGPUを選択してください。",
+                )
+            call = worker_obj.generate.spawn(payload)
             with active_calls_lock:
                 active_calls[target_gpu] = call
             return call.get(timeout=240)
