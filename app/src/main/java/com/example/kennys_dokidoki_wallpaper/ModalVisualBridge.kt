@@ -268,7 +268,7 @@ class ModalVisualBridge(
                 val parallelNote = if (adjustedParallel != cur.parallelBatchSize) " · ${adjustedParallel}枚並列へ調整" else ""
                 Toast.makeText(
                     activity,
-                    "⚡ GPUを ${target.apiValue} (${target.hourlyHint}) へ切替${parallelNote}",
+                    "GPUを ${target.apiValue} (${target.hourlyHint}) へ切替${parallelNote}",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -317,7 +317,7 @@ class ModalVisualBridge(
             activity.runOnUiThread {
                 Toast.makeText(
                     activity,
-                    if (stopGpuToo) "⏹ クラウド生成を強制中止し、GPU停止を送信しました" else "⏹ クラウド生成を中止しました",
+                    if (stopGpuToo) "クラウド生成を強制中止し、GPU停止を送信しました" else "クラウド生成を中止しました",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -336,7 +336,7 @@ class ModalVisualBridge(
             if (showToast) {
                 withContext(Dispatchers.Main) {
                     res.onSuccess { msg ->
-                        Toast.makeText(activity, "🧊 $msg", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
                     }.onFailure { err ->
                         Toast.makeText(
                             activity,
@@ -401,7 +401,7 @@ class ModalVisualBridge(
             val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("LunarTerminal Modal Error", text))
             activity.runOnUiThread {
-                Toast.makeText(activity, "📋 エラーログをコピーしました", Toast.LENGTH_SHORT).show()
+                Toast.makeText(activity, "エラーログをコピーしました", Toast.LENGTH_SHORT).show()
             }
             true
         } catch (e: Exception) {
@@ -785,7 +785,7 @@ class ModalVisualBridge(
                 val suffix = if (lastError != null) "（一部エラーあり）" else ""
                 Toast.makeText(
                     activity,
-                    "⚡ Modal並列生成完了: ${totalSaved}枚$suffix",
+                    "Modal並列生成完了: ${totalSaved}枚$suffix",
                     Toast.LENGTH_SHORT
                 ).show()
             } else if (lastError != null) {
@@ -928,7 +928,7 @@ class ModalVisualBridge(
         val modelHint = if (ckptShort.isNotBlank()) " · $ckptShort" else ""
         val parallelLabel = if (n > 1) "${n}枚並列" else "1枚"
 
-        val statusGeneratingText = "⚡ Modal ${modalSettings.gpuTier.apiValue} $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
+        val statusGeneratingText = "Modal ${modalSettings.gpuTier.apiValue} $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
         withContext(Dispatchers.Main.immediate) {
             GenerationProgressManager.updateBatchProgress(humanStart, overallTotal, completedCount = completedBefore)
             GenerationProgressManager.updateState(
@@ -1101,7 +1101,7 @@ class ModalVisualBridge(
                     isGenerating = true,
                     progress = humanEnd.toFloat() / overallTotal.coerceAtLeast(1).toFloat(),
                     currentImage = gridPreviewBmp ?: GenerationProgressManager.state.value.currentImage,
-                    statusText = "⚡ Modal (${response.gpu}) $humanEnd/$overallTotal 完了 $elapsedLabel ($perImgLabel)",
+                    statusText = "Modal (${response.gpu} $humanEnd/$overallTotal 完了 $elapsedLabel ($perImgLabel)",
                     currentImageProgress = 1.0f,
                     completedCount = humanEnd
                 )
