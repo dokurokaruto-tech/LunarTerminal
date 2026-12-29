@@ -72,6 +72,7 @@ import kotlin.random.Random
 class VisualThemeActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private lateinit var modalVisualBridge: ModalVisualBridge
     private lateinit var topOverlayBar: LinearLayout
     private lateinit var errorBanner: LinearLayout
     private lateinit var errorBannerText: TextView
@@ -148,6 +149,14 @@ class VisualThemeActivity : AppCompatActivity() {
             )
         }
 
+        modalVisualBridge = ModalVisualBridge(
+            activity = this,
+            scope = lifecycleScope,
+            onNotifyModal = { reason -> notifyModalUpdated(reason) },
+            onNotifyBuilder = { reason -> notifyBuilderUpdated(reason) },
+            onLibraryUpdated = { refreshOrderedImages() }
+        )
+
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#0B0A10"))
             layoutParams = FrameLayout.LayoutParams(
@@ -166,6 +175,7 @@ class VisualThemeActivity : AppCompatActivity() {
                 loadWithOverviewMode = true
             }
             addJavascriptInterface(VisualJsBridge(), "LunarVisual")
+            addJavascriptInterface(modalVisualBridge, "LunarModal")
             webViewClient = createThemeWebViewClient()
             webChromeClient = object : WebChromeClient() {
                 override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
@@ -350,6 +360,18 @@ class VisualThemeActivity : AppCompatActivity() {
                 val safe = reason.replace("'", "")
                 webView.evaluateJavascript(
                     "if (window.onLunarBuilderUpdated) window.onLunarBuilderUpdated('$safe');",
+                    null
+                )
+            }
+        }
+    }
+
+    private fun notifyModalUpdated(reason: String) {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                val safe = reason.replace("'", "")
+                webView.evaluateJavascript(
+                    "if (window.onLunarModalUpdated) window.onLunarModalUpdated('$safe');",
                     null
                 )
             }
@@ -1314,6 +1336,7 @@ class VisualThemeActivity : AppCompatActivity() {
         GenerationPipPresence.removeListener(pipPresenceListener)
         tagAiGenerateJob?.cancel()
         tagAiModelsJob?.cancel()
+        if (::modalVisualBridge.isInitialized) modalVisualBridge.onDestroy()
         if (::webView.isInitialized) {
             // NOTE: Do NOT call loadUrl("about:blank") right before destroy() on a detached WebView.
             // VisualThemeActivity.onDestroy() runs right after MenuThemeActivity.onResume(), and starting
@@ -1322,6 +1345,7 @@ class VisualThemeActivity : AppCompatActivity() {
             webView.stopLoading()
             webView.onPause()
             webView.removeJavascriptInterface("LunarVisual")
+            webView.removeJavascriptInterface("LunarModal")
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.destroy()
         }
@@ -3074,6 +3098,11 @@ class VisualThemeActivity : AppCompatActivity() {
                             "生成できるプロンプトがありません。",
                             Toast.LENGTH_LONG
                         ).show()
+                        return@launch
+                    }
+
+                    if (ModalImageGenStore.isModalActive(this@VisualThemeActivity)) {
+                        modalVisualBridge.runModalGenerationBatch(startSnapshot, preparedImages)
                         return@launch
                     }
 
