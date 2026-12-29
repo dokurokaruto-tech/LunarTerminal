@@ -690,11 +690,14 @@ class LunarSDXLWorker:
                         pooled_out = enc_out[0].to(dtype=dtype)
                     hidden = enc_out.hidden_states[-2].to(dtype=torch.float32)
 
-                    # Mean-preserving Forge/A1111 weighting
+                    # Mean-preserving Forge/A1111 weighting (sign-safe: CLIP means are often negative!)
                     orig_mean = hidden.mean(dim=(-2, -1), keepdim=True)
                     weighted = hidden * w_tensor
                     new_mean = weighted.mean(dim=(-2, -1), keepdim=True)
-                    weighted = weighted * (orig_mean / new_mean.clamp(min=1e-6))
+                    valid_denom = new_mean.abs() > 1e-5
+                    safe_denom = torch.where(valid_denom, new_mean, torch.ones_like(new_mean))
+                    ratio = torch.where(valid_denom, orig_mean / safe_denom, torch.ones_like(orig_mean))
+                    weighted = weighted * ratio.clamp(0.5, 2.0)
                     chunk_embeds.append(weighted.to(dtype=dtype))
 
             return torch.cat(chunk_embeds, dim=1), pooled_out, max_toks
