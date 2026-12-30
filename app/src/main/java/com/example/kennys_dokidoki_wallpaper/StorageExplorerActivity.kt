@@ -13,8 +13,6 @@ import android.os.Environment
 import android.util.LruCache
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -27,19 +25,29 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.FilterInputStream
-import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Google Drive（My digital record/scripts/storage_explorer.html）から UI を同期して表示する
  * 端末ストレージエクスプローラー 兼 カスタム動画プレーヤー・簡易動画編集ホスト。
+ *
+ * WebView の shouldInterceptRequest 経由の <video> 再生は Android WebView で
+ * 206 Partial Content / シークが失敗しやすいため、127.0.0.1 上の軽量 HTTP/1.1
+ * ローカルサーバー（セッショントークン付き）から HTML / 動画 / サムネイルを配信する。
  */
 class StorageExplorerActivity : AppCompatActivity() {
 
@@ -47,8 +55,6 @@ class StorageExplorerActivity : AppCompatActivity() {
         const val EXTRA_INITIAL_FILE_PATH = "extra_initial_file_path"
         const val EXTRA_AUTO_OPEN_EDITOR = "extra_auto_open_editor"
         const val EXPLORER_DRIVE_FILENAME = "storage_explorer.html"
-        private const val LOCAL_HOST = "lunar.local"
-        private const val APP_URL = "https://$LOCAL_HOST/app/$EXPLORER_DRIVE_FILENAME"
 
         private val PROTECTED_TOP_DIRS = setOf(
             "dcim", "download", "downloads", "pictures", "movies",
@@ -76,6 +82,7 @@ class StorageExplorerActivity : AppCompatActivity() {
     }
 
     private lateinit var webView: WebView
+    private var mediaServer: LocalMediaHttpServer? = null
     private var initialFilePath: String = ""
     private var autoOpenEditor: Boolean = false
     private var isSyncingUi = false
@@ -88,6 +95,16 @@ class StorageExplorerActivity : AppCompatActivity() {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
     }
 
+    private fun serverOrigin(): String {
+        val srv = mediaServer ?: return ""
+        return "http://127.0.0.1:${srv.port}"
+    }
+
+    private fun appUrl(): String {
+        val srv = mediaServer ?: return "about:blank"
+        return "http://127.0.0.1:${srv.port}/app/$EXPLORER_DRIVE_FILENAME?token=${srv.token}"
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -96,6 +113,8 @@ class StorageExplorerActivity : AppCompatActivity() {
 
         initialFilePath = intent.getStringExtra(EXTRA_INITIAL_FILE_PATH).orEmpty()
         autoOpenEditor = intent.getBooleanExtra(EXTRA_AUTO_OPEN_EDITOR, false)
+
+        mediaServer = LocalMediaHttpServer().also { it.start() }
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0A0E17"))
@@ -107,26 +126,18 @@ class StorageExplorerActivity : AppCompatActivity() {
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.allowFileAccess = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
-            webChromeClient = WebChromeClient()
+            webChromeClient = object : WebChromeClient() {
+                override fun getDefaultVideoPoster(): Bitmap {
+                    // デフォルトの巨大な灰色再生アイコンを無効化
+                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                }
+            }
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     pageReady = true
-                }
-
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): WebResourceResponse? {
-                    val uri = request?.url ?: return null
-                    if (uri.host != LOCAL_HOST) return null
-                    return when (uri.path) {
-                        "/app/$EXPLORER_DRIVE_FILENAME" -> serveExplorerHtml()
-                        "/media" -> serveLocalMedia(uri, request.requestHeaders)
-                        "/thumb" -> serveThumbnail(uri)
-                        else -> null
-                    }
                 }
             }
             addJavascriptInterface(ExplorerBridge(), "LunarExplorer")
@@ -143,16 +154,16 @@ class StorageExplorerActivity : AppCompatActivity() {
 
         val cached = cachedHtmlFile(this)
         if (cached.exists() && cached.length() > 100L) {
-            webView.loadUrl(APP_URL)
+            webView.loadUrl(appUrl())
             // 編集中に強制リロードしないよう、バックグラウンド同期はキャッシュ更新のみ行う
             if (isDriveConfigured()) {
                 syncExplorerHtmlFromDrive(silent = true, reloadIfChanged = false)
             }
         } else if (isDriveConfigured()) {
-            webView.loadUrl(APP_URL)
+            webView.loadUrl(appUrl())
             syncExplorerHtmlFromDrive(silent = false, reloadIfChanged = true)
         } else {
-            webView.loadUrl(APP_URL)
+            webView.loadUrl(appUrl())
         }
     }
 
@@ -206,6 +217,8 @@ class StorageExplorerActivity : AppCompatActivity() {
             webView.stopLoading()
             webView.destroy()
         }
+        runCatching { mediaServer?.stop() }
+        mediaServer = null
         super.onDestroy()
     }
 
@@ -251,116 +264,18 @@ class StorageExplorerActivity : AppCompatActivity() {
         return false
     }
 
-    private fun serveExplorerHtml(): WebResourceResponse {
+    private fun readExplorerHtmlBytes(): ByteArray {
         val cached = cachedHtmlFile(this)
-        val htmlBytes = if (cached.exists() && cached.length() > 100L) {
+        return if (cached.exists() && cached.length() > 100L) {
             cached.readBytes()
         } else {
             buildBootstrapFallbackHtml().toByteArray(Charsets.UTF_8)
         }
-        return WebResourceResponse(
-            "text/html",
-            "UTF-8",
-            200,
-            "OK",
-            mapOf("Cache-Control" to "no-store"),
-            ByteArrayInputStream(htmlBytes)
-        )
     }
 
-    /**
-     * HTTP Range (206 Partial Content) + FileChannel O(1) シーク対応のローカル動画配信。
-     */
-    private fun serveLocalMedia(
-        uri: Uri,
-        headers: Map<String, String>?
-    ): WebResourceResponse {
-        val path = uri.getQueryParameter("path").orEmpty()
-        val file = File(path)
-        if (path.isBlank() || !file.exists() || !file.isFile || !isAllowedFile(file)) {
-            return WebResourceResponse(
-                "text/plain",
-                "UTF-8",
-                404,
-                "Not Found",
-                emptyMap(),
-                ByteArrayInputStream("File not found".toByteArray())
-            )
-        }
-
-        val mime = GeminiVideoShareHelper.inferMimeType(file)
-        val fileLen = file.length()
-        val rangeHeader = headers?.entries
-            ?.firstOrNull { it.key.equals("Range", ignoreCase = true) }
-            ?.value
-
-        if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-            val rangeSpec = rangeHeader.removePrefix("bytes=").substringBefore(",").trim()
-            val dashIdx = rangeSpec.indexOf('-')
-            if (dashIdx >= 0) {
-                val startStr = rangeSpec.substring(0, dashIdx).trim()
-                val endStr = rangeSpec.substring(dashIdx + 1).trim()
-                val start = startStr.toLongOrNull() ?: 0L
-                val end = (endStr.toLongOrNull() ?: (fileLen - 1L)).coerceAtMost(fileLen - 1L)
-                if (start in 0..end && fileLen > 0L) {
-                    val contentLen = end - start + 1L
-                    val fis = FileInputStream(file)
-                    fis.channel.position(start)
-                    val boundedStream = BoundedInputStream(fis, contentLen)
-                    val respHeaders = mapOf(
-                        "Accept-Ranges" to "bytes",
-                        "Content-Range" to "bytes $start-$end/$fileLen",
-                        "Content-Length" to contentLen.toString(),
-                        "Cache-Control" to "no-store"
-                    )
-                    return WebResourceResponse(
-                        mime,
-                        null,
-                        206,
-                        "Partial Content",
-                        respHeaders,
-                        boundedStream
-                    )
-                }
-            }
-        }
-
-        val respHeaders = mapOf(
-            "Accept-Ranges" to "bytes",
-            "Content-Length" to fileLen.toString(),
-            "Cache-Control" to "no-store"
-        )
-        return WebResourceResponse(
-            mime,
-            null,
-            200,
-            "OK",
-            respHeaders,
-            FileInputStream(file)
-        )
-    }
-
-    /**
-     * 動画・画像の軽量サムネイル（JPEG）を LRU キャッシュ付きで返すエンドポイント。
-     */
-    private fun serveThumbnail(uri: Uri): WebResourceResponse {
-        val path = uri.getQueryParameter("path").orEmpty()
-        val file = File(path)
-        if (path.isBlank() || !file.exists() || !file.isFile || !isAllowedFile(file)) {
-            return WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
-        }
+    private fun getOrBuildThumbnailBytes(file: File): ByteArray? {
         val cacheKey = "${file.absolutePath}|${file.lastModified()}"
-        val cachedBytes = thumbCache.get(cacheKey)
-        if (cachedBytes != null) {
-            return WebResourceResponse(
-                "image/jpeg",
-                null,
-                200,
-                "OK",
-                mapOf("Cache-Control" to "max-age=600"),
-                ByteArrayInputStream(cachedBytes)
-            )
-        }
+        thumbCache.get(cacheKey)?.let { return it }
 
         val ext = file.extension.lowercase(Locale.US)
         val bmp: Bitmap? = runCatching {
@@ -377,34 +292,22 @@ class StorageExplorerActivity : AppCompatActivity() {
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(file.absolutePath, opts)
                 val maxDim = maxOf(opts.outWidth, opts.outHeight).coerceAtLeast(1)
-                val sample = (maxDim / 180).coerceAtLeast(1)
+                val sample = (maxDim / 320).coerceAtLeast(1)
                 BitmapFactory.decodeFile(
                     file.absolutePath,
                     BitmapFactory.Options().apply { inSampleSize = sample }
                 )
             } else null
-        }.getOrNull()
+        }.getOrNull() ?: return null
 
-        if (bmp == null) {
-            return WebResourceResponse("text/plain", "UTF-8", 404, "No Thumb", emptyMap(), ByteArrayInputStream(ByteArray(0)))
-        }
-
-        val scaled = scaleBitmapDown(bmp, 180)
+        val scaled = scaleBitmapDown(bmp, 320)
         val baos = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 76, baos)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 80, baos)
         if (scaled !== bmp) scaled.recycle()
         bmp.recycle()
         val bytes = baos.toByteArray()
         thumbCache.put(cacheKey, bytes)
-
-        return WebResourceResponse(
-            "image/jpeg",
-            null,
-            200,
-            "OK",
-            mapOf("Cache-Control" to "max-age=600"),
-            ByteArrayInputStream(bytes)
-        )
+        return bytes
     }
 
     private fun scaleBitmapDown(src: Bitmap, maxEdge: Int): Bitmap {
@@ -421,23 +324,260 @@ class StorageExplorerActivity : AppCompatActivity() {
         )
     }
 
-    private class BoundedInputStream(
-        input: InputStream,
-        private var remaining: Long
-    ) : FilterInputStream(input) {
-        override fun read(): Int {
-            if (remaining <= 0L) return -1
-            val b = super.read()
-            if (b >= 0) remaining--
-            return b
+    /**
+     * 127.0.0.1 専用・HTTP/1.1 Range (206 Partial Content) 完全準拠の軽量ローカル配信サーバー。
+     * WebView の <video> 要素が確実に動画読み込み・シーク・ループ再生できるようにする。
+     */
+    private inner class LocalMediaHttpServer {
+        val token: String = UUID.randomUUID().toString().replace("-", "")
+        private val serverSocket = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val port: Int get() = serverSocket.localPort
+        private val running = AtomicBoolean(false)
+        private val executor: ExecutorService = Executors.newCachedThreadPool()
+        private var acceptThread: Thread? = null
+
+        fun start() {
+            if (!running.compareAndSet(false, true)) return
+            acceptThread = Thread({
+                while (running.get() && !serverSocket.isClosed) {
+                    val client = try {
+                        serverSocket.accept()
+                    } catch (_: Throwable) {
+                        break
+                    }
+                    executor.execute { handleClient(client) }
+                }
+            }, "LunarExplorerHttpAccept").apply {
+                isDaemon = true
+                start()
+            }
         }
 
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            if (remaining <= 0L) return -1
-            val toRead = minOf(len.toLong(), remaining).toInt()
-            val n = super.read(b, off, toRead)
-            if (n > 0) remaining -= n
-            return n
+        fun stop() {
+            running.set(false)
+            runCatching { serverSocket.close() }
+            runCatching { executor.shutdownNow() }
+        }
+
+        private fun handleClient(socket: Socket) {
+            socket.use { s ->
+                runCatching { s.soTimeout = 15_000 }
+                val input = BufferedInputStream(s.getInputStream())
+                val output = BufferedOutputStream(s.getOutputStream())
+
+                val requestLine = readAsciiLine(input) ?: return
+                val parts = requestLine.split(" ")
+                if (parts.size < 2) {
+                    writeSimpleResponse(output, 400, "Bad Request", "text/plain; charset=utf-8", "Bad Request".toByteArray())
+                    return
+                }
+                val method = parts[0].uppercase(Locale.US)
+                val target = parts[1]
+
+                val headers = HashMap<String, String>()
+                while (true) {
+                    val line = readAsciiLine(input) ?: break
+                    if (line.isEmpty()) break
+                    val colon = line.indexOf(':')
+                    if (colon > 0) {
+                        val key = line.substring(0, colon).trim().lowercase(Locale.US)
+                        val value = line.substring(colon + 1).trim()
+                        headers[key] = value
+                    }
+                }
+
+                if (method == "OPTIONS") {
+                    val resp = "HTTP/1.1 204 No Content\r\n" +
+                        "Access-Control-Allow-Origin: *\r\n" +
+                        "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
+                        "Access-Control-Allow-Headers: Range\r\n" +
+                        "Connection: close\r\n\r\n"
+                    output.write(resp.toByteArray(Charsets.US_ASCII))
+                    output.flush()
+                    return
+                }
+
+                if (method != "GET" && method != "HEAD") {
+                    writeSimpleResponse(output, 405, "Method Not Allowed", "text/plain; charset=utf-8", ByteArray(0))
+                    return
+                }
+
+                val uri = Uri.parse("http://127.0.0.1$target")
+                val reqToken = uri.getQueryParameter("token").orEmpty()
+                if (reqToken != token) {
+                    writeSimpleResponse(output, 403, "Forbidden", "text/plain; charset=utf-8", "Forbidden".toByteArray())
+                    return
+                }
+
+                when (uri.path) {
+                    "/app/$EXPLORER_DRIVE_FILENAME" -> {
+                        val htmlBytes = readExplorerHtmlBytes()
+                        writeSimpleResponse(
+                            output,
+                            200,
+                            "OK",
+                            "text/html; charset=utf-8",
+                            if (method == "HEAD") ByteArray(0) else htmlBytes,
+                            contentLengthOverride = htmlBytes.size.toLong()
+                        )
+                    }
+                    "/media" -> serveMediaSocket(uri, headers["range"], method == "HEAD", output)
+                    "/thumb" -> {
+                        val path = uri.getQueryParameter("path").orEmpty()
+                        val file = File(path)
+                        if (path.isBlank() || !file.exists() || !file.isFile || !isAllowedFile(file)) {
+                            writeSimpleResponse(output, 404, "Not Found", "text/plain; charset=utf-8", ByteArray(0))
+                            return
+                        }
+                        val bytes = getOrBuildThumbnailBytes(file)
+                        if (bytes == null) {
+                            writeSimpleResponse(output, 404, "No Thumb", "text/plain; charset=utf-8", ByteArray(0))
+                            return
+                        }
+                        writeSimpleResponse(
+                            output,
+                            200,
+                            "OK",
+                            "image/jpeg",
+                            if (method == "HEAD") ByteArray(0) else bytes,
+                            contentLengthOverride = bytes.size.toLong(),
+                            extraHeaders = "Cache-Control: max-age=600\r\n"
+                        )
+                    }
+                    else -> writeSimpleResponse(output, 404, "Not Found", "text/plain; charset=utf-8", "Not Found".toByteArray())
+                }
+            }
+        }
+
+        private fun serveMediaSocket(
+            uri: Uri,
+            rangeHeader: String?,
+            headOnly: Boolean,
+            output: OutputStream
+        ) {
+            val path = uri.getQueryParameter("path").orEmpty()
+            val file = File(path)
+            if (path.isBlank() || !file.exists() || !file.isFile || !isAllowedFile(file)) {
+                writeSimpleResponse(output, 404, "Not Found", "text/plain; charset=utf-8", "File not found".toByteArray())
+                return
+            }
+
+            val fileLen = file.length()
+            val mime = GeminiVideoShareHelper.inferMimeType(file)
+
+            var start = 0L
+            var end = (fileLen - 1L).coerceAtLeast(0L)
+            var isPartial = false
+
+            if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
+                val rangeSpec = rangeHeader.removePrefix("bytes=").substringBefore(",").trim()
+                val dashIdx = rangeSpec.indexOf('-')
+                if (dashIdx >= 0 && fileLen > 0L) {
+                    val startStr = rangeSpec.substring(0, dashIdx).trim()
+                    val endStr = rangeSpec.substring(dashIdx + 1).trim()
+                    if (startStr.isEmpty() && endStr.isNotEmpty()) {
+                        val suffix = endStr.toLongOrNull()
+                        if (suffix != null && suffix > 0L) {
+                            start = (fileLen - suffix).coerceAtLeast(0L)
+                            end = fileLen - 1L
+                            isPartial = true
+                        }
+                    } else {
+                        val parsedStart = startStr.toLongOrNull()
+                        if (parsedStart != null) {
+                            start = parsedStart
+                            end = (endStr.toLongOrNull() ?: (fileLen - 1L)).coerceAtMost(fileLen - 1L)
+                            isPartial = true
+                        }
+                    }
+                }
+            }
+
+            if (isPartial && (start < 0L || start >= fileLen || end < start)) {
+                val resp = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                    "Content-Range: bytes */$fileLen\r\n" +
+                    "Connection: close\r\n\r\n"
+                output.write(resp.toByteArray(Charsets.US_ASCII))
+                output.flush()
+                return
+            }
+
+            val contentLen = if (fileLen == 0L) 0L else (end - start + 1L)
+            val statusLine = if (isPartial) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
+            val headerBuilder = StringBuilder()
+                .append(statusLine).append("\r\n")
+                .append("Content-Type: ").append(mime).append("\r\n")
+                .append("Accept-Ranges: bytes\r\n")
+                .append("Content-Length: ").append(contentLen).append("\r\n")
+                .append("Access-Control-Allow-Origin: *\r\n")
+                .append("Cache-Control: no-store\r\n")
+                .append("Connection: close\r\n")
+            if (isPartial) {
+                headerBuilder.append("Content-Range: bytes ").append(start).append("-").append(end).append("/").append(fileLen).append("\r\n")
+            }
+            headerBuilder.append("\r\n")
+
+            output.write(headerBuilder.toString().toByteArray(Charsets.US_ASCII))
+            output.flush()
+            if (headOnly || contentLen <= 0L) return
+
+            FileInputStream(file).use { fis ->
+                if (start > 0L) {
+                    fis.channel.position(start)
+                }
+                val buf = ByteArray(64 * 1024)
+                var remaining = contentLen
+                while (remaining > 0L) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val n = fis.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    try {
+                        output.write(buf, 0, n)
+                    } catch (_: Throwable) {
+                        // クライアント側シークによる中断は正常
+                        return
+                    }
+                    remaining -= n
+                }
+                runCatching { output.flush() }
+            }
+        }
+
+        private fun writeSimpleResponse(
+            output: OutputStream,
+            status: Int,
+            reason: String,
+            contentType: String,
+            body: ByteArray,
+            contentLengthOverride: Long? = null,
+            extraHeaders: String = "Cache-Control: no-store\r\n"
+        ) {
+            val len = contentLengthOverride ?: body.size.toLong()
+            val headers = "HTTP/1.1 $status $reason\r\n" +
+                "Content-Type: $contentType\r\n" +
+                "Content-Length: $len\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                extraHeaders +
+                "Connection: close\r\n\r\n"
+            output.write(headers.toByteArray(Charsets.US_ASCII))
+            if (body.isNotEmpty()) {
+                output.write(body)
+            }
+            runCatching { output.flush() }
+        }
+
+        private fun readAsciiLine(input: BufferedInputStream): String? {
+            val sb = StringBuilder()
+            var readAny = false
+            while (true) {
+                val b = input.read()
+                if (b == -1) return if (readAny) sb.toString() else null
+                readAny = true
+                if (b == '\n'.code) break
+                if (b != '\r'.code) sb.append(b.toChar())
+                if (sb.length > 8192) break
+            }
+            return sb.toString()
         }
     }
 
@@ -482,7 +622,7 @@ class StorageExplorerActivity : AppCompatActivity() {
                 resultJson.put("reloaded", changed && reloadIfChanged)
                 resultJson.put("message", if (changed) "最新UIを同期しました" else "すでに最新です")
                 if (changed && reloadIfChanged) {
-                    webView.loadUrl(APP_URL)
+                    webView.loadUrl(appUrl())
                 } else if (!silent) {
                     Toast.makeText(this@StorageExplorerActivity, resultJson.optString("message"), Toast.LENGTH_SHORT).show()
                 }
@@ -527,6 +667,8 @@ class StorageExplorerActivity : AppCompatActivity() {
                 put("hasAllFilesAccess", PersistentStorageResolver.hasAllFilesAccess())
                 put("driveConfigured", isDriveConfigured())
                 put("visualRecordingsDir", visualRecDir.absolutePath)
+                put("serverOrigin", serverOrigin())
+                put("mediaToken", mediaServer?.token.orEmpty())
             }.toString()
         }
 
@@ -688,7 +830,7 @@ class StorageExplorerActivity : AppCompatActivity() {
         @JavascriptInterface
         fun reloadExplorerUi() {
             runOnUiThread {
-                webView.loadUrl(APP_URL)
+                webView.loadUrl(appUrl())
             }
         }
 
@@ -798,17 +940,15 @@ class StorageExplorerActivity : AppCompatActivity() {
             body { margin:0; font-family: system-ui, sans-serif; background:#0A0E17; color:#E2E8F0; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:24px; box-sizing:border-box; }
             .card { max-width:360px; width:100%; background:#141B2D; border:1px solid #2A3654; border-radius:18px; padding:22px; text-align:center; }
             h2 { margin:0 0 8px; font-size:18px; color:#F8FAFC; }
-            p { margin:0 0 18px; font-size:13px; color:#94A3B8; line-height:1.5; }
-            button { width:100%; padding:13px; border-radius:12px; border:1px solid #38BDF8; background:#2563EB; color:#FFF; font-weight:700; font-size:14px; cursor:pointer; }
-            .sub { margin-top:10px; background:transparent; border-color:#334155; color:#94A3B8; }
+            p { margin:0 0 18px; font-size:13px; color:#94A3B8; line-height:1.6; }
+            button { width:100%; padding:13px; border:none; border-radius:12px; font-size:14px; font-weight:700; background:#2563EB; color:#FFF; cursor:pointer; }
           </style>
         </head>
         <body>
           <div class="card">
-            <h2>ストレージエクスプローラーを同期中...</h2>
-            <p>Google Drive（My digital record/scripts/storage_explorer.html）から最新UIを取得して表示します。</p>
-            <button onclick="LunarExplorer.syncExplorerUiFromDrive()">DriveからUIを今すぐ同期</button>
-            <button class="sub" onclick="LunarExplorer.closeExplorer()">閉じる</button>
+            <h2>ストレージエクスプローラー</h2>
+            <p>Google Drive（My digital record/scripts/storage_explorer.html）から最新UIを取得しています...</p>
+            <button onclick="window.LunarExplorer && LunarExplorer.syncExplorerUiFromDrive()">Driveから再同期</button>
           </div>
         </body>
         </html>
