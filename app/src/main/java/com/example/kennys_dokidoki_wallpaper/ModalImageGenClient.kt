@@ -313,7 +313,8 @@ object ModalImageGenClient {
         height: Int,
         steps: Int,
         cfgScale: Float,
-        sampler: String
+        sampler: String,
+        idleTimeoutSecondsOverride: Int? = null
     ): Result<ModalGenerateResponse> = withContext(Dispatchers.IO) {
         val settings = ModalImageGenStore.load(context)
         if (!settings.isConfigured) {
@@ -331,7 +332,7 @@ object ModalImageGenClient {
             sampler = sampler,
             checkpoint = settings.selectedCheckpoint,
             loras = settings.selectedLoras,
-            idleTimeoutSeconds = settings.idleShutdownSeconds,
+            idleTimeoutSeconds = idleTimeoutSecondsOverride ?: settings.idleShutdownSeconds,
             gpuTier = settings.gpuTier
         )
         val startedNs = System.nanoTime()

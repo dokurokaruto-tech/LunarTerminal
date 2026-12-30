@@ -359,7 +359,7 @@ object ModalImageGenProtocol {
             put("cfg_scale", cfgScale.coerceIn(1.0f, 30.0f).toDouble())
             put("sampler", sampler.trim().ifEmpty { "Euler a" })
             put("batch_count", batchCount.coerceIn(1, 16))
-            put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(15, 180))
+            put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(0, 180))
             put("gpu", gpuTier.apiValue)
             if (seed != null && seed >= 0L) {
                 put("seed", seed)
@@ -418,7 +418,7 @@ object ModalImageGenProtocol {
             put("cfg_scale", cfgScale.coerceIn(1.0f, 30.0f).toDouble())
             put("sampler", sampler.trim().ifEmpty { "Euler a" })
             put("batch_count", safePrompts.size)
-            put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(15, 180))
+            put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(0, 180))
             put("gpu", gpuTier.apiValue)
             safeSeeds.firstOrNull()?.let { put("seed", it) }
             if (checkpoint.isNotBlank()) {
@@ -557,7 +557,7 @@ object ModalImageGenStore {
             batchRandomMode = ModalBatchRandomMode.fromPref(p.getString(KEY_BATCH_RANDOM_MODE, null)),
             triggerMode = ModalGenTriggerMode.fromPref(p.getString(KEY_TRIGGER_MODE, null)),
             localBaselineSecPerImage = p.getFloat(KEY_LOCAL_BASELINE_SEC, 18.0f).coerceIn(2.0f, 120.0f),
-            idleShutdownSeconds = p.getInt(KEY_IDLE_SHUTDOWN_SEC, 60).coerceIn(15, 180),
+            idleShutdownSeconds = p.getInt(KEY_IDLE_SHUTDOWN_SEC, 60).coerceIn(0, 180),
             gpuTier = ModalGpuTier.fromApi(p.getString(KEY_GPU_TIER, null))
         )
     }
@@ -581,7 +581,7 @@ object ModalImageGenStore {
             .putString(KEY_BATCH_RANDOM_MODE, settings.batchRandomMode.prefValue)
             .putString(KEY_TRIGGER_MODE, settings.triggerMode.prefValue)
             .putFloat(KEY_LOCAL_BASELINE_SEC, settings.localBaselineSecPerImage.coerceIn(2.0f, 120.0f))
-            .putInt(KEY_IDLE_SHUTDOWN_SEC, settings.idleShutdownSeconds.coerceIn(15, 180))
+            .putInt(KEY_IDLE_SHUTDOWN_SEC, settings.idleShutdownSeconds.coerceIn(0, 180))
             .putString(KEY_GPU_TIER, settings.gpuTier.apiValue)
             .apply()
     }

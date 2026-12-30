@@ -335,7 +335,7 @@ class ModalVisualBridge(
     fun setIdleShutdownSeconds(seconds: Int): Boolean {
         return try {
             val cur = ModalImageGenStore.load(activity)
-            val clamped = seconds.coerceIn(15, 180)
+            val clamped = seconds.coerceIn(0, 180)
             ModalImageGenStore.save(activity, cur.copy(idleShutdownSeconds = clamped))
             onNotifyModal("idle_timeout_changed")
             true
@@ -837,6 +837,12 @@ class ModalVisualBridge(
                 queuedBatchesCount = 0
             }
             GenerationProgressManager.endGeneration(force = true)
+            if (ModalImageGenStore.load(activity).idleShutdownSeconds <= 0) {
+                ModalImageGenStore.markGpuSleptNow(activity)
+                scope.launch {
+                    runCatching { ModalImageGenClient.sleepGpuNow(activity) }
+                }
+            }
             onNotifyModal("gen_end")
             onNotifyBuilder("gen_done")
         }
@@ -1023,6 +1029,8 @@ class ModalVisualBridge(
             }
         }
 
+        val hasMoreBurstPending = synchronized(queueLock) { burstQueue.isNotEmpty() }
+        val idleOverrideBurst = if (hasMoreBurstPending && ModalImageGenStore.load(activity).idleShutdownSeconds <= 0) 30 else null
         val result = try {
             ModalImageGenClient.generateBatch(
                 context = activity,
@@ -1033,7 +1041,8 @@ class ModalVisualBridge(
                 height = snapshot.height,
                 steps = snapshot.steps,
                 cfgScale = chunkPrepared.first().cfgScale,
-                sampler = snapshot.sampler
+                sampler = snapshot.sampler,
+                idleTimeoutSecondsOverride = idleOverrideBurst
             )
         } finally {
             progressTickerJob.cancel()
@@ -1538,6 +1547,8 @@ class ModalVisualBridge(
                     }
                     val seeds = chunk.map { Random.nextLong(1L, Int.MAX_VALUE.toLong()) }
 
+                    val hasMoreThumbChunks = chunkIdx < executionPlan.lastIndex && !thumbBatchCancelRequested.get()
+                    val idleOverrideThumb = if (hasMoreThumbChunks && ModalImageGenStore.load(activity).idleShutdownSeconds <= 0) 30 else null
                     val res = ModalImageGenClient.generateBatch(
                         context = activity,
                         prompts = prompts,
@@ -1547,7 +1558,8 @@ class ModalVisualBridge(
                         height = clampedSize,
                         steps = clampedSteps,
                         cfgScale = 7.0f,
-                        sampler = "Euler a"
+                        sampler = "Euler a",
+                        idleTimeoutSecondsOverride = idleOverrideThumb
                     )
 
                     if (thumbBatchCancelRequested.get()) break
@@ -1609,6 +1621,12 @@ class ModalVisualBridge(
                 val tot = thumbBatchTotal
                 thumbBatchRunning = false
                 thumbBatchCurrentLabel = ""
+                if (ModalImageGenStore.load(activity).idleShutdownSeconds <= 0) {
+                    ModalImageGenStore.markGpuSleptNow(activity)
+                    scope.launch {
+                        runCatching { ModalImageGenClient.sleepGpuNow(activity) }
+                    }
+                }
                 onNotifyModal("thumb_batch_done")
                 onNotifyBuilder("cards")
                 activity.runOnUiThread {

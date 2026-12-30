@@ -399,13 +399,15 @@ class LunarSDXLWorker:
     def _start_idle_watchdog(self) -> None:
         def _loop() -> None:
             while True:
-                time.sleep(2.0)
+                time.sleep(1.0)
                 if not self.is_busy:
                     idle_for = time.monotonic() - self.last_activity_ts
-                    if idle_for >= max(15, min(180, int(self.idle_timeout_sec))):
+                    configured = max(0, min(180, int(self.idle_timeout_sec)))
+                    threshold = 2.5 if configured <= 0 else float(configured)
+                    if idle_for >= threshold:
                         print(
-                            f"[LunarSDXLWorker] Idle {idle_for:.1f}s >= {self.idle_timeout_sec}s "
-                            "-> exiting GPU container cleanly"
+                            f"[LunarSDXLWorker] Idle {idle_for:.1f}s >= {threshold:.1f}s "
+                            f"(configured={configured}s) -> exiting GPU container cleanly"
                         )
                         os._exit(0)
 
@@ -940,7 +942,7 @@ class LunarSDXLWorker:
         raw_idle = payload.get("idle_timeout_sec")
         if raw_idle is not None:
             try:
-                self.idle_timeout_sec = max(15, min(180, int(raw_idle)))
+                self.idle_timeout_sec = max(0, min(180, int(raw_idle)))
             except Exception:
                 pass
         self.is_busy = True
