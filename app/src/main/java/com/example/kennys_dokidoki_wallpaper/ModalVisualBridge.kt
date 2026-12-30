@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import android.net.Uri
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.widget.Toast
@@ -25,8 +26,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
 import java.util.ArrayDeque
+import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
 /**
@@ -100,6 +106,36 @@ class ModalVisualBridge(
     @Volatile
     private var lastErrorAtMs: Long = 0L
 
+    @Volatile
+    private var thumbBatchRunning: Boolean = false
+
+    @Volatile
+    private var thumbBatchTotal: Int = 0
+
+    @Volatile
+    private var thumbBatchCompleted: Int = 0
+
+    @Volatile
+    private var thumbBatchSuccess: Int = 0
+
+    @Volatile
+    private var thumbBatchFailed: Int = 0
+
+    @Volatile
+    private var thumbBatchParallelChunks: Int = 0
+
+    @Volatile
+    private var thumbBatchSoloLoraCount: Int = 0
+
+    @Volatile
+    private var thumbBatchCurrentLabel: String = ""
+
+    @Volatile
+    private var thumbBatchLastError: String = ""
+
+    private val thumbBatchCancelRequested = AtomicBoolean(false)
+    private var thumbBatchJob: Job? = null
+
     private var probeJob: Job? = null
     private var catalogJob: Job? = null
     private var queueWorkerJob: Job? = null
@@ -108,6 +144,8 @@ class ModalVisualBridge(
         probeJob?.cancel()
         catalogJob?.cancel()
         queueWorkerJob?.cancel()
+        thumbBatchCancelRequested.set(true)
+        thumbBatchJob?.cancel()
         synchronized(queueLock) {
             burstQueue.clear()
             queuedBatchesCount = 0
@@ -186,6 +224,17 @@ class ModalVisualBridge(
                 put("lastErrorUploadedToDrive", lastErrorUploadedToDrive)
                 put("lastErrorAtMs", lastErrorAtMs)
                 lastElapsedSec?.let { put("lastElapsedSec", it) }
+                put("thumbBatch", JSONObject().apply {
+                    put("running", thumbBatchRunning)
+                    put("total", thumbBatchTotal)
+                    put("completed", thumbBatchCompleted)
+                    put("success", thumbBatchSuccess)
+                    put("failed", thumbBatchFailed)
+                    put("parallelChunks", thumbBatchParallelChunks)
+                    put("soloLoraCount", thumbBatchSoloLoraCount)
+                    put("currentLabel", thumbBatchCurrentLabel)
+                    put("lastError", thumbBatchLastError)
+                })
             }.toString()
         } catch (e: Exception) {
             Log.e(TAG, "getModalStateJson failed", e)
@@ -1270,6 +1319,352 @@ class ModalVisualBridge(
                     runCatching { bmp.recycle() }
                 }
             }
+        }
+    }
+
+
+    private fun isCardThumbnailMissing(card: PromptCard): Boolean {
+        val uri = card.thumbnailUri ?: return true
+        val raw = uri.toString().trim()
+        if (raw.isEmpty()) return true
+        return when (uri.scheme?.lowercase(Locale.US)) {
+            "file" -> {
+                val path = uri.path ?: return true
+                val f = File(path)
+                !f.isFile || f.length() <= 0L
+            }
+            "content" -> {
+                val ok = runCatching {
+                    activity.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                        afd.length != 0L
+                    } ?: false
+                }.getOrDefault(false)
+                !ok
+            }
+            "http", "https" -> false
+            else -> {
+                val f = File(raw)
+                !f.isFile || f.length() <= 0L
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun getMissingThumbCardsJson(): String {
+        return try {
+            val settings = ModalImageGenStore.load(activity)
+            val cards = PromptCardManager.promptCards.toList()
+            val missingArr = JSONArray()
+            val allArr = JSONArray()
+            val suggestedBaseIds = JSONArray()
+            var missingNoLora = 0
+            var missingLora = 0
+            var missingEmptyPrompt = 0
+
+            cards.forEach { card ->
+                val mainTrim = card.mainPrompt.trim()
+                val hasLora = INLINE_LORA_REGEX.containsMatchIn(mainTrim)
+                val emptyPrompt = mainTrim.isEmpty()
+
+                allArr.put(JSONObject().apply {
+                    put("id", card.id)
+                    put("label", card.label)
+                    put("category", card.category)
+                    put("hasLora", hasLora)
+                    put("emptyPrompt", emptyPrompt)
+                })
+
+                val lowerLbl = (card.label + " " + card.category).lowercase(Locale.ROOT)
+                if (!emptyPrompt && (lowerLbl.contains("最高品質") || lowerLbl.contains("高画質") || lowerLbl.contains("masterpiece"))) {
+                    suggestedBaseIds.put(card.id)
+                }
+
+                if (isCardThumbnailMissing(card)) {
+                    if (emptyPrompt) {
+                        missingEmptyPrompt++
+                    } else if (hasLora) {
+                        missingLora++
+                    } else {
+                        missingNoLora++
+                    }
+                    missingArr.put(JSONObject().apply {
+                        put("id", card.id)
+                        put("label", card.label)
+                        put("category", card.category)
+                        put("hasLora", hasLora)
+                        put("emptyPrompt", emptyPrompt)
+                    })
+                }
+            }
+
+            JSONObject().apply {
+                put("totalCards", cards.size)
+                put("missingCount", missingArr.length())
+                put("missingNoLoraCount", missingNoLora)
+                put("missingLoraCount", missingLora)
+                put("missingEmptyPromptCount", missingEmptyPrompt)
+                put("missingCards", missingArr)
+                put("allCards", allArr)
+                put("suggestedBaseIds", suggestedBaseIds)
+                put("gpuTier", settings.gpuTier.apiValue)
+                put("maxParallel", settings.gpuTier.maxSafeParallel)
+            }.toString()
+        } catch (e: Exception) {
+            Log.e(TAG, "getMissingThumbCardsJson failed", e)
+            JSONObject().put("error", e.message ?: "unknown").toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun startMissingThumbBatch(
+        baseCardIdsJson: String,
+        targetCardIdsJson: String,
+        sizePx: Int,
+        steps: Int
+    ): Boolean {
+        val settings = ModalImageGenStore.load(activity)
+        if (!settings.isConfigured) {
+            activity.runOnUiThread {
+                Toast.makeText(activity, "Modal エンドポイント URL が未設定です", Toast.LENGTH_SHORT).show()
+            }
+            return false
+        }
+        if (thumbBatchRunning) {
+            activity.runOnUiThread {
+                Toast.makeText(activity, "サムネイル一括生成はすでに実行中です", Toast.LENGTH_SHORT).show()
+            }
+            return false
+        }
+
+        val allCards = PromptCardManager.promptCards.toList()
+        val cardById = allCards.associateBy { it.id }
+
+        val baseIds = mutableListOf<String>()
+        runCatching {
+            val arr = JSONArray(baseCardIdsJson.ifBlank { "[]" })
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i).trim()
+                if (id.isNotEmpty() && id !in baseIds) baseIds.add(id)
+            }
+        }
+        val baseCards = baseIds.mapNotNull { cardById[it] }
+        val baseMain = baseCards.map { it.mainPrompt.trim() }.filter { it.isNotEmpty() }.joinToString(", ")
+        val baseNeg = baseCards.map { it.negativePrompt.trim() }.filter { it.isNotEmpty() }.joinToString(", ")
+
+        val requestedTargetIds = mutableListOf<String>()
+        runCatching {
+            val arr = JSONArray(targetCardIdsJson.ifBlank { "[]" })
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i).trim()
+                if (id.isNotEmpty() && id !in requestedTargetIds) requestedTargetIds.add(id)
+            }
+        }
+
+        val targetCards = if (requestedTargetIds.isNotEmpty()) {
+            requestedTargetIds.mapNotNull { cardById[it] }.filter { it.mainPrompt.trim().isNotEmpty() }
+        } else {
+            allCards.filter { isCardThumbnailMissing(it) && it.mainPrompt.trim().isNotEmpty() }
+        }
+
+        if (targetCards.isEmpty()) {
+            activity.runOnUiThread {
+                Toast.makeText(activity, "生成対象の未設定カードがありません", Toast.LENGTH_SHORT).show()
+            }
+            return false
+        }
+
+        val clampedSize = ((sizePx.coerceIn(512, 1024) + 32) / 64) * 64
+        val clampedSteps = steps.coerceIn(15, 40)
+        val maxParallel = settings.gpuTier.maxSafeParallel.coerceIn(1, 16)
+
+        // Smart LoRA-aware partitioning:
+        // Cards without card-specific <lora:...> run in optimal parallel batches;
+        // Cards containing <lora:...> are isolated and generated strictly 1-by-1.
+        val noLoraCards = mutableListOf<PromptCard>()
+        val loraSoloCards = mutableListOf<PromptCard>()
+        targetCards.forEach { card ->
+            if (INLINE_LORA_REGEX.containsMatchIn(card.mainPrompt)) {
+                loraSoloCards.add(card)
+            } else {
+                noLoraCards.add(card)
+            }
+        }
+
+        val parallelChunks: List<List<PromptCard>> = noLoraCards.chunked(maxParallel)
+        val soloChunks: List<List<PromptCard>> = loraSoloCards.map { listOf(it) }
+        val executionPlan: List<List<PromptCard>> = parallelChunks + soloChunks
+
+        thumbBatchCancelRequested.set(false)
+        thumbBatchRunning = true
+        thumbBatchTotal = targetCards.size
+        thumbBatchCompleted = 0
+        thumbBatchSuccess = 0
+        thumbBatchFailed = 0
+        thumbBatchParallelChunks = parallelChunks.size
+        thumbBatchSoloLoraCount = soloChunks.size
+        thumbBatchCurrentLabel = "準備中..."
+        thumbBatchLastError = ""
+        onNotifyModal("thumb_batch_progress")
+
+        thumbBatchJob = scope.launch(Dispatchers.IO) {
+            try {
+                val thumbDir = ThumbnailLocalCache.cacheDir(activity)
+                if (!thumbDir.exists()) thumbDir.mkdirs()
+                val tsFmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+
+                for ((chunkIdx, chunk) in executionPlan.withIndex()) {
+                    if (thumbBatchCancelRequested.get()) break
+
+                    val isSoloLora = chunk.size == 1 && INLINE_LORA_REGEX.containsMatchIn(chunk.first().mainPrompt)
+                    val labelPreview = if (chunk.size == 1) {
+                        "${if (isSoloLora) "[LoRA個別] " else ""}${chunk.first().label}"
+                    } else {
+                        "[${chunk.size}枚並列 ${chunkIdx + 1}/${parallelChunks.size}] ${chunk.first().label} ほか${chunk.size - 1}件"
+                    }
+                    thumbBatchCurrentLabel = labelPreview
+                    onNotifyModal("thumb_batch_progress")
+
+                    val prompts = chunk.map { card ->
+                        val cMain = card.mainPrompt.trim()
+                        if (baseMain.isNotEmpty() && !cMain.contains(baseMain)) {
+                            "$baseMain, $cMain"
+                        } else {
+                            cMain
+                        }
+                    }
+                    val negatives = chunk.map { card ->
+                        val cNeg = card.negativePrompt.trim()
+                        listOf(baseNeg, cNeg).filter { it.isNotEmpty() }.joinToString(", ")
+                    }
+                    val seeds = chunk.map { Random.nextLong(1L, Int.MAX_VALUE.toLong()) }
+
+                    val res = ModalImageGenClient.generateBatch(
+                        context = activity,
+                        prompts = prompts,
+                        negativePrompts = negatives,
+                        seeds = seeds,
+                        width = clampedSize,
+                        height = clampedSize,
+                        steps = clampedSteps,
+                        cfgScale = 7.0f,
+                        sampler = "Euler a"
+                    )
+
+                    if (thumbBatchCancelRequested.get()) break
+
+                    res.onSuccess { response ->
+                        ModalImageGenStore.recordGenerationTelemetry(
+                            context = activity,
+                            imagesCount = response.images.size,
+                            elapsedSec = response.elapsedSec ?: 0.0,
+                            inferenceSec = response.inferenceSec ?: (response.elapsedSec ?: 0.0),
+                            modelLoadSec = response.modelLoadSec ?: 0.0,
+                            wasColdStart = response.wasColdStart,
+                            warmTtlSec = response.warmTtlSec,
+                            gpuTier = ModalGpuTier.fromApi(response.gpu)
+                        )
+                        var boundAny = false
+                        val stamp = tsFmt.format(Date())
+                        chunk.forEachIndexed { idx, card ->
+                            val imgObj = response.images.getOrNull(idx)
+                            if (imgObj == null) {
+                                thumbBatchFailed++
+                            } else {
+                                val savedFile = saveThumbnailJpeg(thumbDir, stamp, chunkIdx, idx, imgObj.pngBytes)
+                                if (savedFile != null) {
+                                    ThumbnailBinder.replaceWithLocal(
+                                        context = activity,
+                                        target = ThumbnailBindPolicy.Target.card(card.id),
+                                        local = Uri.fromFile(savedFile),
+                                        persist = false
+                                    )
+                                    thumbBatchSuccess++
+                                    boundAny = true
+                                } else {
+                                    thumbBatchFailed++
+                                }
+                            }
+                            thumbBatchCompleted++
+                        }
+                        if (boundAny) {
+                            PromptCardManager.saveCards(activity)
+                            onNotifyBuilder("cards")
+                        }
+                    }.onFailure { err ->
+                        Log.e(TAG, "startMissingThumbBatch chunk failed", err)
+                        thumbBatchLastError = err.message ?: err.javaClass.simpleName
+                        thumbBatchFailed += chunk.size
+                        thumbBatchCompleted += chunk.size
+                    }
+                    onNotifyModal("thumb_batch_progress")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "startMissingThumbBatch unexpected error", e)
+                thumbBatchLastError = e.message ?: e.javaClass.simpleName
+            } finally {
+                val cancelled = thumbBatchCancelRequested.get()
+                val ok = thumbBatchSuccess
+                val tot = thumbBatchTotal
+                thumbBatchRunning = false
+                thumbBatchCurrentLabel = ""
+                onNotifyModal("thumb_batch_done")
+                onNotifyBuilder("cards")
+                activity.runOnUiThread {
+                    val msg = if (cancelled) {
+                        "サムネイル一括生成を中止しました（完了 $ok / $tot 枚）"
+                    } else {
+                        "サムネイル一括生成が完了しました（成功 $ok / $tot 枚）"
+                    }
+                    Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun cancelMissingThumbBatch(): Boolean {
+        thumbBatchCancelRequested.set(true)
+        thumbBatchJob?.cancel()
+        thumbBatchJob = null
+        ModalImageGenClient.cancelActiveGenerate()
+        thumbBatchRunning = false
+        thumbBatchCurrentLabel = ""
+        onNotifyModal("thumb_batch_done")
+        return true
+    }
+
+    private fun saveThumbnailJpeg(
+        thumbDir: File,
+        stamp: String,
+        chunkIdx: Int,
+        itemIdx: Int,
+        rawBytes: ByteArray
+    ): File? {
+        return try {
+            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+            val targetSize = 512
+            val scaled = if (bmp.width > targetSize || bmp.height > targetSize) {
+                val scale = targetSize.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
+                val w = (bmp.width * scale).toInt().coerceAtLeast(1)
+                val h = (bmp.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(bmp, w, h, true).also {
+                    if (it !== bmp && !bmp.isRecycled) bmp.recycle()
+                }
+            } else {
+                bmp
+            }
+            val outFile = File(thumbDir, "${stamp}_THUMB_MODAL_${chunkIdx}_${itemIdx}_${Random.nextInt(100, 999)}.jpg")
+            FileOutputStream(outFile).use { fos ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 88, fos)
+            }
+            if (!scaled.isRecycled) scaled.recycle()
+            if (outFile.isFile && outFile.length() > 0L) outFile else null
+        } catch (e: Exception) {
+            Log.e(TAG, "saveThumbnailJpeg failed", e)
+            null
         }
     }
 
