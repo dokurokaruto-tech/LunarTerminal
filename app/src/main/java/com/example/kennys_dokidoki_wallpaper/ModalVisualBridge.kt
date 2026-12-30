@@ -1629,7 +1629,7 @@ class ModalVisualBridge(
         thumbBatchCancelRequested.set(true)
         thumbBatchJob?.cancel()
         thumbBatchJob = null
-        ModalImageGenClient.cancelActiveGenerate()
+        ModalImageGenClient.cancelActiveGeneration()
         thumbBatchRunning = false
         thumbBatchCurrentLabel = ""
         onNotifyModal("thumb_batch_done")
