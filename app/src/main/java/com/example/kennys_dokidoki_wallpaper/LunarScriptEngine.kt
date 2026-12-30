@@ -680,6 +680,7 @@ class LunarScriptRunner(
       mimeType: String(mimeType || "text/plain")
     }),
     openFocusBrowser: (opts) => callNative("openFocusBrowser", opts || {}),
+    openStorageExplorer: (opts) => callNative("openStorageExplorer", opts || {}),
     getDetoxStatus: () => callNative("getDetoxStatus", {}),
     stopDetox: () => callNative("stopDetox", {}),
     setFocusBrowserUiHtml: (html) => callNative("setFocusBrowserUiHtml", { html: String(html == null ? "" : html) }),
@@ -915,6 +916,23 @@ ${buildLunarBootstrapJs()}
                             val text = args.optString("text", "")
                             val mimeType = args.optString("mimeType", "text/plain")
                             LunarDriveScriptHelper.driveUploadText(context, parentId, fileName, text, mimeType).toString()
+                        }
+
+                        "openStorageExplorer" -> {
+                            val initialPath = args.optString("initialPath", "")
+                            val autoOpenEditor = args.optBoolean("autoOpenEditor", false)
+                            withContext(Dispatchers.Main) {
+                                context.startActivity(
+                                    StorageExplorerActivity.createIntent(
+                                        context = context,
+                                        initialFilePath = initialPath.ifBlank { null },
+                                        autoOpenEditor = autoOpenEditor
+                                    ).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            }
+                            "true"
                         }
 
                         "openFocusBrowser" -> {

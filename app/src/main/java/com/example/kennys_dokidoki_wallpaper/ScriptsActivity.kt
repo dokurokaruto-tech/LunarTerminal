@@ -292,9 +292,6 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
         }
         page.addView(subtitleView)
 
-        // --- 1.5. Drive-Synced Device Storage Explorer Card ---
-        page.addView(buildStorageExplorerCard())
-
         // --- 2. Hero Card: Live Bridge (リアルタイム探索サーバー) ---
         page.addView(buildLiveBridgeCard())
 
@@ -320,95 +317,6 @@ class ScriptsActivity : AppCompatActivity(), LunarScriptHost {
         page.addView(buildScriptsSection())
 
         return scroll
-    }
-
-    private fun buildStorageExplorerCard(): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(colorSurface, 20, colorDivider, 1)
-            setPadding(dp(18), dp(18), dp(18), dp(18))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(16) }
-        }
-
-        card.addView(TextView(this).apply {
-            text = "STORAGE EXPLORER  •  DRIVE SYNCED UI"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 11f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            letterSpacing = 0.08f
-        })
-
-        card.addView(TextView(this).apply {
-            text = "端末ストレージ エクスプローラー"
-            setTextColor(colorTextPrimary)
-            textSize = 19.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setPadding(0, dp(4), 0, dp(4))
-        })
-
-        card.addView(TextView(this).apply {
-            text = "本体・SDカードのファイル閲覧と、独自動画プレーヤー＆簡易動画編集（尺カット・アスペクト比調整・Gemini転送）が使えます。UI本体は Drive（scripts/storage_explorer.html）と同期するため再ビルド不要で更新できます。"
-            setTextColor(colorTextSecondary)
-            textSize = 13f
-            setLineSpacing(dp(3).toFloat(), 1f)
-            setPadding(0, 0, 0, dp(14))
-        })
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val btnOpenExplorer = TextView(this).apply {
-            text = "📂 エクスプローラーを開く"
-            setTextColor(Color.WHITE)
-            textSize = 13.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            gravity = Gravity.CENTER
-            background = roundedBg(Color.parseColor("#2563EB"), 12, Color.parseColor("#60A5FA"), 1)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            }
-            setOnClickListener {
-                startActivity(StorageExplorerActivity.createIntent(this@ScriptsActivity))
-            }
-        }
-        btnRow.addView(btnOpenExplorer)
-
-        val btnOpenClips = TextView(this).apply {
-            text = "🎬 録画クリップ"
-            setTextColor(colorTextPrimary)
-            textSize = 13f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            gravity = Gravity.CENTER
-            background = roundedBg(Color.parseColor("#1E293B"), 12, Color.parseColor("#38BDF8"), 1)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener {
-                val recDir = PersistentStorageResolver.visualRecordingsDir(this@ScriptsActivity)
-                startActivity(
-                    StorageExplorerActivity.createIntent(
-                        context = this@ScriptsActivity,
-                        initialFilePath = recDir.absolutePath,
-                        autoOpenEditor = false
-                    )
-                )
-            }
-        }
-        btnRow.addView(btnOpenClips)
-
-        card.addView(btnRow)
-        return card
     }
 
     private fun buildLiveBridgeCard(): View {
