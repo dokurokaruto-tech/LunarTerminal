@@ -22,6 +22,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -31,6 +32,7 @@ import kotlin.math.hypot
  *
  * 下方向へのスワイプは GLOBAL_ACTION_NOTIFICATIONS へ橋渡しするため、
  * 通知シェードを引き下ろす通常の操作感を損なわない。
+ * また、画面録画中にステータスバーをダブルタップした場合は、メニューを出さずに即座に録画停止＆保存する。
  */
 internal class StatusBarQuickMenuController(
     private val service: AccessibilityService,
@@ -51,10 +53,17 @@ internal class StatusBarQuickMenuController(
         private const val COLOR_TEXT_SECONDARY = 0xFF9E9EA6.toInt()
         private const val COLOR_ACCENT = 0xFF5AC8FA.toInt()
         private const val COLOR_BUTTON_BG = 0xFF2563EB.toInt()
+        private const val COLOR_RECORD_BG = 0xFFE11D48.toInt()
     }
 
     private var stripView: View? = null
     private var popupView: View? = null
+
+    private val screenRecordOverlay = StatusBarScreenRecordOverlay(
+        service = service,
+        mainHandler = mainHandler,
+        onStateChanged = { syncStripVisibility() }
+    )
 
     private var downRawX = 0f
     private var downRawY = 0f
@@ -75,11 +84,12 @@ internal class StatusBarQuickMenuController(
 
         if (!enabled || !interactive || locked || detoxActive) {
             dismissQuickMenuPopup()
+            screenRecordOverlay.dismissCropSelector(notifyState = false)
             removeStrip()
             return
         }
 
-        if (popupView != null) {
+        if (popupView != null || screenRecordOverlay.isCropSelectorVisible()) {
             removeStrip()
             return
         }
@@ -88,6 +98,9 @@ internal class StatusBarQuickMenuController(
     }
 
     fun onConfigurationChanged() {
+        if (screenRecordOverlay.isCropSelectorVisible()) {
+            screenRecordOverlay.dismissCropSelector(notifyState = false)
+        }
         if (stripView != null) {
             removeStrip()
             syncStripVisibility()
@@ -96,6 +109,7 @@ internal class StatusBarQuickMenuController(
 
     fun destroy() {
         dismissQuickMenuPopup()
+        screenRecordOverlay.destroy()
         removeStrip()
     }
 
@@ -150,7 +164,7 @@ internal class StatusBarQuickMenuController(
                                 runCatching {
                                     v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                 }
-                                mainHandler.post { showQuickMenuPopup() }
+                                mainHandler.post { handleStatusBarDoubleTap() }
                             } else {
                                 lastTapUpTimeMs = now
                                 lastTapUpX = event.rawX
@@ -196,6 +210,18 @@ internal class StatusBarQuickMenuController(
             wm.addView(view, params)
             stripView = view
         }
+    }
+
+    private fun handleStatusBarDoubleTap() {
+        if (FocusVideoRecordService.isRecording) {
+            screenRecordOverlay.dismissRecordingPill()
+            FocusVideoRecordService.requestStop(
+                service,
+                "ステータスバー操作で録画を停止して保存しました"
+            )
+            return
+        }
+        showQuickMenuPopup()
     }
 
     private fun removeStrip() {
@@ -300,6 +326,34 @@ internal class StatusBarQuickMenuController(
             }
         }
         card.addView(openMenuButton)
+
+        val recordButton = TextView(service).apply {
+            text = "● 画面録画（範囲指定）"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(COLOR_RECORD_BG)
+                cornerRadius = dpFloat(14f)
+            }
+            setPadding(dpPx(18), dpPx(14), dpPx(18), dpPx(14))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dpPx(10)
+            }
+            setOnClickListener {
+                dismissQuickMenuPopup()
+                if (FocusVideoRecordService.isFinalizing) {
+                    Toast.makeText(service.applicationContext, "前回の録画を保存中です…", Toast.LENGTH_SHORT).show()
+                } else {
+                    mainHandler.post { screenRecordOverlay.showCropSelector() }
+                }
+            }
+        }
+        card.addView(recordButton)
 
         val maxCardWidth = dpPx(320)
         val screenWidth = service.resources.displayMetrics.widthPixels

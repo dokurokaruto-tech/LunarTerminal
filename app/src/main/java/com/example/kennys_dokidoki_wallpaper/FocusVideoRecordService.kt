@@ -27,6 +27,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.media.MediaScannerConnection
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.opengl.EGL14
@@ -97,7 +98,9 @@ class FocusVideoRecordService : Service() {
         const val EXTRA_TITLE = "title"
         const val EXTRA_QUALITY_PRESET = "quality_preset"
         const val EXTRA_SAVE_TREE_URI = "save_tree_uri"
+        const val EXTRA_SAVE_DIR_PATH = "save_dir_path"
         const val EXTRA_SAVE_FOLDER_LABEL = "save_folder_label"
+        const val EXTRA_POST_RECORD_PROMPT = "post_record_prompt"
         const val EXTRA_IMMEDIATE_START = "immediate_start"
         const val EXTRA_DISABLE_LEADING_TRIM = "disable_leading_trim"
         const val PRESET_BALANCED = "balanced"
@@ -108,6 +111,8 @@ class FocusVideoRecordService : Service() {
 
         @Volatile
         var onRecordingSaved: ((savedFileName: String, completedNaturally: Boolean) -> Unit)? = null
+        @Volatile
+        var onQuickRecordCompleted: ((filePath: String, displayLabel: String) -> Unit)? = null
 
         private const val CHANNEL_ID = "lunar_video_record_channel"
         private const val NOTIF_ID = 49210
@@ -265,7 +270,10 @@ class FocusVideoRecordService : Service() {
 
     private var qualityPreset: String = PRESET_BALANCED
     private var saveTreeUriStr: String = ""
+    private var saveDirPath: String = ""
     private var saveFolderLabel: String = "Downloads"
+    private var postRecordPrompt: Boolean = false
+    private var lastSavedAbsolutePath: String? = null
     private var activeCodecLabel: String = "HEVC"
     private var activeAudioBitrate: Int = 128_000
 
@@ -413,7 +421,10 @@ class FocusVideoRecordService : Service() {
         recordTitle = sanitizeFullRecordTitle(intent.getStringExtra(EXTRA_TITLE).orEmpty())
 
         saveTreeUriStr = intent.getStringExtra(EXTRA_SAVE_TREE_URI).orEmpty().trim()
+        saveDirPath = intent.getStringExtra(EXTRA_SAVE_DIR_PATH).orEmpty().trim()
         saveFolderLabel = intent.getStringExtra(EXTRA_SAVE_FOLDER_LABEL).orEmpty().trim().ifBlank { "Downloads" }
+        postRecordPrompt = intent.getBooleanExtra(EXTRA_POST_RECORD_PROMPT, false)
+        lastSavedAbsolutePath = null
         // Clean up any leftover temp files from an earlier interrupted recording
         runCatching {
             cacheDir.listFiles()?.forEach { f ->
@@ -1315,7 +1326,28 @@ class FocusVideoRecordService : Service() {
                 val savedFileName = savedPath.substringAfterLast('/')
                 val naturalComplete = stoppedNaturally || stoppedBySilence
                 runCatching { onRecordingSaved?.invoke(savedFileName, naturalComplete) }
-                showToast(msg)
+                val absPath = lastSavedAbsolutePath
+                if (postRecordPrompt && !absPath.isNullOrBlank() && File(absPath).exists()) {
+                    postQuickRecordCompletedNotification(absPath, saveFolderLabel)
+                    val overlayHook = onQuickRecordCompleted
+                    if (overlayHook != null) {
+                        runCatching { overlayHook.invoke(absPath, saveFolderLabel) }
+                    } else {
+                        mainHandler.post {
+                            runCatching {
+                                startActivity(
+                                    QuickRecordFinishedActivity.createIntent(
+                                        applicationContext,
+                                        absPath,
+                                        saveFolderLabel
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    showToast(msg)
+                }
             } else {
                 // データ消失防止：保存に失敗したらアプリ内の保護フォルダへ退避
                 val rescued = rescueUnsavedRecording(tmp)
@@ -1402,6 +1434,32 @@ class FocusVideoRecordService : Service() {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "${recordTitle}_$ts.mp4"
 
+        // 0. 直接パス指定フォルダ（ビジュアル保存先など）へ無劣化トリム書き出しを試行
+        if (saveDirPath.isNotEmpty()) {
+            val okDir = runCatching {
+                val dir = File(saveDirPath).apply { if (!exists()) mkdirs() }
+                if (!dir.isDirectory || !dir.canWrite()) return@runCatching null
+                val dst = File(dir, fileName)
+                if (!trimMp4Lossless(srcFile, dst, startUs, endUs)) {
+                    runCatching { dst.delete() }
+                    return@runCatching null
+                }
+                runCatching {
+                    MediaScannerConnection.scanFile(
+                        applicationContext,
+                        arrayOf(dst.absolutePath),
+                        arrayOf("video/mp4"),
+                        null
+                    )
+                }
+                lastSavedAbsolutePath = dst.absolutePath
+                "$saveFolderLabel/$fileName" to dst.length()
+            }.getOrNull()
+            if (okDir != null) {
+                return okDir
+            }
+        }
+
         // 1. カスタムSAFフォルダへ直接無劣化トリム書き出しを試行
         val treeStr = saveTreeUriStr
         if (treeStr.isNotEmpty()) {
@@ -1469,7 +1527,51 @@ class FocusVideoRecordService : Service() {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "${recordTitle}_$ts.mp4"
         var customErr: String? = null
-        val treeStr = saveTreeUriStr
+        if (saveDirPath.isNotEmpty()) {
+            val savedDir = try {
+                val dir = File(saveDirPath).apply { if (!exists()) mkdirs() }
+                if (dir.isDirectory && dir.canWrite()) {
+                    val dst = File(dir, fileName)
+                    FileInputStream(srcFile).use { input ->
+                        FileOutputStream(dst).use { out ->
+                            copyStreamFast(input, out, srcFile.length(), "ビジュアル保存先へ書き出し中")
+                        }
+                    }
+                    runCatching {
+                        MediaScannerConnection.scanFile(
+                            applicationContext,
+                            arrayOf(dst.absolutePath),
+                            arrayOf("video/mp4"),
+                            null
+                        )
+                    }
+                    lastSavedAbsolutePath = dst.absolutePath
+                    "$saveFolderLabel/$fileName"
+                } else {
+                    val appRecDir = getExternalFilesDir("recordings")?.apply { if (!exists()) mkdirs() }
+                    if (appRecDir != null && appRecDir.canWrite()) {
+                        val dst = File(appRecDir, fileName)
+                        FileInputStream(srcFile).use { input ->
+                            FileOutputStream(dst).use { out ->
+                                copyStreamFast(input, out, srcFile.length(), "録画フォルダへ書き出し中")
+                            }
+                        }
+                        lastSavedAbsolutePath = dst.absolutePath
+                        "App/recordings/$fileName"
+                    } else {
+                        customErr = "saveDir not writable"
+                        null
+                    }
+                }
+            } catch (t: Throwable) {
+                customErr = t.message ?: t.javaClass.simpleName
+                null
+            }
+            if (savedDir != null) {
+                return savedDir to null
+            }
+        }
+                val treeStr = saveTreeUriStr
         if (treeStr.isNotEmpty()) {
             var createdUri: Uri? = null
             val savedCustom = try {
@@ -1841,7 +1943,7 @@ class FocusVideoRecordService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("Lunar Browser 動画録画中")
+            .setContentTitle(if (saveDirPath.isNotEmpty()) "LunarTerminal 画面録画中" else "Lunar Browser 動画録画中")
             .setContentText(text)
             .setOngoing(true)
             .addAction(android.R.drawable.ic_media_pause, "録画停止して保存", stopPi)
@@ -1851,6 +1953,60 @@ class FocusVideoRecordService : Service() {
     private fun showToast(msg: String) {
         mainHandler.post {
             Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun postQuickRecordCompletedNotification(filePath: String, folderLabel: String) {
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val channelId = "lunar_quick_record_done"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    channelId,
+                    "画面録画の完了",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "録画完了後に編集やGemini転送をすぐ行うための通知"
+                }
+                nm.createNotificationChannel(ch)
+            }
+            val editIntent = StorageExplorerActivity.createIntent(
+                context = applicationContext,
+                initialFilePath = filePath,
+                autoOpenEditor = true
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val editPi = PendingIntent.getActivity(
+                applicationContext,
+                9101,
+                editIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val geminiIntent = QuickRecordFinishedActivity.createIntent(
+                context = applicationContext,
+                filePath = filePath,
+                displayLabel = folderLabel,
+                directGemini = true
+            )
+            val geminiPi = PendingIntent.getActivity(
+                applicationContext,
+                9102,
+                geminiIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val fileName = File(filePath).name
+            val notif = NotificationCompat.Builder(applicationContext, channelId)
+                .setSmallIcon(android.R.drawable.presence_video_online)
+                .setContentTitle("録画が完了しました")
+                .setContentText("$fileName ($folderLabel)")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(editPi)
+                .addAction(android.R.drawable.ic_menu_edit, "編集する", editPi)
+                .addAction(android.R.drawable.ic_menu_share, "Geminiへ送る", geminiPi)
+                .build()
+            nm.notify(9100, notif)
         }
     }
 }

@@ -277,8 +277,8 @@
       svg: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"><rect x="2.5" y="3" width="11" height="10.5" rx="1.5"/><path d="M5.5 1.8v2.4M10.5 1.8v2.4M2.5 6.5h11"/></svg>`,
     },
     SCRIPTS: {
-      title: "SCRIPTS",
-      sub: "TERMINAL",
+      title: "TERMINAL",
+      sub: "SCRIPTS",
       svg: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="M3 4.5L7 8l-4 3.5M8.5 11.5H13"/></svg>`,
     },
     SETTINGS: {

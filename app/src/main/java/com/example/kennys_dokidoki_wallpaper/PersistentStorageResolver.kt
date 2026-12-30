@@ -94,6 +94,7 @@ internal object PersistentStorageResolver {
     private const val DIR_VISUAL = "visual"
     private const val DIR_IMAGES = "images"
     private const val DIR_THUMBS = "thumbnails"
+    private const val DIR_RECORDINGS = "recordings"
     private const val DIR_VAULT = "vault"
     private const val FILE_VISUAL_DATA = "images_and_sets.json"
     private const val LEGACY_APP_DATA_DIR = "app_data"
@@ -217,6 +218,20 @@ internal object PersistentStorageResolver {
 
     fun visualThumbsDir(context: Context): File =
         File(File(resolveBaseDir(context, StorageDataCategory.VISUAL), DIR_VISUAL), DIR_THUMBS).apply { mkdirs() }
+
+    fun visualRecordingsDir(context: Context): File =
+        File(File(resolveBaseDir(context, StorageDataCategory.VISUAL), DIR_VISUAL), DIR_RECORDINGS).apply { mkdirs() }
+
+    fun visualRecordingsDisplayLabel(context: Context): String {
+        val baseDir = resolveBaseDir(context, StorageDataCategory.VISUAL)
+        val sdBase = sdCardBaseDir(context)
+        val where = when {
+            sdBase != null && baseDir.absolutePath == sdBase.absolutePath -> "SDカード"
+            baseDir.absolutePath == internalBaseDir().absolutePath -> "本体"
+            else -> "アプリ内"
+        }
+        return "Visual/recordings ($where)"
+    }
 
     /** 壁紙の全画像・セット定義 JSON の永続パス（旧 filesDir にのみ存在すれば自動コピー移行する） */
     fun visualDataFile(context: Context): File {

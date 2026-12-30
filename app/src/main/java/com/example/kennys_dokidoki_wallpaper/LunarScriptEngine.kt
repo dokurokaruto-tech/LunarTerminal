@@ -204,7 +204,17 @@ async function main() {
             ) ?: throw IOException("scripts フォルダの解決に失敗しました。")
 
             onStatus?.invoke("スクリプト一覧を取得中...")
-            val remoteFiles = GoogleDriveClient.listFolderFilesDirect(session.accessToken, scriptsFolderId)
+            val allRemoteFiles = GoogleDriveClient.listFolderFilesDirect(session.accessToken, scriptsFolderId)
+            // Drive同期型ストレージエクスプローラーUIがあれば同時に最新化
+            allRemoteFiles.entries
+                .firstOrNull { it.key.equals(StorageExplorerActivity.EXPLORER_DRIVE_FILENAME, ignoreCase = true) }
+                ?.let { (htmlName, htmlId) ->
+                    runCatching {
+                        val htmlText = GoogleDriveClient.downloadFileTextDirect(session.accessToken, htmlId)
+                        File(scriptsDir(app), htmlName).writeText(htmlText, Charsets.UTF_8)
+                    }
+                }
+            val remoteFiles = allRemoteFiles
                 .filterKeys { it.endsWith(".js", ignoreCase = true) }
 
             val dir = scriptsDir(app)

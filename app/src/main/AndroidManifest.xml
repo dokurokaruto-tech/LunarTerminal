@@ -33,6 +33,11 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
         </intent>
+        <package android:name="com.google.android.apps.bard" />
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="*/*" />
+        </intent>
     </queries>
 
     <application
@@ -118,6 +123,27 @@
 
         <activity
             android:name=".CropHandlerActivity"
+            android:theme="@style/Theme.TransparentOverlay"
+            android:exported="false"
+            android:taskAffinity=""
+            android:excludeFromRecents="true" />
+
+        <activity
+            android:name=".StorageExplorerActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:screenOrientation="unspecified" />
+
+        <activity
+            android:name=".QuickRecordFinishedActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.TransparentOverlay" />
+
+        <activity
+            android:name=".QuickScreenRecordPermissionActivity"
             android:theme="@style/Theme.TransparentOverlay"
             android:exported="false"
             android:taskAffinity=""
