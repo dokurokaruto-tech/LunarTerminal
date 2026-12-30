@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -247,6 +248,8 @@ class MusicLockOverlayService : AccessibilityService() {
         runCatching { syncOverlayVisibility() }
     }
 
+    private var statusBarQuickMenuController: StatusBarQuickMenuController? = null
+
     private var detoxBlockerView: View? = null
     private var detoxBlockerTimerView: TextView? = null
     private var lastDetoxPullBackMs: Long = 0L
@@ -271,6 +274,7 @@ class MusicLockOverlayService : AccessibilityService() {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_ON -> {
                         syncOverlayVisibility()
+                        statusBarQuickMenuController?.syncStripVisibility()
                         mainHandler.removeCallbacks(deferredSyncRunnable)
                         mainHandler.postDelayed(deferredSyncRunnable, 220L)
                     }
@@ -278,12 +282,14 @@ class MusicLockOverlayService : AccessibilityService() {
                         mainHandler.removeCallbacks(deferredSyncRunnable)
                         MusicWallpaperLayoutStore.setSystemOverlayActive(false)
                         removeOverlay()
+                        statusBarQuickMenuController?.syncStripVisibility()
                     }
                     Intent.ACTION_USER_PRESENT -> {
                         mainHandler.removeCallbacks(deferredSyncRunnable)
                         MusicWallpaperLayoutStore.setSystemOverlayActive(false)
                         removeOverlay()
                         MusicWallpaperLayoutStore.notifyDeviceUnlocked()
+                        statusBarQuickMenuController?.syncStripVisibility()
                     }
                 }
             }
@@ -310,8 +316,17 @@ class MusicLockOverlayService : AccessibilityService() {
                 ContextCompat.RECEIVER_EXPORTED
             )
 
+            statusBarQuickMenuController?.destroy()
+            statusBarQuickMenuController = StatusBarQuickMenuController(this, mainHandler)
+
             layoutJob?.cancel()
             layoutJob = serviceScope.launch {
+                launch {
+                    StatusBarQuickMenuStore.syncPrefs(this@MusicLockOverlayService)
+                    StatusBarQuickMenuStore.enabled.collect {
+                        statusBarQuickMenuController?.syncStripVisibility()
+                    }
+                }
                 launch {
                     MenuWallpaperTouchShieldStore.syncPrefs(this@MusicLockOverlayService)
                     TransitionOverlayManager.setExternalShutterHost(wallpaperShutterHost)
@@ -349,6 +364,7 @@ class MusicLockOverlayService : AccessibilityService() {
                 }
             }
             syncOverlayVisibility()
+            statusBarQuickMenuController?.syncStripVisibility()
             mainHandler.postDelayed({ runCatching { syncDetoxLock(null) } }, 350L)
         }
     }
@@ -407,6 +423,11 @@ class MusicLockOverlayService : AccessibilityService() {
         MusicWallpaperLayoutStore.setSystemOverlayActive(isRecents)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        runCatching { statusBarQuickMenuController?.onConfigurationChanged() }
+    }
+
     override fun onInterrupt() {
         mainHandler.removeCallbacks(deferredSyncRunnable)
         mainHandler.removeCallbacks(windowsChangedSyncRunnable)
@@ -414,6 +435,7 @@ class MusicLockOverlayService : AccessibilityService() {
         removeOverlay()
         removeMenuShieldWindows()
         removeDetoxBlocker()
+        statusBarQuickMenuController?.destroy()
     }
 
     override fun onDestroy() {
@@ -424,6 +446,8 @@ class MusicLockOverlayService : AccessibilityService() {
         removeOverlay()
         removeMenuShieldWindows()
         removeDetoxBlocker()
+        statusBarQuickMenuController?.destroy()
+        statusBarQuickMenuController = null
         layoutJob?.cancel()
         serviceScope.cancel()
         runCatching { unregisterReceiver(screenReceiver) }
@@ -440,6 +464,7 @@ class MusicLockOverlayService : AccessibilityService() {
         val justUnlocked = lastObservedLocked && !locked && interactive
         lastObservedLocked = locked
 
+        statusBarQuickMenuController?.syncStripVisibility()
         if (!interactive || !locked) {
             removeOverlay()
             if (justUnlocked) {

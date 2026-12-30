@@ -2691,6 +2691,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                             startActivity(Intent(this, TapSettingsActivity::class.java))
                         },
                         SettingsRowSpec(
+                            "ステータスバーのダブルタップメニュー",
+                            StatusBarQuickMenuStore.buildSummaryText(this)
+                        ) {
+                            StatusBarQuickMenuStore.showSettingsDialog(this) {
+                                SettingsHubBuilder.refreshRootView(settingsLayout)
+                            }
+                        },
+                        SettingsRowSpec(
                             "three.js の管理",
                             "作品のサムネイル一覧・名前と JSON の編集・ファイル追加・Web 探索"
                         ) {
