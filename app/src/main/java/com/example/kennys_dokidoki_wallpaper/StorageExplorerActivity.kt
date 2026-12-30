@@ -278,7 +278,7 @@ class StorageExplorerActivity : AppCompatActivity() {
         thumbCache.get(cacheKey)?.let { return it }
 
         val ext = file.extension.lowercase(Locale.US)
-        val bmp: Bitmap? = runCatching {
+        val bmp: Bitmap = runCatching {
             if (ext in setOf("mp4", "mkv", "webm", "mov", "3gp", "m4v")) {
                 val mmr = MediaMetadataRetriever()
                 try {
