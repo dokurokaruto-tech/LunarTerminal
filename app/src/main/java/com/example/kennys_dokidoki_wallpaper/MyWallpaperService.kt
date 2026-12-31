@@ -104,6 +104,7 @@ class MyWallpaperService : WallpaperService() {
         private val menuThemeBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val musicRenderer = MusicWallpaperRenderer()
         private var musicStateJob: Job? = null
+        private var musicStoreWarmupJob: Job? = null
         private var lockMorphProgress: Float = 0f
         private var lockMorphAnimator: ValueAnimator? = null
         private val postWakeLockCheckRunnables = ArrayList<Runnable>()
@@ -2077,10 +2078,19 @@ class MyWallpaperService : WallpaperService() {
             teardownThreeJsDriver()
             teardownMenuThemeDriver()
             activeSourceKind = WallpaperSourceKind.MUSIC
-            MusicLibraryStore.ensureLoaded(applicationContext)
-            MusicWallpaperLayoutStore.ensureLoaded(applicationContext)
-            MusicTapSoundPlayer.preload(applicationContext)
             ExternalMediaHub.ensureStarted(applicationContext)
+            if (musicStoreWarmupJob?.isActive != true) {
+                musicStoreWarmupJob = engineScope.launch(Dispatchers.IO) {
+                    runCatching { MusicLibraryStore.ensureLoaded(applicationContext) }
+                    runCatching { MusicWallpaperLayoutStore.ensureLoaded(applicationContext) }
+                    runCatching { MusicTapSoundPlayer.preload(applicationContext) }
+                    withContext(Dispatchers.Main) {
+                        if (engineVisible && activeSourceKind == WallpaperSourceKind.MUSIC) {
+                            draw()
+                        }
+                    }
+                }
+            }
             if (musicStateJob?.isActive != true) {
                 musicStateJob = engineScope.launch {
                     launch {

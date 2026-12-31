@@ -225,6 +225,7 @@ class MusicLockOverlayService : AccessibilityService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var layoutJob: Job? = null
+    private var dataLoadJob: Job? = null
     private var windowManager: WindowManager? = null
     private val menuShieldViews = ArrayList<View>()
     private var lastAppliedMenuShieldRects: List<MenuWallpaperTouchShieldStore.ShieldRect> = emptyList()
@@ -326,7 +327,9 @@ class MusicLockOverlayService : AccessibilityService() {
             statusBarQuickMenuController?.destroy()
             statusBarQuickMenuController = StatusBarQuickMenuController(this, mainHandler)
 
-            layoutJob?.cancel()
+            dataLoadJob?.cancel()
+        dataLoadJob = null
+        layoutJob?.cancel()
             layoutJob = serviceScope.launch {
                 launch {
                     StatusBarQuickMenuStore.syncPrefs(this@MusicLockOverlayService)
@@ -577,7 +580,15 @@ class MusicLockOverlayService : AccessibilityService() {
         val activeName = settingsPrefs.getString("active_album_name_homescreen", null)
             ?: settingsPrefs.getString("active_album_name", null)
             ?: return false
-        DataManager.loadData(applicationContext)
+        if (!DataManager.isLoaded) {
+            if (dataLoadJob?.isActive != true) {
+                dataLoadJob = serviceScope.launch(Dispatchers.IO) {
+                    runCatching { DataManager.loadData(applicationContext) }
+                    mainHandler.post { runCatching { syncOverlayVisibility() } }
+                }
+            }
+            return false
+        }
         val set = DataManager.imageSetList.firstOrNull { it.name == activeName } ?: return false
         return set.sourceKind == WallpaperSourceKind.MUSIC
     }

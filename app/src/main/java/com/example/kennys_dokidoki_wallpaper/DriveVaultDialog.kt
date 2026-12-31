@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -105,45 +106,55 @@ internal class DriveVaultDialog(
     }
 
     private fun refreshStatus() {
-        val summary = DriveBackupSync.getStatusSummary(context)
-        if (summary.configured) {
-            tvLinkStatus.text = "● Google Drive 連携済み"
-            tvLinkStatus.setTextColor(Color.parseColor("#86EFAC"))
-        } else {
-            tvLinkStatus.text = "● 未設定（下の連携設定から GAS URL とトークンを登録してください）"
-            tvLinkStatus.setTextColor(Color.parseColor("#FCA5A5"))
+        if (tvStats.text.isNullOrBlank()) {
+            tvStats.text = "ステータスを集計しています..."
         }
-        val lastText = if (summary.lastSyncedAtMs > 0L) {
-            SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()).format(Date(summary.lastSyncedAtMs))
-        } else {
-            "未実行"
+        scope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                DriveBackupSync.getStatusSummary(context)
+            }
+            if (summary.configured) {
+                tvLinkStatus.text = "● Google Drive 連携済み"
+                tvLinkStatus.setTextColor(Color.parseColor("#86EFAC"))
+            } else {
+                tvLinkStatus.text = "● 未設定（下の連携設定から GAS URL とトークンを登録してください）"
+                tvLinkStatus.setTextColor(Color.parseColor("#FCA5A5"))
+            }
+            val lastText = if (summary.lastSyncedAtMs > 0L) {
+                SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()).format(Date(summary.lastSyncedAtMs))
+            } else {
+                "未実行"
+            }
+            val bgText = if (summary.backgroundSyncRunning) "（バックグラウンド画像同期中...）" else ""
+            val missingImgNote = if (summary.missingImages > 0) "（端末に実体なし: ${summary.missingImages} 枚）" else ""
+            val missingThumbNote = if (summary.missingThumbs > 0) "（実体なし: ${summary.missingThumbs} 枚）" else ""
+            tvStats.text = buildString {
+                appendLine("最終バックアップ: $lastText $bgText".trim())
+                appendLine("クラウド退避済みイラスト: ${summary.syncedImages} / ${summary.totalImages} 枚$missingImgNote")
+                appendLine("クラウド退避済みサムネ: ${summary.syncedThumbs} / ${summary.totalThumbs} 枚$missingThumbNote")
+                append("日記: ${summary.totalDiaryEntries} 日分（写真退避: ${summary.syncedDiaryPhotos} / ${summary.totalDiaryPhotos} 枚）")
+            }
+            cbAutoSync.isChecked = false
         }
-        val bgText = if (summary.backgroundSyncRunning) "（バックグラウンド画像同期中...）" else ""
-        val missingImgNote = if (summary.missingImages > 0) "（端末に実体なし: ${summary.missingImages} 枚）" else ""
-        val missingThumbNote = if (summary.missingThumbs > 0) "（実体なし: ${summary.missingThumbs} 枚）" else ""
-        tvStats.text = buildString {
-            appendLine("最終バックアップ: $lastText $bgText".trim())
-            appendLine("クラウド退避済みイラスト: ${summary.syncedImages} / ${summary.totalImages} 枚$missingImgNote")
-            appendLine("クラウド退避済みサムネ: ${summary.syncedThumbs} / ${summary.totalThumbs} 枚$missingThumbNote")
-            append("日記: ${summary.totalDiaryEntries} 日分（写真退避: ${summary.syncedDiaryPhotos} / ${summary.totalDiaryPhotos} 枚）")
-        }
-        cbAutoSync.isChecked = false
     }
 
     private fun runFullBackup() {
-        val summary = DriveBackupSync.getStatusSummary(context)
-        if (!summary.configured) {
-            MusicTrackEditDialog.showDriveConfigDialog(context) {
-                refreshStatus()
-                runFullBackup()
-            }
-            return
-        }
-
-        setUiMode(VaultUiMode.RUNNING, "クラウド Vault バックアップを開始しています...")
+        setUiMode(VaultUiMode.RUNNING, "接続設定を確認しています...")
         layoutResult.visibility = View.GONE
 
         scope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                DriveBackupSync.getStatusSummary(context)
+            }
+            if (!summary.configured) {
+                setUiMode(VaultUiMode.IDLE, "")
+                MusicTrackEditDialog.showDriveConfigDialog(context) {
+                    refreshStatus()
+                    runFullBackup()
+                }
+                return@launch
+            }
+            tvProgressMsg.text = "クラウド Vault バックアップを開始しています..."
             try {
                 val report = DriveBackupSync.fullVaultBackupNow(context) { msg ->
                     scope.launch { tvProgressMsg.text = msg }

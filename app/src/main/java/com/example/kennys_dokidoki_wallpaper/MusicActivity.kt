@@ -179,10 +179,6 @@ class MusicActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         TransitionOverlayManager.holdTransitionUntilReady(this)
         setContentView(R.layout.activity_music)
-        MusicLibraryStore.ensureLoaded(this)
-        MusicWallpaperLayoutStore.ensureLoaded(this)
-        MusicSearchAddonStore.ensureLoaded(this)
-        MusicTapSoundPlayer.preload(this)
 
         setupInsets()
         bindViews()
@@ -190,6 +186,13 @@ class MusicActivity : AppCompatActivity() {
         setupListeners()
         setupBackNavigation()
         observeFlows()
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { MusicLibraryStore.ensureLoaded(this@MusicActivity) }
+            runCatching { MusicWallpaperLayoutStore.ensureLoaded(this@MusicActivity) }
+            runCatching { MusicSearchAddonStore.ensureLoaded(this@MusicActivity) }
+            runCatching { MusicTapSoundPlayer.preload(this@MusicActivity) }
+        }
 
         bottomNav.selectedItemId = R.id.music_nav_library
         applyDebugLaunchIntent()

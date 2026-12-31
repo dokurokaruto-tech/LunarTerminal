@@ -479,7 +479,6 @@ internal object PersistentStorageResolver {
     }
 
     fun showSettingsDialog(context: Context, onChanged: () -> Unit = {}) {
-        val summary = getStatusSummary(context)
         val dialogScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val dp = context.resources.displayMetrics.density
         val pad = (16 * dp).toInt()
@@ -487,6 +486,80 @@ internal object PersistentStorageResolver {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, (10 * dp).toInt(), pad, (8 * dp).toInt())
         }
+        val loadingView = TextView(context).apply {
+            text = "ストレージ容量と構成を確認しています..."
+            textSize = 13f
+            setTextColor(Color.parseColor("#B0B5C0"))
+            setPadding(0, (12 * dp).toInt(), 0, (12 * dp).toInt())
+        }
+        root.addView(loadingView)
+
+        var rgMusicRef: RadioGroup? = null
+        var rgVisualRef: RadioGroup? = null
+
+        val dialog = AppleMusicSettingsUi.showFullScreen(
+            context = context,
+            title = "Storage Location & Migration",
+            subtitle = "音楽・画像データの保存先（内蔵ストレージ / SDカード）",
+            contentView = root,
+            positiveLabel = "Save",
+            negativeLabel = "Close"
+        ) {
+            val rgMusic = rgMusicRef ?: return@showFullScreen
+            val rgVisual = rgVisualRef ?: return@showFullScreen
+            val nextMusic = when (rgMusic.checkedRadioButtonId) {
+                102 -> StorageLocationMode.INTERNAL
+                103 -> StorageLocationMode.SD_CARD
+                else -> StorageLocationMode.AUTO
+            }
+            val nextVisual = when (rgVisual.checkedRadioButtonId) {
+                202 -> StorageLocationMode.INTERNAL
+                203 -> StorageLocationMode.SD_CARD
+                else -> StorageLocationMode.AUTO
+            }
+            val appCtx = context.applicationContext
+            CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
+                val summaryLabel = withContext(Dispatchers.IO) {
+                    setMode(appCtx, StorageDataCategory.MUSIC, nextMusic, persistToExternal = false)
+                    setMode(appCtx, StorageDataCategory.VISUAL, nextVisual, persistToExternal = true)
+                    MusicLibraryStore.reloadFromStorage(appCtx)
+                    DataManager.loadData(appCtx, forceReload = true)
+                    buildShortSummary(appCtx)
+                }
+                Toast.makeText(appCtx, "Storage location updated ($summaryLabel)", Toast.LENGTH_LONG).show()
+                onChanged()
+            }
+        }
+        dialog.setOnDismissListener { dialogScope.cancel() }
+
+        dialogScope.launch {
+            val summary = withContext(Dispatchers.IO) { getStatusSummary(context) }
+            root.removeAllViews()
+            populateSettingsDialogContent(
+                context = context,
+                root = root,
+                summary = summary,
+                dialogScope = dialogScope,
+                dp = dp,
+                onChanged = onChanged,
+                onRadioGroupsReady = { m, v ->
+                    rgMusicRef = m
+                    rgVisualRef = v
+                }
+            )
+            AppleMusicSettingsUi.applyAppleThemeToViewTree(root)
+        }
+    }
+
+    private fun populateSettingsDialogContent(
+        context: Context,
+        root: LinearLayout,
+        summary: StorageStatusSummary,
+        dialogScope: CoroutineScope,
+        dp: Float,
+        onChanged: () -> Unit,
+        onRadioGroupsReady: (RadioGroup, RadioGroup) -> Unit
+    ) {
 
         val permText = TextView(context).apply {
             textSize = 12.5f
@@ -660,43 +733,20 @@ internal object PersistentStorageResolver {
                     isEnabled = false
                     text = "Migrating..."
                     dialogScope.launch {
-                        val moved = withContext(Dispatchers.IO) { migrateLegacyAppData(context) }
+                        val moved = withContext(Dispatchers.IO) {
+                            val c = migrateLegacyAppData(context)
+                            MusicLibraryStore.reloadFromStorage(context)
+                            DataManager.loadData(context, forceReload = true)
+                            c
+                        }
                         Toast.makeText(context, "Migrated $moved files to shared folder", Toast.LENGTH_LONG).show()
-                        MusicLibraryStore.reloadFromStorage(context)
-                        DataManager.loadData(context, forceReload = true)
                         onChanged()
                         text = "Migration complete ($moved files)"
                     }
                 }
             })
         }
-
-        val dialog = AppleMusicSettingsUi.showFullScreen(
-            context = context,
-            title = "Storage Location & Migration",
-            subtitle = "音楽・画像データの保存先（内蔵ストレージ / SDカード）",
-            contentView = root,
-            positiveLabel = "Save",
-            negativeLabel = "Close"
-        ) {
-            val nextMusic = when (rgMusic.checkedRadioButtonId) {
-                102 -> StorageLocationMode.INTERNAL
-                103 -> StorageLocationMode.SD_CARD
-                else -> StorageLocationMode.AUTO
-            }
-            val nextVisual = when (rgVisual.checkedRadioButtonId) {
-                202 -> StorageLocationMode.INTERNAL
-                203 -> StorageLocationMode.SD_CARD
-                else -> StorageLocationMode.AUTO
-            }
-            setMode(context, StorageDataCategory.MUSIC, nextMusic, persistToExternal = false)
-            setMode(context, StorageDataCategory.VISUAL, nextVisual, persistToExternal = true)
-            MusicLibraryStore.reloadFromStorage(context)
-            DataManager.loadData(context, forceReload = true)
-            Toast.makeText(context, "Storage location updated (${buildShortSummary(context)})", Toast.LENGTH_LONG).show()
-            onChanged()
-        }
-        dialog.setOnDismissListener { dialogScope.cancel() }
+        onRadioGroupsReady(rgMusic, rgVisual)
     }
 
     private fun selectAutoBaseDirFor(

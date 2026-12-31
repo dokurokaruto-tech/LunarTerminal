@@ -27,8 +27,15 @@ class TinyAsrForegroundService : Service() {
         private const val ACTION_START = "com.example.kennys_dokidoki_wallpaper.ACTION_TINYASR_FGS_START"
         private const val ACTION_STOP = "com.example.kennys_dokidoki_wallpaper.ACTION_TINYASR_FGS_STOP"
 
+        @Volatile
+        private var isForegroundStarted: Boolean = false
+
+        @Volatile
+        private var stopRequested: Boolean = false
+
         fun start(context: Context) {
             val app = context.applicationContext
+            stopRequested = false
             val intent = Intent(app, TinyAsrForegroundService::class.java).apply {
                 action = ACTION_START
             }
@@ -39,8 +46,17 @@ class TinyAsrForegroundService : Service() {
             }
         }
 
+        /**
+         * Android 12+ の ForegroundServiceDidNotStartInTimeException を防ぐため、
+         * startForeground() 完了前に stop() が呼ばれた場合はフラグだけ立て、
+         * onStartCommand() 内で startForeground() を通してから安全に終了する。
+         */
         fun stop(context: Context) {
             val app = context.applicationContext
+            stopRequested = true
+            if (!isForegroundStarted) {
+                return
+            }
             runCatching {
                 app.stopService(Intent(app, TinyAsrForegroundService::class.java))
             }
@@ -50,11 +66,6 @@ class TinyAsrForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopForegroundSafely()
-            stopSelf()
-            return START_NOT_STICKY
-        }
         ensureChannel()
         val notif = buildNotification()
         try {
@@ -63,14 +74,24 @@ class TinyAsrForegroundService : Service() {
             } else {
                 startForeground(NOTIF_ID, notif)
             }
+            isForegroundStarted = true
         } catch (t: Throwable) {
+            isForegroundStarted = false
             Log.w(TAG, "startForeground(microphone) failed: ${t.message}")
             stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_STOP || stopRequested) {
+            stopForegroundSafely()
+            isForegroundStarted = false
+            stopSelf()
+            return START_NOT_STICKY
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        isForegroundStarted = false
         stopForegroundSafely()
         super.onDestroy()
     }
