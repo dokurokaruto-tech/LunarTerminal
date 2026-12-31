@@ -33,7 +33,7 @@ internal object TinyAsrPersonalityStylist {
     private const val DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-flash:free"
     private const val AI_TIMEOUT_MS = 12_000
     private const val DEFAULT_AI_TEMPERATURE = 0.65
-    private const val DEFAULT_AI_MAX_TOKENS = 320
+    private const val DEFAULT_AI_MAX_TOKENS = 512
 
     const val DRIVE_RULES_FILENAME = "stt_personality_rules.json"
     private const val PREF_DRIVE_RULES_JSON = "tinyasr_drive_rules_json"
@@ -480,10 +480,13 @@ internal object TinyAsrPersonalityStylist {
                             temperature = temperature,
                             maxTokens = maxTokens
                         )
-                        if (!out.isNullOrBlank()) {
+                        val cleaned = out?.let { cleanAiOutput(it) }.orEmpty()
+                        if (cleaned.isNotBlank()) {
                             runCatching { OpenRouterManager.countFreeUsage(context, apiKey, modelName) }
                             val shortModel = modelName.substringAfterLast("/").substringBefore(":")
-                            return@withContext Triple(cleanAiOutput(out), "OpenRouter ($shortModel)", null)
+                            return@withContext Triple(cleaned, "OpenRouter ($shortModel)", null)
+                        } else {
+                            lastError = "OpenRouter が空応答を返しました"
                         }
                     } else {
                         lastError = "OpenRouter API キー未設定"
@@ -503,8 +506,11 @@ internal object TinyAsrPersonalityStylist {
                             temperature = temperature,
                             maxTokens = maxTokens
                         )
-                        if (!out.isNullOrBlank()) {
-                            return@withContext Triple(cleanAiOutput(out), "Gemini ($modelName)", null)
+                        val cleaned = out?.let { cleanAiOutput(it) }.orEmpty()
+                        if (cleaned.isNotBlank()) {
+                            return@withContext Triple(cleaned, "Gemini ($modelName)", null)
+                        } else {
+                            lastError = "Gemini が空応答を返しました"
                         }
                     } else {
                         lastError = "Gemini API キー未設定"
@@ -574,10 +580,13 @@ internal object TinyAsrPersonalityStylist {
                                 maxTokens = 320
                             )
                         }
-                        if (!out.isNullOrBlank()) {
+                        val cleaned = out?.let { cleanAiOutput(it) }.orEmpty()
+                        if (cleaned.isNotBlank()) {
                             runCatching { OpenRouterManager.countFreeUsage(context, apiKey, modelName) }
                             val shortModel = modelName.substringAfterLast("/").substringBefore(":")
-                            return@withContext Triple(cleanAiOutput(out), "OpenRouter ($shortModel)", null)
+                            return@withContext Triple(cleaned, "OpenRouter ($shortModel)", null)
+                        } else {
+                            lastError = "OpenRouter が空応答を返しました"
                         }
                     } else {
                         lastError = "OpenRouter API キー未設定"
@@ -599,8 +608,11 @@ internal object TinyAsrPersonalityStylist {
                                 maxTokens = 320
                             )
                         }
-                        if (!out.isNullOrBlank()) {
-                            return@withContext Triple(cleanAiOutput(out), "Gemini ($modelName)", null)
+                        val cleaned = out?.let { cleanAiOutput(it) }.orEmpty()
+                        if (cleaned.isNotBlank()) {
+                            return@withContext Triple(cleaned, "Gemini ($modelName)", null)
+                        } else {
+                            lastError = "Gemini が空応答を返しました"
                         }
                     } else {
                         lastError = "Gemini API キー未設定"
@@ -823,7 +835,17 @@ internal object TinyAsrPersonalityStylist {
             val resp = conn.inputStream.bufferedReader().use { it.readText() }
             val choices = JSONObject(resp).optJSONArray("choices") ?: return null
             if (choices.length() == 0) return null
-            choices.getJSONObject(0).optJSONObject("message")?.optString("content")
+            val firstChoice = choices.getJSONObject(0)
+            val msg = firstChoice.optJSONObject("message") ?: return null
+            if (msg.isNull("content")) {
+                val finishReason = if (firstChoice.isNull("finish_reason")) "" else firstChoice.optString("finish_reason", "")
+                val refusal = if (msg.isNull("refusal")) "" else msg.optString("refusal", "")
+                Log.w(TAG, "OpenRouter returned null content (finish_reason=$finishReason, refusal=$refusal)")
+                return null
+            }
+            msg.optString("content", "").trim().takeIf {
+                it.isNotEmpty() && !it.equals("null", ignoreCase = true)
+            }
         } finally {
             conn.disconnect()
         }
@@ -898,10 +920,15 @@ internal object TinyAsrPersonalityStylist {
             val parts = candidates.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts") ?: return null
             val sb = StringBuilder()
             for (i in 0 until parts.length()) {
-                val t = parts.getJSONObject(i).optString("text", "")
-                if (t.isNotEmpty()) sb.append(t)
+                val part = parts.getJSONObject(i)
+                if (part.optBoolean("thought", false)) continue
+                if (part.isNull("text")) continue
+                val t = part.optString("text", "")
+                if (t.isNotEmpty() && !t.equals("null", ignoreCase = true)) sb.append(t)
             }
-            sb.toString().takeIf { it.isNotBlank() }
+            sb.toString().trim().takeIf {
+                it.isNotEmpty() && !it.equals("null", ignoreCase = true)
+            }
         } finally {
             conn.disconnect()
         }
@@ -920,6 +947,9 @@ internal object TinyAsrPersonalityStylist {
             (s.startsWith("\"") && s.endsWith("\""))
         ) {
             s = s.substring(1, s.length - 1).trim()
+        }
+        if (s.equals("null", ignoreCase = true) || s.equals("undefined", ignoreCase = true)) {
+            return ""
         }
         return s
     }
