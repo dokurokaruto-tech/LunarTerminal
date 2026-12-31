@@ -489,7 +489,7 @@ internal object TinyAsrSettingsUi {
             context = context,
             title = "他アプリの入力欄へリアルタイム反映",
             subtitle = "録音中（または開始前）に入力枠をタップすると、喋った文字をリアルタイムで流し込みます",
-            checked = draft.quickMenuLiveStreamInput
+            initialChecked = draft.quickMenuLiveStreamInput
         ) { checked ->
             draft = draft.copy(quickMenuLiveStreamInput = checked)
         }
@@ -500,7 +500,7 @@ internal object TinyAsrSettingsUi {
             context = context,
             title = "クラウドAIで誤字・同音異義語を自動校正",
             subtitle = "クイックメニュー確定時、口調は変えずに漢字誤変換や句読点だけをクラウドAIで自然補正します",
-            checked = draft.quickMenuCloudProofread
+            initialChecked = draft.quickMenuCloudProofread
         ) { checked ->
             draft = draft.copy(quickMenuCloudProofread = checked)
         }
