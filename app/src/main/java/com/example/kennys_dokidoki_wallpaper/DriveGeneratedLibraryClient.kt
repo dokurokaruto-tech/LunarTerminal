@@ -204,7 +204,9 @@ object DriveGeneratedLibraryClient {
     suspend fun fetchImagePage(
         context: Context,
         date: String,
-        cursor: String? = null
+        cursor: String? = null,
+        pageSize: Int = GenerationAgentClient.LIBRARY_PAGE_SIZE,
+        skipMissRefresh: Boolean = false
     ): GenerationAgentClient.ImagePage = withContext(Dispatchers.IO) {
         withDriveToken(context) { accessToken ->
             val folderId = resolveDateFolderId(context, accessToken, date)
@@ -226,7 +228,7 @@ object DriveGeneratedLibraryClient {
                 ""
             }
             val url = "https://www.googleapis.com/drive/v3/files?q=$q&fields=$fields&orderBy=$orderBy" +
-                "&pageSize=${GenerationAgentClient.LIBRARY_PAGE_SIZE}$tokenPart"
+                "&pageSize=${pageSize.coerceIn(10, 500)}$tokenPart"
             val json = getDriveJson(accessToken, url)
             val files = json.optJSONArray("files")
 
@@ -246,7 +248,7 @@ object DriveGeneratedLibraryClient {
             val hasUnmatchedFile = fileEntries.any { obj ->
                 findMetadataForName(cachedMeta.entries, obj.optString("name").trim()) == null
             }
-            if (hasUnmatchedFile &&
+            if (!skipMissRefresh && hasUnmatchedFile &&
                 (System.currentTimeMillis() - cachedMeta.fetchedAtMs) >= METADATA_INDEX_MISS_REFRESH_MIN_INTERVAL_MS
             ) {
                 cachedMeta = loadMetadataIndex(context, accessToken, date, forceRefresh = true)

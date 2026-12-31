@@ -2464,6 +2464,15 @@ class VisualThemeActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun loadGeneratedDateImages(remoteDate: String, folderUri: String, pageToken: String) {
+            loadGeneratedDateImagesInternal(remoteDate, folderUri, pageToken, GenerationAgentClient.LIBRARY_PAGE_SIZE)
+        }
+
+        @JavascriptInterface
+        fun loadGeneratedDateImagesBulk(remoteDate: String, folderUri: String, pageToken: String, pageSize: Int) {
+            loadGeneratedDateImagesInternal(remoteDate, folderUri, pageToken, pageSize.coerceIn(60, 500))
+        }
+
+        private fun loadGeneratedDateImagesInternal(remoteDate: String, folderUri: String, pageToken: String, pageSize: Int) {
             val cleanRemote = remoteDate.trim()
             val cleanLocal = folderUri.trim()
             val cleanCursor = pageToken.trim().takeIf { it.isNotEmpty() }
@@ -2489,7 +2498,9 @@ class VisualThemeActivity : AppCompatActivity() {
                         val page = DriveGeneratedLibraryClient.fetchImagePage(
                             this@VisualThemeActivity,
                             cleanRemote,
-                            cleanCursor
+                            cleanCursor,
+                            pageSize = pageSize,
+                            skipMissRefresh = cleanCursor != null && pageSize > GenerationAgentClient.LIBRARY_PAGE_SIZE
                         )
                         val savedKeys = runCatching {
                             GeneratedSavedImages.keys(this@VisualThemeActivity, cleanRemote)
