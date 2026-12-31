@@ -8,14 +8,17 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
+import java.util.ArrayDeque
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
@@ -24,7 +27,11 @@ import kotlin.math.sqrt
  *
  * - Producer (AudioRecord 専用スレッド) と Consumer (TinyASR 推論ワーカー) を非同期キューで分離し、
  *   Beam 探索中の CPU 負荷上昇時でもマイク音声フレームのドロップをゼロに抑える。
- * - キューに複数チャンクが溜まった場合は一括結合して JNI 呼び出し回数を削減する。
+ * - 衣擦れや微小ノイズが「はい」と誤認識されるのを防ぐ4段対策を搭載:
+ *   1. OS 標準 NoiseSuppressor (利用可能端末)
+ *   2. 100Hz 1次ハイパスフィルタ（低域の擦れ・振動ノイズ除去）
+ *   3. 適応型ノイズゲート＋約200msプリロール（しきい値未満の雑音を無音化しつつ語頭切れを防止）
+ *   4. 短時間・低エネルギーの定番ゴースト誤認識（「はい」等）自動破棄ガード
  * - AudioFocus (AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE) を取得し、録音終了と同時に解放して音楽再生を復帰する。
  * - 他アプリ上（クイックメニュー）からの起動時は microphone ForegroundService を自動併用する。
  */
@@ -48,12 +55,21 @@ internal class VoiceInputSession(
     companion object {
         private const val TAG = "VoiceInputSession"
         private const val SAMPLE_RATE = 16_000
-        private const val CHUNK_SAMPLES = 1_600 // 100ms
-        private const val PCM_QUEUE_CAPACITY = 80 // 最大 約8秒分のバッファ余裕
+        private const val CHUNK_SAMPLES = 800 // 50ms（ゲート応答性と200msプリロール精度を両立）
+        private const val CHUNK_DURATION_MS = 50L
+        private const val PCM_QUEUE_CAPACITY = 160 // 最大 約8秒分のバッファ余裕
+        private const val PRE_ROLL_CHUNKS = 4 // 約200ms分の語頭保護プリロール
+        private const val CALIBRATION_CHUNKS = 3 // 最初の150msで環境音ベースラインを計測
+        private const val HPF_ALPHA = 0.9622f // 100Hz 1次ハイパスフィルタ係数 (fs = 16kHz)
         private const val SPEECH_RMS_THRESHOLD = 0.012f
         private const val EOU_PROB_THRESHOLD = 0.78
         private const val MIN_SPEECH_BEFORE_EOU_MS = 900L
         private val SENTINEL_EOF = FloatArray(0)
+        private val PHANTOM_NORMALIZE_REGEX = Regex("[\\s、。,.!?！？…・ー~〜]+")
+        private val PHANTOM_HALLUCINATION_WORDS = setOf(
+            "はい", "あ", "あっ", "ああ", "ん", "んっ",
+            "え", "えっ", "えー", "う", "うっ", "ふ", "ふっ", "は", "はっ", "ほ"
+        )
     }
 
     private val appContext = context.applicationContext
@@ -68,6 +84,7 @@ internal class VoiceInputSession(
 
     private var recordThread: Thread? = null
     private var audioRecord: AudioRecord? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
     private var focusRequest: AudioFocusRequest? = null
 
     @Volatile
@@ -78,6 +95,12 @@ internal class VoiceInputSession(
 
     @Volatile
     private var lastSpeechAtMs: Long = 0L
+
+    @Volatile
+    private var totalVoicedMs: Long = 0L
+
+    @Volatile
+    private var peakVoicedRms: Float = 0f
 
     private val committedWords = mutableListOf<String>()
     private var partialOpen: String = ""
@@ -90,6 +113,14 @@ internal class VoiceInputSession(
         finishing.set(false)
         sessionEnded.set(false)
         pcmQueue.clear()
+        committedWords.clear()
+        partialOpen = ""
+        partialTail = ""
+        lastEmittedText = ""
+        firstSpeechAtMs = 0L
+        lastSpeechAtMs = 0L
+        totalVoicedMs = 0L
+        peakVoicedRms = 0f
 
         val settings = TinyAsrModelManager.loadSettings(appContext)
         postMain { callbacks.onStatusChanged("音声モデルを準備中…") }
@@ -193,7 +224,7 @@ internal class VoiceInputSession(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(CHUNK_SAMPLES * 8)
+        ).coerceAtLeast(CHUNK_SAMPLES * 16)
 
         val recorder = createRecorder(minBuf)
         if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
@@ -204,11 +235,15 @@ internal class VoiceInputSession(
         }
 
         audioRecord = recorder
+        val filterLevel = settings.noiseFilterLevel
+        if (filterLevel != TinyAsrModelManager.NoiseFilterLevel.OFF) {
+            attachNoiseSuppressor(recorder.audioSessionId)
+        }
+
         try {
             recorder.startRecording()
         } catch (t: Throwable) {
-            runCatching { recorder.release() }
-            audioRecord = null
+            stopAudioRecordSafely()
             abandonAudioFocus()
             running.set(false)
             postMain { callbacks.onError("録音を開始できませんでした: ${t.message}") }
@@ -223,6 +258,16 @@ internal class VoiceInputSession(
             lastSpeechAtMs = startMs
             firstSpeechAtMs = 0L
 
+            val filterEnabled = filterLevel != TinyAsrModelManager.NoiseFilterLevel.OFF
+            val preRollBuffer = ArrayDeque<FloatArray>(PRE_ROLL_CHUNKS + 1)
+            var hpfPrevX = 0f
+            var hpfPrevY = 0f
+            var noiseFloorRms = 0.004f
+            var calibrationSum = 0f
+            var calibrationCount = 0
+            var gateOpen = false
+            var hangoverRemaining = 0
+
             try {
                 while (running.get() && !cancelled.get()) {
                     val read = recorder.read(shortBuf, 0, shortBuf.size)
@@ -235,26 +280,90 @@ internal class VoiceInputSession(
 
                     val floatChunk = FloatArray(read)
                     var sumSq = 0.0
-                    for (i in 0 until read) {
-                        val f = shortBuf[i] / 32768.0f
-                        floatChunk[i] = f
-                        sumSq += (f * f).toDouble()
+                    if (filterEnabled) {
+                        for (i in 0 until read) {
+                            val x = shortBuf[i] / 32768.0f
+                            val y = HPF_ALPHA * (hpfPrevY + x - hpfPrevX)
+                            hpfPrevX = x
+                            hpfPrevY = y
+                            floatChunk[i] = y
+                            sumSq += (y * y).toDouble()
+                        }
+                    } else {
+                        for (i in 0 until read) {
+                            val f = shortBuf[i] / 32768.0f
+                            floatChunk[i] = f
+                            sumSq += (f * f).toDouble()
+                        }
                     }
                     val rms = sqrt(sumSq / read.toDouble()).toFloat()
                     val now = SystemClock.uptimeMillis()
 
-                    if (rms >= SPEECH_RMS_THRESHOLD) {
-                        if (firstSpeechAtMs == 0L) firstSpeechAtMs = now
-                        lastSpeechAtMs = now
-                    }
+                    if (!filterEnabled) {
+                        if (rms >= SPEECH_RMS_THRESHOLD) {
+                            if (firstSpeechAtMs == 0L) firstSpeechAtMs = now
+                            lastSpeechAtMs = now
+                            totalVoicedMs += CHUNK_DURATION_MS
+                            if (rms > peakVoicedRms) peakVoicedRms = rms
+                        }
+                        val level = (rms * 6.5f).coerceIn(0f, 1f)
+                        postMain { callbacks.onAudioLevel(level) }
+                        offerPcmChunk(floatChunk)
+                    } else {
+                        val clampedForFloor = rms.coerceAtMost(0.022f)
+                        if (calibrationCount < CALIBRATION_CHUNKS) {
+                            calibrationSum += clampedForFloor
+                            calibrationCount++
+                            noiseFloorRms = (calibrationSum / calibrationCount).coerceIn(0.002f, 0.022f)
+                        } else if (!gateOpen) {
+                            noiseFloorRms = (noiseFloorRms * 0.92f + clampedForFloor * 0.08f)
+                                .coerceIn(0.002f, 0.025f)
+                        }
 
-                    val level = (rms * 6.5f).coerceIn(0f, 1f)
-                    postMain { callbacks.onAudioLevel(level) }
+                        val gateThreshold = max(
+                            filterLevel.minGateRms,
+                            noiseFloorRms * filterLevel.floorMultiplier
+                        )
+                        val isVoiceFrame = rms >= gateThreshold
 
-                    // 満杯時は最古フレームを捨てて最新音声を優先（AudioRecord を絶対に止めない）
-                    if (!pcmQueue.offer(floatChunk)) {
-                        pcmQueue.poll()
-                        pcmQueue.offer(floatChunk)
+                        if (isVoiceFrame) {
+                            if (!gateOpen) {
+                                gateOpen = true
+                                // 語頭が切れないように直前約200ms分のプリロールを先に流す
+                                while (preRollBuffer.isNotEmpty()) {
+                                    offerPcmChunk(preRollBuffer.removeFirst())
+                                }
+                            }
+                            hangoverRemaining = filterLevel.hangoverChunks
+                            if (firstSpeechAtMs == 0L) firstSpeechAtMs = now
+                            lastSpeechAtMs = now
+                            totalVoicedMs += CHUNK_DURATION_MS
+                            if (rms > peakVoicedRms) peakVoicedRms = rms
+                            offerPcmChunk(floatChunk)
+                        } else if (gateOpen) {
+                            if (hangoverRemaining > 0) {
+                                hangoverRemaining--
+                                offerPcmChunk(floatChunk)
+                            } else {
+                                gateOpen = false
+                                preRollBuffer.clear()
+                                preRollBuffer.addLast(floatChunk)
+                                offerPcmChunk(FloatArray(read)) // 無音チャンクでVAD/EOU時計を進める
+                            }
+                        } else {
+                            if (preRollBuffer.size >= PRE_ROLL_CHUNKS) {
+                                preRollBuffer.removeFirst()
+                            }
+                            preRollBuffer.addLast(floatChunk)
+                            offerPcmChunk(FloatArray(read))
+                        }
+
+                        val displayLevel = if (gateOpen) {
+                            (rms * 6.5f).coerceIn(0f, 1f)
+                        } else {
+                            (rms * 2.2f).coerceIn(0f, 0.12f)
+                        }
+                        postMain { callbacks.onAudioLevel(displayLevel) }
                     }
 
                     val elapsedSec = (now - startMs) / 1000L
@@ -290,6 +399,41 @@ internal class VoiceInputSession(
         return true
     }
 
+    private fun offerPcmChunk(chunk: FloatArray) {
+        // 満杯時は最古フレームを捨てて最新音声を優先（AudioRecord を絶対に止めない）
+        if (!pcmQueue.offer(chunk)) {
+            pcmQueue.poll()
+            pcmQueue.offer(chunk)
+        }
+    }
+
+    private fun attachNoiseSuppressor(audioSessionId: Int) {
+        if (audioSessionId == AudioManager.ERROR) return
+        runCatching {
+            if (NoiseSuppressor.isAvailable()) {
+                NoiseSuppressor.create(audioSessionId)?.apply {
+                    enabled = true
+                    noiseSuppressor = this
+                }
+            }
+        }.onFailure {
+            Log.w(TAG, "NoiseSuppressor attach skipped: ${it.message}")
+        }
+    }
+
+    private fun isPhantomHallucination(
+        text: String,
+        filterLevel: TinyAsrModelManager.NoiseFilterLevel
+    ): Boolean {
+        if (filterLevel == TinyAsrModelManager.NoiseFilterLevel.OFF) return false
+        val normalized = PHANTOM_NORMALIZE_REGEX.replace(text, "")
+        if (normalized.isEmpty()) return false
+        if (normalized !in PHANTOM_HALLUCINATION_WORDS) return false
+        if (totalVoicedMs <= 0L) return true
+        return totalVoicedMs <= filterLevel.phantomMaxActiveMs &&
+            peakVoicedRms < filterLevel.phantomMaxPeakRms
+    }
+
     private fun triggerAutoStop(reason: String) {
         if (!running.compareAndSet(true, false)) return
         finishing.set(true)
@@ -301,7 +445,7 @@ internal class VoiceInputSession(
      * 溜まっているチャンクは一括結合して推論効率を最大化する。
      */
     private fun runInferenceConsumerLoop(settings: TinyAsrModelManager.Settings) {
-        val batch = ArrayList<FloatArray>(8)
+        val batch = ArrayList<FloatArray>(16)
         try {
             while (!cancelled.get()) {
                 val first = pcmQueue.poll(150L, TimeUnit.MILLISECONDS)
@@ -316,7 +460,7 @@ internal class VoiceInputSession(
                 batch.clear()
                 batch.add(first)
                 var hitEof = false
-                while (batch.size < 8) {
+                while (batch.size < 16) {
                     val next = pcmQueue.poll() ?: break
                     if (next === SENTINEL_EOF) {
                         hitEof = true
@@ -331,7 +475,9 @@ internal class VoiceInputSession(
                     val eventsJson = TinyAsrNative.nativeSessionPush(h, merged, merged.size)
                     if (!eventsJson.isNullOrBlank()) {
                         val eouDetected = applyEventsJson(eventsJson, settings.autoStopOnEou)
-                        val currentText = buildCurrentText()
+                        val rawCurrentText = buildCurrentText()
+                        val phantom = isPhantomHallucination(rawCurrentText, settings.noiseFilterLevel)
+                        val currentText = if (phantom) "" else rawCurrentText
                         if (currentText.isNotBlank()) {
                             val now = SystemClock.uptimeMillis()
                             if (firstSpeechAtMs == 0L) firstSpeechAtMs = now
@@ -369,7 +515,17 @@ internal class VoiceInputSession(
                     applyEventsJson(finalJson, checkEou = false)
                 }
             }
-            val finalText = buildCurrentText().trim()
+            val rawFinalText = buildCurrentText().trim()
+            val finalText = if (isPhantomHallucination(rawFinalText, settings.noiseFilterLevel)) {
+                Log.d(
+                    TAG,
+                    "Suppressed phantom ASR hallucination '$rawFinalText' " +
+                        "(voicedMs=$totalVoicedMs, peakRms=$peakVoicedRms)"
+                )
+                ""
+            } else {
+                rawFinalText
+            }
             cleanupOnWorker()
             if (!cancelled.get()) {
                 postMain { callbacks.onFinalText(finalText) }
@@ -439,6 +595,10 @@ internal class VoiceInputSession(
     }
 
     private fun stopAudioRecordSafely() {
+        val ns = noiseSuppressor
+        noiseSuppressor = null
+        runCatching { ns?.release() }
+
         val rec = audioRecord ?: return
         audioRecord = null
         runCatching {

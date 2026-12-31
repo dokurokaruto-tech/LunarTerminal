@@ -50,6 +50,7 @@ internal object TinyAsrModelManager {
     private const val KEY_PERSONALITY_AI_PROVIDER = "tinyasr_personality_ai_provider"
     private const val KEY_GEMINI_API_KEY = "chat_gemini_voice_api_key"
     private const val KEY_GEMINI_STYLE_MODEL = "chat_gemini_voice_style_model"
+    private const val KEY_NOISE_FILTER_LEVEL = "tinyasr_noise_filter_level"
 
     const val DEFAULT_SILENCE_TIMEOUT_SEC = 6
     const val DEFAULT_MAX_RECORD_SEC = 60
@@ -96,6 +97,53 @@ internal object TinyAsrModelManager {
         }
     }
 
+    enum class NoiseFilterLevel(
+        val id: String,
+        val label: String,
+        val desc: String,
+        val minGateRms: Float,
+        val floorMultiplier: Float,
+        val hangoverChunks: Int,
+        val phantomMaxActiveMs: Long,
+        val phantomMaxPeakRms: Float
+    ) {
+        OFF(
+            id = "off",
+            label = "オフ（生音声のまま）",
+            desc = "ノイズ抑制やゲートを使わず、マイク音声をそのまま認識します",
+            minGateRms = 0f,
+            floorMultiplier = 0f,
+            hangoverChunks = 0,
+            phantomMaxActiveMs = 0L,
+            phantomMaxPeakRms = 0f
+        ),
+        STANDARD(
+            id = "standard",
+            label = "標準（おすすめ）",
+            desc = "OSノイズ抑制・100Hzハイパス・適応型ゲートで衣擦れ誤認識「はい」を防ぎます",
+            minGateRms = 0.016f,
+            floorMultiplier = 2.6f,
+            hangoverChunks = 12,
+            phantomMaxActiveMs = 450L,
+            phantomMaxPeakRms = 0.042f
+        ),
+        STRONG(
+            id = "strong",
+            label = "強め（雑音が多い場所向け）",
+            desc = "強めのノイズゲートで衣擦れや周囲の生活音をしっかり遮断します",
+            minGateRms = 0.026f,
+            floorMultiplier = 3.4f,
+            hangoverChunks = 10,
+            phantomMaxActiveMs = 650L,
+            phantomMaxPeakRms = 0.060f
+        );
+
+        companion object {
+            fun fromId(id: String?): NoiseFilterLevel =
+                entries.firstOrNull { it.id == id } ?: STANDARD
+        }
+    }
+
     enum class AiRewriteProvider(val id: String, val label: String) {
         OPENROUTER_FIRST("openrouter_first", "OpenRouter 優先（失敗時 Gemini）"),
         GEMINI_FIRST("gemini_first", "Gemini API 優先（失敗時 OpenRouter）"),
@@ -139,7 +187,8 @@ internal object TinyAsrModelManager {
         val personalityAiPrompt: String = DEFAULT_PERSONALITY_AI_PROMPT,
         val personalityAiProvider: AiRewriteProvider = AiRewriteProvider.OPENROUTER_FIRST,
         val geminiApiKey: String = "",
-        val geminiStyleModel: String = DEFAULT_GEMINI_STYLE_MODEL
+        val geminiStyleModel: String = DEFAULT_GEMINI_STYLE_MODEL,
+        val noiseFilterLevel: NoiseFilterLevel = NoiseFilterLevel.STANDARD
     )
 
     val MODEL_VAD = ModelSpec(
@@ -269,7 +318,10 @@ internal object TinyAsrModelManager {
             ),
             geminiApiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim(),
             geminiStyleModel = prefs.getString(KEY_GEMINI_STYLE_MODEL, DEFAULT_GEMINI_STYLE_MODEL)
-                .orEmpty().trim().ifBlank { DEFAULT_GEMINI_STYLE_MODEL }
+                .orEmpty().trim().ifBlank { DEFAULT_GEMINI_STYLE_MODEL },
+            noiseFilterLevel = NoiseFilterLevel.fromId(
+                prefs.getString(KEY_NOISE_FILTER_LEVEL, NoiseFilterLevel.STANDARD.id)
+            )
         )
     }
 
@@ -294,6 +346,7 @@ internal object TinyAsrModelManager {
             .putString(KEY_PERSONALITY_AI_PROVIDER, settings.personalityAiProvider.id)
             .putString(KEY_GEMINI_API_KEY, settings.geminiApiKey.trim())
             .putString(KEY_GEMINI_STYLE_MODEL, settings.geminiStyleModel.trim().ifBlank { DEFAULT_GEMINI_STYLE_MODEL })
+            .putString(KEY_NOISE_FILTER_LEVEL, settings.noiseFilterLevel.id)
             .apply()
     }
 

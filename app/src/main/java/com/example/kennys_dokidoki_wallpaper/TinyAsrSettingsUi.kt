@@ -362,6 +362,24 @@ internal object TinyAsrSettingsUi {
         }
         AppleMusicSettingsUi.addCardRow(context, settingsGroup, beamRow, showDivider = true)
 
+        // 衣擦れ・雑音フィルター（誤認識「はい」防止）
+        lateinit var noiseFilterRow: LinearLayout
+        noiseFilterRow = AppleMusicSettingsUi.actionRow(
+            context = context,
+            title = "衣擦れ・雑音フィルター",
+            subtitle = "小さな擦れ音が「はい」と誤認識されるのを防ぎます",
+            trailingValue = draft.noiseFilterLevel.label
+        ) {
+            val levels = TinyAsrModelManager.NoiseFilterLevel.entries
+            val labels = levels.map { it.label }.toTypedArray()
+            val curIdx = levels.indexOf(draft.noiseFilterLevel).coerceAtLeast(0)
+            AppleMusicSettingsUi.showChoicePopup(context, "衣擦れ・雑音フィルター", labels, curIdx) { idx ->
+                draft = draft.copy(noiseFilterLevel = levels[idx])
+                updateTrailingText(noiseFilterRow, draft.noiseFilterLevel.label)
+            }
+        }
+        AppleMusicSettingsUi.addCardRow(context, settingsGroup, noiseFilterRow, showDivider = true)
+
         // 発話終了自動停止 (VAD/EOU)
         val (eouRow, _) = AppleMusicSettingsUi.toggleRow(
             context = context,
