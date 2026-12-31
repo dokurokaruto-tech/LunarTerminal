@@ -2,6 +2,7 @@ package com.example.kennys_dokidoki_wallpaper
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -16,10 +17,13 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -29,17 +33,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 /**
- * 画面端のダブルタップクイックメニューから起動する、
- * 他アプリ上でも使える一時的な TinyASR 音声入力オーバーレイ。
+ * Windows の Win+H 音声入力バーのような、ドラッグ＆ドロップで画面内の好きな位置へ移動できる
+ * フローティング TinyASR 音声入力オーバーレイ。
  *
- * - FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL で表示するため、録音開始前・録音中を問わず
- *   背後で開いている任意アプリの入力欄をタップしてフォーカスできる。
- * - 「他アプリの入力欄へリアルタイム反映」がオンの場合、フォーカス中の入力欄へ
- *   喋った内容をリアルタイムで直接流し込み、確定時にクラウドAI校正（オン時）で自然な日本語へ上書き仕上げする。
- * - WebView 等でリアルタイム ACTION_SET_TEXT が効かない入力欄は、オーバーレイ上でリアルタイム表示し、
- *   確定時に ACTION_FOCUS + ACTION_PASTE → クリップボードの順で確実に反映する。
+ * - 中央の大きな丸型マイクボタンで「マイク ON（録音中）」と「マイク OFF（待機）」を直感的に切替可能。
+ * - 1回の発話確定後もバーを閉じずに「マイク OFF（待機）」へ戻るため、別アプリの入力枠へ移動して
+ *   何度でも連続で音声入力でき、終わったら右上の「✕」でいつでも閉じられる。
+ * - FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL のため、バーを表示したまま背後アプリの入力枠を
+ *   自由にタップでき、リアルタイム反映・クラウドAI誤字校正の両方に対応。
  */
 internal class StatusBarVoiceInputOverlay(
     private val service: AccessibilityService,
@@ -47,26 +51,56 @@ internal class StatusBarVoiceInputOverlay(
     private val onStateChanged: () -> Unit
 ) {
     companion object {
-        private const val COLOR_CARD_BG = 0xF518181B.toInt()
-        private const val COLOR_CARD_BORDER = 0xFF3A3A44.toInt()
+        private const val PREFS_NAME = "settings"
+        private const val KEY_PILL_X = "tinyasr_voice_pill_x"
+        private const val KEY_PILL_Y = "tinyasr_voice_pill_y"
+
+        private const val COLOR_CARD_BG = 0xF518181D.toInt()
+        private const val COLOR_CARD_BORDER = 0xFF3E3E4A.toInt()
+        private const val COLOR_HANDLE = 0xFF636370.toInt()
         private const val COLOR_TEXT_PRIMARY = 0xFFF5F5F7.toInt()
         private const val COLOR_TEXT_SECONDARY = 0xFFA1A1AA.toInt()
-        private const val COLOR_RECORD_RED = 0xFFFF3B30.toInt()
-        private const val COLOR_DONE_BG = 0xFF2563EB.toInt()
-        private const val COLOR_COPY_BG = 0xFF334155.toInt()
-        private const val COLOR_CANCEL_BG = 0xFF2C2C32.toInt()
+
+        private const val COLOR_MIC_ON_BG = 0xFFEF4444.toInt()
+        private const val COLOR_MIC_ON_RING = 0x55EF4444
+        private const val COLOR_MIC_OFF_BG = 0xFF2563EB.toInt()
+        private const val COLOR_MIC_OFF_RING = 0x332563EB
+        private const val COLOR_MIC_BUSY_BG = 0xFF7C3AED.toInt()
+        private const val COLOR_MIC_BUSY_RING = 0x337C3AED
+
         private const val COLOR_CHIP_ON_BG = 0xFF1E3A5F.toInt()
         private const val COLOR_CHIP_ON_TEXT = 0xFF7DD3FC.toInt()
-        private const val COLOR_CHIP_OFF_BG = 0xFF27272A.toInt()
+        private const val COLOR_CHIP_OFF_BG = 0xFF27272E.toInt()
         private const val COLOR_CHIP_OFF_TEXT = 0xFFA1A1AA.toInt()
-        private const val POST_DISMISS_INSERT_DELAY_MS = 120L
+        private const val COLOR_SUB_BTN_BG = 0xFF2C2C35.toInt()
+
+        private const val POST_DISMISS_INSERT_DELAY_MS = 100L
         private const val LIVE_STREAM_THROTTLE_MS = 110L
+    }
+
+    private enum class MicUiState {
+        OFF,
+        LISTENING,
+        PROCESSING
     }
 
     private val styleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var overlayView: View? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
     private var activeSession: VoiceInputSession? = null
-    private var forceClipboardOnFinish = false
+    private var micState: MicUiState = MicUiState.OFF
+    private var lastFinalText: String = ""
+
+    // UI 参照（マイク ON/OFF や状態遷移の即時更新用）
+    private var statusLabelView: TextView? = null
+    private var previewTextView: TextView? = null
+    private var micButtonView: TextView? = null
+    private var micPulseRingView: View? = null
+    private var micBadgeView: TextView? = null
+    private var secondaryActionBtn: TextView? = null
+
+    private var cloudProofreadEnabled: Boolean = false
+    private var liveStreamEnabled: Boolean = true
 
     // リアルタイム入力用セッション状態
     private var liveTargetKey: String? = null
@@ -79,13 +113,12 @@ internal class StatusBarVoiceInputOverlay(
     fun isVisible(): Boolean = overlayView != null
 
     fun destroy() {
-        cancelAndDismiss()
+        closeAndDismiss()
     }
 
     fun startVoiceInput() {
         if (overlayView != null) {
-            // 既に録音中なら停止して確定
-            activeSession?.stopAndFinish()
+            toggleMic()
             return
         }
 
@@ -116,7 +149,7 @@ internal class StatusBarVoiceInputOverlay(
             return
         }
 
-        showRecordingPanel()
+        showFloatingVoiceBar(autoStartMic = true)
     }
 
     private fun resetLiveStreamState() {
@@ -128,51 +161,139 @@ internal class StatusBarVoiceInputOverlay(
         liveInjectedAny = false
     }
 
-    private fun showRecordingPanel() {
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showFloatingVoiceBar(autoStartMic: Boolean) {
         val wm = service.getSystemService(WindowManager::class.java) ?: return
-        forceClipboardOnFinish = false
         resetLiveStreamState()
+        lastFinalText = ""
 
         val initialSettings = TinyAsrModelManager.loadSettings(service)
-        var cloudProofreadEnabled = initialSettings.quickMenuCloudProofread
-        var liveStreamEnabled = initialSettings.quickMenuLiveStreamInput
+        cloudProofreadEnabled = initialSettings.quickMenuCloudProofread
+        liveStreamEnabled = initialSettings.quickMenuLiveStreamInput
 
-        val dotView = View(service).apply {
+        // 1) 上部ドラッグハンドル（Win+H 風のつまみ）
+        val dragHandleBar = View(service).apply {
             background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(COLOR_RECORD_RED)
+                setColor(COLOR_HANDLE)
+                cornerRadius = dpFloat(3f)
             }
-            layoutParams = LinearLayout.LayoutParams(dpPx(10), dpPx(10)).apply {
-                marginEnd = dpPx(8)
+            layoutParams = LinearLayout.LayoutParams(dpPx(42), dpPx(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dpPx(8)
             }
         }
 
+        // 2) メイン行：[大きな丸型マイクON/OFFボタン] [状態＆プレビュー] [補助ボタン＆閉じる✕]
+        val micPulseRing = View(service).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(COLOR_MIC_OFF_RING)
+            }
+            layoutParams = FrameLayout.LayoutParams(dpPx(58), dpPx(58), Gravity.CENTER)
+        }
+        micPulseRingView = micPulseRing
+
+        val micBtn = TextView(service).apply {
+            text = "🎙"
+            textSize = 22f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(COLOR_MIC_OFF_BG)
+            }
+            layoutParams = FrameLayout.LayoutParams(dpPx(48), dpPx(48), Gravity.CENTER)
+            setOnClickListener { v ->
+                runCatching { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+                toggleMic()
+            }
+        }
+        micButtonView = micBtn
+
+        val micHost = FrameLayout(service).apply {
+            layoutParams = LinearLayout.LayoutParams(dpPx(60), dpPx(60)).apply {
+                marginEnd = dpPx(10)
+            }
+            addView(micPulseRing)
+            addView(micBtn)
+        }
+
+        val micBadge = TextView(service).apply {
+            text = "OFF"
+            textSize = 10.5f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(Color.WHITE)
+            setPadding(dpPx(7), dpPx(2), dpPx(7), dpPx(2))
+            background = GradientDrawable().apply {
+                setColor(COLOR_CHIP_OFF_BG)
+                cornerRadius = dpFloat(8f)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dpPx(6)
+            }
+        }
+        micBadgeView = micBadge
+
         val statusLabel = TextView(service).apply {
-            text = "TinyASR 音声入力 · 準備中…"
+            text = "待機中（マイクをタップで開始）"
             textSize = 12f
             setTextColor(COLOR_TEXT_SECONDARY)
             setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            maxLines = 1
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        statusLabelView = statusLabel
 
-        val levelMeter = View(service).apply {
-            background = GradientDrawable().apply {
-                setColor(COLOR_RECORD_RED)
-                cornerRadius = dpFloat(3f)
-            }
-            layoutParams = LinearLayout.LayoutParams(dpPx(36), dpPx(5))
-            scaleX = 0.15f
-        }
-
-        val headerRow = LinearLayout(service).apply {
+        val statusHeaderRow = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(dotView)
+            addView(micBadge)
             addView(statusLabel)
-            addView(levelMeter)
         }
 
-        // オンオフ即切替チップ（リアルタイム入力 / クラウドAI校正）
+        val previewText = TextView(service).apply {
+            text = "ドラッグで移動できます"
+            textSize = 14f
+            setTextColor(COLOR_TEXT_PRIMARY)
+            maxLines = 2
+            setPadding(0, dpPx(3), 0, 0)
+        }
+        previewTextView = previewText
+
+        val centerCol = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addView(statusHeaderRow)
+            addView(previewText)
+        }
+
+        val closeBtn = TextView(service).apply {
+            text = "✕"
+            textSize = 15f
+            setTextColor(COLOR_TEXT_SECONDARY)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(COLOR_SUB_BTN_BG)
+            }
+            layoutParams = LinearLayout.LayoutParams(dpPx(32), dpPx(32)).apply {
+                marginStart = dpPx(8)
+            }
+            setOnClickListener { closeAndDismiss() }
+        }
+
+        val mainRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(micHost)
+            addView(centerCol)
+            addView(closeBtn)
+        }
+
+        // 3) 下部コンパクトコントロール行（リアルタイム入力 / AI校正 / 取消・コピー）
         fun styleChip(view: TextView, on: Boolean, textOn: String, textOff: String) {
             view.text = if (on) textOn else textOff
             view.setTextColor(if (on) COLOR_CHIP_ON_TEXT else COLOR_CHIP_OFF_TEXT)
@@ -183,27 +304,27 @@ internal class StatusBarVoiceInputOverlay(
         }
 
         val liveChip = TextView(service).apply {
-            textSize = 11f
+            textSize = 10.5f
             setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            setPadding(dpPx(9), dpPx(4), dpPx(9), dpPx(4))
+            setPadding(dpPx(8), dpPx(4), dpPx(8), dpPx(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 marginEnd = dpPx(6)
             }
-            styleChip(this, liveStreamEnabled, "⚡ リアルタイム入力: ON", "⚡ リアルタイム入力: OFF")
+            styleChip(this, liveStreamEnabled, "⚡ リアルタイム: ON", "⚡ リアルタイム: OFF")
             setOnClickListener {
                 liveStreamEnabled = !liveStreamEnabled
                 TinyAsrModelManager.setQuickMenuLiveStreamInput(service, liveStreamEnabled)
-                styleChip(this, liveStreamEnabled, "⚡ リアルタイム入力: ON", "⚡ リアルタイム入力: OFF")
+                styleChip(this, liveStreamEnabled, "⚡ リアルタイム: ON", "⚡ リアルタイム: OFF")
             }
         }
 
         val proofreadChip = TextView(service).apply {
-            textSize = 11f
+            textSize = 10.5f
             setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            setPadding(dpPx(9), dpPx(4), dpPx(9), dpPx(4))
+            setPadding(dpPx(8), dpPx(4), dpPx(8), dpPx(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -216,115 +337,79 @@ internal class StatusBarVoiceInputOverlay(
             }
         }
 
-        val chipRow = LinearLayout(service).apply {
+        val spacer = View(service).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+
+        val secBtn = TextView(service).apply {
+            text = "コピー"
+            textSize = 10.5f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setPadding(dpPx(9), dpPx(4), dpPx(9), dpPx(4))
+            background = GradientDrawable().apply {
+                setColor(COLOR_SUB_BTN_BG)
+                cornerRadius = dpFloat(10f)
+            }
+            setOnClickListener {
+                when (micState) {
+                    MicUiState.LISTENING -> cancelCurrentRecording()
+                    MicUiState.OFF -> {
+                        if (lastFinalText.isNotBlank()) {
+                            copyToClipboard(lastFinalText)
+                            Toast.makeText(service.applicationContext, "直前の文字をコピーしました", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(service.applicationContext, "まだ確定した文字がありません", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    MicUiState.PROCESSING -> Unit
+                }
+            }
+        }
+        secondaryActionBtn = secBtn
+
+        val bottomRow = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dpPx(8)
+                topMargin = dpPx(10)
             }
             addView(liveChip)
             addView(proofreadChip)
-        }
-
-        val previewText = TextView(service).apply {
-            text = "入力枠をタップしたまま話しかけてください…"
-            textSize = 15f
-            setTextColor(COLOR_TEXT_PRIMARY)
-            maxLines = 4
-            setPadding(0, dpPx(10), 0, dpPx(12))
-        }
-
-        lateinit var copyBtn: TextView
-        lateinit var doneBtn: TextView
-
-        val cancelBtn = TextView(service).apply {
-            text = "キャンセル"
-            textSize = 12.5f
-            setTextColor(COLOR_TEXT_PRIMARY)
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(COLOR_CANCEL_BG)
-                cornerRadius = dpFloat(12f)
-            }
-            setPadding(dpPx(8), dpPx(10), dpPx(8), dpPx(10))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dpPx(6)
-            }
-            setOnClickListener { cancelAndDismiss() }
-        }
-
-        copyBtn = TextView(service).apply {
-            text = "コピー"
-            textSize = 12.5f
-            setTextColor(Color.WHITE)
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(COLOR_COPY_BG)
-                cornerRadius = dpFloat(12f)
-            }
-            setPadding(dpPx(8), dpPx(10), dpPx(8), dpPx(10))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dpPx(6)
-            }
-            setOnClickListener {
-                forceClipboardOnFinish = true
-                text = "確定中…"
-                isEnabled = false
-                doneBtn.isEnabled = false
-                activeSession?.stopAndFinish()
-            }
-        }
-
-        doneBtn = TextView(service).apply {
-            text = "確定して入力"
-            textSize = 12.5f
-            setTextColor(Color.WHITE)
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(COLOR_DONE_BG)
-                cornerRadius = dpFloat(12f)
-            }
-            setPadding(dpPx(8), dpPx(10), dpPx(8), dpPx(10))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f)
-            setOnClickListener {
-                forceClipboardOnFinish = false
-                text = "確定中…"
-                isEnabled = false
-                copyBtn.isEnabled = false
-                activeSession?.stopAndFinish()
-            }
-        }
-
-        val btnRow = LinearLayout(service).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(cancelBtn)
-            addView(copyBtn)
-            addView(doneBtn)
+            addView(spacer)
+            addView(secBtn)
         }
 
         val card = LinearLayout(service).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 setColor(COLOR_CARD_BG)
-                cornerRadius = dpFloat(20f)
+                cornerRadius = dpFloat(26f)
                 setStroke(dpPx(1).coerceAtLeast(1), COLOR_CARD_BORDER)
             }
-            setPadding(dpPx(16), dpPx(14), dpPx(16), dpPx(14))
-            addView(headerRow)
-            addView(chipRow)
-            addView(previewText)
-            addView(btnRow)
+            setPadding(dpPx(14), dpPx(8), dpPx(14), dpPx(12))
+            addView(dragHandleBar)
+            addView(mainRow)
+            addView(bottomRow)
         }
 
-        val maxCardWidth = dpPx(356)
-        val screenWidth = service.resources.displayMetrics.widthPixels
+        val dm = service.resources.displayMetrics
+        val screenWidth = dm.widthPixels
+        val screenHeight = dm.heightPixels
+        val maxCardWidth = dpPx(344)
         val cardWidth = (screenWidth - dpPx(24)).coerceAtMost(maxCardWidth)
+
+        val prefs = service.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val defaultX = ((screenWidth - cardWidth) / 2).coerceAtLeast(0)
+        val defaultY = resolveStatusBarHeightPx() + dpPx(18)
+        val savedX = prefs.getInt(KEY_PILL_X, defaultX)
+        val savedY = prefs.getInt(KEY_PILL_Y, defaultY)
+
+        val maxX = (screenWidth - cardWidth).coerceAtLeast(0)
+        val maxY = (screenHeight - dpPx(140)).coerceAtLeast(defaultY)
 
         val params = WindowManager.LayoutParams(
             cardWidth,
@@ -335,17 +420,69 @@ internal class StatusBarVoiceInputOverlay(
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = resolveStatusBarHeightPx() + dpPx(14)
+            gravity = Gravity.TOP or Gravity.START
+            x = savedX.coerceIn(0, maxX)
+            y = savedY.coerceIn(resolveStatusBarHeightPx(), maxY)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
 
+        // カード全体のドラッグ＆ドロップ移動（ボタン以外の領域を掴んで自由に移動可能）
+        val dragSlopPx = dpFloat(5f)
+        var dragStartRawX = 0f
+        var dragStartRawY = 0f
+        var dragStartParamX = 0
+        var dragStartParamY = 0
+        var dragging = false
+
+        card.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragStartRawX = event.rawX
+                    dragStartRawY = event.rawY
+                    dragStartParamX = params.x
+                    dragStartParamY = params.y
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - dragStartRawX
+                    val dy = event.rawY - dragStartRawY
+                    if (!dragging && (abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        val curDm = service.resources.displayMetrics
+                        val curW = v.width.takeIf { it > 0 } ?: cardWidth
+                        val curH = v.height.takeIf { it > 0 } ?: dpPx(130)
+                        val boundMaxX = (curDm.widthPixels - curW).coerceAtLeast(0)
+                        val boundMaxY = (curDm.heightPixels - curH - dpPx(12)).coerceAtLeast(0)
+                        params.x = (dragStartParamX + dx.toInt()).coerceIn(0, boundMaxX)
+                        params.y = (dragStartParamY + dy.toInt()).coerceIn(resolveStatusBarHeightPx(), boundMaxY)
+                        runCatching { wm.updateViewLayout(v, params) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        dragging = false
+                        prefs.edit()
+                            .putInt(KEY_PILL_X, params.x)
+                            .putInt(KEY_PILL_Y, params.y)
+                            .apply()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
         val attached = runCatching {
             wm.addView(card, params)
             overlayView = card
+            overlayParams = params
             onStateChanged()
             true
         }.getOrDefault(false)
@@ -355,31 +492,60 @@ internal class StatusBarVoiceInputOverlay(
             return
         }
 
+        updateMicUiState(MicUiState.OFF)
+        if (autoStartMic) {
+            startListeningSession()
+        }
+    }
+
+    private fun toggleMic() {
+        when (micState) {
+            MicUiState.OFF -> startListeningSession()
+            MicUiState.LISTENING -> {
+                updateMicUiState(MicUiState.PROCESSING, "認識を確定中…")
+                activeSession?.stopAndFinish()
+            }
+            MicUiState.PROCESSING -> Unit
+        }
+    }
+
+    private fun startListeningSession() {
+        if (overlayView == null) return
+        if (activeSession != null) return
+        resetLiveStreamState()
+        updateMicUiState(MicUiState.LISTENING, "準備中…")
+        previewTextView?.text = "入力枠をタップしたまま話しかけてください…"
+
         val session = VoiceInputSession(
             context = service.applicationContext,
             useMicrophoneForegroundService = true,
             callbacks = object : VoiceInputSession.Callbacks {
                 override fun onStatusChanged(status: String) {
-                    statusLabel.text = "TinyASR · $status"
+                    if (micState == MicUiState.LISTENING) {
+                        statusLabelView?.text = status
+                    }
                 }
 
                 override fun onAudioLevel(level: Float) {
-                    levelMeter.scaleX = (0.15f + level * 0.85f).coerceIn(0.15f, 1.0f)
+                    if (micState == MicUiState.LISTENING) {
+                        val scale = 0.88f + (level * 0.34f).coerceIn(0f, 0.34f)
+                        micPulseRingView?.scaleX = scale
+                        micPulseRingView?.scaleY = scale
+                    }
                 }
 
                 override fun onPartialText(text: String) {
                     if (text.isNotBlank()) {
-                        previewText.text = text
+                        previewTextView?.text = text
                         val currentSettings = TinyAsrModelManager.loadSettings(service)
                         if (liveStreamEnabled &&
-                            !forceClipboardOnFinish &&
                             currentSettings.quickMenuInsertMode == TinyAsrModelManager.QuickMenuInsertMode.DIRECT_OR_CLIPBOARD
                         ) {
                             val now = SystemClock.uptimeMillis()
                             if (now - lastLiveStreamAtMs >= LIVE_STREAM_THROTTLE_MS) {
                                 lastLiveStreamAtMs = now
                                 if (tryLiveStreamIntoFocusedEditable(text)) {
-                                    statusLabel.text = "TinyASR · リアルタイム入力中"
+                                    statusLabelView?.text = "リアルタイム入力中"
                                 }
                             }
                         }
@@ -387,19 +553,15 @@ internal class StatusBarVoiceInputOverlay(
                 }
 
                 override fun onAutoStopTriggered(reason: String) {
-                    statusLabel.text = "TinyASR · 確定中…"
-                    doneBtn.text = "確定中…"
-                    doneBtn.isEnabled = false
-                    copyBtn.isEnabled = false
+                    updateMicUiState(MicUiState.PROCESSING, "確定中…")
                 }
 
                 override fun onFinalText(text: String) {
-                    val copyOnlyRequested = forceClipboardOnFinish
                     activeSession = null
                     if (text.isBlank()) {
                         restoreLiveFieldIfNeeded()
-                        dismissOverlayOnly()
-                        Toast.makeText(service.applicationContext, "音声が認識されませんでした", Toast.LENGTH_SHORT).show()
+                        resetLiveStreamState()
+                        updateMicUiState(MicUiState.OFF, "音声なし（タップで再開）")
                         return
                     }
 
@@ -410,9 +572,9 @@ internal class StatusBarVoiceInputOverlay(
                     if (usePersonality) {
                         if (settings.personalityMode == TinyAsrModelManager.PersonalityMode.RULE) {
                             val styled = TinyAsrPersonalityStylist.applyRuleStyle(text, settings)
-                            finishAndDeliver(styled, copyOnlyRequested)
+                            finishAndReturnToStandby(styled)
                         } else {
-                            statusLabel.text = "TinyASR · 口調を整形中…"
+                            updateMicUiState(MicUiState.PROCESSING, "口調を整形中…")
                             styleScope.launch {
                                 val styled = withContext(Dispatchers.IO) {
                                     TinyAsrPersonalityStylist.styleForDelivery(
@@ -422,11 +584,11 @@ internal class StatusBarVoiceInputOverlay(
                                         isQuickMenu = true
                                     )
                                 }
-                                finishAndDeliver(styled, copyOnlyRequested)
+                                finishAndReturnToStandby(styled)
                             }
                         }
                     } else if (cloudProofreadEnabled) {
-                        statusLabel.text = "TinyASR · クラウドAIで校正中…"
+                        updateMicUiState(MicUiState.PROCESSING, "AI校正中…")
                         styleScope.launch {
                             val (corrected, _, _) = withContext(Dispatchers.IO) {
                                 TinyAsrPersonalityStylist.proofreadAsrText(
@@ -436,17 +598,18 @@ internal class StatusBarVoiceInputOverlay(
                                 )
                             }
                             val finalOut = corrected?.takeIf { it.isNotBlank() } ?: text
-                            finishAndDeliver(finalOut, copyOnlyRequested)
+                            finishAndReturnToStandby(finalOut)
                         }
                     } else {
-                        finishAndDeliver(text, copyOnlyRequested)
+                        finishAndReturnToStandby(text)
                     }
                 }
 
                 override fun onError(message: String) {
                     activeSession = null
                     restoreLiveFieldIfNeeded()
-                    dismissOverlayOnly()
+                    resetLiveStreamState()
+                    updateMicUiState(MicUiState.OFF, "エラー（タップで再試行）")
                     Toast.makeText(service.applicationContext, message, Toast.LENGTH_LONG).show()
                 }
             }
@@ -455,37 +618,91 @@ internal class StatusBarVoiceInputOverlay(
         session.start()
     }
 
-    private fun finishAndDeliver(finalText: String, copyOnlyRequested: Boolean) {
+    private fun cancelCurrentRecording() {
+        activeSession?.cancel()
+        activeSession = null
+        restoreLiveFieldIfNeeded()
+        resetLiveStreamState()
+        updateMicUiState(MicUiState.OFF, "取り消しました（タップで再開）")
+    }
+
+    private fun finishAndReturnToStandby(finalText: String) {
+        lastFinalText = finalText
+        previewTextView?.text = finalText
+
         val wasLiveInjected = liveInjectedAny
         val mode = TinyAsrModelManager.loadSettings(service).quickMenuInsertMode
 
-        if (wasLiveInjected && !copyOnlyRequested && mode == TinyAsrModelManager.QuickMenuInsertMode.DIRECT_OR_CLIPBOARD) {
+        if (wasLiveInjected && mode == TinyAsrModelManager.QuickMenuInsertMode.DIRECT_OR_CLIPBOARD) {
             val updated = tryFinalizeLiveField(finalText)
-            dismissOverlayOnly()
+            resetLiveStreamState()
             if (updated) {
-                Toast.makeText(service.applicationContext, "音声テキストを確定しました", Toast.LENGTH_SHORT).show()
+                updateMicUiState(MicUiState.OFF, "入力完了（マイクで続けて録音）")
                 return
             }
-            // 途中で入力枠からフォーカスが外れていた場合は通常配送へフォールバック
             mainHandler.postDelayed({
                 deliverRecognizedText(finalText, forceClipboardOnly = false)
             }, POST_DISMISS_INSERT_DELAY_MS)
+            updateMicUiState(MicUiState.OFF, "完了（マイクで続けて録音）")
             return
         }
 
-        if (wasLiveInjected && copyOnlyRequested) {
-            // 「コピー」を押した場合はリアルタイム反映分を元に戻してからクリップボードへコピー
-            restoreLiveFieldIfNeeded()
-        }
-
-        dismissOverlayOnly()
+        resetLiveStreamState()
         mainHandler.postDelayed({
-            deliverRecognizedText(finalText, forceClipboardOnly = copyOnlyRequested)
+            deliverRecognizedText(finalText, forceClipboardOnly = false)
         }, POST_DISMISS_INSERT_DELAY_MS)
+        updateMicUiState(MicUiState.OFF, "完了（マイクで続けて録音）")
     }
 
-    private fun cancelAndDismiss() {
-        forceClipboardOnFinish = false
+    private fun updateMicUiState(state: MicUiState, customStatus: String? = null) {
+        micState = state
+        val btnBg = (micButtonView?.background as? GradientDrawable)
+        val ringBg = (micPulseRingView?.background as? GradientDrawable)
+        val badgeBg = (micBadgeView?.background as? GradientDrawable)
+
+        when (state) {
+            MicUiState.OFF -> {
+                micButtonView?.text = "🎙"
+                btnBg?.setColor(COLOR_MIC_OFF_BG)
+                ringBg?.setColor(COLOR_MIC_OFF_RING)
+                micPulseRingView?.scaleX = 0.92f
+                micPulseRingView?.scaleY = 0.92f
+                micBadgeView?.text = "マイク OFF"
+                badgeBg?.setColor(COLOR_CHIP_OFF_BG)
+                micBadgeView?.setTextColor(COLOR_TEXT_SECONDARY)
+                statusLabelView?.text = customStatus ?: "タップで録音開始"
+                secondaryActionBtn?.text = "コピー"
+                secondaryActionBtn?.alpha = 1f
+            }
+            MicUiState.LISTENING -> {
+                micButtonView?.text = "■"
+                btnBg?.setColor(COLOR_MIC_ON_BG)
+                ringBg?.setColor(COLOR_MIC_ON_RING)
+                micPulseRingView?.scaleX = 1.0f
+                micPulseRingView?.scaleY = 1.0f
+                micBadgeView?.text = "● マイク ON"
+                badgeBg?.setColor(COLOR_MIC_ON_BG)
+                micBadgeView?.setTextColor(Color.WHITE)
+                statusLabelView?.text = customStatus ?: "聞き取り中…"
+                secondaryActionBtn?.text = "取消"
+                secondaryActionBtn?.alpha = 1f
+            }
+            MicUiState.PROCESSING -> {
+                micButtonView?.text = "…"
+                btnBg?.setColor(COLOR_MIC_BUSY_BG)
+                ringBg?.setColor(COLOR_MIC_BUSY_RING)
+                micPulseRingView?.scaleX = 0.95f
+                micPulseRingView?.scaleY = 0.95f
+                micBadgeView?.text = "処理中"
+                badgeBg?.setColor(COLOR_MIC_BUSY_BG)
+                micBadgeView?.setTextColor(Color.WHITE)
+                statusLabelView?.text = customStatus ?: "確定中…"
+                secondaryActionBtn?.alpha = 0.45f
+            }
+        }
+    }
+
+    private fun closeAndDismiss() {
         activeSession?.cancel()
         activeSession = null
         restoreLiveFieldIfNeeded()
@@ -495,6 +712,14 @@ internal class StatusBarVoiceInputOverlay(
     private fun dismissOverlayOnly() {
         val v = overlayView ?: return
         overlayView = null
+        overlayParams = null
+        statusLabelView = null
+        previewTextView = null
+        micButtonView = null
+        micPulseRingView = null
+        micBadgeView = null
+        secondaryActionBtn = null
+        micState = MicUiState.OFF
         resetLiveStreamState()
         runCatching {
             service.getSystemService(WindowManager::class.java)?.removeViewImmediate(v)
@@ -510,7 +735,6 @@ internal class StatusBarVoiceInputOverlay(
                 val key = buildNodeKey(target)
                 if (key != liveTargetKey) {
                     val cleanExisting = readCleanExistingText(target)
-                    // 複数行折り返し等で座標が微変化した場合の二重追記を防ぐ
                     liveBaseText = if (lastLiveInjectedText.isNotEmpty() && cleanExisting.endsWith(lastLiveInjectedText)) {
                         cleanExisting.removeSuffix(lastLiveInjectedText)
                     } else {
@@ -644,7 +868,7 @@ internal class StatusBarVoiceInputOverlay(
             try {
                 if (target.isPassword) return false
 
-                // 1) 標準 EditText 向け: ACTION_SET_TEXT（カーソル末尾追記）
+                // 標準 EditText 向け: ACTION_SET_TEXT（カーソル末尾追記）
                 val cleanExisting = readCleanExistingText(target)
                 val merged = if (cleanExisting.isEmpty()) text else "$cleanExisting$text"
                 val args = Bundle().apply {
@@ -655,8 +879,7 @@ internal class StatusBarVoiceInputOverlay(
                     return true
                 }
 
-                // 2) WebView (Chrome / Brave 等) や独自エディタ向けフォールバック:
-                //    フォーカス再取得 + クリップボード設定 + ACTION_PASTE
+                // WebView (Chrome / Brave 等) や独自エディタ向けフォールバック
                 target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 copyToClipboard(text)
                 target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
