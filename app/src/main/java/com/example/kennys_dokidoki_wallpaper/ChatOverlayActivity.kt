@@ -7834,7 +7834,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val voiceStateLabel = TinyAsrModelManager.buildShortStatusForChat(this)
         val entries = buildList<Pair<String, () -> Unit>> {
             add("ビジュアル設定" to { showVisualConfigDialog() })
-            add("音声入力設定（TinyASR · $voiceStateLabel）" to { TinyAsrSettingsUi.showSettingsDialog(this, fullScreen = false) })
+            add("音声入力設定（TinyASR · $voiceStateLabel）" to { TinyAsrSettingsUi.showSettingsDialog(this@ChatOverlayActivity, fullScreen = false) })
             add("チャットの結びつけ" to { showSessionSelectionDialog() })
             add("性格を選択" to {
                 if (!maybeShowTagVariantPicker(force = true)) {
