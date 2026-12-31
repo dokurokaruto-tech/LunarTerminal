@@ -52,6 +52,8 @@ internal object TinyAsrModelManager {
     private const val KEY_GEMINI_STYLE_MODEL = "chat_gemini_voice_style_model"
     private const val KEY_NOISE_FILTER_LEVEL = "tinyasr_noise_filter_level"
     private const val KEY_USE_DRIVE_PERSONALITY_RULES = "tinyasr_use_drive_personality_rules"
+    private const val KEY_QUICK_MENU_CLOUD_PROOFREAD = "tinyasr_quick_menu_cloud_proofread"
+    private const val KEY_QUICK_MENU_LIVE_STREAM_INPUT = "tinyasr_quick_menu_live_stream_input"
 
     const val DEFAULT_SILENCE_TIMEOUT_SEC = 6
     const val DEFAULT_MAX_RECORD_SEC = 60
@@ -124,7 +126,7 @@ internal object TinyAsrModelManager {
             desc = "OSノイズ抑制・100Hzハイパス・適応型ゲートで衣擦れ誤認識「はい」を防ぎます",
             minGateRms = 0.016f,
             floorMultiplier = 2.6f,
-            hangoverChunks = 12,
+            hangoverChunks = 18,
             phantomMaxActiveMs = 450L,
             phantomMaxPeakRms = 0.042f
         ),
@@ -134,7 +136,7 @@ internal object TinyAsrModelManager {
             desc = "強めのノイズゲートで衣擦れや周囲の生活音をしっかり遮断します",
             minGateRms = 0.026f,
             floorMultiplier = 3.4f,
-            hangoverChunks = 10,
+            hangoverChunks = 14,
             phantomMaxActiveMs = 650L,
             phantomMaxPeakRms = 0.060f
         );
@@ -190,7 +192,9 @@ internal object TinyAsrModelManager {
         val geminiApiKey: String = "",
         val geminiStyleModel: String = DEFAULT_GEMINI_STYLE_MODEL,
         val noiseFilterLevel: NoiseFilterLevel = NoiseFilterLevel.STANDARD,
-        val useDrivePersonalityRules: Boolean = true
+        val useDrivePersonalityRules: Boolean = true,
+        val quickMenuCloudProofread: Boolean = false,
+        val quickMenuLiveStreamInput: Boolean = true
     )
 
     val MODEL_VAD = ModelSpec(
@@ -324,7 +328,9 @@ internal object TinyAsrModelManager {
             noiseFilterLevel = NoiseFilterLevel.fromId(
                 prefs.getString(KEY_NOISE_FILTER_LEVEL, NoiseFilterLevel.STANDARD.id)
             ),
-            useDrivePersonalityRules = prefs.getBoolean(KEY_USE_DRIVE_PERSONALITY_RULES, true)
+            useDrivePersonalityRules = prefs.getBoolean(KEY_USE_DRIVE_PERSONALITY_RULES, true),
+            quickMenuCloudProofread = prefs.getBoolean(KEY_QUICK_MENU_CLOUD_PROOFREAD, false),
+            quickMenuLiveStreamInput = prefs.getBoolean(KEY_QUICK_MENU_LIVE_STREAM_INPUT, true)
         )
     }
 
@@ -351,6 +357,24 @@ internal object TinyAsrModelManager {
             .putString(KEY_GEMINI_STYLE_MODEL, settings.geminiStyleModel.trim().ifBlank { DEFAULT_GEMINI_STYLE_MODEL })
             .putString(KEY_NOISE_FILTER_LEVEL, settings.noiseFilterLevel.id)
             .putBoolean(KEY_USE_DRIVE_PERSONALITY_RULES, settings.useDrivePersonalityRules)
+            .putBoolean(KEY_QUICK_MENU_CLOUD_PROOFREAD, settings.quickMenuCloudProofread)
+            .putBoolean(KEY_QUICK_MENU_LIVE_STREAM_INPUT, settings.quickMenuLiveStreamInput)
+            .apply()
+    }
+
+    fun setQuickMenuCloudProofread(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_QUICK_MENU_CLOUD_PROOFREAD, enabled)
+            .apply()
+    }
+
+    fun setQuickMenuLiveStreamInput(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_QUICK_MENU_LIVE_STREAM_INPUT, enabled)
             .apply()
     }
 

@@ -8,11 +8,13 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -29,13 +31,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * ステータスバーのダブルタップクイックメニューから起動する、
+ * 画面端のダブルタップクイックメニューから起動する、
  * 他アプリ上でも使える一時的な TinyASR 音声入力オーバーレイ。
  *
- * - FLAG_NOT_FOCUSABLE で表示するため、背後で開いているアプリのテキスト入力欄のフォーカスを奪わない。
- * - Android 11〜15 のバックグラウンド録音ミュート回避のため、microphone 型 Foreground Service を併用する。
- * - 認識終了またはキャンセルと同時にオーバーレイを即座に破棄し、120ms 後にフォーカス復帰を確認してから入力する。
- * - 確定テキストは ACTION_SET_TEXT → WebView/特殊エディタ向け ACTION_FOCUS + ACTION_PASTE → クリップボードの順でフォールバックする。
+ * - FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL で表示するため、録音開始前・録音中を問わず
+ *   背後で開いている任意アプリの入力欄をタップしてフォーカスできる。
+ * - 「他アプリの入力欄へリアルタイム反映」がオンの場合、フォーカス中の入力欄へ
+ *   喋った内容をリアルタイムで直接流し込み、確定時にクラウドAI校正（オン時）で自然な日本語へ上書き仕上げする。
+ * - WebView 等でリアルタイム ACTION_SET_TEXT が効かない入力欄は、オーバーレイ上でリアルタイム表示し、
+ *   確定時に ACTION_FOCUS + ACTION_PASTE → クリップボードの順で確実に反映する。
  */
 internal class StatusBarVoiceInputOverlay(
     private val service: AccessibilityService,
@@ -51,13 +55,26 @@ internal class StatusBarVoiceInputOverlay(
         private const val COLOR_DONE_BG = 0xFF2563EB.toInt()
         private const val COLOR_COPY_BG = 0xFF334155.toInt()
         private const val COLOR_CANCEL_BG = 0xFF2C2C32.toInt()
+        private const val COLOR_CHIP_ON_BG = 0xFF1E3A5F.toInt()
+        private const val COLOR_CHIP_ON_TEXT = 0xFF7DD3FC.toInt()
+        private const val COLOR_CHIP_OFF_BG = 0xFF27272A.toInt()
+        private const val COLOR_CHIP_OFF_TEXT = 0xFFA1A1AA.toInt()
         private const val POST_DISMISS_INSERT_DELAY_MS = 120L
+        private const val LIVE_STREAM_THROTTLE_MS = 110L
     }
 
     private val styleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var overlayView: View? = null
     private var activeSession: VoiceInputSession? = null
     private var forceClipboardOnFinish = false
+
+    // リアルタイム入力用セッション状態
+    private var liveTargetKey: String? = null
+    private var liveBaseText: String = ""
+    private var lastLiveInjectedText: String = ""
+    private var lastWrittenFullText: String = ""
+    private var lastLiveStreamAtMs: Long = 0L
+    private var liveInjectedAny: Boolean = false
 
     fun isVisible(): Boolean = overlayView != null
 
@@ -102,9 +119,23 @@ internal class StatusBarVoiceInputOverlay(
         showRecordingPanel()
     }
 
+    private fun resetLiveStreamState() {
+        liveTargetKey = null
+        liveBaseText = ""
+        lastLiveInjectedText = ""
+        lastWrittenFullText = ""
+        lastLiveStreamAtMs = 0L
+        liveInjectedAny = false
+    }
+
     private fun showRecordingPanel() {
         val wm = service.getSystemService(WindowManager::class.java) ?: return
         forceClipboardOnFinish = false
+        resetLiveStreamState()
+
+        val initialSettings = TinyAsrModelManager.loadSettings(service)
+        var cloudProofreadEnabled = initialSettings.quickMenuCloudProofread
+        var liveStreamEnabled = initialSettings.quickMenuLiveStreamInput
 
         val dotView = View(service).apply {
             background = GradientDrawable().apply {
@@ -141,8 +172,65 @@ internal class StatusBarVoiceInputOverlay(
             addView(levelMeter)
         }
 
+        // オンオフ即切替チップ（リアルタイム入力 / クラウドAI校正）
+        fun styleChip(view: TextView, on: Boolean, textOn: String, textOff: String) {
+            view.text = if (on) textOn else textOff
+            view.setTextColor(if (on) COLOR_CHIP_ON_TEXT else COLOR_CHIP_OFF_TEXT)
+            view.background = GradientDrawable().apply {
+                setColor(if (on) COLOR_CHIP_ON_BG else COLOR_CHIP_OFF_BG)
+                cornerRadius = dpFloat(10f)
+            }
+        }
+
+        val liveChip = TextView(service).apply {
+            textSize = 11f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setPadding(dpPx(9), dpPx(4), dpPx(9), dpPx(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dpPx(6)
+            }
+            styleChip(this, liveStreamEnabled, "⚡ リアルタイム入力: ON", "⚡ リアルタイム入力: OFF")
+            setOnClickListener {
+                liveStreamEnabled = !liveStreamEnabled
+                TinyAsrModelManager.setQuickMenuLiveStreamInput(service, liveStreamEnabled)
+                styleChip(this, liveStreamEnabled, "⚡ リアルタイム入力: ON", "⚡ リアルタイム入力: OFF")
+            }
+        }
+
+        val proofreadChip = TextView(service).apply {
+            textSize = 11f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setPadding(dpPx(9), dpPx(4), dpPx(9), dpPx(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            styleChip(this, cloudProofreadEnabled, "✨ AI校正: ON", "✨ AI校正: OFF")
+            setOnClickListener {
+                cloudProofreadEnabled = !cloudProofreadEnabled
+                TinyAsrModelManager.setQuickMenuCloudProofread(service, cloudProofreadEnabled)
+                styleChip(this, cloudProofreadEnabled, "✨ AI校正: ON", "✨ AI校正: OFF")
+            }
+        }
+
+        val chipRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dpPx(8)
+            }
+            addView(liveChip)
+            addView(proofreadChip)
+        }
+
         val previewText = TextView(service).apply {
-            text = "話しかけてください…"
+            text = "入力枠をタップしたまま話しかけてください…"
             textSize = 15f
             setTextColor(COLOR_TEXT_PRIMARY)
             maxLines = 4
@@ -163,7 +251,7 @@ internal class StatusBarVoiceInputOverlay(
                 cornerRadius = dpFloat(12f)
             }
             setPadding(dpPx(8), dpPx(10), dpPx(8), dpPx(10))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dpPx(6)
             }
             setOnClickListener { cancelAndDismiss() }
@@ -172,7 +260,7 @@ internal class StatusBarVoiceInputOverlay(
         copyBtn = TextView(service).apply {
             text = "コピー"
             textSize = 12.5f
-            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextColor(Color.WHITE)
             setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
@@ -180,7 +268,7 @@ internal class StatusBarVoiceInputOverlay(
                 cornerRadius = dpFloat(12f)
             }
             setPadding(dpPx(8), dpPx(10), dpPx(8), dpPx(10))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dpPx(6)
             }
             setOnClickListener {
@@ -193,7 +281,7 @@ internal class StatusBarVoiceInputOverlay(
         }
 
         doneBtn = TextView(service).apply {
-            text = "完了して入力"
+            text = "確定して入力"
             textSize = 12.5f
             setTextColor(Color.WHITE)
             setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
@@ -229,6 +317,7 @@ internal class StatusBarVoiceInputOverlay(
             }
             setPadding(dpPx(16), dpPx(14), dpPx(16), dpPx(14))
             addView(headerRow)
+            addView(chipRow)
             addView(previewText)
             addView(btnRow)
         }
@@ -281,6 +370,19 @@ internal class StatusBarVoiceInputOverlay(
                 override fun onPartialText(text: String) {
                     if (text.isNotBlank()) {
                         previewText.text = text
+                        val currentSettings = TinyAsrModelManager.loadSettings(service)
+                        if (liveStreamEnabled &&
+                            !forceClipboardOnFinish &&
+                            currentSettings.quickMenuInsertMode == TinyAsrModelManager.QuickMenuInsertMode.DIRECT_OR_CLIPBOARD
+                        ) {
+                            val now = SystemClock.uptimeMillis()
+                            if (now - lastLiveStreamAtMs >= LIVE_STREAM_THROTTLE_MS) {
+                                lastLiveStreamAtMs = now
+                                if (tryLiveStreamIntoFocusedEditable(text)) {
+                                    statusLabel.text = "TinyASR · リアルタイム入力中"
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -295,20 +397,20 @@ internal class StatusBarVoiceInputOverlay(
                     val copyOnlyRequested = forceClipboardOnFinish
                     activeSession = null
                     if (text.isBlank()) {
+                        restoreLiveFieldIfNeeded()
                         dismissOverlayOnly()
                         Toast.makeText(service.applicationContext, "音声が認識されませんでした", Toast.LENGTH_SHORT).show()
                         return
                     }
+
                     val settings = TinyAsrModelManager.loadSettings(service)
-                    if (settings.personalityApplyToQuickMenu &&
+                    val usePersonality = settings.personalityApplyToQuickMenu &&
                         settings.personalityMode != TinyAsrModelManager.PersonalityMode.OFF
-                    ) {
+
+                    if (usePersonality) {
                         if (settings.personalityMode == TinyAsrModelManager.PersonalityMode.RULE) {
                             val styled = TinyAsrPersonalityStylist.applyRuleStyle(text, settings)
-                            dismissOverlayOnly()
-                            mainHandler.postDelayed({
-                                deliverRecognizedText(styled, forceClipboardOnly = copyOnlyRequested)
-                            }, POST_DISMISS_INSERT_DELAY_MS)
+                            finishAndDeliver(styled, copyOnlyRequested)
                         } else {
                             statusLabel.text = "TinyASR · 口調を整形中…"
                             styleScope.launch {
@@ -320,22 +422,30 @@ internal class StatusBarVoiceInputOverlay(
                                         isQuickMenu = true
                                     )
                                 }
-                                dismissOverlayOnly()
-                                mainHandler.postDelayed({
-                                    deliverRecognizedText(styled, forceClipboardOnly = copyOnlyRequested)
-                                }, POST_DISMISS_INSERT_DELAY_MS)
+                                finishAndDeliver(styled, copyOnlyRequested)
                             }
                         }
+                    } else if (cloudProofreadEnabled) {
+                        statusLabel.text = "TinyASR · クラウドAIで校正中…"
+                        styleScope.launch {
+                            val (corrected, _, _) = withContext(Dispatchers.IO) {
+                                TinyAsrPersonalityStylist.proofreadAsrText(
+                                    context = service.applicationContext,
+                                    rawText = text,
+                                    settings = settings
+                                )
+                            }
+                            val finalOut = corrected?.takeIf { it.isNotBlank() } ?: text
+                            finishAndDeliver(finalOut, copyOnlyRequested)
+                        }
                     } else {
-                        dismissOverlayOnly()
-                        mainHandler.postDelayed({
-                            deliverRecognizedText(text, forceClipboardOnly = copyOnlyRequested)
-                        }, POST_DISMISS_INSERT_DELAY_MS)
+                        finishAndDeliver(text, copyOnlyRequested)
                     }
                 }
 
                 override fun onError(message: String) {
                     activeSession = null
+                    restoreLiveFieldIfNeeded()
                     dismissOverlayOnly()
                     Toast.makeText(service.applicationContext, message, Toast.LENGTH_LONG).show()
                 }
@@ -345,20 +455,166 @@ internal class StatusBarVoiceInputOverlay(
         session.start()
     }
 
+    private fun finishAndDeliver(finalText: String, copyOnlyRequested: Boolean) {
+        val wasLiveInjected = liveInjectedAny
+        val mode = TinyAsrModelManager.loadSettings(service).quickMenuInsertMode
+
+        if (wasLiveInjected && !copyOnlyRequested && mode == TinyAsrModelManager.QuickMenuInsertMode.DIRECT_OR_CLIPBOARD) {
+            val updated = tryFinalizeLiveField(finalText)
+            dismissOverlayOnly()
+            if (updated) {
+                Toast.makeText(service.applicationContext, "音声テキストを確定しました", Toast.LENGTH_SHORT).show()
+                return
+            }
+            // 途中で入力枠からフォーカスが外れていた場合は通常配送へフォールバック
+            mainHandler.postDelayed({
+                deliverRecognizedText(finalText, forceClipboardOnly = false)
+            }, POST_DISMISS_INSERT_DELAY_MS)
+            return
+        }
+
+        if (wasLiveInjected && copyOnlyRequested) {
+            // 「コピー」を押した場合はリアルタイム反映分を元に戻してからクリップボードへコピー
+            restoreLiveFieldIfNeeded()
+        }
+
+        dismissOverlayOnly()
+        mainHandler.postDelayed({
+            deliverRecognizedText(finalText, forceClipboardOnly = copyOnlyRequested)
+        }, POST_DISMISS_INSERT_DELAY_MS)
+    }
+
     private fun cancelAndDismiss() {
         forceClipboardOnFinish = false
         activeSession?.cancel()
         activeSession = null
+        restoreLiveFieldIfNeeded()
         dismissOverlayOnly()
     }
 
     private fun dismissOverlayOnly() {
         val v = overlayView ?: return
         overlayView = null
+        resetLiveStreamState()
         runCatching {
             service.getSystemService(WindowManager::class.java)?.removeViewImmediate(v)
         }
         mainHandler.post { onStateChanged() }
+    }
+
+    private fun tryLiveStreamIntoFocusedEditable(partialText: String): Boolean {
+        return runCatching {
+            val target = findFocusedEditableNode() ?: return false
+            try {
+                if (target.isPassword) return false
+                val key = buildNodeKey(target)
+                if (key != liveTargetKey) {
+                    val cleanExisting = readCleanExistingText(target)
+                    // 複数行折り返し等で座標が微変化した場合の二重追記を防ぐ
+                    liveBaseText = if (lastLiveInjectedText.isNotEmpty() && cleanExisting.endsWith(lastLiveInjectedText)) {
+                        cleanExisting.removeSuffix(lastLiveInjectedText)
+                    } else {
+                        cleanExisting
+                    }
+                    liveTargetKey = key
+                }
+
+                val merged = if (liveBaseText.isEmpty()) partialText else "$liveBaseText$partialText"
+                if (merged == lastWrittenFullText) {
+                    return true
+                }
+
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged)
+                }
+                if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    moveCursorToEnd(target, merged.length)
+                    liveInjectedAny = true
+                    lastLiveInjectedText = partialText
+                    lastWrittenFullText = merged
+                    return true
+                }
+                false
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { target.recycle() }
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun tryFinalizeLiveField(finalText: String): Boolean {
+        return runCatching {
+            val target = findFocusedEditableNode() ?: return false
+            try {
+                if (target.isPassword) return false
+                val merged = if (liveBaseText.isEmpty()) finalText else "$liveBaseText$finalText"
+                if (merged == lastWrittenFullText) {
+                    moveCursorToEnd(target, merged.length)
+                    return true
+                }
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged)
+                }
+                if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    moveCursorToEnd(target, merged.length)
+                    lastWrittenFullText = merged
+                    lastLiveInjectedText = finalText
+                    return true
+                }
+                false
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { target.recycle() }
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun restoreLiveFieldIfNeeded() {
+        if (!liveInjectedAny) return
+        val baseToRestore = liveBaseText
+        runCatching {
+            val target = findFocusedEditableNode() ?: return
+            try {
+                if (target.isPassword) return
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, baseToRestore)
+                }
+                if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    moveCursorToEnd(target, baseToRestore.length)
+                }
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { target.recycle() }
+            }
+        }
+    }
+
+    private fun buildNodeKey(node: AccessibilityNodeInfo): String {
+        val rect = Rect()
+        runCatching { node.getBoundsInScreen(rect) }
+        val resName = node.viewIdResourceName.orEmpty()
+        val cls = node.className?.toString().orEmpty()
+        return "${node.windowId}|$resName|$cls|${rect.left},${rect.top}"
+    }
+
+    private fun readCleanExistingText(node: AccessibilityNodeInfo): String {
+        val existing = node.text?.toString().orEmpty()
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString().orEmpty()
+        } else {
+            ""
+        }
+        return if (existing == hint) "" else existing
+    }
+
+    private fun moveCursorToEnd(node: AccessibilityNodeInfo, length: Int) {
+        runCatching {
+            val selArgs = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, length)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, length)
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+        }
     }
 
     private fun deliverRecognizedText(text: String, forceClipboardOnly: Boolean = false) {
@@ -389,18 +645,13 @@ internal class StatusBarVoiceInputOverlay(
                 if (target.isPassword) return false
 
                 // 1) 標準 EditText 向け: ACTION_SET_TEXT（カーソル末尾追記）
-                val existing = target.text?.toString().orEmpty()
-                val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    target.hintText?.toString().orEmpty()
-                } else {
-                    ""
-                }
-                val cleanExisting = if (existing == hint) "" else existing
+                val cleanExisting = readCleanExistingText(target)
                 val merged = if (cleanExisting.isEmpty()) text else "$cleanExisting$text"
                 val args = Bundle().apply {
                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged)
                 }
                 if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    moveCursorToEnd(target, merged.length)
                     return true
                 }
 

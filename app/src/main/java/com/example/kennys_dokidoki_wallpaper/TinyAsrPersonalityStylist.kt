@@ -524,6 +524,102 @@ internal object TinyAsrPersonalityStylist {
     }
 
     /**
+     * クイックメニュー音声入力向け：話し手の口調や意味は変えずに、
+     * 音声認識特有の同音異義語誤変換・不自然な漢字・余計な記号だけをクラウド AI で自然校正する。
+     * OpenRouter または Gemini API のみ使用（xAI は一切使用しない）。
+     */
+    suspend fun proofreadAsrText(
+        context: Context,
+        rawText: String,
+        settings: TinyAsrModelManager.Settings
+    ): Triple<String?, String, String?> = withContext(Dispatchers.IO) {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return@withContext Triple("", "空テキスト", null)
+
+        val effective = resolveEffectiveSettings(context, settings)
+        val systemPrompt = buildString {
+            appendLine("あなたは日本語音声認識（ASR）の誤変換校正アシスタントです。")
+            appendLine("以下の厳格なルールに従って、入力された音声認識テキストを自然な日本語に校正してください。")
+            appendLine("- 話し手の意味、口調、語尾、ニュアンスは絶対に変えない。")
+            appendLine("- 同音異義語の誤変換（例：「書きくう」「書き置く」「かき空」→「柿食う」）、不自然な漢字・ひらがな、重複や不要な記号（例：「。 .」）だけを文脈から自然に修正する。")
+            appendLine("- 勝手な補足、要約、絵文字やハートマークの追加は一切しない。")
+            appendLine("- 説明・前置き・引用符は付けず、校正後の文章だけをそのまま出力する。")
+        }.trim()
+
+        val providersToTry: List<String> = when (effective.personalityAiProvider) {
+            TinyAsrModelManager.AiRewriteProvider.OPENROUTER_FIRST -> listOf("OPENROUTER", "GEMINI")
+            TinyAsrModelManager.AiRewriteProvider.GEMINI_FIRST -> listOf("GEMINI", "OPENROUTER")
+            TinyAsrModelManager.AiRewriteProvider.OPENROUTER_ONLY -> listOf("OPENROUTER")
+            TinyAsrModelManager.AiRewriteProvider.GEMINI_ONLY -> listOf("GEMINI")
+        }
+
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        var lastError: String? = null
+
+        for (provider in providersToTry) {
+            try {
+                if (provider == "OPENROUTER") {
+                    val apiKey = OpenRouterManager.getActiveApiKey(context)
+                    if (!apiKey.isNullOrBlank()) {
+                        val modelName = prefs.getString("chat_openrouter_model", DEFAULT_OPENROUTER_MODEL)
+                            ?.takeIf { it.isNotBlank() } ?: DEFAULT_OPENROUTER_MODEL
+                        val out = withTimeoutOrNull(AI_TIMEOUT_MS.toLong()) {
+                            callOpenRouter(
+                                apiKey = apiKey,
+                                modelName = modelName,
+                                systemPrompt = systemPrompt,
+                                fewShots = emptyList(),
+                                userPayload = trimmed,
+                                temperature = 0.15,
+                                maxTokens = 320
+                            )
+                        }
+                        if (!out.isNullOrBlank()) {
+                            runCatching { OpenRouterManager.countFreeUsage(context, apiKey, modelName) }
+                            val shortModel = modelName.substringAfterLast("/").substringBefore(":")
+                            return@withContext Triple(cleanAiOutput(out), "OpenRouter ($shortModel)", null)
+                        }
+                    } else {
+                        lastError = "OpenRouter API キー未設定"
+                    }
+                } else if (provider == "GEMINI") {
+                    val geminiKey = effective.geminiApiKey.trim()
+                    if (geminiKey.isNotEmpty()) {
+                        val modelName = effective.geminiStyleModel.trim()
+                            .removePrefix("models/")
+                            .ifBlank { TinyAsrModelManager.DEFAULT_GEMINI_STYLE_MODEL }
+                        val out = withTimeoutOrNull(AI_TIMEOUT_MS.toLong()) {
+                            callGemini(
+                                apiKey = geminiKey,
+                                modelName = modelName,
+                                systemPrompt = systemPrompt,
+                                fewShots = emptyList(),
+                                userPayload = trimmed,
+                                temperature = 0.15,
+                                maxTokens = 320
+                            )
+                        }
+                        if (!out.isNullOrBlank()) {
+                            return@withContext Triple(cleanAiOutput(out), "Gemini ($modelName)", null)
+                        }
+                    } else {
+                        lastError = "Gemini API キー未設定"
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "AI proofread failed via $provider", e)
+                lastError = "$provider: ${e.message ?: "接続エラー"}"
+            }
+        }
+
+        Triple(
+            null,
+            "未接続",
+            lastError ?: "OpenRouter または Gemini API キーを設定してください"
+        )
+    }
+
+    /**
      * 見比べ用：原文 / 軽量ルール版 / AI リライト版 をまとめて生成する。
      */
     suspend fun generateComparison(

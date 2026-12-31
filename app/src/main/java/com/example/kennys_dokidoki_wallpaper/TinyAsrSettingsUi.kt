@@ -471,7 +471,7 @@ internal object TinyAsrSettingsUi {
         insertModeRow = AppleMusicSettingsUi.actionRow(
             context = context,
             title = "クイックメニューからの入力方式",
-            subtitle = "通知バー2回タップの音声入力で確定した文字の扱い",
+            subtitle = "画面端ダブルタップの音声入力で確定した文字の扱い",
             trailingValue = draft.quickMenuInsertMode.label
         ) {
             val modes = TinyAsrModelManager.QuickMenuInsertMode.entries
@@ -482,7 +482,29 @@ internal object TinyAsrSettingsUi {
                 updateTrailingText(insertModeRow, draft.quickMenuInsertMode.label)
             }
         }
-        AppleMusicSettingsUi.addCardRow(context, settingsGroup, insertModeRow, showDivider = false)
+        AppleMusicSettingsUi.addCardRow(context, settingsGroup, insertModeRow, showDivider = true)
+
+        // 他アプリの入力欄へのリアルタイム反映
+        val (liveStreamRow, _) = AppleMusicSettingsUi.toggleRow(
+            context = context,
+            title = "他アプリの入力欄へリアルタイム反映",
+            subtitle = "録音中（または開始前）に入力枠をタップすると、喋った文字をリアルタイムで流し込みます",
+            checked = draft.quickMenuLiveStreamInput
+        ) { checked ->
+            draft = draft.copy(quickMenuLiveStreamInput = checked)
+        }
+        AppleMusicSettingsUi.addCardRow(context, settingsGroup, liveStreamRow, showDivider = true)
+
+        // クイックメニュー向け クラウドAI自動誤字校正モード
+        val (cloudProofreadRow, _) = AppleMusicSettingsUi.toggleRow(
+            context = context,
+            title = "クラウドAIで誤字・同音異義語を自動校正",
+            subtitle = "クイックメニュー確定時、口調は変えずに漢字誤変換や句読点だけをクラウドAIで自然補正します",
+            checked = draft.quickMenuCloudProofread
+        ) { checked ->
+            draft = draft.copy(quickMenuCloudProofread = checked)
+        }
+        AppleMusicSettingsUi.addCardRow(context, settingsGroup, cloudProofreadRow, showDivider = false)
         rootContainer.addView(settingsGroup)
 
         // コンテキスト強調ワード

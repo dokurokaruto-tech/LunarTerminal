@@ -58,8 +58,13 @@ internal class VoiceInputSession(
         private const val CHUNK_SAMPLES = 800 // 50ms（ゲート応答性と200msプリロール精度を両立）
         private const val CHUNK_DURATION_MS = 50L
         private const val PCM_QUEUE_CAPACITY = 160 // 最大 約8秒分のバッファ余裕
-        private const val PRE_ROLL_CHUNKS = 4 // 約200ms分の語頭保護プリロール
-        private const val CALIBRATION_CHUNKS = 3 // 最初の150msで環境音ベースラインを計測
+        private const val PRE_ROLL_CHUNKS = 5 // 約250ms分の語頭保護プリロール
+        private const val CALIBRATION_CHUNKS = 2 // 最初の100msで環境音ベースラインを計測
+        private val DUP_JA_PERIOD_DOT_REGEX = Regex("([。、！？…])\\s*\\.(?!\\.)")
+        private val STRAY_JA_DOT_REGEX = Regex("(?<=[\\u3040-\\u30FF\\u4E00-\\u9FFFー])\\.(?![A-Za-z0-9.])")
+        private val MULTI_JA_PERIOD_REGEX = Regex("。{2,}")
+        private val MULTI_JA_COMMA_REGEX = Regex("、{2,}")
+        private val LEADING_STRAY_PUNCT_REGEX = Regex("^[\\s。、]+|^(?:\\.(?!\\.))\\s*")
         private const val HPF_ALPHA = 0.9622f // 100Hz 1次ハイパスフィルタ係数 (fs = 16kHz)
         private const val SPEECH_RMS_THRESHOLD = 0.012f
         private const val EOU_PROB_THRESHOLD = 0.78
@@ -703,7 +708,22 @@ internal class VoiceInputSession(
         if (partialTail.isNotEmpty()) {
             appendTokenSmart(sb, partialTail)
         }
-        return sb.toString().trim()
+        return cleanJapaneseAsrPunctuation(sb.toString())
+    }
+
+    /**
+     * TinyASR の日本語出力に混入する不要な半角ピリオド（「。 .」「。 .」や日本語直後の孤立ドット）を除去する。
+     * 小数点 (3.14)・ドメイン (example.com)・三点リーダー (...) は保護する。
+     */
+    private fun cleanJapaneseAsrPunctuation(raw: String): String {
+        if (raw.isEmpty()) return ""
+        var s = raw.trim()
+        s = DUP_JA_PERIOD_DOT_REGEX.replace(s, "$1")
+        s = STRAY_JA_DOT_REGEX.replace(s, "")
+        s = MULTI_JA_PERIOD_REGEX.replace(s, "。")
+        s = MULTI_JA_COMMA_REGEX.replace(s, "、")
+        s = LEADING_STRAY_PUNCT_REGEX.replace(s, "")
+        return s.trim()
     }
 
     /**
