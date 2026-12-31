@@ -26,8 +26,8 @@ class KennysApplication : Application() {
         ChatRealtimeCloudSync.installGlobalSettingsObserver(this)
         OriginalImageMemoryCache.initialize(this)
         ImageMemoryGovernor.start(this)
-        // ストリーム再生用の一時キャッシュはアプリ起動ごとに必ず破棄する
-        MusicOnlineSearchService.clearEphemeralCache(this)
+        // ストリーム再生用の一時キャッシュ破棄は起動描画をブロックしないよう裏スレッドで実行
+        Thread({ runCatching { MusicOnlineSearchService.clearEphemeralCache(this@KennysApplication) } }, "LunarStartupCleanup").start()
         // 共有ストレージに保存された Drive 接続・保存先設定があれば再インストール後も自動復元する
         runCatching { PersistentSyncConfigStore.restoreIfNeeded(this) }
         // Drive 認証キャッシュが期限切れ／残り僅かな場合のみ裏で1回プリウォームする
@@ -45,6 +45,7 @@ class KennysApplication : Application() {
         ImageMemoryGovernor.onTrimMemory(this, level)
         MusicPlayerController.onTrimMemory(level)
         ShutterAssetResolver.onTrimMemory(level)
+        TinyAsrEngine.onTrimMemory(level)
     }
 
     override fun onLowMemory() {
@@ -52,5 +53,6 @@ class KennysApplication : Application() {
         ImageMemoryGovernor.onLowMemory(this)
         MusicPlayerController.onLowMemory()
         ShutterAssetResolver.onLowMemory()
+        TinyAsrEngine.unloadNow()
     }
 }

@@ -76,14 +76,23 @@ jobs:
           echo "apk_name=LunarTerminal-v${VERSION_NAME}-b${VERSION_CODE}.apk" >> "$GITHUB_OUTPUT"
           echo "Detected version: v${VERSION_NAME} (build ${VERSION_CODE})"
 
+      - name: Cache TinyASR Prebuilt JNI .so (arm64-v8a)
+        id: cache-tinyasr-so
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so
+          key: tinyasr-so-arm64-v2-${{ hashFiles('app/src/main/tinyasr_jni.c') }}
+
       - name: Cache TinyASR Rust Static Library (arm64-v8a)
         id: cache-tinyasr
+        if: steps.cache-tinyasr-so.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: /tmp/tinyasr-prebuilt
           key: tinyasr-arm64-v8a-v1
 
       - name: Build TinyASR Native Library (arm64-v8a)
+        if: steps.cache-tinyasr-so.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -142,7 +151,7 @@ jobs:
         run: |
           set -o pipefail
           chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon 2>&1 | tee gradle_build.log
+          ./gradlew assembleDebug 2>&1 | tee gradle_build.log
 
       - name: Prepare APK file
         run: |

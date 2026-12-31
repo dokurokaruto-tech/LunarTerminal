@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.kennys_dokidoki_wallpaper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 378
-        versionName = "1.0.377"
+        versionCode = 379
+        versionName = "1.0.378"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -31,6 +31,8 @@ android {
     androidResources {
         // 容量節約のため喜多郁代のアセットフォルダをAPKから除外
         ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:kita"
+        // 未使用の海外言語ライブラリリソースを除外してビルド時間とAPK容量を削減
+        localeFilters += listOf("ja", "en")
     }
 
     signingConfigs {
