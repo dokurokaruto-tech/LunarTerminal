@@ -86,10 +86,15 @@ internal object TinyAsrSettingsUi {
         lateinit var personalityModeRow: LinearLayout
         lateinit var ruleReplInput: android.widget.EditText
         lateinit var aiPromptInput: android.widget.EditText
+        lateinit var geminiKeyInput: android.widget.EditText
+        lateinit var geminiModelInput: android.widget.EditText
 
         fun currentDraftWithEdits(): TinyAsrModelManager.Settings = draft.copy(
             personalityRuleReplacements = ruleReplInput.text?.toString().orEmpty().trim(),
-            personalityAiPrompt = aiPromptInput.text?.toString().orEmpty().trim()
+            personalityAiPrompt = aiPromptInput.text?.toString().orEmpty().trim(),
+            geminiApiKey = geminiKeyInput.text?.toString().orEmpty().trim(),
+            geminiStyleModel = geminiModelInput.text?.toString().orEmpty().trim()
+                .ifBlank { TinyAsrModelManager.DEFAULT_GEMINI_STYLE_MODEL }
         )
 
         lateinit var testBtn: TextView
@@ -247,6 +252,23 @@ internal object TinyAsrSettingsUi {
         }
         AppleMusicSettingsUi.addCardRow(context, personalityGroup, personalityModeRow, showDivider = true)
 
+        lateinit var aiProviderRow: LinearLayout
+        aiProviderRow = AppleMusicSettingsUi.actionRow(
+            context = context,
+            title = "AI リライトの使用先（xAI 不使用）",
+            subtitle = "OpenRouter または Gemini API のみ使用します",
+            trailingValue = draft.personalityAiProvider.label
+        ) {
+            val providers = TinyAsrModelManager.AiRewriteProvider.entries
+            val labels = providers.map { it.label }.toTypedArray()
+            val curIdx = providers.indexOf(draft.personalityAiProvider).coerceAtLeast(0)
+            AppleMusicSettingsUi.showChoicePopup(context, "AI リライトの使用先", labels, curIdx) { idx ->
+                draft = draft.copy(personalityAiProvider = providers[idx])
+                updateTrailingText(aiProviderRow, draft.personalityAiProvider.label)
+            }
+        }
+        AppleMusicSettingsUi.addCardRow(context, personalityGroup, aiProviderRow, showDivider = true)
+
         val (quickMenuStyleRow, _) = AppleMusicSettingsUi.toggleRow(
             context = context,
             title = "クイックメニュー（他アプリ入力）にも適用",
@@ -286,7 +308,7 @@ internal object TinyAsrSettingsUi {
         }
         rootContainer.addView(ruleReplInput)
 
-        rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "AI リライト用スタイル指示（既存チャットAI流用）", topMarginDp = 12))
+        rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "AI リライト用スタイル指示（OpenRouter / Gemini）", topMarginDp = 12))
         aiPromptInput = AppleMusicSettingsUi.inputField(
             context = context,
             hint = "例: 意味は変えず可愛い口調にして、自然な位置に♡を1〜2個添えて",
@@ -297,6 +319,26 @@ internal object TinyAsrSettingsUi {
             minLines = 2
         }
         rootContainer.addView(aiPromptInput)
+
+        rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "Gemini API キー（Google AI Studio・任意）", topMarginDp = 12))
+        geminiKeyInput = AppleMusicSettingsUi.inputField(
+            context = context,
+            hint = "AIza...（設定済みのキーは自動で引き継がれます）",
+            initialText = draft.geminiApiKey,
+            singleLine = true,
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        )
+        rootContainer.addView(geminiKeyInput)
+
+        rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "Gemini リライト用モデル名", topMarginDp = 10))
+        geminiModelInput = AppleMusicSettingsUi.inputField(
+            context = context,
+            hint = "例: gemini-2.5-flash-lite",
+            initialText = draft.geminiStyleModel,
+            singleLine = true,
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        )
+        rootContainer.addView(geminiModelInput)
 
         // 認識・挙動設定
         rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "認識・動作設定"))

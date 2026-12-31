@@ -47,6 +47,9 @@ internal object TinyAsrModelManager {
     private const val KEY_PERSONALITY_RULE_ENDING = "tinyasr_personality_rule_ending"
     private const val KEY_PERSONALITY_RULE_REPLACEMENTS = "tinyasr_personality_rule_replacements"
     private const val KEY_PERSONALITY_AI_PROMPT = "tinyasr_personality_ai_prompt"
+    private const val KEY_PERSONALITY_AI_PROVIDER = "tinyasr_personality_ai_provider"
+    private const val KEY_GEMINI_API_KEY = "chat_gemini_voice_api_key"
+    private const val KEY_GEMINI_STYLE_MODEL = "chat_gemini_voice_style_model"
 
     const val DEFAULT_SILENCE_TIMEOUT_SEC = 6
     const val DEFAULT_MAX_RECORD_SEC = 60
@@ -55,6 +58,7 @@ internal object TinyAsrModelManager {
     const val DEFAULT_PERSONALITY_RULE_ENDING = "♡"
     const val DEFAULT_PERSONALITY_RULE_REPLACEMENTS = "だよ→なの, だね→だね♡, かな→かな？, ありがとう→ありがとう♡"
     const val DEFAULT_PERSONALITY_AI_PROMPT = "意味や情報は変えず、自然で可愛らしい柔らかい口調に整えて、自然な位置にハート（♡）を1〜2個添えて。変換後の文章だけを出力すること。"
+    const val DEFAULT_GEMINI_STYLE_MODEL = "gemini-2.5-flash-lite"
 
     enum class ModelKind {
         LANGUAGE,
@@ -92,6 +96,18 @@ internal object TinyAsrModelManager {
         }
     }
 
+    enum class AiRewriteProvider(val id: String, val label: String) {
+        OPENROUTER_FIRST("openrouter_first", "OpenRouter 優先（失敗時 Gemini）"),
+        GEMINI_FIRST("gemini_first", "Gemini API 優先（失敗時 OpenRouter）"),
+        OPENROUTER_ONLY("openrouter_only", "OpenRouter のみ"),
+        GEMINI_ONLY("gemini_only", "Gemini API のみ");
+
+        companion object {
+            fun fromId(id: String?): AiRewriteProvider =
+                entries.firstOrNull { it.id == id } ?: OPENROUTER_FIRST
+        }
+    }
+
     data class ModelSpec(
         val id: String,
         val displayName: String,
@@ -120,7 +136,10 @@ internal object TinyAsrModelManager {
         val personalityApplyToQuickMenu: Boolean = false,
         val personalityRuleEnding: String = DEFAULT_PERSONALITY_RULE_ENDING,
         val personalityRuleReplacements: String = DEFAULT_PERSONALITY_RULE_REPLACEMENTS,
-        val personalityAiPrompt: String = DEFAULT_PERSONALITY_AI_PROMPT
+        val personalityAiPrompt: String = DEFAULT_PERSONALITY_AI_PROMPT,
+        val personalityAiProvider: AiRewriteProvider = AiRewriteProvider.OPENROUTER_FIRST,
+        val geminiApiKey: String = "",
+        val geminiStyleModel: String = DEFAULT_GEMINI_STYLE_MODEL
     )
 
     val MODEL_VAD = ModelSpec(
@@ -244,7 +263,13 @@ internal object TinyAsrModelManager {
             personalityApplyToQuickMenu = prefs.getBoolean(KEY_PERSONALITY_APPLY_QUICK_MENU, false),
             personalityRuleEnding = prefs.getString(KEY_PERSONALITY_RULE_ENDING, DEFAULT_PERSONALITY_RULE_ENDING).orEmpty(),
             personalityRuleReplacements = prefs.getString(KEY_PERSONALITY_RULE_REPLACEMENTS, DEFAULT_PERSONALITY_RULE_REPLACEMENTS).orEmpty(),
-            personalityAiPrompt = prefs.getString(KEY_PERSONALITY_AI_PROMPT, DEFAULT_PERSONALITY_AI_PROMPT).orEmpty()
+            personalityAiPrompt = prefs.getString(KEY_PERSONALITY_AI_PROMPT, DEFAULT_PERSONALITY_AI_PROMPT).orEmpty(),
+            personalityAiProvider = AiRewriteProvider.fromId(
+                prefs.getString(KEY_PERSONALITY_AI_PROVIDER, AiRewriteProvider.OPENROUTER_FIRST.id)
+            ),
+            geminiApiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim(),
+            geminiStyleModel = prefs.getString(KEY_GEMINI_STYLE_MODEL, DEFAULT_GEMINI_STYLE_MODEL)
+                .orEmpty().trim().ifBlank { DEFAULT_GEMINI_STYLE_MODEL }
         )
     }
 
@@ -266,6 +291,9 @@ internal object TinyAsrModelManager {
             .putString(KEY_PERSONALITY_RULE_ENDING, settings.personalityRuleEnding.trim())
             .putString(KEY_PERSONALITY_RULE_REPLACEMENTS, settings.personalityRuleReplacements.trim())
             .putString(KEY_PERSONALITY_AI_PROMPT, settings.personalityAiPrompt.trim())
+            .putString(KEY_PERSONALITY_AI_PROVIDER, settings.personalityAiProvider.id)
+            .putString(KEY_GEMINI_API_KEY, settings.geminiApiKey.trim())
+            .putString(KEY_GEMINI_STYLE_MODEL, settings.geminiStyleModel.trim().ifBlank { DEFAULT_GEMINI_STYLE_MODEL })
             .apply()
     }
 

@@ -10,11 +10,12 @@ import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 /**
  * TinyASR の認識結果に対して「語尾・絵文字・口調」の後処理を行うハイブリッドスタイリスト。
  * - 軽量ルール変換（完全オフライン・0ms）
- * - AI リライト（既存の OpenRouter / xAI / ローカル LLM を流用、新規 API キー不要）
+ * - AI リライト（OpenRouter / Gemini API のみ使用。xAI は一切使用しない）
  * - 両方を並べて比較する見比べモード
  */
 internal object TinyAsrPersonalityStylist {
@@ -60,7 +61,7 @@ internal object TinyAsrPersonalityStylist {
             }
         }
 
-        // 2) 複文（句点・読点区切り）の中間の語尾にも適用
+        // 2) 複文（句点区切り）の中間の語尾にも適用
         for ((from, to) in sortedPairs) {
             if (from.isNotEmpty()) {
                 body = body.replace("$from。", "$to。")
@@ -98,7 +99,7 @@ internal object TinyAsrPersonalityStylist {
     }
 
     /**
-     * 既存のチャット用 AI 設定（OpenRouter / xAI / ローカル LLM）を流用して自然リライトする。
+     * OpenRouter または Gemini API を使って自然リライトする（xAI は一切使用しない）。
      */
     suspend fun applyAiRewrite(
         context: Context,
@@ -118,15 +119,16 @@ internal object TinyAsrPersonalityStylist {
             append("スタイル指示: ").append(stylePrompt)
         }
 
-        val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-        val preferred = prefs.getString("tag_ai_provider", "OPENROUTER") ?: "OPENROUTER"
-        val providersToTry = if (preferred == "XAI") {
-            listOf("XAI", "OPENROUTER")
-        } else {
-            listOf("OPENROUTER", "XAI")
+        val providersToTry: List<String> = when (settings.personalityAiProvider) {
+            TinyAsrModelManager.AiRewriteProvider.OPENROUTER_FIRST -> listOf("OPENROUTER", "GEMINI")
+            TinyAsrModelManager.AiRewriteProvider.GEMINI_FIRST -> listOf("GEMINI", "OPENROUTER")
+            TinyAsrModelManager.AiRewriteProvider.OPENROUTER_ONLY -> listOf("OPENROUTER")
+            TinyAsrModelManager.AiRewriteProvider.GEMINI_ONLY -> listOf("GEMINI")
         }
 
+        val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
         var lastError: String? = null
+
         for (provider in providersToTry) {
             try {
                 if (provider == "OPENROUTER") {
@@ -134,37 +136,37 @@ internal object TinyAsrPersonalityStylist {
                     if (!apiKey.isNullOrBlank()) {
                         val modelName = prefs.getString("chat_openrouter_model", DEFAULT_OPENROUTER_MODEL)
                             ?.takeIf { it.isNotBlank() } ?: DEFAULT_OPENROUTER_MODEL
-                        val out = callChatCompletion(
-                            endpoint = "https://openrouter.ai/api/v1/chat/completions",
+                        val out = callOpenRouter(
                             apiKey = apiKey,
                             modelName = modelName,
                             systemPrompt = systemPrompt,
-                            userText = trimmed,
-                            extraHeaders = mapOf(
-                                "HTTP-Referer" to "https://github.com/dokurokaruto-tech/LunarTerminal",
-                                "X-Title" to "LunarTerminal"
-                            )
+                            userText = trimmed
                         )
                         if (!out.isNullOrBlank()) {
                             runCatching { OpenRouterManager.countFreeUsage(context, apiKey, modelName) }
                             val shortModel = modelName.substringAfterLast("/").substringBefore(":")
                             return@withContext Triple(cleanAiOutput(out), "OpenRouter ($shortModel)", null)
                         }
+                    } else {
+                        lastError = "OpenRouter API キー未設定"
                     }
-                } else if (provider == "XAI") {
-                    var xaiKey = prefs.getString("xai_api_key", "")?.trim().orEmpty()
-                    if (xaiKey.isNotEmpty()) {
-                        if (!xaiKey.startsWith("xai-")) xaiKey = "xai-$xaiKey"
-                        val out = callChatCompletion(
-                            endpoint = "https://api.x.ai/v1/chat/completions",
-                            apiKey = xaiKey,
-                            modelName = "grok-4-1-fast-non-reasoning",
+                } else if (provider == "GEMINI") {
+                    val geminiKey = settings.geminiApiKey.trim()
+                    if (geminiKey.isNotEmpty()) {
+                        val modelName = settings.geminiStyleModel.trim()
+                            .removePrefix("models/")
+                            .ifBlank { TinyAsrModelManager.DEFAULT_GEMINI_STYLE_MODEL }
+                        val out = callGemini(
+                            apiKey = geminiKey,
+                            modelName = modelName,
                             systemPrompt = systemPrompt,
                             userText = trimmed
                         )
                         if (!out.isNullOrBlank()) {
-                            return@withContext Triple(cleanAiOutput(out), "xAI Grok", null)
+                            return@withContext Triple(cleanAiOutput(out), "Gemini ($modelName)", null)
                         }
+                    } else {
+                        lastError = "Gemini API キー未設定"
                     }
                 }
             } catch (e: Exception) {
@@ -197,7 +199,7 @@ internal object TinyAsrPersonalityStylist {
         Triple(
             null,
             "未接続",
-            lastError ?: "OpenRouter / xAI の API キーまたはロード済みローカル LLM が見つかりませんでした"
+            lastError ?: "OpenRouter または Gemini API キーを設定してください"
         )
     }
 
@@ -248,21 +250,18 @@ internal object TinyAsrPersonalityStylist {
         }
     }
 
-    private fun callChatCompletion(
-        endpoint: String,
+    private fun callOpenRouter(
         apiKey: String,
         modelName: String,
         systemPrompt: String,
-        userText: String,
-        extraHeaders: Map<String, String> = emptyMap()
+        userText: String
     ): String? {
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+        val conn = (URL("https://openrouter.ai/api/v1/chat/completions").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("Content-Type", "application/json")
-            for ((k, v) in extraHeaders) {
-                setRequestProperty(k, v)
-            }
+            setRequestProperty("HTTP-Referer", "https://github.com/dokurokaruto-tech/LunarTerminal")
+            setRequestProperty("X-Title", "LunarTerminal")
             connectTimeout = AI_TIMEOUT_MS
             readTimeout = AI_TIMEOUT_MS
             doOutput = true
@@ -289,6 +288,69 @@ internal object TinyAsrPersonalityStylist {
             val choices = JSONObject(resp).optJSONArray("choices") ?: return null
             if (choices.length() == 0) return null
             choices.getJSONObject(0).optJSONObject("message")?.optString("content")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun callGemini(
+        apiKey: String,
+        modelName: String,
+        systemPrompt: String,
+        userText: String
+    ): String? {
+        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+        val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$encodedKey"
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json")
+            connectTimeout = AI_TIMEOUT_MS
+            readTimeout = AI_TIMEOUT_MS
+            doOutput = true
+        }
+        return try {
+            val body = JSONObject().apply {
+                put(
+                    "systemInstruction",
+                    JSONObject().apply {
+                        put("parts", JSONArray().apply { put(JSONObject().apply { put("text", systemPrompt) }) })
+                    }
+                )
+                put(
+                    "contents",
+                    JSONArray().apply {
+                        put(
+                            JSONObject().apply {
+                                put("role", "user")
+                                put("parts", JSONArray().apply { put(JSONObject().apply { put("text", userText) }) })
+                            }
+                        )
+                    }
+                )
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        put("temperature", 0.5)
+                        put("maxOutputTokens", 256)
+                    }
+                )
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().take(180)
+                throw IllegalStateException("HTTP $code $err".trim())
+            }
+            val resp = conn.inputStream.bufferedReader().use { it.readText() }
+            val candidates = JSONObject(resp).optJSONArray("candidates") ?: return null
+            if (candidates.length() == 0) return null
+            val parts = candidates.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts") ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val t = parts.getJSONObject(i).optString("text", "")
+                if (t.isNotEmpty()) sb.append(t)
+            }
+            sb.toString().takeIf { it.isNotBlank() }
         } finally {
             conn.disconnect()
         }
