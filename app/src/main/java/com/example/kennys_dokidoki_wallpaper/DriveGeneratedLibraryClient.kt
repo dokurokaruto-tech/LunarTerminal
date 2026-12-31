@@ -168,15 +168,15 @@ object DriveGeneratedLibraryClient {
             "'$safeFolder' in parents and trashed = false and mimeType contains 'image/'",
             "UTF-8"
         )
-        val fields = URLEncoder.encode("files(id,thumbnailLink)", "UTF-8")
+        val firstFields = URLEncoder.encode("nextPageToken,files(id,thumbnailLink)", "UTF-8")
         val orderBy = URLEncoder.encode("createdTime desc", "UTF-8")
-        val url = "https://www.googleapis.com/drive/v3/files?q=$q&fields=$fields&orderBy=$orderBy&pageSize=1000"
-        val json = getDriveJson(accessToken, url)
-        val files = json.optJSONArray("files") ?: return 0 to null
-        val count = files.length()
+        val firstUrl = "https://www.googleapis.com/drive/v3/files?q=$q&fields=$firstFields&orderBy=$orderBy&pageSize=1000"
+        val firstJson = getDriveJson(accessToken, firstUrl)
+        val firstFiles = firstJson.optJSONArray("files") ?: return 0 to null
+        var totalCount = firstFiles.length()
         var thumb: String? = null
-        for (i in 0 until count) {
-            val obj = files.optJSONObject(i) ?: continue
+        for (i in 0 until firstFiles.length()) {
+            val obj = firstFiles.optJSONObject(i) ?: continue
             val rawThumb = obj.optString("thumbnailLink", "").trim()
             if (rawThumb.isNotEmpty()) {
                 val fileId = obj.optString("id", "").trim()
@@ -184,7 +184,21 @@ object DriveGeneratedLibraryClient {
                 break
             }
         }
-        return count to thumb
+        var nextToken = firstJson.optString("nextPageToken", "").trim()
+        if (nextToken.isNotEmpty()) {
+            val countFields = URLEncoder.encode("nextPageToken,files(id)", "UTF-8")
+            var extraPages = 0
+            while (nextToken.isNotEmpty() && extraPages < 49) {
+                val encodedToken = URLEncoder.encode(nextToken, "UTF-8")
+                val nextUrl = "https://www.googleapis.com/drive/v3/files?q=$q&fields=$countFields&pageSize=1000&pageToken=$encodedToken"
+                val nextJson = runCatching { getDriveJson(accessToken, nextUrl) }.getOrNull() ?: break
+                val nextFiles = nextJson.optJSONArray("files") ?: break
+                totalCount += nextFiles.length()
+                nextToken = nextJson.optString("nextPageToken", "").trim()
+                extraPages++
+            }
+        }
+        return totalCount to thumb
     }
 
     suspend fun fetchImagePage(
@@ -443,7 +457,7 @@ object DriveGeneratedLibraryClient {
             val page = fetchImagePage(context, date, cursor)
             all.addAll(page.images)
             cursor = page.nextCursor
-        } while (cursor != null && all.size < 1000)
+        } while (cursor != null && all.size < 10000)
         all
     }
 
