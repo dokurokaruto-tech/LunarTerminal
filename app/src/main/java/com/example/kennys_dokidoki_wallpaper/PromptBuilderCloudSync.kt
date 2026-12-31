@@ -1043,6 +1043,59 @@ object PromptBuilderCloudSync {
     // Thumbnail Sync (Upload new local thumbs / Restore missing thumbs)
     // -------------------------------------------------------------------------
 
+    /**
+     * PromptBuilderCloudSync が Drive (thumbnails/media/) へアップロード済みとして記録している
+     * カード・プリセットのサムネイル URI 集合を返す。
+     * 現在のローカル URI ファイル名と記録済みクラウドファイル名が一致するもののみ返すため、
+     * ローカルで別画像へ差し替えた直後の未アップロードサムネイルを誤って同期済み扱いしない。
+     */
+    internal fun collectKnownCloudSyncedThumbUris(context: Context): Set<String> {
+        val app = context.applicationContext
+        val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val cardThumbNames = parseStringMap(prefs.getString(KEY_CARD_THUMB_NAMES, null))
+        val presetThumbNames = parseStringMap(prefs.getString(KEY_PRESET_THUMB_NAMES, null))
+        if (cardThumbNames.isEmpty() && presetThumbNames.isEmpty()) return emptySet()
+
+        val result = HashSet<String>()
+
+        fun matchesCloudName(uri: Uri, cloudName: String): Boolean {
+            val cloudLower = cloudName.trim().lowercase()
+            if (cloudLower.isBlank()) return false
+            val origName = extractSafeName(uri)
+            val cleanName = ImageTimestampPolicy.toCleanTimestampName(origName, null)
+            val origLower = origName.lowercase()
+            val cleanLower = cleanName?.lowercase()
+            return cloudLower == origLower ||
+                (cleanLower != null && cloudLower == cleanLower) ||
+                cloudLower.endsWith("_$origLower") ||
+                (cleanLower != null && cloudLower.endsWith("_$cleanLower"))
+        }
+
+        if (cardThumbNames.isNotEmpty()) {
+            val snapshot = synchronized(PromptCardManager) {
+                PromptCardManager.promptCards.map { it.id to it.thumbnailUri }
+            }
+            for ((cardId, uri) in snapshot) {
+                val cloudName = cardThumbNames[cardId] ?: continue
+                if (uri != null && matchesCloudName(uri, cloudName)) {
+                    result.add(uri.toString())
+                }
+            }
+        }
+        if (presetThumbNames.isNotEmpty()) {
+            val snapshot = synchronized(PresetManager) {
+                PresetManager.presets.map { it.id to it.thumbnailUri }
+            }
+            for ((presetId, uri) in snapshot) {
+                val cloudName = presetThumbNames[presetId] ?: continue
+                if (uri != null && matchesCloudName(uri, cloudName)) {
+                    result.add(uri.toString())
+                }
+            }
+        }
+        return result
+    }
+
     private suspend fun uploadMissingCardThumbnails(
         app: Context,
         accessToken: String,
@@ -1052,6 +1105,7 @@ object PromptBuilderCloudSync {
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val thumbNames = parseStringMap(prefs.getString(KEY_CARD_THUMB_NAMES, null))
         var mapChanged = false
+        val manifestEntries = ArrayList<Pair<String, VaultMediaRecord>>()
 
         val snapshot = synchronized(PromptCardManager) {
             PromptCardManager.promptCards.map { it.id to it.thumbnailUri }
@@ -1060,17 +1114,34 @@ object PromptBuilderCloudSync {
             if (uri == null) continue
             val existingCloudName = thumbNames[cardId]
             if (!existingCloudName.isNullOrBlank() && remoteThumbs.containsKey(existingCloudName)) {
+                val existingFileId = remoteThumbs[existingCloudName].orEmpty()
+                if (existingFileId.isNotBlank()) {
+                    manifestEntries.add(
+                        uri.toString() to VaultMediaRecord(VaultMediaCategory.THUMBNAILS, existingCloudName, existingFileId)
+                    )
+                }
                 continue
             }
             val uploadedName = ensureThumbnailUploaded(app, accessToken, thumbsFolderId, uri, remoteThumbs)
-            if (!uploadedName.isNullOrBlank() && thumbNames[cardId] != uploadedName) {
-                thumbNames[cardId] = uploadedName
-                mapChanged = true
+            if (!uploadedName.isNullOrBlank()) {
+                if (thumbNames[cardId] != uploadedName) {
+                    thumbNames[cardId] = uploadedName
+                    mapChanged = true
+                }
+                val fileId = remoteThumbs[uploadedName].orEmpty()
+                if (fileId.isNotBlank()) {
+                    manifestEntries.add(
+                        uri.toString() to VaultMediaRecord(VaultMediaCategory.THUMBNAILS, uploadedName, fileId)
+                    )
+                }
             }
         }
 
         if (mapChanged) {
             prefs.edit().putString(KEY_CARD_THUMB_NAMES, mapToStringJson(thumbNames)).apply()
+        }
+        if (manifestEntries.isNotEmpty()) {
+            DriveBackupSync.recordSyncedMediaBatch(app, manifestEntries)
         }
     }
 
@@ -1083,6 +1154,7 @@ object PromptBuilderCloudSync {
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val thumbNames = parseStringMap(prefs.getString(KEY_PRESET_THUMB_NAMES, null))
         var mapChanged = false
+        val manifestEntries = ArrayList<Pair<String, VaultMediaRecord>>()
 
         val snapshot = synchronized(PresetManager) {
             PresetManager.presets.map { it.id to it.thumbnailUri }
@@ -1091,17 +1163,34 @@ object PromptBuilderCloudSync {
             if (uri == null) continue
             val existingCloudName = thumbNames[presetId]
             if (!existingCloudName.isNullOrBlank() && remoteThumbs.containsKey(existingCloudName)) {
+                val existingFileId = remoteThumbs[existingCloudName].orEmpty()
+                if (existingFileId.isNotBlank()) {
+                    manifestEntries.add(
+                        uri.toString() to VaultMediaRecord(VaultMediaCategory.THUMBNAILS, existingCloudName, existingFileId)
+                    )
+                }
                 continue
             }
             val uploadedName = ensureThumbnailUploaded(app, accessToken, thumbsFolderId, uri, remoteThumbs)
-            if (!uploadedName.isNullOrBlank() && thumbNames[presetId] != uploadedName) {
-                thumbNames[presetId] = uploadedName
-                mapChanged = true
+            if (!uploadedName.isNullOrBlank()) {
+                if (thumbNames[presetId] != uploadedName) {
+                    thumbNames[presetId] = uploadedName
+                    mapChanged = true
+                }
+                val fileId = remoteThumbs[uploadedName].orEmpty()
+                if (fileId.isNotBlank()) {
+                    manifestEntries.add(
+                        uri.toString() to VaultMediaRecord(VaultMediaCategory.THUMBNAILS, uploadedName, fileId)
+                    )
+                }
             }
         }
 
         if (mapChanged) {
             prefs.edit().putString(KEY_PRESET_THUMB_NAMES, mapToStringJson(thumbNames)).apply()
+        }
+        if (manifestEntries.isNotEmpty()) {
+            DriveBackupSync.recordSyncedMediaBatch(app, manifestEntries)
         }
     }
 
@@ -1183,6 +1272,7 @@ object PromptBuilderCloudSync {
         var restored = 0
         var cardsModified = false
         var presetsModified = false
+        val manifestEntries = ArrayList<Pair<String, VaultMediaRecord>>()
 
         isApplyingRemote = true
         try {
@@ -1198,7 +1288,13 @@ object PromptBuilderCloudSync {
                     }.getOrDefault(false)
                 }
                 if (ok) {
-                    card.thumbnailUri = Uri.fromFile(destFile)
+                    val localUri = Uri.fromFile(destFile)
+                    card.thumbnailUri = localUri
+                    if (match.first.isNotBlank() && match.second.isNotBlank()) {
+                        manifestEntries.add(
+                            localUri.toString() to VaultMediaRecord(VaultMediaCategory.THUMBNAILS, match.first, match.second)
+                        )
+                    }
                     cardsModified = true
                     restored++
                 }
@@ -1216,10 +1312,19 @@ object PromptBuilderCloudSync {
                     }.getOrDefault(false)
                 }
                 if (ok) {
-                    preset.thumbnailUri = Uri.fromFile(destFile)
+                    val localUri = Uri.fromFile(destFile)
+                    preset.thumbnailUri = localUri
+                    if (match.first.isNotBlank() && match.second.isNotBlank()) {
+                        manifestEntries.add(
+                            localUri.toString() to VaultMediaRecord(VaultMediaCategory.THUMBNAILS, match.first, match.second)
+                        )
+                    }
                     presetsModified = true
                     restored++
                 }
+            }
+            if (manifestEntries.isNotEmpty()) {
+                DriveBackupSync.recordSyncedMediaBatch(app, manifestEntries)
             }
 
             if (cardsModified) {

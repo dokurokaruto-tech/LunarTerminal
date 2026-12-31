@@ -1923,13 +1923,27 @@ internal object VisualCloudDiffSync {
                     }.getOrNull()
                 }.orEmpty()
                 val detectedThumbs = ArrayList<VisualSyncItem>()
+                val backfillEntries = ArrayList<Pair<String, VaultMediaRecord>>()
                 for (uriStr in thumbUris) {
                     val parsedUri = Uri.parse(uriStr)
                     val recObj = manifestObj.optJSONObject(uriStr)
                     val mappedName = recObj?.optString("fileName").orEmpty()
-                    val inCloud = (mappedName.isNotBlank() && remoteThumbs.containsKey(mappedName)) ||
-                        DriveBackupSync.matchRemoteThumbnail(parsedUri, remoteThumbs) != null
-                    if (!inCloud) {
+                    val matchedRemote = if (mappedName.isNotBlank() && remoteThumbs.containsKey(mappedName)) {
+                        mappedName to remoteThumbs[mappedName].orEmpty()
+                    } else {
+                        DriveBackupSync.matchRemoteThumbnail(parsedUri, remoteThumbs)
+                    }
+                    if (matchedRemote != null) {
+                        val cloudName = matchedRemote.first
+                        val driveFileId = matchedRemote.second
+                        if ((recObj == null || mappedName != cloudName || recObj.optString("fileId").isBlank()) &&
+                            cloudName.isNotBlank() && driveFileId.isNotBlank()
+                        ) {
+                            backfillEntries.add(
+                                uriStr to VaultMediaRecord(VaultMediaCategory.THUMBNAILS, cloudName, driveFileId)
+                            )
+                        }
+                    } else {
                         if (canOpenUriFast(app, parsedUri)) {
                             val name = extractDisplayNameFast(app, parsedUri, isManaged = parsedUri.scheme.equals("file", ignoreCase = true))
                             detectedThumbs.add(
@@ -1944,6 +1958,9 @@ internal object VisualCloudDiffSync {
                             )
                         }
                     }
+                }
+                if (backfillEntries.isNotEmpty()) {
+                    DriveBackupSync.recordSyncedMediaBatch(app, backfillEntries)
                 }
                 synchronized(emitLock) {
                     thumbItems = detectedThumbs

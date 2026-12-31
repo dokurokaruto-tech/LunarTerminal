@@ -197,9 +197,12 @@ internal object DriveBackupSync {
             syncedKeys = manifest.keys,
             isReadableLocal = { canOpenUri(app, Uri.parse(it)) }
         )
+        val syncedThumbKeys = HashSet(manifest.keys).apply {
+            addAll(PromptBuilderCloudSync.collectKnownCloudSyncedThumbUris(app))
+        }
         val thumbCounts = VaultPendingPolicy.classifyMediaUris(
             uris = thumbUris,
-            syncedKeys = manifest.keys,
+            syncedKeys = syncedThumbKeys,
             isReadableLocal = { canOpenUri(app, Uri.parse(it)) }
         )
         val existingDiaryPhotos = diaryPhotoNames.filter {
