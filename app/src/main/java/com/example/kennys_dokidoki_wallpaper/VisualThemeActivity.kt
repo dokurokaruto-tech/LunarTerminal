@@ -2532,6 +2532,13 @@ class VisualThemeActivity : AppCompatActivity() {
                                 put("canRestoreCards", source != null)
                                 put("hasRandomizer", source?.hasRandomizerChoice == true)
                                 put("cardCount", source?.cardStates?.size ?: 0)
+                                put("cardStates", JSONObject().apply {
+                                    source?.cardStates?.forEach { (k, v) ->
+                                        if (k.isNotBlank() && v > 0) put(k, v)
+                                    }
+                                })
+                                put("randomPickedIds", JSONArray(source?.randomPickedIds?.toList().orEmpty()))
+                                put("randomCategories", JSONArray(source?.randomEnabledCategories?.toList().orEmpty()))
                             })
                         }
                         root.put("nextPageToken", page.nextCursor ?: "")
@@ -2567,6 +2574,13 @@ class VisualThemeActivity : AppCompatActivity() {
                                 put("canRestoreCards", source != null)
                                 put("hasRandomizer", source?.hasRandomizerChoice == true)
                                 put("cardCount", source?.cardStates?.size ?: 0)
+                                put("cardStates", JSONObject().apply {
+                                    source?.cardStates?.forEach { (k, v) ->
+                                        if (k.isNotBlank() && v > 0) put(k, v)
+                                    }
+                                })
+                                put("randomPickedIds", JSONArray(source?.randomPickedIds?.toList().orEmpty()))
+                                put("randomCategories", JSONArray(source?.randomEnabledCategories?.toList().orEmpty()))
                             })
                         }
                     }
