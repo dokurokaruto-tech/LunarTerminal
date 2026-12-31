@@ -332,7 +332,7 @@ def _tokenize_webui_chunks(
     timeout=420,
     max_containers=1,
 )
-class LunarSDXLWorker:
+class LunarSDXLWorkerV2:
     GPU_LABEL: str = "L40S"
     GPU_HOURLY_USD: float = 1.95
     MAX_PARALLEL_CHUNK: int = 4
@@ -1239,12 +1239,12 @@ def web():
     from fastapi.responses import JSONResponse
 
     api = FastAPI(title="LunarTerminal Modal SDXL Multi-GPU Worker")
-    workers: dict[str, Any] = {"L40S": LunarSDXLWorker()}
+    workers: dict[str, Any] = {"L40S": LunarSDXLWorkerV2()}
     for _tier in ALL_GPU_TIERS:
         if _tier == "L40S":
             continue
         try:
-            workers[_tier] = LunarSDXLWorker.with_options(gpu=_tier)()
+            workers[_tier] = LunarSDXLWorkerV2.with_options(gpu=_tier)()
         except Exception as _exc:
             print(f"[LunarSDXLWeb] Skipping unavailable GPU tier {_tier}: {_exc}")
     active_calls_lock = threading.Lock()
