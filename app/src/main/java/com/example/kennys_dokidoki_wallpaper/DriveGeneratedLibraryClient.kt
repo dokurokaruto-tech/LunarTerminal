@@ -190,7 +190,7 @@ object DriveGeneratedLibraryClient {
             var extraPages = 0
             while (nextToken.isNotEmpty() && extraPages < 49) {
                 val encodedToken = URLEncoder.encode(nextToken, "UTF-8")
-                val nextUrl = "https://www.googleapis.com/drive/v3/files?q=$q&fields=$countFields&pageSize=1000&pageToken=$encodedToken"
+                val nextUrl = "https://www.googleapis.com/drive/v3/files?q=$q&fields=$countFields&orderBy=$orderBy&pageSize=1000&pageToken=$encodedToken"
                 val nextJson = runCatching { getDriveJson(accessToken, nextUrl) }.getOrNull() ?: break
                 val nextFiles = nextJson.optJSONArray("files") ?: break
                 totalCount += nextFiles.length()
