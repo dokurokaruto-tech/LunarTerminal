@@ -855,7 +855,8 @@ class ModalVisualBridge private constructor(
             cfgScale = cfgScale,
             seed = seedLock,
             baseNegativePrompt = baseNegative,
-            cardColorConfigs = PromptCardManager.cardColorConfigs.toMap()
+            cardColorConfigs = PromptCardManager.cardColorConfigs.toMap(),
+            cardWeightOverrides = PromptCardManager.cardWeightOverrides.toMap()
         )
     }
 

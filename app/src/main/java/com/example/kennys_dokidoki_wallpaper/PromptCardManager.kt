@@ -15,6 +15,7 @@ object PromptCardManager {
     private const val KEY_COLLAPSED_CATEGORIES = "prompt_collapsed_categories"
     private const val KEY_RANDOMIZER_INCLUDED_IDS = "prompt_randomizer_included_ids"
     private const val KEY_CARD_COLOR_CONFIGS = "prompt_card_color_configs"
+    private const val KEY_CARD_WEIGHT_OVERRIDES = "prompt_card_weight_overrides"
 
     val promptCards = mutableListOf<PromptCard>()
     val categoryOrder = mutableListOf<String>()
@@ -23,6 +24,7 @@ object PromptCardManager {
     val collapsedCategories = mutableSetOf<String>()
     val randomizerIncludedIds = mutableSetOf<String>()
     val cardColorConfigs = mutableMapOf<String, CardColorPolicy.ColorConfig>()
+    val cardWeightOverrides = mutableMapOf<String, Double>()
 
     @Synchronized
     fun loadCards(context: Context) {
@@ -127,6 +129,14 @@ object PromptCardManager {
             }
         }
 
+        val newCardWeightOverrides = mutableMapOf<String, Double>()
+        val weightOverridesJson = prefs.getString(KEY_CARD_WEIGHT_OVERRIDES, null)
+        if (weightOverridesJson != null) {
+            runCatching {
+                newCardWeightOverrides.putAll(CardWeightPolicy.parseWeightMap(JSONObject(weightOverridesJson)))
+            }
+        }
+
         // Ensure all categories in cards are in the order list
         for (card in newCards) {
             if (!newCategoryOrder.contains(card.category)) {
@@ -149,6 +159,8 @@ object PromptCardManager {
         randomizerIncludedIds.addAll(newRandomizerIncluded)
         cardColorConfigs.clear()
         cardColorConfigs.putAll(newCardColorConfigs)
+        cardWeightOverrides.clear()
+        cardWeightOverrides.putAll(newCardWeightOverrides)
         PromptBuilderCloudSync.onLocalCardsLoaded(context)
     }
 
@@ -165,11 +177,13 @@ object PromptCardManager {
         val includedIds = JSONArray()
         randomizerIncludedIds.forEach { includedIds.put(it) }
         val colorConfigsObj = CardColorPolicy.encodeConfigMap(cardColorConfigs)
+        val weightOverridesObj = CardWeightPolicy.encodeWeightMap(cardWeightOverrides)
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_SELECTION_LEVELS, levels.toString())
             .putString(KEY_RANDOM_CATEGORIES, randomCategories.toString())
             .putString(KEY_RANDOMIZER_INCLUDED_IDS, includedIds.toString())
             .putString(KEY_CARD_COLOR_CONFIGS, colorConfigsObj.toString())
+            .putString(KEY_CARD_WEIGHT_OVERRIDES, weightOverridesObj.toString())
             .apply()
         PromptBuilderCloudSync.schedulePushInteractiveState(context)
     }
@@ -220,6 +234,7 @@ object PromptCardManager {
         randomizerIncludedIds.forEach { randomizerIncludedArray.put(it) }
 
         val colorConfigsObj = CardColorPolicy.encodeConfigMap(cardColorConfigs)
+        val weightOverridesObj = CardWeightPolicy.encodeWeightMap(cardWeightOverrides)
         prefs.edit()
             .putString(KEY_CARDS, cardsArray.toString())
             .putString(KEY_CATEGORIES, catsArray.toString())
@@ -228,6 +243,7 @@ object PromptCardManager {
             .putString(KEY_COLLAPSED_CATEGORIES, collapsedArray.toString())
             .putString(KEY_RANDOMIZER_INCLUDED_IDS, randomizerIncludedArray.toString())
             .putString(KEY_CARD_COLOR_CONFIGS, colorConfigsObj.toString())
+            .putString(KEY_CARD_WEIGHT_OVERRIDES, weightOverridesObj.toString())
             .apply()
         CloudDirtyTracker.markDirty(context, SyncDomain.VISUAL, "prompt_cards")
         DriveBackupSync.scheduleAutoBackupIfEnabled(context)
@@ -249,6 +265,7 @@ object PromptCardManager {
         selectionLevels.remove(card.id)
         randomizerIncludedIds.remove(card.id)
         cardColorConfigs.remove(card.id)
+        cardWeightOverrides.remove(card.id)
         saveCards(context, explicitDeletedIds = listOf(card.id))
     }
 
@@ -283,6 +300,7 @@ object PromptCardManager {
             selectionLevels.remove(it.id)
             randomizerIncludedIds.remove(it.id)
             cardColorConfigs.remove(it.id)
+            cardWeightOverrides.remove(it.id)
         }
         saveCards(context, explicitDeletedIds = removedCards.map { it.id })
     }
@@ -341,6 +359,18 @@ object PromptCardManager {
             cardColorConfigs.remove(cardId)
         } else {
             cardColorConfigs[cardId] = clean
+        }
+        saveInteractiveState(context)
+    }
+
+    @Synchronized
+    fun setCardWeightOverride(context: Context, cardId: String, weight: Double?) {
+        if (cardId.isBlank()) return
+        val clean = CardWeightPolicy.sanitize(weight)
+        if (clean == null) {
+            cardWeightOverrides.remove(cardId)
+        } else {
+            cardWeightOverrides[cardId] = clean
         }
         saveInteractiveState(context)
     }

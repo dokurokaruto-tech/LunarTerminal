@@ -11,6 +11,7 @@ object GeneratedImagePresetPolicy {
 
     data class Source(
         val cardStates: Map<String, Int>,
+        val cardWeightOverrides: Map<String, Double> = emptyMap(),
         val randomPickedIds: Set<String>,
         val randomEnabledCategories: Set<String>,
         val width: Int,
@@ -105,7 +106,8 @@ object GeneratedImagePresetPolicy {
         thumbnail: String,
         prompt: String? = null,
         randomPickedIds: Set<String> = emptySet(),
-        randomEnabledCategories: Set<String> = emptySet()
+        randomEnabledCategories: Set<String> = emptySet(),
+        storedWeightOverrides: Map<String, Double> = emptyMap()
     ): Source? {
         val cards = resolveCardStates(storedCards, imageTags, roster, prompt)
         if (cards.isEmpty()) return null
@@ -116,8 +118,16 @@ object GeneratedImagePresetPolicy {
         val picked = randomPickedIds.filter { it in cards && it !in individualIds }.toSet()
         val resolvedWidth = width?.takeIf { it > 0 }
         val resolvedHeight = height?.takeIf { it > 0 }
+        val inferredWeights = CardWeightPolicy.inferWeightOverridesFromPrompt(prompt, cards, roster)
+        val mergedWeights = linkedMapOf<String, Double>()
+        inferredWeights.forEach { (id, w) -> if (id in cards) mergedWeights[id] = w }
+        storedWeightOverrides.forEach { (id, w) ->
+            val clean = CardWeightPolicy.sanitize(w)
+            if (id in cards && clean != null) mergedWeights[id] = clean
+        }
         return Source(
             cardStates = cards,
+            cardWeightOverrides = mergedWeights,
             randomPickedIds = picked,
             randomEnabledCategories = randomEnabledCategories.map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
             width = resolvedWidth ?: 720,

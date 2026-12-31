@@ -1310,7 +1310,8 @@ class VisualThemeActivity : AppCompatActivity() {
                 cfgScale = cfgScale,
                 seed = seedLock,
                 baseNegativePrompt = baseNegative,
-                cardColorConfigs = PromptCardManager.cardColorConfigs.toMap()
+                cardColorConfigs = PromptCardManager.cardColorConfigs.toMap(),
+                cardWeightOverrides = PromptCardManager.cardWeightOverrides.toMap()
             )
         }
     }
@@ -1999,7 +2000,8 @@ class VisualThemeActivity : AppCompatActivity() {
                 cfgScale = cfgScale,
                 seed = seedLock,
                 baseNegativePrompt = baseNegative,
-                cardColorConfigs = PromptCardManager.cardColorConfigs.toMap()
+                cardColorConfigs = PromptCardManager.cardColorConfigs.toMap(),
+                cardWeightOverrides = PromptCardManager.cardWeightOverrides.toMap()
             )
         }
 
@@ -2112,6 +2114,7 @@ class VisualThemeActivity : AppCompatActivity() {
             root.put("randomEnabledCategories", JSONArray(PromptCardManager.randomEnabledCategories.toList()))
             root.put("randomizerIncludedIds", JSONArray(PromptCardManager.randomizerIncludedIds.toList()))
             root.put("cardColorConfigs", CardColorPolicy.encodeConfigMap(PromptCardManager.cardColorConfigs))
+            root.put("cardWeightOverrides", CardWeightPolicy.encodeWeightMap(PromptCardManager.cardWeightOverrides))
             root.put("colorPresets", CardColorPolicy.presetsToJsonArray())
 
             val gen = loadBuilderGenSettings()
@@ -2195,8 +2198,10 @@ class VisualThemeActivity : AppCompatActivity() {
             return runOnUiThreadBlocking {
                 if (level <= 0) {
                     PromptCardManager.selectionLevels.remove(cardId)
+                    PromptCardManager.cardWeightOverrides.remove(cardId)
                 } else {
                     PromptCardManager.selectionLevels[cardId] = level.coerceIn(1, 3)
+                    PromptCardManager.cardWeightOverrides.remove(cardId)
                 }
                 PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
                 notifyLiveBatchBuilderChanged()
@@ -2245,11 +2250,26 @@ class VisualThemeActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun setCardWeightOverride(cardId: String, weight: Double): Boolean {
+            if (cardId.isBlank()) return false
+            return runOnUiThreadBlocking {
+                val clean = if (weight <= 0.0 || weight.isNaN() || weight.isInfinite()) null else CardWeightPolicy.sanitize(weight)
+                if (clean != null && (PromptCardManager.selectionLevels[cardId] ?: 0) <= 0) {
+                    PromptCardManager.selectionLevels[cardId] = 1
+                }
+                PromptCardManager.setCardWeightOverride(this@VisualThemeActivity, cardId, clean)
+                notifyLiveBatchBuilderChanged()
+                true
+            }
+        }
+
+        @JavascriptInterface
         fun resetBuilderSelection() {
             runOnUiThreadBlocking {
                 PromptCardManager.selectionLevels.clear()
                 PromptCardManager.randomEnabledCategories.clear()
                 PromptCardManager.cardColorConfigs.clear()
+                PromptCardManager.cardWeightOverrides.clear()
                 PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
                 notifyLiveBatchBuilderChanged()
             }
@@ -2593,7 +2613,8 @@ class VisualThemeActivity : AppCompatActivity() {
                         thumbnail = cachedImg.thumbnailUrl,
                         prompt = cachedImg.prompt,
                         randomPickedIds = cachedImg.randomPickedIds,
-                        randomEnabledCategories = cachedImg.randomEnabledCategories
+                        randomEnabledCategories = cachedImg.randomEnabledCategories,
+                        storedWeightOverrides = cachedImg.cardWeightOverrides
                     )
                 } else {
                     GeneratedImagePresetFactory.resolveSource(this@VisualThemeActivity, Uri.parse(imageUri))
@@ -2637,6 +2658,12 @@ class VisualThemeActivity : AppCompatActivity() {
                     }
                     PromptCardManager.randomEnabledCategories.clear()
                     PromptCardManager.randomEnabledCategories.addAll(randomCategories)
+                    PromptCardManager.cardWeightOverrides.clear()
+                    source.cardWeightOverrides.forEach { (id, w) ->
+                        if (id in selection) {
+                            CardWeightPolicy.sanitize(w)?.let { PromptCardManager.cardWeightOverrides[id] = it }
+                        }
+                    }
                     PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
 
                     val editor = getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
@@ -2658,7 +2685,9 @@ class VisualThemeActivity : AppCompatActivity() {
                     notifyLiveBatchBuilderChanged()
                 }
                 notifyBuilderUpdated("cards_restored")
-                val label = BuilderCardSetApplyPolicy.appliedLabel(selection.size, randomCategories, resolution)
+                val restoredWeightCount = source.cardWeightOverrides.count { it.key in selection }
+                val baseLabel = BuilderCardSetApplyPolicy.appliedLabel(selection.size, randomCategories, resolution)
+                val label = if (restoredWeightCount > 0) "$baseLabel（当時の重み上書き${restoredWeightCount}件も自動復元）" else baseLabel
                 JSONObject().apply {
                     put("status", "ok")
                     put("message", label)

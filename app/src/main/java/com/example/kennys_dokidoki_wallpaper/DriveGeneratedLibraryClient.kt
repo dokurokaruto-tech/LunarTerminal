@@ -340,6 +340,7 @@ object DriveGeneratedLibraryClient {
             createdAt = createdAt,
             tags = tags,
             cardStates = cardStates,
+            cardWeightOverrides = CardWeightPolicy.parseWeightMap(meta.optJSONObject("card_weight_overrides")),
             width = params?.optInt("width")?.takeIf { it > 0 },
             height = params?.optInt("height")?.takeIf { it > 0 },
             steps = params?.optInt("steps")?.takeIf { it > 0 },
@@ -527,6 +528,10 @@ object DriveGeneratedLibraryClient {
                                 if (cardId.isNotBlank() && lv != 0) cardsObj.put(cardId, lv)
                             }
                             put("card_states", cardsObj)
+
+                            if (prepared.cardWeightOverrides.isNotEmpty()) {
+                                put("card_weight_overrides", CardWeightPolicy.encodeWeightMap(prepared.cardWeightOverrides))
+                            }
 
                             if (prepared.randomPickedIds.isNotEmpty()) {
                                 val rpArr = JSONArray()

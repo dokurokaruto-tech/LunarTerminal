@@ -30,7 +30,8 @@ object GeneratedImageTagBinding {
         val cfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
         val seed: Long? = null,
         val baseNegativePrompt: String = "",
-        val cardColorConfigs: Map<String, CardColorPolicy.ColorConfig> = emptyMap()
+        val cardColorConfigs: Map<String, CardColorPolicy.ColorConfig> = emptyMap(),
+        val cardWeightOverrides: Map<String, Double> = emptyMap()
     )
 
     data class PreparedImage(
@@ -38,6 +39,7 @@ object GeneratedImageTagBinding {
         val negativePrompt: String,
         val tags: List<String>,
         val cardStates: Map<String, Int> = emptyMap(),
+        val cardWeightOverrides: Map<String, Double> = emptyMap(),
         val randomPickedIds: Set<String> = emptySet(),
         val randomEnabledCategories: Set<String> = emptySet(),
         val width: Int = 0,
@@ -86,7 +88,8 @@ object GeneratedImageTagBinding {
         cfgScale: Float = BuilderGenSettingPolicy.DEFAULT_CFG_SCALE,
         seed: Long? = null,
         baseNegativePrompt: String = "",
-        cardColorConfigs: Map<String, CardColorPolicy.ColorConfig> = emptyMap()
+        cardColorConfigs: Map<String, CardColorPolicy.ColorConfig> = emptyMap(),
+        cardWeightOverrides: Map<String, Double> = emptyMap()
     ): Snapshot = Snapshot(
         selected = selected.map { freezeCard(it.first) to it.second },
         roster = roster.map(::freezeCard),
@@ -100,7 +103,8 @@ object GeneratedImageTagBinding {
         cfgScale = BuilderGenSettingPolicy.sanitizeCfgScale(cfgScale),
         seed = seed?.takeIf { it >= 0L },
         baseNegativePrompt = baseNegativePrompt.trim(),
-        cardColorConfigs = cardColorConfigs.mapValues { CardColorPolicy.sanitize(it.value) }.filterValues { it.isActive }
+        cardColorConfigs = cardColorConfigs.mapValues { CardColorPolicy.sanitize(it.value) }.filterValues { it.isActive },
+        cardWeightOverrides = cardWeightOverrides.mapNotNull { (k, v) -> CardWeightPolicy.sanitize(v)?.let { k to it } }.toMap()
     )
 
     fun buildPreparedImages(
@@ -134,11 +138,11 @@ object GeneratedImageTagBinding {
                     config = snapshot.cardColorConfigs[card.id],
                     pickIndex = pickIndex
                 )
-                when (level) {
-                    2 -> "($resolvedMain:1.2)"
-                    3 -> "($resolvedMain:1.6)"
-                    else -> resolvedMain
-                }
+                CardWeightPolicy.applyWeight(
+                    resolvedMain = resolvedMain,
+                    level = level,
+                    overrideWeight = snapshot.cardWeightOverrides[card.id]
+                )
             }.trim()
             val cardNegative = chosen.map { it.first.negativePrompt }
                 .filter { it.isNotEmpty() }
@@ -155,6 +159,7 @@ object GeneratedImageTagBinding {
                     negativePrompt = negative,
                     tags = tagsFromChosen(chosen),
                     cardStates = chosen.associate { it.first.id to it.second },
+                    cardWeightOverrides = chosen.mapNotNull { (c, _) -> snapshot.cardWeightOverrides[c.id]?.let { c.id to it } }.toMap(),
                     randomPickedIds = randomPicked,
                     randomEnabledCategories = snapshot.randomEnabledCategories,
                     width = snapshot.width,
