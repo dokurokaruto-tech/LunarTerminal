@@ -246,6 +246,7 @@ class MusicLockOverlayService : AccessibilityService() {
 
     private val windowsChangedSyncRunnable = Runnable {
         runCatching { syncOverlayVisibility() }
+        runCatching { statusBarQuickMenuController?.syncStripVisibility() }
     }
 
     private var statusBarQuickMenuController: StatusBarQuickMenuController? = null
@@ -323,8 +324,15 @@ class MusicLockOverlayService : AccessibilityService() {
             layoutJob = serviceScope.launch {
                 launch {
                     StatusBarQuickMenuStore.syncPrefs(this@MusicLockOverlayService)
-                    StatusBarQuickMenuStore.enabled.collect {
-                        statusBarQuickMenuController?.syncStripVisibility()
+                    launch {
+                        StatusBarQuickMenuStore.enabled.collect {
+                            statusBarQuickMenuController?.syncStripVisibility()
+                        }
+                    }
+                    launch {
+                        StatusBarQuickMenuStore.triggerZone.collect {
+                            statusBarQuickMenuController?.syncStripVisibility()
+                        }
                     }
                 }
                 launch {
@@ -379,6 +387,7 @@ class MusicLockOverlayService : AccessibilityService() {
                     maybePrewarmWallpaperForHomeReturn(event)
                     syncDetoxLock(event)
                     syncOverlayVisibility()
+                    statusBarQuickMenuController?.syncStripVisibility()
                 }
                 AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                     maybePrewarmWallpaperForHomeReturn(event)

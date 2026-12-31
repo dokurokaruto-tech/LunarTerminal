@@ -19,6 +19,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -27,12 +28,19 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
- * 画面最上部のステータスバー領域に完全透明な TYPE_ACCESSIBILITY_OVERLAY タッチ帯を配置し、
- * ダブルタップで LunarTerminal の簡易クイックメニューを表示するコントローラ。
+ * 画面最上部（ステータスバー）および画面最下部（ジェスチャーバー）に完全透明な
+ * TYPE_ACCESSIBILITY_OVERLAY タッチ帯を配置し、ダブルタップで LunarTerminal の
+ * 簡易クイックメニューを表示するコントローラ。
  *
- * 下方向へのスワイプは GLOBAL_ACTION_NOTIFICATIONS へ橋渡しするため、
- * 通知シェードを引き下ろす通常の操作感を損なわない。
- * また、画面録画中にステータスバーをダブルタップした場合は、メニューを出さずに即座に録画停止＆保存する。
+ * 【競合回避の仕組み】
+ * - 上バー：下方向へのスワイプは GLOBAL_ACTION_NOTIFICATIONS へ橋渡しし、通知シェード操作を保持。
+ * - 下バー：画面中央の白いジェスチャーバー幅（画面幅の約44%、140〜220dp）× 最小限の高さ（20〜28dp）に
+ *   限定配置することで、左右端の「戻る」ジェスチャー・角のアシスタント・アプリ下部タブとの衝突を回避。
+ * - 下バーの上方向スワイプは即座に GLOBAL_ACTION_HOME へ、上スワイプ＋約220ms保持は
+ *   GLOBAL_ACTION_RECENTS（アプリ履歴）へ橋渡し。
+ * - ソフトキーボード（IME）表示中は AccessibilityWindowInfo.TYPE_INPUT_METHOD を検知し、
+ *   下バーのみ自動で一時非表示にして文字入力を妨げない。
+ * - 画面録画中にダブルタップした場合は、メニューを出さずに即座に録画停止＆保存する。
  */
 internal class StatusBarQuickMenuController(
     private val service: AccessibilityService,
@@ -43,6 +51,9 @@ internal class StatusBarQuickMenuController(
         private const val DOUBLE_TAP_WINDOW_MS = 400L
         private const val TAP_MAX_DURATION_MS = 350L
         private const val SWIPE_DOWN_THRESHOLD_DP = 18f
+        private const val SWIPE_UP_THRESHOLD_DP = 16f
+        private const val HORIZONTAL_SWIPE_THRESHOLD_DP = 24f
+        private const val RECENTS_HOLD_DELAY_MS = 220L
         private const val TAP_SLOP_DP = 20f
         private const val DOUBLE_TAP_SLOP_DP = 64f
 
@@ -57,7 +68,8 @@ internal class StatusBarQuickMenuController(
         private const val COLOR_RECORD_BG = 0xFFE11D48.toInt()
     }
 
-    private var stripView: View? = null
+    private var topStripView: View? = null
+    private var bottomStripView: View? = null
     private var popupView: View? = null
 
     private val screenRecordOverlay = StatusBarScreenRecordOverlay(
@@ -72,17 +84,30 @@ internal class StatusBarQuickMenuController(
         onStateChanged = { syncStripVisibility() }
     )
 
-    private var downRawX = 0f
-    private var downRawY = 0f
-    private var downTimeMs = 0L
-    private var swipedDown = false
+    // 上バー用タッチ状態
+    private var topDownRawX = 0f
+    private var topDownRawY = 0f
+    private var topDownTimeMs = 0L
+    private var topSwipedDown = false
+    private var topLastTapUpTimeMs = 0L
+    private var topLastTapUpX = 0f
+    private var topLastTapUpY = 0f
 
-    private var lastTapUpTimeMs = 0L
-    private var lastTapUpX = 0f
-    private var lastTapUpY = 0f
+    // 下バー用タッチ状態
+    private var bottomDownRawX = 0f
+    private var bottomDownRawY = 0f
+    private var bottomDownTimeMs = 0L
+    private var bottomSwipedUp = false
+    private var bottomGestureConsumed = false
+    private var bottomRecentsTriggered = false
+    private var bottomLastTapUpTimeMs = 0L
+    private var bottomLastTapUpX = 0f
+    private var bottomLastTapUpY = 0f
+    private var bottomRecentsHoldRunnable: Runnable? = null
 
     fun syncStripVisibility() {
         val enabled = StatusBarQuickMenuStore.isEnabled(service)
+        val zone = StatusBarQuickMenuStore.getTriggerZone(service)
         val pm = service.getSystemService(PowerManager::class.java)
         val km = service.getSystemService(KeyguardManager::class.java)
         val interactive = pm?.isInteractive == true
@@ -93,38 +118,63 @@ internal class StatusBarQuickMenuController(
             dismissQuickMenuPopup()
             screenRecordOverlay.dismissCropSelector(notifyState = false)
             voiceInputOverlay.destroy()
-            removeStrip()
+            removeAllStrips()
             return
         }
 
         if (popupView != null || screenRecordOverlay.isCropSelectorVisible() || voiceInputOverlay.isVisible()) {
-            removeStrip()
+            removeAllStrips()
             return
         }
 
-        ensureStripAttached()
+        val wantTop = zone == StatusBarQuickMenuStore.TriggerZone.TOP_ONLY ||
+            zone == StatusBarQuickMenuStore.TriggerZone.BOTH
+        val imeVisible = isImeVisible()
+        val wantBottom = (zone == StatusBarQuickMenuStore.TriggerZone.BOTTOM_ONLY ||
+            zone == StatusBarQuickMenuStore.TriggerZone.BOTH) && !imeVisible
+
+        if (wantTop) {
+            ensureTopStripAttached()
+        } else {
+            removeTopStrip()
+        }
+
+        if (wantBottom) {
+            ensureBottomStripAttached()
+        } else {
+            removeBottomStrip()
+        }
     }
 
     fun onConfigurationChanged() {
         if (screenRecordOverlay.isCropSelectorVisible()) {
             screenRecordOverlay.dismissCropSelector(notifyState = false)
         }
-        if (stripView != null) {
-            removeStrip()
+        if (topStripView != null || bottomStripView != null) {
+            removeAllStrips()
             syncStripVisibility()
         }
     }
 
     fun destroy() {
+        cancelBottomRecentsHold()
         dismissQuickMenuPopup()
         screenRecordOverlay.destroy()
         voiceInputOverlay.destroy()
-        removeStrip()
+        removeAllStrips()
+    }
+
+    private fun isImeVisible(): Boolean {
+        return runCatching {
+            service.windows?.any { window ->
+                window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+            } == true
+        }.getOrDefault(false)
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun ensureStripAttached() {
-        if (stripView != null) return
+    private fun ensureTopStripAttached() {
+        if (topStripView != null) return
         val wm = service.getSystemService(WindowManager::class.java) ?: return
 
         val stripHeight = resolveStatusBarHeightPx()
@@ -137,18 +187,18 @@ internal class StatusBarQuickMenuController(
             setOnTouchListener { v, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        downRawX = event.rawX
-                        downRawY = event.rawY
-                        downTimeMs = SystemClock.uptimeMillis()
-                        swipedDown = false
+                        topDownRawX = event.rawX
+                        topDownRawY = event.rawY
+                        topDownTimeMs = SystemClock.uptimeMillis()
+                        topSwipedDown = false
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        val dy = event.rawY - downRawY
-                        val dx = event.rawX - downRawX
-                        if (!swipedDown && dy > swipeDownThresholdPx && abs(dy) > abs(dx)) {
-                            swipedDown = true
-                            lastTapUpTimeMs = 0L
+                        val dy = event.rawY - topDownRawY
+                        val dx = event.rawX - topDownRawX
+                        if (!topSwipedDown && dy > swipeDownThresholdPx && abs(dy) > abs(dx)) {
+                            topSwipedDown = true
+                            topLastTapUpTimeMs = 0L
                             runCatching {
                                 service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
                             }
@@ -157,33 +207,33 @@ internal class StatusBarQuickMenuController(
                     }
                     MotionEvent.ACTION_UP -> {
                         val now = SystemClock.uptimeMillis()
-                        val elapsed = now - downTimeMs
+                        val elapsed = now - topDownTimeMs
                         val dist = hypot(
-                            (event.rawX - downRawX).toDouble(),
-                            (event.rawY - downRawY).toDouble()
+                            (event.rawX - topDownRawX).toDouble(),
+                            (event.rawY - topDownRawY).toDouble()
                         ).toFloat()
-                        if (!swipedDown && elapsed <= TAP_MAX_DURATION_MS && dist <= tapSlopPx) {
-                            val sinceLast = now - lastTapUpTimeMs
+                        if (!topSwipedDown && elapsed <= TAP_MAX_DURATION_MS && dist <= tapSlopPx) {
+                            val sinceLast = now - topLastTapUpTimeMs
                             val doubleTapDist = hypot(
-                                (event.rawX - lastTapUpX).toDouble(),
-                                (event.rawY - lastTapUpY).toDouble()
+                                (event.rawX - topLastTapUpX).toDouble(),
+                                (event.rawY - topLastTapUpY).toDouble()
                             ).toFloat()
-                            if (lastTapUpTimeMs > 0L && sinceLast <= DOUBLE_TAP_WINDOW_MS && doubleTapDist <= doubleTapSlopPx) {
-                                lastTapUpTimeMs = 0L
+                            if (topLastTapUpTimeMs > 0L && sinceLast <= DOUBLE_TAP_WINDOW_MS && doubleTapDist <= doubleTapSlopPx) {
+                                topLastTapUpTimeMs = 0L
                                 runCatching {
                                     v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                 }
-                                mainHandler.post { handleStatusBarDoubleTap() }
+                                mainHandler.post { handleQuickMenuDoubleTap(fromBottom = false) }
                             } else {
-                                lastTapUpTimeMs = now
-                                lastTapUpX = event.rawX
-                                lastTapUpY = event.rawY
+                                topLastTapUpTimeMs = now
+                                topLastTapUpX = event.rawX
+                                topLastTapUpY = event.rawY
                             }
                         }
                         true
                     }
                     MotionEvent.ACTION_CANCEL -> {
-                        swipedDown = false
+                        topSwipedDown = false
                         true
                     }
                     else -> false
@@ -217,11 +267,162 @@ internal class StatusBarQuickMenuController(
 
         runCatching {
             wm.addView(view, params)
-            stripView = view
+            topStripView = view
         }
     }
 
-    private fun handleStatusBarDoubleTap() {
+    @SuppressLint("ClickableViewAccessibility")
+    private fun ensureBottomStripAttached() {
+        if (bottomStripView != null) return
+        val wm = service.getSystemService(WindowManager::class.java) ?: return
+
+        val screenWidth = service.resources.displayMetrics.widthPixels
+        // 中央の白いジェスチャーバー付近のみに限定し、左右端の戻るジェスチャーやアプリ下部タブと干渉しないようにする
+        val stripWidth = (screenWidth * 0.44f).toInt().coerceIn(dpPx(140), dpPx(220))
+        val stripHeight = resolveBottomGestureStripHeightPx()
+        val swipeUpThresholdPx = dpFloat(SWIPE_UP_THRESHOLD_DP)
+        val horizontalSwipeThresholdPx = dpFloat(HORIZONTAL_SWIPE_THRESHOLD_DP)
+        val tapSlopPx = dpFloat(TAP_SLOP_DP)
+        val doubleTapSlopPx = dpFloat(DOUBLE_TAP_SLOP_DP)
+
+        val view = View(service).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        bottomDownRawX = event.rawX
+                        bottomDownRawY = event.rawY
+                        bottomDownTimeMs = SystemClock.uptimeMillis()
+                        bottomSwipedUp = false
+                        bottomGestureConsumed = false
+                        bottomRecentsTriggered = false
+                        cancelBottomRecentsHold()
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = event.rawY - bottomDownRawY
+                        val dx = event.rawX - bottomDownRawX
+                        if (dy < -swipeUpThresholdPx && abs(dy) > abs(dx)) {
+                            bottomSwipedUp = true
+                            bottomGestureConsumed = true
+                            bottomLastTapUpTimeMs = 0L
+                            if (!bottomRecentsTriggered && bottomRecentsHoldRunnable == null) {
+                                val runnable = Runnable {
+                                    bottomRecentsHoldRunnable = null
+                                    if (bottomSwipedUp && !bottomRecentsTriggered) {
+                                        bottomRecentsTriggered = true
+                                        runCatching {
+                                            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                        }
+                                        runCatching {
+                                            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+                                        }
+                                    }
+                                }
+                                bottomRecentsHoldRunnable = runnable
+                                mainHandler.postDelayed(runnable, RECENTS_HOLD_DELAY_MS)
+                            }
+                        } else if (bottomSwipedUp && dy > -swipeUpThresholdPx * 0.5f) {
+                            // 指を下に戻した場合はアプリ履歴の長押しタイマーを取り消す
+                            bottomSwipedUp = false
+                            cancelBottomRecentsHold()
+                        } else if (!bottomGestureConsumed && abs(dx) > horizontalSwipeThresholdPx && abs(dx) > abs(dy)) {
+                            // 横スワイプはタップ誤爆を防ぐためジェスチャー消費扱いとする
+                            bottomGestureConsumed = true
+                            bottomLastTapUpTimeMs = 0L
+                            cancelBottomRecentsHold()
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        cancelBottomRecentsHold()
+                        val dy = event.rawY - bottomDownRawY
+                        val dx = event.rawX - bottomDownRawX
+
+                        if (bottomGestureConsumed) {
+                            if (!bottomRecentsTriggered && dy < -swipeUpThresholdPx && abs(dy) > abs(dx)) {
+                                runCatching {
+                                    service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                                }
+                            }
+                            bottomSwipedUp = false
+                            bottomGestureConsumed = false
+                            bottomRecentsTriggered = false
+                            return@setOnTouchListener true
+                        }
+
+                        val now = SystemClock.uptimeMillis()
+                        val elapsed = now - bottomDownTimeMs
+                        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                        if (elapsed <= TAP_MAX_DURATION_MS && dist <= tapSlopPx) {
+                            val sinceLast = now - bottomLastTapUpTimeMs
+                            val doubleTapDist = hypot(
+                                (event.rawX - bottomLastTapUpX).toDouble(),
+                                (event.rawY - bottomLastTapUpY).toDouble()
+                            ).toFloat()
+                            if (bottomLastTapUpTimeMs > 0L && sinceLast <= DOUBLE_TAP_WINDOW_MS && doubleTapDist <= doubleTapSlopPx) {
+                                bottomLastTapUpTimeMs = 0L
+                                runCatching {
+                                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                }
+                                mainHandler.post { handleQuickMenuDoubleTap(fromBottom = true) }
+                            } else {
+                                bottomLastTapUpTimeMs = now
+                                bottomLastTapUpX = event.rawX
+                                bottomLastTapUpY = event.rawY
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        cancelBottomRecentsHold()
+                        bottomSwipedUp = false
+                        bottomGestureConsumed = false
+                        bottomRecentsTriggered = false
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+
+        val params = WindowManager.LayoutParams(
+            stripWidth,
+            stripHeight,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            flags,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+            }
+        }
+
+        runCatching {
+            wm.addView(view, params)
+            bottomStripView = view
+        }
+    }
+
+    private fun cancelBottomRecentsHold() {
+        val runnable = bottomRecentsHoldRunnable ?: return
+        bottomRecentsHoldRunnable = null
+        mainHandler.removeCallbacks(runnable)
+    }
+
+    private fun handleQuickMenuDoubleTap(fromBottom: Boolean) {
         if (voiceInputOverlay.isVisible()) {
             voiceInputOverlay.startVoiceInput()
             return
@@ -230,28 +431,43 @@ internal class StatusBarQuickMenuController(
             screenRecordOverlay.dismissRecordingPill()
             FocusVideoRecordService.requestStop(
                 service,
-                "ステータスバー操作で録画を停止して保存しました"
+                "バー操作で録画を停止して保存しました"
             )
             return
         }
-        showQuickMenuPopup()
+        showQuickMenuPopup(fromBottom = fromBottom)
     }
 
-    private fun removeStrip() {
-        val view = stripView ?: return
-        stripView = null
+    private fun removeTopStrip() {
+        val view = topStripView ?: return
+        topStripView = null
         runCatching {
             service.getSystemService(WindowManager::class.java)?.removeViewImmediate(view)
         }
     }
 
-    private fun showQuickMenuPopup() {
+    private fun removeBottomStrip() {
+        cancelBottomRecentsHold()
+        val view = bottomStripView ?: return
+        bottomStripView = null
+        runCatching {
+            service.getSystemService(WindowManager::class.java)?.removeViewImmediate(view)
+        }
+    }
+
+    private fun removeAllStrips() {
+        removeTopStrip()
+        removeBottomStrip()
+    }
+
+    private fun showQuickMenuPopup(fromBottom: Boolean) {
         if (popupView != null) return
         val wm = service.getSystemService(WindowManager::class.java) ?: return
 
-        removeStrip()
+        removeAllStrips()
 
         val statusBarHeight = resolveStatusBarHeightPx()
+        val bottomStripHeight = resolveBottomGestureStripHeightPx()
         val scrim = object : FrameLayout(service) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
@@ -396,8 +612,13 @@ internal class StatusBarQuickMenuController(
         val screenWidth = service.resources.displayMetrics.widthPixels
         val cardWidth = (screenWidth - dpPx(32)).coerceAtMost(maxCardWidth)
         val cardLp = FrameLayout.LayoutParams(cardWidth, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            topMargin = statusBarHeight + dpPx(14)
+            if (fromBottom) {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = bottomStripHeight + dpPx(20)
+            } else {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = statusBarHeight + dpPx(14)
+            }
         }
         scrim.addView(card, cardLp)
 
@@ -456,6 +677,16 @@ internal class StatusBarQuickMenuController(
         val minHeight = dpPx(26)
         val maxHeight = dpPx(64)
         return if (raw > 0) raw.coerceIn(minHeight, maxHeight) else dpPx(32)
+    }
+
+    private fun resolveBottomGestureStripHeightPx(): Int {
+        val res = service.resources
+        val resId = res.getIdentifier("navigation_bar_height", "dimen", "android")
+        val raw = if (resId > 0) res.getDimensionPixelSize(resId) else 0
+        // ジェスチャーバー周辺の最小帯域に収め、アプリ下部タブやボタンと重ならないように上限を抑える
+        val minHeight = dpPx(20)
+        val maxHeight = dpPx(28)
+        return if (raw > 0) raw.coerceIn(minHeight, maxHeight) else dpPx(24)
     }
 
     private fun dpFloat(dp: Float): Float = dp * service.resources.displayMetrics.density

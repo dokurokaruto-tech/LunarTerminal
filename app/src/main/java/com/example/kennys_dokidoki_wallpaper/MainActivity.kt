@@ -2699,7 +2699,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                             startActivity(Intent(this, TapSettingsActivity::class.java))
                         },
                         SettingsRowSpec(
-                            "ステータスバーのダブルタップメニュー",
+                            "画面端ダブルタップメニュー（上・下バー）",
                             StatusBarQuickMenuStore.buildSummaryText(this)
                         ) {
                             StatusBarQuickMenuStore.showSettingsDialog(this) {
