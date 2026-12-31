@@ -1215,10 +1215,13 @@ def _normalize_gpu_tier(raw: Any) -> str:
 @app.function(
     secrets=[modal.Secret.from_name("lunar-sd-secret")],
     volumes={str(MODELS_ROOT): volume},
+    max_containers=1,
+    scaledown_window=300,
 )
 @modal.asgi_app()
 def web():
     from fastapi import Body, FastAPI, Header, HTTPException
+    from fastapi.responses import JSONResponse
 
     api = FastAPI(title="LunarTerminal Modal SDXL Multi-GPU Worker")
     workers: dict[str, Any] = {"L40S": LunarSDXLWorker()}
@@ -1259,16 +1262,25 @@ def web():
     def _get_warm_tiers() -> list[str]:
         return [t for t in ALL_GPU_TIERS if _is_tier_warm(t)]
 
+    def _safe_cancel_call(c: Any, terminate_containers: bool = True) -> bool:
+        if c is None or isinstance(c, str):
+            return False
+        try:
+            c.cancel(terminate_containers=terminate_containers)
+            return True
+        except TypeError:
+            try:
+                c.cancel()
+                return True
+            except Exception:
+                return False
+        except Exception:
+            return False
+
     def _cancel_active_call(tier: str) -> bool:
         with active_calls_lock:
             c = active_calls.pop(tier, None)
-        if c is None:
-            return False
-        try:
-            c.cancel()
-            return True
-        except Exception:
-            return False
+        return _safe_cancel_call(c, terminate_containers=True)
 
     def _sleep_tier_if_warm(tier: str, force: bool = False) -> dict[str, Any]:
         """Never wake a sleeping GPU container just to stop it."""
@@ -1333,75 +1345,239 @@ def web():
             "loras": _list_safetensors(LORAS_DIR),
         }
 
+    def _is_timeout_exc(exc: BaseException) -> bool:
+        return isinstance(exc, TimeoutError) or "timeout" in exc.__class__.__name__.lower()
+
+    def _is_capacity_exc(exc: BaseException) -> bool:
+        msg = f"{exc.__class__.__name__}: {exc}".lower()
+        keywords = (
+            "resourceexhausted",
+            "unavailable",
+            "capacity",
+            "preempt",
+            "no available",
+            "quota",
+            "overloaded",
+            "scheduling",
+        )
+        return any(k in msg for k in keywords)
+
+    def _abort_unacquired_and_verify(
+        tier: str,
+        call_obj: Any,
+        reason: str,
+        waited_sec: float,
+        extra_detail: str = "",
+    ) -> JSONResponse:
+        """
+        Cancel a queued/unacquired GPU call and verify ZERO runners and ZERO backlog
+        remain before marking `retryable: True`. Prevents double/triple/quadruple billing.
+        """
+        cancelled_ok = _safe_cancel_call(call_obj, terminate_containers=True)
+        time.sleep(0.6)
+        runners, backlog = _get_tier_stats(tier)
+        if runners > 0:
+            # Edge case: a container booted at the exact boundary -> force-stop it immediately
+            _sleep_tier_if_warm(tier, force=True)
+            time.sleep(0.6)
+            runners, backlog = _get_tier_stats(tier)
+        safe_to_retry = bool(cancelled_ok and runners == 0 and backlog == 0)
+        detail = (
+            f"Modal {tier} のGPU確保が{waited_sec:.1f}秒以内に完了しなかったため、"
+            f"安全にキャンセルしました (runners={runners}, backlog={backlog})。"
+            if safe_to_retry
+            else (
+                f"Modal {tier} のGPU確保に失敗しましたが、停止確認が完了しなかったため"
+                f"二重課金防止のため自動リトライをブロックしました (runners={runners}, backlog={backlog})。"
+            )
+        )
+        if extra_detail:
+            detail = f"{detail} {extra_detail}"
+        return JSONResponse(
+            status_code=503,
+            content={
+                "retryable": safe_to_retry,
+                "reason": reason,
+                "gpu": tier,
+                "gpu_acquired": bool(runners > 0),
+                "cancelled": bool(cancelled_ok),
+                "waited_sec": round(waited_sec, 2),
+                "runners": runners,
+                "backlog": backlog,
+                "detail": detail,
+            },
+        )
+
     @api.post("/generate")
     def generate(payload: dict[str, Any] = Body(...), authorization: str | None = Header(default=None)):
         _verify_auth(authorization)
         target_gpu = _normalize_gpu_tier(payload.get("gpu"))
 
-        # Anti-double-billing guardrail: ensure NO other GPU tier stays warm or runs concurrently
-        for other_gpu in ALL_GPU_TIERS:
-            if other_gpu == target_gpu:
-                continue
-            if _is_tier_warm(other_gpu):
-                sleep_res = _sleep_tier_if_warm(other_gpu, force=False)
-                if sleep_res.get("status") == "busy" or not sleep_res.get("stopped", False):
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            f"他のGPU ({other_gpu}) が生成中のため、二重課金防止ガードにより "
+        # Layer 1: Atomic single-flight reservation (blocks concurrent calls on same OR any other GPU)
+        with active_calls_lock:
+            if active_calls:
+                busy_tiers = ", ".join(sorted(active_calls.keys()))
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "retryable": False,
+                        "reason": "already_active",
+                        "gpu": target_gpu,
+                        "gpu_acquired": True,
+                        "cancelled": False,
+                        "detail": (
+                            f"別の生成ジョブ ({busy_tiers}) が実行中のため、二重課金防止ガードにより "
                             f"{target_gpu} の起動をブロックしました。完了後に再実行してください。"
                         ),
-                    )
+                    },
+                )
+            active_calls[target_gpu] = "RESERVING"
 
         call = None
         try:
+            # Layer 2: Cross-GPU anti-double-billing guardrail
+            for other_gpu in ALL_GPU_TIERS:
+                if other_gpu == target_gpu:
+                    continue
+                if _is_tier_warm(other_gpu):
+                    sleep_res = _sleep_tier_if_warm(other_gpu, force=False)
+                    if sleep_res.get("status") == "busy" or not sleep_res.get("stopped", False):
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "retryable": False,
+                                "reason": "other_gpu_busy",
+                                "gpu": target_gpu,
+                                "gpu_acquired": False,
+                                "cancelled": False,
+                                "detail": (
+                                    f"他のGPU ({other_gpu}) が生成中のため、二重課金防止ガードにより "
+                                    f"{target_gpu} の起動をブロックしました。完了後に再実行してください。"
+                                ),
+                            },
+                        )
+
             worker_obj = workers.get(target_gpu)
             if worker_obj is None:
-                raise HTTPException(
+                return JSONResponse(
                     status_code=503,
-                    detail=f"GPU tier {target_gpu} は現在のModalワーカーで利用できません。別のGPUを選択してください。",
+                    content={
+                        "retryable": False,
+                        "reason": "tier_unavailable",
+                        "gpu": target_gpu,
+                        "gpu_acquired": False,
+                        "cancelled": False,
+                        "detail": f"GPU tier {target_gpu} は現在のModalワーカーで利用できません。別のGPUを選択してください。",
+                    },
                 )
+
+            # Layer 3: Backlog check before spawning (never stack a second job on a non-empty queue)
+            pre_runners, pre_backlog = _get_tier_stats(target_gpu)
+            if pre_backlog > 0:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "retryable": False,
+                        "reason": "backlog_not_empty",
+                        "gpu": target_gpu,
+                        "gpu_acquired": bool(pre_runners > 0),
+                        "cancelled": False,
+                        "runners": pre_runners,
+                        "backlog": pre_backlog,
+                        "detail": (
+                            f"Modal {target_gpu} に待機中ジョブが残っているため (backlog={pre_backlog})、"
+                            f"二重課金防止のため新規起動をブロックしました。"
+                        ),
+                    },
+                )
+
+            raw_acquire = payload.get("acquire_timeout_sec")
+            try:
+                acquire_timeout_sec = max(10.0, min(60.0, float(raw_acquire))) if raw_acquire is not None else 25.0
+            except Exception:
+                acquire_timeout_sec = 25.0
+
+            raw_server_timeout = payload.get("server_timeout_sec")
+            try:
+                exec_timeout_sec = max(60.0, min(220.0, float(raw_server_timeout))) if raw_server_timeout is not None else 210.0
+            except Exception:
+                exec_timeout_sec = 210.0
+
+            was_warm_before = pre_runners > 0
+            t_spawn = time.monotonic()
             call = worker_obj.generate.spawn(payload)
             with active_calls_lock:
                 active_calls[target_gpu] = call
-            return call.get(timeout=240)
-        except TimeoutError as exc:
-            runners, backlog = _get_tier_stats(target_gpu)
-            if call is not None:
-                try:
-                    call.cancel()
-                except Exception:
-                    pass
-            raise HTTPException(
-                status_code=504,
-                detail=(
-                    f"Modal {target_gpu} が240秒以内に応答しませんでした "
-                    f"(runners={runners}, backlog={backlog})。ジョブを自動キャンセルしました。"
-                ),
-            ) from exc
+
+            # Phase 1: Cold GPU Acquisition Watchdog (fast fail + guaranteed cancel if GPU cannot be acquired)
+            gpu_acquired = was_warm_before
+            if not gpu_acquired:
+                while True:
+                    waited = time.monotonic() - t_spawn
+                    remaining_acq = acquire_timeout_sec - waited
+                    if remaining_acq <= 0:
+                        runners_now, _ = _get_tier_stats(target_gpu)
+                        if runners_now > 0:
+                            gpu_acquired = True
+                            break
+                        return _abort_unacquired_and_verify(
+                            tier=target_gpu,
+                            call_obj=call,
+                            reason="gpu_acquisition_timeout",
+                            waited_sec=waited,
+                        )
+                    poll_slice = min(1.5, max(0.25, remaining_acq))
+                    try:
+                        return call.get(timeout=poll_slice)
+                    except Exception as poll_exc:
+                        if _is_timeout_exc(poll_exc):
+                            runners_now, _ = _get_tier_stats(target_gpu)
+                            if runners_now > 0:
+                                gpu_acquired = True
+                                break
+                            continue
+                        if _is_capacity_exc(poll_exc):
+                            runners_now, _ = _get_tier_stats(target_gpu)
+                            if runners_now == 0:
+                                return _abort_unacquired_and_verify(
+                                    tier=target_gpu,
+                                    call_obj=call,
+                                    reason="gpu_capacity_rejected",
+                                    waited_sec=time.monotonic() - t_spawn,
+                                    extra_detail=str(poll_exc)[:240],
+                                )
+                        raise
+
+            # Phase 2: GPU is acquired (runners > 0) -> wait for inference completion (NEVER auto-retry on 504)
+            return call.get(timeout=exec_timeout_sec)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
-            if "timeout" in exc.__class__.__name__.lower():
+            if _is_timeout_exc(exc):
                 runners, backlog = _get_tier_stats(target_gpu)
-                if call is not None:
-                    try:
-                        call.cancel()
-                    except Exception:
-                        pass
-                raise HTTPException(
+                _safe_cancel_call(call, terminate_containers=True)
+                return JSONResponse(
                     status_code=504,
-                    detail=(
-                        f"Modal {target_gpu} が240秒以内に応答しませんでした "
-                        f"(runners={runners}, backlog={backlog})。ジョブを自動キャンセルしました。"
-                    ),
-                ) from exc
+                    content={
+                        "retryable": False,
+                        "reason": "execution_timeout",
+                        "gpu": target_gpu,
+                        "gpu_acquired": True,
+                        "cancelled": True,
+                        "runners": runners,
+                        "backlog": backlog,
+                        "detail": (
+                            f"Modal {target_gpu} が生成タイムアウトしました "
+                            f"(runners={runners}, backlog={backlog})。ジョブを自動キャンセルしました。"
+                        ),
+                    },
+                )
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         finally:
-            if call is not None:
-                with active_calls_lock:
-                    if active_calls.get(target_gpu) is call:
-                        active_calls.pop(target_gpu, None)
+            with active_calls_lock:
+                cur = active_calls.get(target_gpu)
+                if cur is call or cur == "RESERVING":
+                    active_calls.pop(target_gpu, None)
 
     @api.post("/sleep")
     def sleep_now(body: dict[str, Any] | None = Body(default=None), authorization: str | None = Header(default=None)):

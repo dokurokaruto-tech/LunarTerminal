@@ -6,8 +6,12 @@ import android.util.Base64
 import android.util.JsonReader
 import android.util.JsonToken
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -60,11 +64,20 @@ object ModalImageGenClient {
     private const val TAG = "ModalImageGenClient"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+    const val MAX_GPU_ACQUIRE_RETRIES = 10
+    private const val DEFAULT_ACQUIRE_TIMEOUT_SEC = 25
+    private const val DEFAULT_SERVER_EXEC_TIMEOUT_SEC = 210
+
+    // クライアント側シングル・フライト排他ロック（多重送信・二重課金防止）
+    private val isGenerateInFlight = AtomicBoolean(false)
+    private val cancelRequested = AtomicBoolean(false)
+
     @Volatile
     private var activeGenerateCall: okhttp3.Call? = null
 
-    /** 実行中の Modal /generate HTTP リクエストを即座にキャンセルする。 */
+    /** 実行中の Modal /generate HTTP リクエストおよび自動リトライループを即座にキャンセルする。 */
     fun cancelActiveGeneration() {
+        cancelRequested.set(true)
         val call = activeGenerateCall
         activeGenerateCall = null
         runCatching { call?.cancel() }
@@ -303,7 +316,12 @@ object ModalImageGenClient {
         }
     }
 
-    /** POST {baseUrl}/generate で複数プロンプト（1〜4枚並列）を 1 回の GPU 推論で生成する。 */
+    /**
+     * POST {baseUrl}/generate で複数プロンプトを 1 回の GPU 推論で生成する。
+     * GPU 未確保（runners=0 & backlog=0 & サーバー側キャンセル確認済み）の HTTP 503/429 に限り、
+     * 最大 [maxAcquireRetries] 回（デフォルト 10 回）まで即座に安全自動リトライする。
+     * タイムアウト・通信断・504・409 等、サーバー状態が未確定なエラーでは二重課金防止のため一切リトライしない。
+     */
     suspend fun generateBatch(
         context: Context,
         prompts: List<String>,
@@ -314,14 +332,22 @@ object ModalImageGenClient {
         steps: Int,
         cfgScale: Float,
         sampler: String,
-        idleTimeoutSecondsOverride: Int? = null
+        idleTimeoutSecondsOverride: Int? = null,
+        maxAcquireRetries: Int = MAX_GPU_ACQUIRE_RETRIES,
+        onRetryStatus: ((attempt: Int, maxRetries: Int, detail: String) -> Unit)? = null
     ): Result<ModalGenerateResponse> = withContext(Dispatchers.IO) {
         val settings = ModalImageGenStore.load(context)
         if (!settings.isConfigured) {
             return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
         }
+        if (!isGenerateInFlight.compareAndSet(false, true)) {
+            return@withContext Result.failure(
+                IOException("二重課金防止ガード: 別の Modal 生成リクエストが実行中のため新規送信をブロックしました。")
+            )
+        }
+        cancelRequested.set(false)
         val url = "${settings.baseUrl}/generate"
-        val payload = ModalImageGenProtocol.buildBatchGenerateRequestJson(
+        val basePayload = ModalImageGenProtocol.buildBatchGenerateRequestJson(
             prompts = prompts,
             negativePrompts = negativePrompts,
             seeds = seeds,
@@ -335,52 +361,103 @@ object ModalImageGenClient {
             idleTimeoutSeconds = idleTimeoutSecondsOverride ?: settings.idleShutdownSeconds,
             gpuTier = settings.gpuTier
         )
-        val startedNs = System.nanoTime()
-        runCatching {
-            val effectiveTimeoutSec = if (prompts.size >= 8) maxOf(settings.timeoutSeconds, 240) else maxOf(settings.timeoutSeconds, 180)
-            val httpClient = buildClient(timeoutSec = effectiveTimeoutSec)
-            val req = Request.Builder()
-                .url(url)
-                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .applyAuth(settings.apiToken)
-                .build()
-            val call = httpClient.newCall(req)
-            activeGenerateCall = call
-            try {
-            call.execute().use { res ->
-                val elapsedNowSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 10.0) / 10.0
-                if (!res.isSuccessful) {
-                    val raw = res.body?.string().orEmpty()
-                    throw IOException("Modal 生成失敗 (HTTP ${res.code}, GPU=${settings.gpuTier.apiValue}, batch=${prompts.size}, elapsed=${elapsedNowSec}s, timeout=${effectiveTimeoutSec}s): ${raw.take(4000).ifBlank { res.message }}")
+        val requestId = UUID.randomUUID().toString()
+        val clampedMaxRetries = maxAcquireRetries.coerceIn(0, MAX_GPU_ACQUIRE_RETRIES)
+        val effectiveTimeoutSec = maxOf(settings.timeoutSeconds, if (prompts.size >= 8) 260 else 240)
+        val httpClient = buildClient(timeoutSec = effectiveTimeoutSec)
+        val overallStartedNs = System.nanoTime()
+
+        try {
+            runCatching {
+                for (attempt in 0..clampedMaxRetries) {
+                    if (cancelRequested.get()) {
+                        throw CancellationException("ユーザー操作によりキャンセルされました。")
+                    }
+                    val attemptStartedNs = System.nanoTime()
+                    val payload = JSONObject(basePayload.toString()).apply {
+                        put("request_id", requestId)
+                        put("attempt", attempt + 1)
+                        put("acquire_timeout_sec", DEFAULT_ACQUIRE_TIMEOUT_SEC)
+                        put("server_timeout_sec", DEFAULT_SERVER_EXEC_TIMEOUT_SEC)
+                    }
+                    val req = Request.Builder()
+                        .url(url)
+                        .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                        .applyAuth(settings.apiToken)
+                        .build()
+                    val call = httpClient.newCall(req)
+                    activeGenerateCall = call
+                    var retryDetailForNext: String? = null
+                    try {
+                        call.execute().use { res ->
+                            val elapsedNowSec = kotlin.math.round(((System.nanoTime() - attemptStartedNs) / 1_000_000_000.0) * 10.0) / 10.0
+                            if (!res.isSuccessful) {
+                                val raw = res.body?.string().orEmpty()
+                                val errJson = runCatching { JSONObject(raw) }.getOrNull()
+                                // 5重チェック: サーバー側で「未確保・キャンセル完了・runners==0・backlog==0」が明示保証された場合のみリトライ許可
+                                val isVerifiedSafeRetry = (res.code == 503 || res.code == 429) &&
+                                    errJson != null &&
+                                    errJson.optBoolean("retryable", false) &&
+                                    !errJson.optBoolean("gpu_acquired", true) &&
+                                    errJson.optBoolean("cancelled", false) &&
+                                    errJson.optInt("runners", -1) == 0 &&
+                                    errJson.optInt("backlog", -1) == 0
+                                if (isVerifiedSafeRetry && attempt < clampedMaxRetries && !cancelRequested.get()) {
+                                    retryDetailForNext = errJson?.optString("detail", "").orEmpty()
+                                } else {
+                                    val retryNote = if (attempt > 0) ", retries=$attempt/$clampedMaxRetries" else ""
+                                    throw IOException("Modal 生成失敗 (HTTP ${res.code}, GPU=${settings.gpuTier.apiValue}, batch=${prompts.size}, elapsed=${elapsedNowSec}s, timeout=${effectiveTimeoutSec}s$retryNote): ${raw.take(4000).ifBlank { res.message }}")
+                                }
+                            } else {
+                                val body = res.body ?: throw IllegalStateException("Modal 応答ボディが空です (GPU=${settings.gpuTier.apiValue}, elapsed=${elapsedNowSec}s)。")
+                                // Stream-parse JSON directly so 8x/16x Full HD batches never hold a giant JSON string in Java heap.
+                                val parsedRes = JsonReader(body.charStream().buffered()).use { reader ->
+                                    parseGenerateResponseStream(reader, overallStartedNs)
+                                }
+                                if (parsedRes.images.isEmpty()) {
+                                    throw IllegalStateException("Modal 応答に画像データが含まれていません (GPU=${settings.gpuTier.apiValue}, elapsed=${elapsedNowSec}s)。")
+                                }
+                                return@runCatching parsedRes
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // ネットワーク断・タイムアウト等はサーバー側実行状態が不明なため、二重課金防止で絶対にリトライしない
+                        val elapsedNowSec = kotlin.math.round(((System.nanoTime() - attemptStartedNs) / 1_000_000_000.0) * 10.0) / 10.0
+                        if (e.message?.contains("elapsed=") == true) throw e
+                        val hint = when {
+                            e is java.net.SocketTimeoutException -> "クライアント応答待ちタイムアウト（コールドスタートまたは高ステップ並列生成で ${effectiveTimeoutSec}s 超過）"
+                            e is java.net.UnknownHostException -> "DNS名前解決失敗（通信状態を確認）"
+                            e is java.net.ConnectException -> "サーバー接続失敗"
+                            else -> e.javaClass.simpleName
+                        }
+                        val retryNote = if (attempt > 0) ", retries=$attempt/$clampedMaxRetries" else ""
+                        throw IOException(
+                            "${e.javaClass.simpleName}: ${e.message ?: "(no message)"} | $hint | GPU=${settings.gpuTier.apiValue}, batch=${prompts.size}, elapsed=${elapsedNowSec}s, clientTimeout=${effectiveTimeoutSec}s$retryNote",
+                            e
+                        )
+                    } finally {
+                        if (activeGenerateCall === call) {
+                            activeGenerateCall = null
+                        }
+                    }
+
+                    if (retryDetailForNext != null) {
+                        val nextRetryNum = attempt + 1
+                        Log.w(TAG, "GPU acquire rejected safely (${settings.gpuTier.apiValue}), auto-retry $nextRetryNum/$clampedMaxRetries: $retryDetailForNext")
+                        runCatching { onRetryStatus?.invoke(nextRetryNum, clampedMaxRetries, retryDetailForNext!!) }
+                        val backoffMs = (1_200L + attempt * 250L).coerceAtMost(3_000L)
+                        delay(backoffMs)
+                        if (cancelRequested.get()) {
+                            throw CancellationException("ユーザー操作によりキャンセルされました。")
+                        }
+                    }
                 }
-                val body = res.body ?: throw IllegalStateException("Modal 応答ボディが空です (GPU=${settings.gpuTier.apiValue}, elapsed=${elapsedNowSec}s)。")
-                // Stream-parse JSON directly so 8x/16x Full HD batches never hold a giant JSON string in Java heap.
-                val parsedRes = JsonReader(body.charStream().buffered()).use { reader ->
-                    parseGenerateResponseStream(reader, startedNs)
-                }
-                if (parsedRes.images.isEmpty()) {
-                    throw IllegalStateException("Modal 応答に画像データが含まれていません (GPU=${settings.gpuTier.apiValue}, elapsed=${elapsedNowSec}s)。")
-                }
-                parsedRes
+                throw IOException("Modal ${settings.gpuTier.apiValue} のGPU確保リトライ上限 (${clampedMaxRetries}回) に達しました。")
             }
-            } catch (e: Exception) {
-                val elapsedNowSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 10.0) / 10.0
-                if (e.message?.contains("elapsed=") == true) throw e
-                val hint = when {
-                    e is java.net.SocketTimeoutException -> "クライアント応答待ちタイムアウト（コールドスタートまたは高ステップ並列生成で ${effectiveTimeoutSec}s 超過）"
-                    e is java.net.UnknownHostException -> "DNS名前解決失敗（通信状態を確認）"
-                    e is java.net.ConnectException -> "サーバー接続失敗"
-                    else -> e.javaClass.simpleName
-                }
-                throw IOException(
-                    "${e.javaClass.simpleName}: ${e.message ?: "(no message)"} | $hint | GPU=${settings.gpuTier.apiValue}, batch=${prompts.size}, elapsed=${elapsedNowSec}s, clientTimeout=${effectiveTimeoutSec}s",
-                    e
-                )
-            } finally {
-                if (activeGenerateCall === call) {
-                    activeGenerateCall = null
-                }
-            }
+        } finally {
+            isGenerateInFlight.set(false)
         }
     }
 

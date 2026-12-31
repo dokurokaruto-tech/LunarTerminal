@@ -1049,6 +1049,7 @@ class ModalVisualBridge private constructor(
         val parallelLabel = if (n > 1) "${n}枚並列" else "1枚"
 
         val statusGeneratingText = "Modal ${modalSettings.gpuTier.apiValue} $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
+        val liveStatusTextRef = java.util.concurrent.atomic.AtomicReference(statusGeneratingText)
         withContext(Dispatchers.Main.immediate) {
             GenerationProgressManager.updateBatchProgress(humanStart, overallTotal, completedCount = completedBefore)
             GenerationProgressManager.updateState(
@@ -1075,7 +1076,7 @@ class ModalVisualBridge private constructor(
                     isGenerating = true,
                     progress = overallFrac,
                     currentImage = GenerationProgressManager.state.value.currentImage,
-                    statusText = statusGeneratingText,
+                    statusText = liveStatusTextRef.get(),
                     currentImageProgress = frac,
                     completedCount = completedBefore
                 )
@@ -1095,7 +1096,22 @@ class ModalVisualBridge private constructor(
                 steps = snapshot.steps,
                 cfgScale = chunkPrepared.first().cfgScale,
                 sampler = snapshot.sampler,
-                idleTimeoutSecondsOverride = idleOverrideBurst
+                idleTimeoutSecondsOverride = idleOverrideBurst,
+                onRetryStatus = { attempt, maxRetries, _ ->
+                    val retryLabel = "🔄 Modal ${modalSettings.gpuTier.apiValue} 確保リトライ ($attempt/$maxRetries) · $parallelLabel ($humanStart〜$humanEnd/$overallTotal)"
+                    liveStatusTextRef.set(retryLabel)
+                    scope.launch(Dispatchers.Main.immediate) {
+                        GenerationProgressManager.updateState(
+                            isGenerating = true,
+                            progress = GenerationProgressManager.state.value.progress,
+                            currentImage = GenerationProgressManager.state.value.currentImage,
+                            statusText = retryLabel,
+                            currentImageProgress = GenerationProgressManager.state.value.currentImageProgress,
+                            completedCount = completedBefore
+                        )
+                    }
+                    onNotifyModal("gen_progress")
+                }
             )
         } finally {
             progressTickerJob.cancel()
