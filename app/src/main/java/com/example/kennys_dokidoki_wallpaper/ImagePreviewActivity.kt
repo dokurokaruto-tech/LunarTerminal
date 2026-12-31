@@ -27,6 +27,9 @@ class ImagePreviewActivity : AppCompatActivity() {
     private val imageDeletionRequester = ImageDeletionRequester(this)
 
     private lateinit var viewPager: ViewPager2
+    private var lastObservedPosition: Int = -1
+    private var lastNavDirection: Int = 1
+    private var suppressDirectionTracking: Boolean = false
     private lateinit var pagerAdapter: ImagePreviewPagerAdapter
     private lateinit var tvFileInfo: TextView
 
@@ -62,7 +65,10 @@ class ImagePreviewActivity : AppCompatActivity() {
             val finalIndex = result.data?.getIntExtra("FINAL_INDEX", -1) ?: -1
             if (finalIndex != -1 && finalIndex != viewPager.currentItem) {
                 // 全画面で見ていた画像に合わせて、カルーセルの位置も同期させるわよ！
+                suppressDirectionTracking = true
+                lastObservedPosition = finalIndex
                 viewPager.setCurrentItem(finalIndex, false)
+                suppressDirectionTracking = false
                 updateFileInfo()
             }
         }
@@ -123,6 +129,10 @@ class ImagePreviewActivity : AppCompatActivity() {
 
         viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
+                if (!suppressDirectionTracking && lastObservedPosition >= 0 && position != lastObservedPosition) {
+                    lastNavDirection = if (position < lastObservedPosition) -1 else 1
+                }
+                lastObservedPosition = position
                 updateFileInfo()
             }
         })
@@ -242,18 +252,28 @@ class ImagePreviewActivity : AppCompatActivity() {
     }
 
     private fun removeEntryFromPreview(index: Int, entry: ImageEntry) {
-        if (index !in currentEntries.indices || currentEntries[index].uri.toString() != entry.uri.toString()) {
-            val realIndex = currentEntries.indexOfFirst { it.uri.toString() == entry.uri.toString() }
-            if (realIndex < 0) return
-            currentEntries.removeAt(realIndex)
-            pagerAdapter.notifyItemRemoved(realIndex)
+        val removedAt = if (index in currentEntries.indices && currentEntries[index].uri.toString() == entry.uri.toString()) {
+            index
         } else {
-            currentEntries.removeAt(index)
-            pagerAdapter.notifyItemRemoved(index)
+            currentEntries.indexOfFirst { it.uri.toString() == entry.uri.toString() }
         }
+        if (removedAt < 0) return
+        suppressDirectionTracking = true
+        currentEntries.removeAt(removedAt)
+        pagerAdapter.notifyItemRemoved(removedAt)
         GeneratedImageDraftStore.deleteImageAndMaybeChat(this, entry.uri)
         DataManager.allImages.remove(entry)
         DataManager.saveData(this)
-        if (currentEntries.isEmpty()) finish() else updateFileInfo()
+        if (currentEntries.isEmpty()) {
+            suppressDirectionTracking = false
+            finish()
+            return
+        }
+        val targetIndex = (if (lastNavDirection < 0) removedAt - 1 else removedAt)
+            .coerceIn(0, currentEntries.lastIndex)
+        lastObservedPosition = targetIndex
+        viewPager.setCurrentItem(targetIndex, false)
+        suppressDirectionTracking = false
+        updateFileInfo()
     }
 }

@@ -650,7 +650,8 @@ class FullScreenImageActivity : AppCompatActivity() {
             closeViewerImmediately()
             return
         }
-        currentIndex = removedAt.coerceAtMost(currentEntries.lastIndex)
+        val targetIndex = if (lastTurnDirection < 0) removedAt - 1 else removedAt
+        currentIndex = targetIndex.coerceIn(0, currentEntries.lastIndex)
         Toast.makeText(this, "削除しました。", Toast.LENGTH_SHORT).show()
         showImage()
     }
