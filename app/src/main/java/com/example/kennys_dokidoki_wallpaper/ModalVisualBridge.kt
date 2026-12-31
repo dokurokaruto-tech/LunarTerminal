@@ -142,6 +142,24 @@ class ModalVisualBridge private constructor(
     private var totalQueuedInBurst: Int = 0
 
     @Volatile
+    private var currentAttemptInBurst: Int = 0
+
+    @Volatile
+    private var totalAttemptsInBurst: Int = 0
+
+    @Volatile
+    private var succeededBatchesInBurst: Int = 0
+
+    @Volatile
+    private var skippedAcquireBatchesInBurst: Int = 0
+
+    @Volatile
+    private var lastRunSummaryText: String = ""
+
+    @Volatile
+    private var lastRunWasCongestionSkip: Boolean = false
+
+    @Volatile
     private var lastAppliedLoras: List<String> = emptyList()
 
     @Volatile
@@ -265,6 +283,12 @@ class ModalVisualBridge private constructor(
                 put("queuedBatches", queuedBatchesCount)
                 put("completedInBurst", completedInBurst)
                 put("totalQueuedInBurst", totalQueuedInBurst)
+                put("currentAttemptInBurst", currentAttemptInBurst)
+                put("totalAttemptsInBurst", totalAttemptsInBurst)
+                put("succeededBatchesInBurst", succeededBatchesInBurst)
+                put("skippedAcquireBatchesInBurst", skippedAcquireBatchesInBurst)
+                put("lastRunSummaryText", lastRunSummaryText)
+                put("lastRunWasCongestionSkip", lastRunWasCongestionSkip)
                 put("stats", stats.toJson())
                 put("lastAppliedLoras", JSONArray(lastAppliedLoras))
                 put("lastMissingLoras", JSONArray(lastMissingLoras))
@@ -530,6 +554,13 @@ class ModalVisualBridge private constructor(
     }
 
     @JavascriptInterface
+    fun clearLastRunSummary() {
+        lastRunSummaryText = ""
+        lastRunWasCongestionSkip = false
+        onNotifyModal("summary_cleared")
+    }
+
+    @JavascriptInterface
     fun probeModalBackend(showToast: Boolean) {
         probeJob?.cancel()
         isProbing = true
@@ -752,10 +783,17 @@ class ModalVisualBridge private constructor(
             if (queueWorkerJob?.isActive != true) {
                 completedInBurst = 0
                 totalQueuedInBurst = 0
+                currentAttemptInBurst = 0
+                totalAttemptsInBurst = 0
+                succeededBatchesInBurst = 0
+                skippedAcquireBatchesInBurst = 0
+                lastRunSummaryText = ""
+                lastRunWasCongestionSkip = false
             }
             burstQueue.addLast(QueuedCloudBatch(snapshot, preparedList, seedsList))
             queuedBatchesCount = burstQueue.size
             totalQueuedInBurst += preparedList.size
+            totalAttemptsInBurst += 1
             newDepth = queuedBatchesCount
             newTotal = totalQueuedInBurst
             if (queueWorkerJob?.isActive != true) {
@@ -854,12 +892,19 @@ class ModalVisualBridge private constructor(
         var totalSaved = 0
         var skippedAcquireBatches = 0
         var lastError: String? = null
+        val gpuLabel = ModalImageGenStore.load(appContext).gpuTier.apiValue
         try {
             while (true) {
                 if (GenerationProgressManager.shouldInterrupt) break
                 val next = synchronized(queueLock) {
                     val item = if (burstQueue.isNotEmpty()) burstQueue.removeFirst() else null
                     queuedBatchesCount = burstQueue.size
+                    if (item != null) {
+                        currentAttemptInBurst += 1
+                        if (totalAttemptsInBurst < currentAttemptInBurst + burstQueue.size) {
+                            totalAttemptsInBurst = currentAttemptInBurst + burstQueue.size
+                        }
+                    }
                     item
                 } ?: break
 
@@ -869,26 +914,34 @@ class ModalVisualBridge private constructor(
                     chunkPrepared = next.preparedImages,
                     chunkSeeds = next.seeds,
                     completedBefore = completedInBurst,
-                    overallTotal = totalQueuedInBurst.coerceAtLeast(completedInBurst + next.preparedImages.size)
+                    overallTotal = totalQueuedInBurst.coerceAtLeast(completedInBurst + next.preparedImages.size),
+                    attemptIndex = currentAttemptInBurst,
+                    totalAttempts = totalAttemptsInBurst.coerceAtLeast(currentAttemptInBurst),
+                    skippedSoFar = skippedAcquireBatches
                 )
                 totalSaved += outcome.first
+                if (outcome.first > 0) {
+                    succeededBatchesInBurst += 1
+                }
                 completedInBurst += next.preparedImages.size
                 onNotifyModal("telemetry_updated")
 
                 val errText = outcome.second
                 val isSafeAcquireSkip = outcome.third
                 if (errText != null) {
-                    lastError = errText
                     if (isSafeAcquireSkip) {
+                        // GPU混雑による安全スキップはエラー扱いせず、UIカウンターで分かりやすく可視化する
                         skippedAcquireBatches += 1
+                        skippedAcquireBatchesInBurst = skippedAcquireBatches
                         val hasRemaining = synchronized(queueLock) { burstQueue.isNotEmpty() }
+                        val totalAttNow = totalAttemptsInBurst.coerceAtLeast(currentAttemptInBurst)
                         if (hasRemaining && !GenerationProgressManager.shouldInterrupt && !GenerationProgressManager.shouldStopGracefully) {
                             withContext(Dispatchers.Main.immediate) {
                                 GenerationProgressManager.updateState(
                                     isGenerating = true,
                                     progress = completedInBurst.toFloat() / totalQueuedInBurst.coerceAtLeast(1).toFloat(),
                                     currentImage = GenerationProgressManager.state.value.currentImage,
-                                    statusText = "⚠️ GPU確保失敗（安全キャンセル済）→ 次のバッチへ進みます...",
+                                    statusText = "$gpuLabel 混雑スキップ ($currentAttemptInBurst/${totalAttNow}回目 · スキップ${skippedAcquireBatches}回) → 次の挑戦へ...",
                                     currentImageProgress = 0.0f,
                                     completedCount = completedInBurst
                                 )
@@ -898,6 +951,7 @@ class ModalVisualBridge private constructor(
                         }
                     } else {
                         // サーバー状態が未確定なエラー（タイムアウト・504・409等）は二重課金防止のため残りキューを安全停止
+                        lastError = errText
                         clearBurstQueue()
                         break
                     }
@@ -917,6 +971,19 @@ class ModalVisualBridge private constructor(
                 burstQueue.clear()
                 queuedBatchesCount = 0
             }
+            val finalAttempts = totalAttemptsInBurst.coerceAtLeast(currentAttemptInBurst)
+            if (skippedAcquireBatches > 0 && lastError == null) {
+                if (totalSaved > 0) {
+                    lastRunSummaryText = "$gpuLabel ${succeededBatchesInBurst}/${finalAttempts}回成功（${totalSaved}枚） · 混雑スキップ${skippedAcquireBatches}回"
+                    lastRunWasCongestionSkip = false
+                } else {
+                    lastRunSummaryText = "$gpuLabel 混雑のため ${skippedAcquireBatches}/${finalAttempts}回スキップ（課金なし）"
+                    lastRunWasCongestionSkip = true
+                }
+            } else if (totalSaved > 0 && lastError == null) {
+                lastRunSummaryText = ""
+                lastRunWasCongestionSkip = false
+            }
             GenerationProgressManager.endGeneration(force = true)
             if (ModalImageGenStore.load(appContext).idleShutdownSeconds <= 0) {
                 ModalImageGenStore.markGpuSleptNow(appContext)
@@ -929,9 +996,10 @@ class ModalVisualBridge private constructor(
         }
 
         withContext(Dispatchers.Main) {
+            val finalAttempts = totalAttemptsInBurst.coerceAtLeast(currentAttemptInBurst)
             if (totalSaved > 0) {
                 val suffix = when {
-                    skippedAcquireBatches > 0 -> "（GPU確保失敗 ${skippedAcquireBatches}バッチキャンセル済）"
+                    skippedAcquireBatches > 0 -> "（成功 ${succeededBatchesInBurst}/${finalAttempts}回 · 混雑スキップ${skippedAcquireBatches}回）"
                     lastError != null -> "（一部エラーあり）"
                     else -> ""
                 }
@@ -940,11 +1008,11 @@ class ModalVisualBridge private constructor(
                     "Modal並列生成完了: ${totalSaved}枚$suffix",
                     Toast.LENGTH_SHORT
                 ).show()
-            } else if (skippedAcquireBatches > 0) {
+            } else if (skippedAcquireBatches > 0 && lastError == null) {
                 Toast.makeText(
                     appContext,
-                    "GPU確保失敗のためキャンセルしました（${skippedAcquireBatches}バッチ・課金なし）",
-                    Toast.LENGTH_LONG
+                    "$gpuLabel 混雑のため ${skippedAcquireBatches}/${finalAttempts}回スキップしました（課金なし）",
+                    Toast.LENGTH_SHORT
                 ).show()
             } else if (lastError != null) {
                 Toast.makeText(
@@ -1004,16 +1072,26 @@ class ModalVisualBridge private constructor(
         }
 
         val total = effectivePrepared.size.coerceAtLeast(1)
+        val totalChunks = ((effectivePrepared.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
         completedInBurst = 0
         totalQueuedInBurst = total
+        currentAttemptInBurst = 0
+        totalAttemptsInBurst = totalChunks
+        succeededBatchesInBurst = 0
+        skippedAcquireBatchesInBurst = 0
+        lastRunSummaryText = ""
+        lastRunWasCongestionSkip = false
         var savedCount = 0
+        var skippedAcquireBatches = 0
         var lastError: String? = null
+        val gpuLabel = modalSettings.gpuTier.apiValue
         onNotifyModal("gen_start")
 
         try {
             var offset = 0
             while (offset < effectivePrepared.size) {
                 if (GenerationProgressManager.shouldInterrupt) break
+                currentAttemptInBurst += 1
                 val end = (offset + chunkSize).coerceAtMost(effectivePrepared.size)
                 val chunk = effectivePrepared.subList(offset, end)
                 val baseSeed = chunk.first().seed?.takeIf { it >= 0L } ?: Random.nextLong(1L, Int.MAX_VALUE.toLong())
@@ -1029,19 +1107,38 @@ class ModalVisualBridge private constructor(
                     chunkPrepared = chunk,
                     chunkSeeds = seeds,
                     completedBefore = offset,
-                    overallTotal = total
+                    overallTotal = total,
+                    attemptIndex = currentAttemptInBurst,
+                    totalAttempts = totalChunks,
+                    skippedSoFar = skippedAcquireBatches
                 )
                 savedCount += outcome.first
+                if (outcome.first > 0) {
+                    succeededBatchesInBurst += 1
+                }
                 offset = end
                 completedInBurst = offset
                 onNotifyModal("telemetry_updated")
                 if (outcome.second != null) {
-                    lastError = outcome.second
                     if (outcome.third) {
+                        skippedAcquireBatches += 1
+                        skippedAcquireBatchesInBurst = skippedAcquireBatches
                         if (offset < effectivePrepared.size && !GenerationProgressManager.shouldInterrupt && !GenerationProgressManager.shouldStopGracefully) {
+                            withContext(Dispatchers.Main.immediate) {
+                                GenerationProgressManager.updateState(
+                                    isGenerating = true,
+                                    progress = completedInBurst.toFloat() / total.toFloat(),
+                                    currentImage = GenerationProgressManager.state.value.currentImage,
+                                    statusText = "$gpuLabel 混雑スキップ ($currentAttemptInBurst/${totalChunks}回目 · スキップ${skippedAcquireBatches}回) → 次の挑戦へ...",
+                                    currentImageProgress = 0.0f,
+                                    completedCount = completedInBurst
+                                )
+                            }
+                            onNotifyModal("gen_progress")
                             delay(1_200L)
                         }
                     } else {
+                        lastError = outcome.second
                         break
                     }
                 }
@@ -1052,6 +1149,15 @@ class ModalVisualBridge private constructor(
             lastError = err.message ?: err.javaClass.simpleName
             Log.e(TAG, "Modal batch failed", err)
         } finally {
+            if (skippedAcquireBatches > 0 && lastError == null) {
+                if (savedCount > 0) {
+                    lastRunSummaryText = "$gpuLabel ${succeededBatchesInBurst}/${totalChunks}回成功（${savedCount}枚） · 混雑スキップ${skippedAcquireBatches}回"
+                    lastRunWasCongestionSkip = false
+                } else {
+                    lastRunSummaryText = "$gpuLabel 混雑のため ${skippedAcquireBatches}/${totalChunks}回スキップ（課金なし）"
+                    lastRunWasCongestionSkip = true
+                }
+            }
             GenerationProgressManager.endGeneration(force = true)
             onNotifyModal("gen_end")
             onNotifyBuilder("gen_done")
@@ -1059,11 +1165,21 @@ class ModalVisualBridge private constructor(
 
         withContext(Dispatchers.Main) {
             if (savedCount > 0) {
-                val suffix = if (lastError != null) "（一部エラーあり）" else ""
+                val suffix = when {
+                    skippedAcquireBatches > 0 -> "（成功 ${succeededBatchesInBurst}/${totalChunks}回 · 混雑スキップ${skippedAcquireBatches}回）"
+                    lastError != null -> "（一部エラーあり）"
+                    else -> ""
+                }
                 Toast.makeText(
                     appContext,
                     "Modal並列生成完了: $savedCount/${effectivePrepared.size}枚$suffix（完成イラストへ保存しました）",
                     Toast.LENGTH_LONG
+                ).show()
+            } else if (skippedAcquireBatches > 0 && lastError == null) {
+                Toast.makeText(
+                    appContext,
+                    "$gpuLabel 混雑のため ${skippedAcquireBatches}/${totalChunks}回スキップしました（課金なし）",
+                    Toast.LENGTH_SHORT
                 ).show()
             } else {
                 Toast.makeText(
@@ -1080,7 +1196,10 @@ class ModalVisualBridge private constructor(
         chunkPrepared: List<GeneratedImageTagBinding.PreparedImage>,
         chunkSeeds: List<Long?>,
         completedBefore: Int,
-        overallTotal: Int
+        overallTotal: Int,
+        attemptIndex: Int = 1,
+        totalAttempts: Int = 1,
+        skippedSoFar: Int = 0
     ): Triple<Int, String?, Boolean> {
         val modalSettings = ModalImageGenStore.load(appContext)
         val n = chunkPrepared.size.coerceAtLeast(1)
@@ -1095,7 +1214,12 @@ class ModalVisualBridge private constructor(
         val modelHint = if (ckptShort.isNotBlank()) " · $ckptShort" else ""
         val parallelLabel = if (n > 1) "${n}枚並列" else "1枚"
 
-        val statusGeneratingText = "Modal ${modalSettings.gpuTier.apiValue} $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
+        val statusGeneratingText = if (totalAttempts > 1 || skippedSoFar > 0) {
+            val skipPart = if (skippedSoFar > 0) " · スキップ${skippedSoFar}回" else ""
+            "Modal ${modalSettings.gpuTier.apiValue} ${attemptIndex}/${totalAttempts}回目挑戦中$skipPart ($parallelLabel)$modelHint"
+        } else {
+            "Modal ${modalSettings.gpuTier.apiValue} $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
+        }
         withContext(Dispatchers.Main.immediate) {
             GenerationProgressManager.updateBatchProgress(humanStart, overallTotal, completedCount = completedBefore)
             GenerationProgressManager.updateState(
@@ -1299,29 +1423,34 @@ class ModalVisualBridge private constructor(
             }
             isSafeAcquireSkip = (err is ModalGpuAcquireSkippedException)
             errMsg = if (err is ModalGpuAcquireSkippedException) err.detail else (err.message ?: err.javaClass.simpleName)
-            Log.e(TAG, "Modal parallel chunk failed (safeAcquireSkip=$isSafeAcquireSkip)", err)
-            val detailedError = buildString {
-                appendLine("Exception: ${err.javaClass.name}: ${err.message ?: "(no message)"}")
-                err.cause?.let { c ->
-                    appendLine("Cause: ${c.javaClass.name}: ${c.message ?: "(no message)"}")
+            if (isSafeAcquireSkip) {
+                // 混雑による正常スキップはエラーログに残さず（赤いエラー枠やDriveエラー保存を行わず）静かに次へ進む
+                Log.i(TAG, "Modal GPU acquire skipped due to congestion (attempt=$attemptIndex/$totalAttempts): $errMsg")
+            } else {
+                Log.e(TAG, "Modal parallel chunk failed (safeAcquireSkip=false)", err)
+                val detailedError = buildString {
+                    appendLine("Exception: ${err.javaClass.name}: ${err.message ?: "(no message)"}")
+                    err.cause?.let { c ->
+                        appendLine("Cause: ${c.javaClass.name}: ${c.message ?: "(no message)"}")
+                    }
+                    val topFrames = err.stackTrace.take(6).joinToString("\n") { "  at $it" }
+                    if (topFrames.isNotBlank()) {
+                        appendLine("StackTrace:")
+                        append(topFrames)
+                    }
                 }
-                val topFrames = err.stackTrace.take(6).joinToString("\n") { "  at $it" }
-                if (topFrames.isNotBlank()) {
-                    appendLine("StackTrace:")
-                    append(topFrames)
-                }
-            }
-            recordModalError(
-                action = "generate_batch",
-                detail = detailedError,
-                extra = mapOf(
-                    "chunkSize" to chunkPrepared.size,
-                    "width" to snapshot.width,
-                    "height" to snapshot.height,
-                    "steps" to snapshot.steps,
-                    "sampler" to snapshot.sampler
+                recordModalError(
+                    action = "generate_batch",
+                    detail = detailedError,
+                    extra = mapOf(
+                        "chunkSize" to chunkPrepared.size,
+                        "width" to snapshot.width,
+                        "height" to snapshot.height,
+                        "steps" to snapshot.steps,
+                        "sampler" to snapshot.sampler
+                    )
                 )
-            )
+            }
         }
 
         return Triple(savedInChunk, errMsg, isSafeAcquireSkip)
