@@ -203,7 +203,7 @@ internal object TinyAsrSettingsUi {
                 AppleMusicSettingsUi.showChoicePopup(
                     context = context,
                     title = "見比べ結果から方式を選択",
-                    options = choices.map { it.first }.toTypedArray(),
+                    items = choices.map { it.first }.toTypedArray(),
                     selectedIndex = choices.indexOfFirst { it.second == draft.personalityMode }.coerceAtLeast(0)
                 ) { idx ->
                     val chosen = choices[idx].second
