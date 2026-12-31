@@ -89,6 +89,7 @@ internal data class GasBuildTriggerResult(
     val ok: Boolean,
     val message: String,
     val changedCount: Int = 0,
+    val changedFiles: List<String> = emptyList(),
     val supportsStatusProxy: Boolean = false,
     val statusSnapshot: GasStatusSnapshot? = null
 )
@@ -163,8 +164,9 @@ internal object LunarTerminalUpdater {
     private const val GITHUB_REPO = "LunarTerminal"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
     private const val BUILD_ERROR_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/tags/build-error-latest"
-    private const val LATEST_RUNS_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/actions/runs?per_page=1"
+    private const val LATEST_RUNS_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/actions/workflows/build-apk.yml/runs?per_page=1"
     private const val ACTIONS_WEB_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/actions"
+    private const val ACTIONS_BUILD_WORKFLOW_WEB_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/actions/workflows/build-apk.yml"
     private const val RELEASES_WEB_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
 
     private const val PREFS_NAME = "lunar_terminal_updater_prefs"
@@ -603,7 +605,7 @@ internal object LunarTerminalUpdater {
 
     private fun fetchLatestCloudBuildRunViaWebHtml(): CloudBuildRunInfo? {
         val conn = openHttp(
-            ACTIONS_WEB_URL,
+            ACTIONS_BUILD_WORKFLOW_WEB_URL,
             acceptHeader = "text/html,application/xhtml+xml",
             readTimeoutMs = 20_000
         )
@@ -908,6 +910,50 @@ internal object LunarTerminalUpdater {
         }
     }
 
+    /**
+     * .github/workflows/build-apk.yml の paths-ignore と同じルールで、
+     * Android APK の再ビルドが不要なファイルかどうかを判定します。
+     */
+    internal fun isNonApkFilePath(rawPath: String): Boolean {
+        val path = rawPath.trim().replace('\\', '/').removePrefix("./").removePrefix("/")
+        if (path.isEmpty()) return true
+        val lower = path.lowercase(Locale.US)
+        if (
+            lower == "readme.md" ||
+            lower == ".gitignore" ||
+            lower == ".github/workflows/deploy-modal.yml"
+        ) {
+            return true
+        }
+        val ignoredPrefixes = listOf(
+            "docs/",
+            "theme_packages/",
+            "pc-generation-agent/",
+            "tools/",
+            "jacket-manager/",
+            "public/"
+        )
+        if (ignoredPrefixes.any { lower.startsWith(it) }) return true
+        if (
+            lower.endsWith(".md") ||
+            lower.endsWith(".png.json") ||
+            lower == "_index.json" ||
+            lower.endsWith("/_index.json") ||
+            lower.contains(".sqlite3")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 同期されたファイル一覧のうち、1件でも Android APK の再ビルド対象が含まれるかを返します。
+     */
+    internal fun requiresApkBuild(changedFiles: List<String>): Boolean {
+        if (changedFiles.isEmpty()) return false
+        return changedFiles.any { !isNonApkFilePath(it) }
+    }
+
     suspend fun triggerDriveToGitHubSync(rawUrl: String): GasBuildTriggerResult = withContext(Dispatchers.IO) {
         val clean = rawUrl.trim()
         if (clean.isEmpty()) {
@@ -935,7 +981,16 @@ internal object LunarTerminalUpdater {
                         val msg = parsed.optString("message", "").ifBlank {
                             parsed.optString("error", "Completed")
                         }
-                        val count = parsed.optJSONArray("changedFiles")?.length() ?: 0
+                        val changedFilesArr = parsed.optJSONArray("changedFiles")
+                        val changedFilesList = buildList {
+                            if (changedFilesArr != null) {
+                                for (i in 0 until changedFilesArr.length()) {
+                                    val path = changedFilesArr.optString(i, "").trim()
+                                    if (path.isNotEmpty()) add(path)
+                                }
+                            }
+                        }
+                        val count = changedFilesList.size
                         val supportsProxy = parsed.optBoolean("supportsStatusProxy", false)
                         if (ok) {
                             persistGasProxySupport(clean, supportsProxy)
@@ -949,6 +1004,7 @@ internal object LunarTerminalUpdater {
                             ok = ok,
                             message = msg,
                             changedCount = count,
+                            changedFiles = changedFilesList,
                             supportsStatusProxy = supportsProxy,
                             statusSnapshot = snapshot
                         )
@@ -1231,6 +1287,49 @@ internal object LunarTerminalUpdater {
                     val gasRes = triggerDriveToGitHubSync(savedUrl)
                     if (gasRes.ok) {
                         pushedCount = gasRes.changedCount
+                        val pushedFiles = gasRes.changedFiles
+                        val needsApkRebuild = requiresApkBuild(pushedFiles)
+                        if (pushedCount > 0 && !needsApkRebuild) {
+                            val hasModalWorker = pushedFiles.any {
+                                it.replace('\\', '/').equals("tools/modal_sd_worker.py", ignoreCase = true)
+                            }
+                            val fileNamesSummary = pushedFiles
+                                .take(2)
+                                .joinToString(", ") { it.substringAfterLast('/') } +
+                                if (pushedFiles.size > 2) " +${pushedFiles.size - 2}" else ""
+                            updateState {
+                                it.copy(
+                                    busy = false,
+                                    polling = false,
+                                    progress = 100,
+                                    heroTitle = if (hasModalWorker) "Modal Worker Synced" else "Non-APK Changes Synced",
+                                    heroSubtitle = if (hasModalWorker) {
+                                        "Synced $fileNamesSummary. Modal deploys automatically — no APK rebuild or polling needed."
+                                    } else {
+                                        "Synced $fileNamesSummary ($pushedCount files). No Android app rebuild is needed."
+                                    },
+                                    progressLabel = "Sync complete (no APK build needed)",
+                                    primaryLabel = "Check for Updates",
+                                    primaryAccent = true,
+                                    step1State = StepState.DONE,
+                                    step1Detail = "Synced $pushedCount non-APK file(s): $fileNamesSummary",
+                                    step2State = StepState.DONE,
+                                    step2Detail = "Skipped (no Android app changes)",
+                                    step3State = StepState.DONE,
+                                    step3Detail = "Skipped polling (app APK unchanged)"
+                                )
+                            }
+                            notifyUpdateOutcome(
+                                appContext,
+                                if (hasModalWorker) "Modal ワーカー同期完了（再ビルド不要）" else "同期完了（アプリ再ビルド不要）",
+                                if (hasModalWorker) {
+                                    "$fileNamesSummary を反映しました。Modal のみ自動デプロイされ、アプリの再ビルド・5秒ポーリングはスキップしました。"
+                                } else {
+                                    "${pushedCount} 件の変更（$fileNamesSummary）を反映しました。アプリの再ビルド・待機は不要です。"
+                                }
+                            )
+                            return@launch
+                        }
                         if (pushedCount == 0 && gasRes.statusSnapshot != null) {
                             initialGasSnapshot = gasRes.statusSnapshot
                         }

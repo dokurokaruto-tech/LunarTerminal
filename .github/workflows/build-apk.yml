@@ -17,6 +17,7 @@ on:
       - "**/*.sqlite3*"
       - "**/_index.json"
       - "**/*.png.json"
+      - ".github/workflows/deploy-modal.yml"
   workflow_dispatch:
     inputs:
       release_notes:

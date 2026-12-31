@@ -207,7 +207,7 @@ function fetchGitHubBuildStatus_(props, includeErrorLog) {
 
   let latestRun = null;
   let runsError = null;
-  const runsRes = ghRequestOptional_(token, "GET", "/repos/" + owner + "/" + repo + "/actions/runs?per_page=1");
+  const runsRes = ghRequestOptional_(token, "GET", "/repos/" + owner + "/" + repo + "/actions/workflows/build-apk.yml/runs?per_page=1");
   if (runsRes.ok && runsRes.data) {
     const runs = runsRes.data.workflow_runs;
     if (runs && runs.length > 0) {
@@ -438,9 +438,20 @@ function runSyncInternal_(lookback7Days) {
     }
     const elapsed = ((Date.now() - startedMs) / 1000).toFixed(1);
     const partialNote = timedOut ? " ※制限時間により途中まで反映しました（LAST_SYNC_MS は維持しているため再実行で残りを同期できます）。" : "";
-    const msg = changedFiles.length + "件のファイルを GitHub (" + branch + ") にプッシュしました（commit: " + newCommit.sha.slice(0, 7) + " / " + elapsed + "秒）。GitHub Actions が自動でビルドを開始します。" + partialNote;
+    const nonApkPrefixes = ["docs/", "theme_packages/", "pc-generation-agent/", "tools/", "jacket-manager/", "public/"];
+    const requiresApkBuild = changedFiles.some(function (rawPath) {
+      const lower = String(rawPath || "").trim().replace(/\\/g, "/").replace(/^\.?\//, "").toLowerCase();
+      if (!lower || lower === "readme.md" || lower === ".gitignore" || lower === ".github/workflows/deploy-modal.yml") return false;
+      if (nonApkPrefixes.some(function (p) { return lower.indexOf(p) === 0; })) return false;
+      if (lower.endsWith(".md") || lower.endsWith(".png.json") || lower === "_index.json" || lower.endsWith("/_index.json") || lower.indexOf(".sqlite3") !== -1) return false;
+      return true;
+    });
+    const buildNote = requiresApkBuild
+      ? "GitHub Actions が自動でビルドを開始します。"
+      : "アプリ再ビルド不要の変更のみのため APK ビルドは実行されません。";
+    const msg = changedFiles.length + "件のファイルを GitHub (" + branch + ") にプッシュしました（commit: " + newCommit.sha.slice(0, 7) + " / " + elapsed + "秒）。" + buildNote + partialNote;
     Logger.log(msg);
-    return { ok: true, timedOut: timedOut, message: msg, commitSha: newCommit.sha, changedFiles: changedFiles };
+    return { ok: true, timedOut: timedOut, message: msg, commitSha: newCommit.sha, changedFiles: changedFiles, requiresApkBuild: requiresApkBuild };
   } catch (err) {
     const errMsg = "同期エラー: " + (err && err.message ? err.message : String(err));
     Logger.log(errMsg);
