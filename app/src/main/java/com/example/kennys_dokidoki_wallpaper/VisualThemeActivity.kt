@@ -113,6 +113,7 @@ class VisualThemeActivity : AppCompatActivity() {
     private var tagAiModelsJob: Job? = null
     @Volatile
     private var lastGeneratedPageJson: String = """{"date":"","folderUri":"","append":false,"nextPageToken":"","items":[],"error":""}"""
+    private val generatedPageEventQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
     @Volatile
     private var lastGeneratedActionJson: String = "{}"
 
@@ -356,10 +357,10 @@ class VisualThemeActivity : AppCompatActivity() {
 
     private fun notifyBuilderUpdated(reason: String) {
         runOnUiThread {
-            if (::webView.isInitialized) {
-                val safe = reason.replace("'", "")
+            if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                val safeJson = JSONObject.quote(reason)
                 webView.evaluateJavascript(
-                    "if (window.onLunarBuilderUpdated) window.onLunarBuilderUpdated('$safe');",
+                    "if (window.onLunarBuilderUpdated) window.onLunarBuilderUpdated($safeJson);",
                     null
                 )
             }
@@ -369,9 +370,9 @@ class VisualThemeActivity : AppCompatActivity() {
     private fun notifyModalUpdated(reason: String) {
         runOnUiThread {
             if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
-                val safe = reason.replace("'", "")
+                val safeJson = JSONObject.quote(reason)
                 webView.evaluateJavascript(
-                    "if (window.onLunarModalUpdated) window.onLunarModalUpdated('$safe');",
+                    "if (window.onLunarModalUpdated) window.onLunarModalUpdated($safeJson);",
                     null
                 )
             }
@@ -468,10 +469,12 @@ class VisualThemeActivity : AppCompatActivity() {
 
     private fun serveThemeFile(relativePath: String): WebResourceResponse {
         val cleanRel = relativePath.trimStart('/').ifEmpty { "index.html" }
-        if (cleanRel.contains("..")) return emptyNotFound()
+        if (cleanRel.contains("..") || cleanRel.contains('\u0000')) return emptyNotFound()
         val themeDir = LunarThemeManager.getVisualThemeDir(this, activeThemeId)
-        val file = File(themeDir, cleanRel)
-        if (!file.isFile) return emptyNotFound()
+        val canonicalDir = runCatching { themeDir.canonicalFile }.getOrNull() ?: return emptyNotFound()
+        val file = runCatching { File(canonicalDir, cleanRel).canonicalFile }.getOrNull() ?: return emptyNotFound()
+        val dirPrefix = canonicalDir.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+        if (!file.path.startsWith(dirPrefix) || !file.isFile) return emptyNotFound()
 
         val mime = when (file.extension.lowercase(Locale.US)) {
             "html", "htm" -> "text/html"
@@ -485,7 +488,7 @@ class VisualThemeActivity : AppCompatActivity() {
             else -> "application/octet-stream"
         }
         val headers = mapOf(
-            "Access-Control-Allow-Origin" to "*",
+            "Access-Control-Allow-Origin" to "https://lunar.local",
             "Cache-Control" to "no-cache"
         )
         return WebResourceResponse(mime, "UTF-8", 200, "OK", headers, FileInputStream(file))
@@ -662,34 +665,35 @@ class VisualThemeActivity : AppCompatActivity() {
     }
 
     private fun fetchFreshDriveImageBytes(fileId: String, maxSize: Int, isFull: Boolean): ByteArray? {
-        if (fileId.isBlank()) return null
+        val cleanFileId = fileId.trim()
+        if (!Regex("^[A-Za-z0-9_-]{8,128}$").matches(cleanFileId)) return null
         return runCatching {
             runBlocking(Dispatchers.IO) {
                 DriveGeneratedLibraryClient.withDriveToken(applicationContext) { accessToken ->
                     if (!isFull) {
-                        freshDriveThumbCache[fileId]?.let { cachedLink ->
+                        freshDriveThumbCache[cleanFileId]?.let { cachedLink ->
                             val sized = cachedLink.replace(Regex("""=s\d+$"""), "=s$maxSize")
                             fetchRemoteImageBytes(sized)?.let { return@withDriveToken it }
                         }
-                        val metaUrl = "https://www.googleapis.com/drive/v3/files/$fileId?fields=thumbnailLink"
+                        val metaUrl = "https://www.googleapis.com/drive/v3/files/$cleanFileId?fields=thumbnailLink"
                         val metaBytes = fetchRemoteImageBytes(metaUrl, accessToken)
                         if (metaBytes != null) {
                             val link = runCatching {
                                 JSONObject(String(metaBytes, Charsets.UTF_8)).optString("thumbnailLink", "").trim()
                             }.getOrDefault("")
                             if (link.isNotBlank()) {
-                                freshDriveThumbCache[fileId] = link
+                                freshDriveThumbCache[cleanFileId] = link
                                 val sized = link.replace(Regex("""=s\d+$"""), "=s$maxSize")
                                 fetchRemoteImageBytes(sized)?.let { return@withDriveToken it }
                             }
                         }
                     } else {
-                        freshDriveThumbCache[fileId]?.let { cachedLink ->
+                        freshDriveThumbCache[cleanFileId]?.let { cachedLink ->
                             val hi = cachedLink.replace(Regex("""=s\d+$"""), "=s1600")
                             fetchRemoteImageBytes(hi)?.let { return@withDriveToken it }
                         }
                     }
-                    fetchRemoteImageBytes("https://www.googleapis.com/drive/v3/files/$fileId?alt=media", accessToken)
+                    fetchRemoteImageBytes("https://www.googleapis.com/drive/v3/files/$cleanFileId?alt=media", accessToken)
                 }
             }
         }.getOrNull()
@@ -997,8 +1001,28 @@ class VisualThemeActivity : AppCompatActivity() {
         }
     }
 
+    private fun isSafeLocalImageFile(file: File): Boolean {
+        val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        if (!canonical.isFile) return false
+        val path = canonical.path
+        val dataDirPath = runCatching { applicationInfo.dataDir }.getOrNull().orEmpty()
+        if (dataDirPath.isNotEmpty() && path.startsWith(dataDirPath)) {
+            val cachePath = runCatching { cacheDir.canonicalPath }.getOrNull().orEmpty()
+            val filesPath = runCatching { filesDir.canonicalPath }.getOrNull().orEmpty()
+            val inAllowedPrivate =
+                (cachePath.isNotEmpty() && path.startsWith(cachePath + File.separator)) ||
+                (filesPath.isNotEmpty() && path.startsWith(filesPath + File.separator))
+            if (!inAllowedPrivate) return false
+        }
+        val lowerName = canonical.name.lowercase(Locale.US)
+        if (lowerName.endsWith(".xml") || lowerName.endsWith(".db") || lowerName.endsWith(".sqlite") || lowerName.endsWith(".json")) {
+            return false
+        }
+        return true
+    }
+
     private fun openImageStream(uri: Uri) = when (uri.scheme?.lowercase(Locale.US)) {
-        "file" -> uri.path?.let { File(it) }?.takeIf { it.isFile }?.let { FileInputStream(it) }
+        "file" -> uri.path?.let { File(it) }?.takeIf { isSafeLocalImageFile(it) }?.let { FileInputStream(it) }
         else -> contentResolver.openInputStream(uri)
     }
 
@@ -2531,13 +2555,18 @@ class VisualThemeActivity : AppCompatActivity() {
                     root.put("error", e.message ?: "画像の読み込みに失敗しました")
                 }
                 root.put("items", itemsArr)
-                lastGeneratedPageJson = root.toString()
+                val pageJsonStr = root.toString()
+                lastGeneratedPageJson = pageJsonStr
+                generatedPageEventQueue.offer(pageJsonStr)
+                while (generatedPageEventQueue.size > 32) {
+                    generatedPageEventQueue.poll()
+                }
                 notifyBuilderUpdated("generated_images")
             }
         }
 
         @JavascriptInterface
-        fun getGeneratedDateImagesJson(): String = lastGeneratedPageJson
+        fun getGeneratedDateImagesJson(): String = generatedPageEventQueue.poll() ?: lastGeneratedPageJson
 
         @JavascriptInterface
         fun applyGeneratedImageCards(imageUri: String, mode: String): String {
