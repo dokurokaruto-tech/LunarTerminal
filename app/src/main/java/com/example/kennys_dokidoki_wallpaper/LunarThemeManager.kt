@@ -27,8 +27,15 @@ import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -107,6 +114,9 @@ internal object LunarThemeManager {
     private const val DIR_THEMES_DRIVE = "themes"
 
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    @Volatile
+    private var cachedThemesFolderId: String? = null
+    private val cachedThemeFolderIds = ConcurrentHashMap<String, String>()
 
     private fun themesRootDir(context: Context): File {
         val dir = File(context.applicationContext.filesDir, THEMES_DIR_NAME)
@@ -278,6 +288,177 @@ internal object LunarThemeManager {
         prefs.edit().putString(KEY_DESK_PINS_JSON, obj.toString()).apply()
     }
 
+    private suspend fun resolveThemesFolderId(accessToken: String, rootFolderId: String, forceRefresh: Boolean = false): String {
+        if (!forceRefresh) {
+            cachedThemesFolderId?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        val resolved = GoogleDriveClient.ensureSubfolderDirect(
+            accessToken = accessToken,
+            parentFolderId = rootFolderId,
+            defaultName = DIR_THEMES_DRIVE,
+            aliasNames = listOf("Themes", "themes", "lunar_themes")
+        )
+        if (resolved.isBlank()) {
+            throw IOException("themes フォルダの解決に失敗しました。")
+        }
+        cachedThemesFolderId = resolved
+        return resolved
+    }
+
+    private suspend fun syncThemeTopFilesFast(
+        accessToken: String,
+        remoteThemeFolderId: String,
+        localThemeDir: File,
+        childFolderIds: Set<String>
+    ): Int = coroutineScope {
+        if (!localThemeDir.exists()) localThemeDir.mkdirs()
+        val fileMetas = GoogleDriveClient.listFolderFileMetaDirect(accessToken, remoteThemeFolderId)
+            .filter { it.id !in childFolderIds }
+        val changedCount = AtomicInteger(0)
+        val gate = Semaphore(4)
+        fileMetas.map { meta ->
+            async {
+                val fileName = meta.name
+                val safeName = sanitizeSegment(fileName)
+                if (safeName.isEmpty()) return@async
+                val isText = isSupportedTextAsset(fileName)
+                val isImg = isSupportedImageAsset(fileName)
+                if (!isText && !isImg) return@async
+                val destFile = File(localThemeDir, safeName)
+                if (destFile.isFile && meta.md5Checksum.isNotBlank() && md5OfFile(destFile) == meta.md5Checksum) {
+                    return@async
+                }
+                gate.withPermit {
+                    if (isText && meta.sizeBytes < 128 * 1024L) {
+                        val text = GoogleDriveClient.downloadFileTextDirect(accessToken, meta.id)
+                        destFile.writeText(text, Charsets.UTF_8)
+                    } else {
+                        GoogleDriveClient.downloadFileDirect(
+                            accessToken = accessToken,
+                            fileId = meta.id,
+                            destFile = destFile,
+                            expectedMd5 = meta.md5Checksum.takeIf { it.isNotBlank() },
+                            expectedSizeBytes = meta.sizeBytes.takeIf { it > 0L }
+                        )
+                    }
+                    changedCount.incrementAndGet()
+                }
+            }
+        }.awaitAll()
+        changedCount.get()
+    }
+
+    /**
+     * 指定した1つのテーマ（および必要なら指定セクションのみ）を Drive からピンポイント差分同期する。
+     * 他テーマ・他セクションを走査しないため数秒で完了する。
+     */
+    suspend fun syncSingleThemeFromDrive(
+        context: Context,
+        targetThemeId: String,
+        targetSection: ThemeTargetSection? = null,
+        onStatus: ((String) -> Unit)? = null
+    ): ThemeSyncResult = withContext(Dispatchers.IO) {
+        val cleanTargetId = sanitizeSegment(targetThemeId)
+        if (cleanTargetId.isEmpty() || cleanTargetId == THEME_ID_DEFAULT) {
+            throw IOException("標準テーマは同期不要です。")
+        }
+        val app = context.applicationContext
+        val (webAppUrl, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+        if (webAppUrl.isBlank() || token.isBlank()) {
+            throw IOException("Google Drive 同期設定（GAS URL / トークン）が未設定です。設定 → クラウド連携から接続してください。")
+        }
+        val rootFolderId = DriveRootResolver.getRootFolderId(app)
+            ?: throw IOException("My digital record フォルダが未設定です。設定 → クラウド連携から選択してください。")
+
+        onStatus?.invoke("「$cleanTargetId」の差分を確認中...")
+        DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
+            var themeFolderId = cachedThemeFolderIds[cleanTargetId]
+            if (themeFolderId.isNullOrBlank()) {
+                val themesFolderId = resolveThemesFolderId(session.accessToken, rootFolderId)
+                val themeFolders = GoogleDriveClient.listSubfoldersDirect(session.accessToken, themesFolderId)
+                themeFolders.forEach { (id, rawName) ->
+                    val seg = sanitizeSegment(rawName)
+                    if (seg.isNotEmpty() && seg != THEME_ID_DEFAULT) {
+                        cachedThemeFolderIds[seg] = id
+                    }
+                }
+                themeFolderId = cachedThemeFolderIds[cleanTargetId]
+            }
+            if (themeFolderId.isNullOrBlank()) {
+                // キャッシュを破棄して再探索
+                cachedThemesFolderId = null
+                cachedThemeFolderIds.remove(cleanTargetId)
+                val themesFolderId = resolveThemesFolderId(session.accessToken, rootFolderId, forceRefresh = true)
+                val themeFolders = GoogleDriveClient.listSubfoldersDirect(session.accessToken, themesFolderId)
+                themeFolders.forEach { (id, rawName) ->
+                    val seg = sanitizeSegment(rawName)
+                    if (seg.isNotEmpty() && seg != THEME_ID_DEFAULT) {
+                        cachedThemeFolderIds[seg] = id
+                    }
+                }
+                themeFolderId = cachedThemeFolderIds[cleanTargetId]
+            }
+            val resolvedThemeFolderId = themeFolderId?.takeIf { it.isNotBlank() }
+                ?: throw IOException("Drive にテーマ「$cleanTargetId」が見つかりませんでした。")
+
+            val localThemeDir = File(themesRootDir(app), cleanTargetId)
+            if (!localThemeDir.exists()) localThemeDir.mkdirs()
+
+            val subFolders = try {
+                GoogleDriveClient.listSubfoldersDirect(session.accessToken, resolvedThemeFolderId)
+            } catch (e: Exception) {
+                // フォルダID失効時はキャッシュをクリアして再試行
+                cachedThemeFolderIds.remove(cleanTargetId)
+                val themesFolderId = resolveThemesFolderId(session.accessToken, rootFolderId, forceRefresh = true)
+                val refreshed = GoogleDriveClient.listSubfoldersDirect(session.accessToken, themesFolderId)
+                    .firstOrNull { sanitizeSegment(it.second) == cleanTargetId }?.first
+                    ?: throw e
+                cachedThemeFolderIds[cleanTargetId] = refreshed
+                GoogleDriveClient.listSubfoldersDirect(session.accessToken, refreshed)
+            }
+            val finalThemeFolderId = cachedThemeFolderIds[cleanTargetId] ?: resolvedThemeFolderId
+            val subFolderIds = subFolders.map { it.first }.toSet()
+
+            var updatedFiles = syncThemeTopFilesFast(
+                accessToken = session.accessToken,
+                remoteThemeFolderId = finalThemeFolderId,
+                localThemeDir = localThemeDir,
+                childFolderIds = subFolderIds
+            )
+
+            val supportedSubNames = if (targetSection != null) {
+                setOf(targetSection.key)
+            } else {
+                ThemeTargetSection.entries.map { it.key }.toSet()
+            }
+
+            onStatus?.invoke("「$cleanTargetId」を更新中...")
+            subFolders.forEach { (subId, subRawName) ->
+                val subKey = subRawName.trim().lowercase(Locale.US)
+                if (subKey !in supportedSubNames) return@forEach
+                updatedFiles += syncSectionDirectoryRecursive(
+                    accessToken = session.accessToken,
+                    remoteFolderId = subId,
+                    localDir = File(localThemeDir, subKey),
+                    depth = 0
+                )
+            }
+
+            val updatedMeta = listInstalledThemes(app).firstOrNull { it.id == cleanTargetId }
+            val dispName = updatedMeta?.name ?: cleanTargetId
+            val verLabel = updatedMeta?.version?.let { "v$it" } ?: ""
+            val msg = if (updatedFiles > 0) {
+                "「$dispName」を $verLabel に更新しました（変更 ${updatedFiles}件）".trim()
+            } else {
+                "「$dispName」は最新です（$verLabel）".trim()
+            }
+            ThemeSyncResult(
+                syncedThemeCount = 1,
+                message = msg
+            )
+        }
+    }
+
     suspend fun syncThemesFromDrive(
         context: Context,
         onStatus: ((String) -> Unit)? = null
@@ -293,15 +474,7 @@ internal object LunarThemeManager {
         onStatus?.invoke("Drive セッションに接続中...")
         DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
             onStatus?.invoke("themes フォルダを確認中...")
-            val themesFolderId = GoogleDriveClient.ensureSubfolderDirect(
-                accessToken = session.accessToken,
-                parentFolderId = rootFolderId,
-                defaultName = DIR_THEMES_DRIVE,
-                aliasNames = listOf("Themes", "themes", "lunar_themes")
-            )
-            if (themesFolderId.isBlank()) {
-                throw IOException("themes フォルダの解決に失敗しました。")
-            }
+            val themesFolderId = resolveThemesFolderId(session.accessToken, rootFolderId, forceRefresh = true)
 
             onStatus?.invoke("テーマ一覧を取得中...")
             val themeFolders = GoogleDriveClient.listSubfoldersDirect(session.accessToken, themesFolderId)
@@ -313,6 +486,7 @@ internal object LunarThemeManager {
                 )
             }
 
+            cachedThemeFolderIds.clear()
             val syncedIds = mutableSetOf<String>()
             var syncedCount = 0
             val supportedSubNames = ThemeTargetSection.entries.map { it.key }.toSet()
@@ -320,32 +494,23 @@ internal object LunarThemeManager {
             themeFolders.sortedBy { it.second.lowercase(Locale.US) }.forEachIndexed { idx, (folderId, rawName) ->
                 val themeId = sanitizeSegment(rawName)
                 if (themeId.isEmpty() || themeId == THEME_ID_DEFAULT) return@forEachIndexed
+                cachedThemeFolderIds[themeId] = folderId
 
                 onStatus?.invoke("同期中 (${idx + 1}/${themeFolders.size}): $rawName")
                 val localThemeDir = File(rootDir, themeId)
                 if (!localThemeDir.exists()) localThemeDir.mkdirs()
 
-                // テーマ直下の JSON およびプレビュー画像を取得
-                val topFiles = GoogleDriveClient.listFolderFilesDirect(session.accessToken, folderId)
-                topFiles.forEach { (fileName, fileId) ->
-                    val safeName = sanitizeSegment(fileName)
-                    when {
-                        isSupportedTextAsset(fileName) -> {
-                            val text = GoogleDriveClient.downloadFileTextDirect(session.accessToken, fileId)
-                            File(localThemeDir, safeName).writeText(text, Charsets.UTF_8)
-                        }
-                        isSupportedImageAsset(fileName) -> {
-                            GoogleDriveClient.downloadFileDirect(
-                                accessToken = session.accessToken,
-                                fileId = fileId,
-                                destFile = File(localThemeDir, safeName)
-                            )
-                        }
-                    }
-                }
+                val subFolders = GoogleDriveClient.listSubfoldersDirect(session.accessToken, folderId)
+                val subFolderIds = subFolders.map { it.first }.toSet()
+
+                syncThemeTopFilesFast(
+                    accessToken = session.accessToken,
+                    remoteThemeFolderId = folderId,
+                    localThemeDir = localThemeDir,
+                    childFolderIds = subFolderIds
+                )
 
                 // menu / visual / music / diary サブフォルダを再帰的に取得（vendor/ 等も対応）
-                val subFolders = GoogleDriveClient.listSubfoldersDirect(session.accessToken, folderId)
                 subFolders.forEach { (subId, subRawName) ->
                     val subKey = subRawName.trim().lowercase(Locale.US)
                     if (subKey !in supportedSubNames) return@forEach
@@ -498,6 +663,9 @@ internal object LunarThemeManager {
         val cardWidthPx = ((screenWidthPx - dp(16) * 2 - dp(12)) / 2).coerceAtLeast(dp(130))
         val thumbHeightPx = (cardWidthPx * 1.42f).toInt()
 
+        var isSyncing = false
+        var syncingSingleThemeId: String? = null
+
         fun createPortraitThemeCard(
             section: ThemeTargetSection,
             themeId: String,
@@ -506,6 +674,8 @@ internal object LunarThemeManager {
             badge: String,
             previewImagePath: String?,
             selected: Boolean,
+            isPinpointSyncing: Boolean,
+            onPinpointSync: (() -> Unit)?,
             onSelect: () -> Unit
         ): LinearLayout {
             val sectionAccent = Color.parseColor(section.accentHex)
@@ -558,17 +728,39 @@ internal object LunarThemeManager {
                     )
                 }
 
-                // 右上ステータスバッジ
+                // 左上: 選択中バッジ（バージョン表示とは分離して両方見えるようにする）
+                if (selected) {
+                    thumbFrame.addView(TextView(context).apply {
+                        text = "✓ 使用中"
+                        textSize = 10.5f
+                        setTextColor(Color.WHITE)
+                        setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+                        background = roundedBg(sectionAccent, 11)
+                        setPadding(dp(8), dp(4), dp(8), dp(4))
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Gravity.TOP or Gravity.START
+                        ).apply {
+                            topMargin = dp(8)
+                            marginStart = dp(8)
+                        }
+                    })
+                }
+
+                // 右上: バージョンバッジ（選択中でも常に数値を表示）
                 thumbFrame.addView(TextView(context).apply {
-                    text = if (selected) "✓ 使用中" else badge
-                    textSize = 11f
+                    text = badge
+                    textSize = 10.5f
                     setTextColor(Color.WHITE)
                     setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
                     background = roundedBg(
-                        if (selected) sectionAccent else Color.parseColor("#B814141C"),
-                        11
+                        fill = Color.parseColor("#CC14141C"),
+                        radiusDp = 11,
+                        strokeDp = 1,
+                        strokeColor = if (selected) sectionAccent else Color.parseColor("#44FFFFFF")
                     )
-                    setPadding(dp(9), dp(4), dp(9), dp(4))
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -578,6 +770,35 @@ internal object LunarThemeManager {
                         marginEnd = dp(8)
                     }
                 })
+
+                // 右下: このテーマだけをピンポイント同期する爆速更新ボタン
+                if (onPinpointSync != null) {
+                    thumbFrame.addView(TextView(context).apply {
+                        text = if (isPinpointSyncing) "同期中..." else "↻ 更新"
+                        textSize = 11f
+                        setTextColor(Color.WHITE)
+                        setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+                        background = roundedBg(
+                            fill = if (isPinpointSyncing) Color.parseColor("#CC3A3A48") else Color.parseColor("#D9161824"),
+                            radiusDp = 12,
+                            strokeDp = 1,
+                            strokeColor = if (isPinpointSyncing) Color.parseColor("#66FFFFFF") else sectionAccent
+                        )
+                        setPadding(dp(10), dp(5), dp(10), dp(5))
+                        alpha = if (isPinpointSyncing) 0.78f else 1f
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Gravity.BOTTOM or Gravity.END
+                        ).apply {
+                            bottomMargin = dp(8)
+                            marginEnd = dp(8)
+                        }
+                        setOnClickListener {
+                            onPinpointSync.invoke()
+                        }
+                    })
+                }
                 addView(thumbFrame)
 
                 // 下部タイトル＆説明
@@ -667,6 +888,44 @@ internal object LunarThemeManager {
                         bottomMargin = gapPx
                     }
                 }
+                fun makePinpointSyncAction(card: CardItem): (() -> Unit)? {
+                    if (card.id == THEME_ID_DEFAULT) return null
+                    val targetSec = currentSection
+                    return {
+                        if (!isSyncing) {
+                            isSyncing = true
+                            syncingSingleThemeId = card.id
+                            syncBtn.alpha = 0.55f
+                            rebuildGrid()
+                            syncScope.launch {
+                                try {
+                                    val result = syncSingleThemeFromDrive(
+                                        context = context,
+                                        targetThemeId = card.id,
+                                        targetSection = targetSec
+                                    ) { msg ->
+                                        statusText.text = msg
+                                    }
+                                    statusText.text = result.message
+                                    if (getActiveThemeId(context, targetSec) == card.id) {
+                                        onThemeChanged?.invoke()
+                                    }
+                                    Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+                                } catch (e: Exception) {
+                                    val msg = e.message ?: "テーマの更新に失敗しました"
+                                    statusText.text = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                } finally {
+                                    isSyncing = false
+                                    syncingSingleThemeId = null
+                                    syncBtn.alpha = 1f
+                                    rebuildGrid()
+                                }
+                            }
+                        }
+                    }
+                }
+
                 val left = cards[idx]
                 row.addView(
                     createPortraitThemeCard(
@@ -676,7 +935,9 @@ internal object LunarThemeManager {
                         subtitle = left.desc,
                         badge = left.badge,
                         previewImagePath = left.previewPath,
-                        selected = activeId == left.id
+                        selected = activeId == left.id,
+                        isPinpointSyncing = syncingSingleThemeId == left.id,
+                        onPinpointSync = makePinpointSyncAction(left)
                     ) {
                         setActiveThemeId(context, currentSection, left.id)
                         rebuildGrid()
@@ -703,7 +964,9 @@ internal object LunarThemeManager {
                             subtitle = right.desc,
                             badge = right.badge,
                             previewImagePath = right.previewPath,
-                            selected = activeId == right.id
+                            selected = activeId == right.id,
+                            isPinpointSyncing = syncingSingleThemeId == right.id,
+                            onPinpointSync = makePinpointSyncAction(right)
                         ) {
                             setActiveThemeId(context, currentSection, right.id)
                             rebuildGrid()
@@ -760,7 +1023,6 @@ internal object LunarThemeManager {
         body.addView(gridContainer)
         rebuildGrid()
 
-        var isSyncing = false
         syncBtn.setOnClickListener {
             if (isSyncing) return@setOnClickListener
             isSyncing = true
@@ -809,8 +1071,8 @@ internal object LunarThemeManager {
         remoteFolderId: String,
         localDir: File,
         depth: Int
-    ) {
-        if (depth > 5) return
+    ): Int = coroutineScope {
+        if (depth > 5) return@coroutineScope 0
         if (!localDir.exists()) localDir.mkdirs()
 
         val childFolders = GoogleDriveClient.listSubfoldersDirect(accessToken, remoteFolderId)
@@ -820,52 +1082,64 @@ internal object LunarThemeManager {
         val fileMetas = GoogleDriveClient.listFolderFileMetaDirect(accessToken, remoteFolderId)
             .filter { it.id !in childFolderIds }
         val remoteFileNames = mutableSetOf<String>()
-
-        fileMetas.forEach { meta ->
+        val toDownload = fileMetas.mapNotNull { meta ->
             val fileName = meta.name
             val safeName = sanitizeSegment(fileName)
-            if (safeName.isEmpty()) return@forEach
+            if (safeName.isEmpty()) return@mapNotNull null
             val destFile = File(localDir, safeName)
             val supported = isSupportedTextAsset(fileName) || isSupportedImageAsset(fileName) || isSupportedBinaryThemeAsset(fileName)
-            if (!supported) return@forEach
+            if (!supported) return@mapNotNull null
             remoteFileNames.add(safeName)
 
             if (destFile.isFile && meta.md5Checksum.isNotBlank() && md5OfFile(destFile) == meta.md5Checksum) {
-                return@forEach
+                return@mapNotNull null
             }
-            if (isSupportedTextAsset(fileName) && meta.sizeBytes < 128 * 1024L) {
-                val text = GoogleDriveClient.downloadFileTextDirect(accessToken, meta.id)
-                destFile.writeText(text, Charsets.UTF_8)
-            } else {
-                GoogleDriveClient.downloadFileDirect(
-                    accessToken = accessToken,
-                    fileId = meta.id,
-                    destFile = destFile,
-                    expectedMd5 = meta.md5Checksum.takeIf { it.isNotBlank() },
-                    expectedSizeBytes = meta.sizeBytes.takeIf { it > 0L }
-                )
-            }
+            meta to destFile
         }
+
+        val changedCount = AtomicInteger(0)
+        val gate = Semaphore(4)
+        toDownload.map { (meta, destFile) ->
+            async {
+                gate.withPermit {
+                    if (isSupportedTextAsset(meta.name) && meta.sizeBytes < 128 * 1024L) {
+                        val text = GoogleDriveClient.downloadFileTextDirect(accessToken, meta.id)
+                        destFile.writeText(text, Charsets.UTF_8)
+                    } else {
+                        GoogleDriveClient.downloadFileDirect(
+                            accessToken = accessToken,
+                            fileId = meta.id,
+                            destFile = destFile,
+                            expectedMd5 = meta.md5Checksum.takeIf { it.isNotBlank() },
+                            expectedSizeBytes = meta.sizeBytes.takeIf { it > 0L }
+                        )
+                    }
+                    changedCount.incrementAndGet()
+                }
+            }
+        }.awaitAll()
 
         childFolders.forEach { (childId, childRawName) ->
             val safeDirName = sanitizeSegment(childRawName)
             if (safeDirName.isEmpty() || safeDirName.startsWith(".")) return@forEach
             childFolderNames.add(safeDirName)
-            syncSectionDirectoryRecursive(
+            val subChanged = syncSectionDirectoryRecursive(
                 accessToken = accessToken,
                 remoteFolderId = childId,
                 localDir = File(localDir, safeDirName),
                 depth = depth + 1
             )
+            changedCount.addAndGet(subChanged)
         }
 
         localDir.listFiles()?.forEach { f ->
             if (f.isFile && f.name !in remoteFileNames) {
-                f.delete()
+                if (f.delete()) changedCount.incrementAndGet()
             } else if (f.isDirectory && f.name !in childFolderNames) {
-                f.deleteRecursively()
+                if (f.deleteRecursively()) changedCount.incrementAndGet()
             }
         }
+        changedCount.get()
     }
 
     private fun md5OfFile(file: File): String {

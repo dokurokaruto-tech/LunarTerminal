@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.kennys_dokidoki_wallpaper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 401
-        versionName = "1.0.400"
+        versionCode = 402
+        versionName = "1.0.401"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
