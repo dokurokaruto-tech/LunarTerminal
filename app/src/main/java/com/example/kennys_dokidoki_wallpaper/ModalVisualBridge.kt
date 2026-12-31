@@ -37,6 +37,7 @@ import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 /**
@@ -96,6 +97,12 @@ class ModalVisualBridge private constructor(
             onNotifyBuilder = onNotifyBuilder,
             onLibraryUpdated = onLibraryUpdated
         )
+        // 未アップロードのディスクスプールが残っていれば自動で再開する
+        scope.launch(Dispatchers.IO) {
+            if (hasPendingDriveSpoolFiles()) {
+                triggerDriveSpoolDrain()
+            }
+        }
     }
 
     fun detachUi(ownerToken: Int) {
@@ -112,7 +119,33 @@ class ModalVisualBridge private constructor(
 
     private val queueLock = Any()
     private val driveUploadMutex = Mutex()
+    private val driveSpoolDir: File by lazy {
+        File(appContext.filesDir, DRIVE_SPOOL_DIR_NAME).apply { mkdirs() }
+    }
+    private val spoolBatchSeq = AtomicLong(0L)
+    private val isDrainingDriveSpool = AtomicBoolean(false)
+    private val driveSpoolDirty = AtomicBoolean(false)
+    private val driveSpoolRetryScheduled = AtomicBoolean(false)
+
+    @Volatile
+    private var pendingDriveUploadCount: Int = 0
+
+    @Volatile
+    private var lastDrainEndedWithFailure: Boolean = false
+
     private val burstQueue = ArrayDeque<QueuedCloudBatch>()
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            cleanupStaleDriveSpoolTemps()
+            val pending = countPendingDriveSpoolFiles()
+            pendingDriveUploadCount = pending
+            if (pending > 0) {
+                Log.i(TAG, "Resuming $pending pending disk-spooled Drive uploads on startup")
+                triggerDriveSpoolDrain()
+            }
+        }
+    }
 
     @Volatile
     private var lastProbe: ModalProbeResult? = null
@@ -281,6 +314,7 @@ class ModalVisualBridge private constructor(
                 put("totalBatch", genState.totalBatch)
                 put("statusText", genState.statusText)
                 put("queuedBatches", queuedBatchesCount)
+                put("pendingDriveUploads", pendingDriveUploadCount)
                 put("completedInBurst", completedInBurst)
                 put("totalQueuedInBurst", totalQueuedInBurst)
                 put("currentAttemptInBurst", currentAttemptInBurst)
@@ -1409,97 +1443,66 @@ class ModalVisualBridge private constructor(
             val selectedCkptCopy = modalSettings.selectedCheckpoint
             val responseSnapshot = response
 
-            // Offload WebP->PNG transcode + Drive upload + folder refresh to background IO
-            // so the next Modal batch fires immediately without idle GPU billing,
-            // while FIFO driveUploadMutex guarantees each batch uploads contiguously without interleaving!
-            scope.launch(Dispatchers.IO) {
-                val driveUploadStartNs = System.nanoTime()
-                var uploadedCount = 0
-                driveUploadMutex.withLock {
-                    imagesToUpload.forEachIndexed { idx, imgBytes ->
-                        val prepared = preparedListCopy.getOrElse(idx) { preparedListCopy.first() }
-                        val seqIdx = completedBefore + idx + 1
-                        if (autoSaveFlag) {
-                            val uploadBytes = ensurePngBytes(imgBytes.pngBytes)
-                            val uploadedId = runCatching {
-                                DriveGeneratedLibraryClient.uploadGeneratedImage(
-                                    context = appContext,
-                                    pngBytes = uploadBytes,
-                                    prepared = prepared,
-                                    width = snapshot.width,
-                                    height = snapshot.height,
-                                    steps = snapshot.steps,
-                                    sampler = snapshot.sampler,
-                                    seed = imgBytes.seed,
-                                    sequenceIndex = seqIdx
-                                )
-                            }.getOrNull()
-                            if (uploadedId != null) {
-                                uploadedCount++
-                            }
-                        } else {
-                            uploadedCount++
-                        }
+            // Build perfEntry template before spooling so RAM ByteArray references can be released immediately
+            val basePerfEntry = JSONObject().apply {
+                put("timestampMs", System.currentTimeMillis())
+                put(
+                    "timestampIso",
+                    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US).format(Date())
+                )
+                put("gpu", responseSnapshot.gpu)
+                put("checkpoint", selectedCkptCopy)
+                put("width", snapshot.width)
+                put("height", snapshot.height)
+                put("steps", snapshot.steps)
+                put("sampler", snapshot.sampler)
+                put("cfgScale", preparedListCopy.first().cfgScale.toDouble())
+                put("batchSize", responseSnapshot.batchSize)
+                put("chunkOffset", completedBefore)
+                put("overallTotal", overallTotal)
+                put("savedCount", imagesToUpload.size)
+                put("wasColdStart", responseSnapshot.wasColdStart)
+                put("loraGroups", responseSnapshot.loraGroups)
+                put("usedCompel", responseSnapshot.usedCompel)
+                put("appliedLoras", JSONArray(responseSnapshot.appliedLoras))
+                put("missingLoras", JSONArray(responseSnapshot.missingLoras))
+                put("elapsedSec", elapsed)
+                put("inferenceSec", infSec)
+                put("modelLoadSec", loadSec)
+                if (responseSnapshot.httpRoundTripSec != null) {
+                    put("httpRoundTripSec", responseSnapshot.httpRoundTripSec)
+                }
+                put("asyncDriveUpload", true)
+                put("diskSpooled", autoSaveFlag)
+                put("warmTtlSec", responseSnapshot.warmTtlSec)
+                responseSnapshot.timingsJson?.let { rawTimings ->
+                    runCatching { JSONObject(rawTimings) }.getOrNull()?.let { obj ->
+                        put("serverTimings", obj)
                     }
                 }
-                val driveUploadSec = kotlin.math.round(((System.nanoTime() - driveUploadStartNs) / 1_000_000_000.0) * 1000.0) / 1000.0
+            }
 
-                if (uploadedCount > 0) {
-                    runCatching {
-                        val fetched = DriveGeneratedLibraryClient.fetchFolders(appContext)
-                        appContext.getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
-                            .putString(
-                                GeneratedFolderCachePolicy.KEY,
-                                GeneratedFolderCachePolicy.encode(
-                                    fetched.map { GeneratedFolderCachePolicy.Entry(it.date, it.count, it.thumbnailUrl) }
-                                )
-                            )
-                            .apply()
-                    }
-                    withContext(Dispatchers.Main) {
-                        onNotifyBuilder("generated_folders")
-                    }
-                }
-
-                val perfEntry = JSONObject().apply {
-                    put("timestampMs", System.currentTimeMillis())
-                    put(
-                        "timestampIso",
-                        java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US)
-                            .format(java.util.Date())
+            // Persist generated images atomically to disk spool immediately so RAM is freed
+            // right away (preventing OOM on large H100 queues) and zero images are lost on crash/restart.
+            if (autoSaveFlag && imagesToUpload.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    enqueueBatchToDriveSpool(
+                        images = imagesToUpload,
+                        preparedList = preparedListCopy,
+                        width = snapshot.width,
+                        height = snapshot.height,
+                        steps = snapshot.steps,
+                        sampler = snapshot.sampler,
+                        completedBefore = completedBefore,
+                        perfEntry = basePerfEntry
                     )
-                    put("gpu", responseSnapshot.gpu)
-                    put("checkpoint", selectedCkptCopy)
-                    put("width", snapshot.width)
-                    put("height", snapshot.height)
-                    put("steps", snapshot.steps)
-                    put("sampler", snapshot.sampler)
-                    put("cfgScale", preparedListCopy.first().cfgScale.toDouble())
-                    put("batchSize", responseSnapshot.batchSize)
-                    put("chunkOffset", completedBefore)
-                    put("overallTotal", overallTotal)
-                    put("savedCount", uploadedCount)
-                    put("wasColdStart", responseSnapshot.wasColdStart)
-                    put("loraGroups", responseSnapshot.loraGroups)
-                    put("usedCompel", responseSnapshot.usedCompel)
-                    put("appliedLoras", JSONArray(responseSnapshot.appliedLoras))
-                    put("missingLoras", JSONArray(responseSnapshot.missingLoras))
-                    put("elapsedSec", elapsed)
-                    put("inferenceSec", infSec)
-                    put("modelLoadSec", loadSec)
-                    if (responseSnapshot.httpRoundTripSec != null) {
-                        put("httpRoundTripSec", responseSnapshot.httpRoundTripSec)
-                    }
-                    put("driveUploadSec", driveUploadSec)
-                    put("asyncDriveUpload", true)
-                    put("warmTtlSec", responseSnapshot.warmTtlSec)
-                    responseSnapshot.timingsJson?.let { rawTimings ->
-                        runCatching { JSONObject(rawTimings) }.getOrNull()?.let { obj ->
-                            put("serverTimings", obj)
-                        }
-                    }
                 }
-                ModalImageGenClient.appendPerfLogToDrive(appContext, perfEntry)
+                triggerDriveSpoolDrain()
+            } else {
+                scope.launch(Dispatchers.IO) {
+                    basePerfEntry.put("driveUploadSec", 0.0)
+                    ModalImageGenClient.appendPerfLogToDrive(appContext, basePerfEntry)
+                }
             }
 
             val elapsedLabel = String.format(Locale.US, "%.1fs", elapsed)
@@ -1560,6 +1563,367 @@ class ModalVisualBridge private constructor(
      * 並列生成で返ってきた 1〜4 枚の PNG から PiP プレビュー用の軽量 Bitmap を生成する。
      * 1枚なら縮小単体、2枚なら横並び、3〜4枚なら 2×2 グリッドに合成して一目で全枚数を確認できるようにする。
      */
+    private fun cleanupStaleDriveSpoolTemps() {
+        runCatching {
+            val cutoffMs = System.currentTimeMillis() - 5L * 60L * 1000L
+            driveSpoolDir.listFiles()?.forEach { file ->
+                if (file.name.endsWith(".tmp") && file.lastModified() < cutoffMs) {
+                    file.delete()
+                }
+            }
+        }
+    }
+
+    private fun countPendingDriveSpoolFiles(): Int {
+        return runCatching {
+            driveSpoolDir.listFiles { file ->
+                file.isFile && file.name.endsWith(".json")
+            }?.size ?: 0
+        }.getOrDefault(0)
+    }
+
+    private fun hasPendingDriveSpoolFiles(): Boolean = countPendingDriveSpoolFiles() > 0
+
+    private fun serializePreparedImage(prepared: GeneratedImageTagBinding.PreparedImage): JSONObject {
+        return JSONObject().apply {
+            put("prompt", prepared.prompt)
+            put("negativePrompt", prepared.negativePrompt)
+            put("tags", JSONArray(prepared.tags))
+            put("cardStates", JSONObject().apply {
+                prepared.cardStates.forEach { (k, v) -> put(k, v) }
+            })
+            put("cardWeightOverrides", JSONObject().apply {
+                prepared.cardWeightOverrides.forEach { (k, v) -> put(k, v) }
+            })
+            put("randomPickedIds", JSONArray(prepared.randomPickedIds.toList()))
+            put("randomEnabledCategories", JSONArray(prepared.randomEnabledCategories.toList()))
+            put("width", prepared.width)
+            put("height", prepared.height)
+            put("steps", prepared.steps)
+            put("sampler", prepared.sampler)
+            put("cfgScale", prepared.cfgScale.toDouble())
+            if (prepared.seed != null) {
+                put("seed", prepared.seed)
+            }
+        }
+    }
+
+    private fun deserializePreparedImage(obj: JSONObject): GeneratedImageTagBinding.PreparedImage {
+        val tags = mutableListOf<String>()
+        obj.optJSONArray("tags")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "")
+                if (item.isNotEmpty()) tags.add(item)
+            }
+        }
+        val cardStates = mutableMapOf<String, Int>()
+        obj.optJSONObject("cardStates")?.let { statesObj ->
+            val keys = statesObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                cardStates[k] = statesObj.optInt(k, 0)
+            }
+        }
+        val cardWeightOverrides = mutableMapOf<String, Double>()
+        obj.optJSONObject("cardWeightOverrides")?.let { weightsObj ->
+            val keys = weightsObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = weightsObj.optDouble(k, Double.NaN)
+                if (!v.isNaN()) cardWeightOverrides[k] = v
+            }
+        }
+        val randomPickedIds = mutableSetOf<String>()
+        obj.optJSONArray("randomPickedIds")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "")
+                if (item.isNotEmpty()) randomPickedIds.add(item)
+            }
+        }
+        val randomEnabledCategories = mutableSetOf<String>()
+        obj.optJSONArray("randomEnabledCategories")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "")
+                if (item.isNotEmpty()) randomEnabledCategories.add(item)
+            }
+        }
+        val seedVal = if (obj.has("seed") && !obj.isNull("seed")) obj.optLong("seed") else null
+        return GeneratedImageTagBinding.PreparedImage(
+            prompt = obj.optString("prompt", ""),
+            negativePrompt = obj.optString("negativePrompt", ""),
+            tags = tags,
+            cardStates = cardStates,
+            cardWeightOverrides = cardWeightOverrides,
+            randomPickedIds = randomPickedIds,
+            randomEnabledCategories = randomEnabledCategories,
+            width = obj.optInt("width", 0),
+            height = obj.optInt("height", 0),
+            steps = obj.optInt("steps", 0),
+            sampler = obj.optString("sampler", ""),
+            cfgScale = obj.optDouble("cfgScale", BuilderGenSettingPolicy.DEFAULT_CFG_SCALE.toDouble()).toFloat(),
+            seed = seedVal
+        )
+    }
+
+    private fun writeBytesAtomically(targetFile: File, bytes: ByteArray) {
+        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        FileOutputStream(tmpFile).use { fos ->
+            fos.write(bytes)
+            fos.fd.sync()
+        }
+        if (!tmpFile.renameTo(targetFile)) {
+            targetFile.writeBytes(bytes)
+            tmpFile.delete()
+        }
+    }
+
+    private fun enqueueBatchToDriveSpool(
+        images: List<ModalGeneratedImageBytes>,
+        preparedList: List<GeneratedImageTagBinding.PreparedImage>,
+        width: Int,
+        height: Int,
+        steps: Int,
+        sampler: String,
+        completedBefore: Int,
+        perfEntry: JSONObject
+    ) {
+        if (images.isEmpty()) return
+        driveSpoolDir.mkdirs()
+        val nowMs = System.currentTimeMillis()
+        val batchKey = String.format(Locale.US, "%015d_%06d", nowMs, spoolBatchSeq.incrementAndGet())
+        val lastIdx = images.lastIndex
+
+        images.forEachIndexed { idx, imgBytes ->
+            val prepared = preparedList.getOrElse(idx) { preparedList.first() }
+            val seqIdx = completedBefore + idx + 1
+            val itemKey = "${batchKey}_${String.format(Locale.US, "%03d", idx)}"
+            val imgFile = File(driveSpoolDir, "$itemKey.img")
+            val metaFile = File(driveSpoolDir, "$itemKey.json")
+
+            runCatching {
+                writeBytesAtomically(imgFile, imgBytes.pngBytes)
+                val metaJson = JSONObject().apply {
+                    put("batchKey", batchKey)
+                    put("itemIndex", idx)
+                    put("batchTotal", images.size)
+                    put("isBatchLast", idx == lastIdx)
+                    put("enqueuedAtMs", nowMs)
+                    put("dateStr", GenerationPipExpandPolicy.todayDate())
+                    put("width", width)
+                    put("height", height)
+                    put("steps", steps)
+                    put("sampler", sampler)
+                    if (imgBytes.seed != null) {
+                        put("seed", imgBytes.seed)
+                    }
+                    put("sequenceIndex", seqIdx)
+                    put("prepared", serializePreparedImage(prepared))
+                    if (idx == lastIdx) {
+                        put("perfEntry", perfEntry)
+                    }
+                }
+                writeBytesAtomically(metaFile, metaJson.toString().toByteArray(Charsets.UTF_8))
+            }.onFailure { err ->
+                Log.e(TAG, "Failed to spool generated image $itemKey to disk", err)
+                imgFile.delete()
+                metaFile.delete()
+            }
+        }
+        pendingDriveUploadCount = countPendingDriveSpoolFiles()
+    }
+
+    private fun triggerDriveSpoolDrain() {
+        driveSpoolDirty.set(true)
+        if (!isDrainingDriveSpool.compareAndSet(false, true)) return
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                while (driveSpoolDirty.getAndSet(false)) {
+                    drainDriveSpoolOnce()
+                    if (lastDrainEndedWithFailure) {
+                        break
+                    }
+                }
+            } finally {
+                isDrainingDriveSpool.set(false)
+                if (!lastDrainEndedWithFailure && (driveSpoolDirty.get() || hasPendingDriveSpoolFiles())) {
+                    triggerDriveSpoolDrain()
+                }
+            }
+        }
+    }
+
+    private fun scheduleDriveSpoolRetry(delayMs: Long = 20_000L) {
+        if (!driveSpoolRetryScheduled.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                delay(delayMs)
+            } finally {
+                driveSpoolRetryScheduled.set(false)
+            }
+            if (hasPendingDriveSpoolFiles()) {
+                triggerDriveSpoolDrain()
+            }
+        }
+    }
+
+    private suspend fun refreshGeneratedFoldersAndNotify(dateStr: String = GenerationPipExpandPolicy.todayDate()) {
+        runCatching {
+            DriveGeneratedLibraryClient.refreshDateFolderSummary(appContext, dateStr)
+        }
+        withContext(Dispatchers.Main) {
+            onNotifyBuilder("generated_folders")
+        }
+    }
+
+    private data class SpooledUploadEntry(
+        val metaFile: File,
+        val imgFile: File,
+        val batchKey: String,
+        val dateStr: String,
+        val item: DriveGeneratedLibraryClient.BatchUploadItem,
+        val perfEntry: JSONObject?
+    )
+
+    private suspend fun drainDriveSpoolOnce() {
+        driveUploadMutex.withLock {
+            lastDrainEndedWithFailure = false
+            val metaFiles = driveSpoolDir.listFiles { file ->
+                file.isFile && file.name.endsWith(".json")
+            }?.sortedBy { it.name }.orEmpty()
+
+            pendingDriveUploadCount = metaFiles.size
+            if (metaFiles.isEmpty()) return
+
+            // FIFO 順を保ったまま batchKey ごとに最大8枚単位でグルーピングし、
+            // WebP 直接保存 + 4並列アップロード + バッチ単位 _index.json 一括更新で爆速送信する
+            val groupedMetaFiles = linkedMapOf<String, MutableList<File>>()
+            for (metaFile in metaFiles) {
+                val stem = metaFile.name.removeSuffix(".json")
+                val parts = stem.split("_")
+                val key = if (parts.size >= 3) "${parts[0]}_${parts[1]}" else stem
+                groupedMetaFiles.getOrPut(key) { mutableListOf() }.add(metaFile)
+            }
+
+            var consecutiveBatchFailures = 0
+
+            for ((batchKey, filesInBatch) in groupedMetaFiles) {
+                for (chunkFiles in filesInBatch.chunked(8)) {
+                    val entries = mutableListOf<SpooledUploadEntry>()
+                    for (metaFile in chunkFiles) {
+                        val stem = metaFile.name.removeSuffix(".json")
+                        val imgFile = File(driveSpoolDir, "$stem.img")
+                        val metaJson = runCatching {
+                            JSONObject(metaFile.readText(Charsets.UTF_8))
+                        }.getOrNull()
+                        if (metaJson == null) {
+                            Log.w(TAG, "Deleting corrupted spool metadata: ${metaFile.name}")
+                            metaFile.delete()
+                            imgFile.delete()
+                            continue
+                        }
+                        if (!imgFile.isFile || imgFile.length() == 0L) {
+                            Log.w(TAG, "Deleting orphaned spool metadata without image: ${metaFile.name}")
+                            metaFile.delete()
+                            continue
+                        }
+                        val preparedObj = metaJson.optJSONObject("prepared")
+                        if (preparedObj == null) {
+                            metaFile.delete()
+                            imgFile.delete()
+                            continue
+                        }
+                        val rawBytes = runCatching { imgFile.readBytes() }.getOrNull()
+                        if (rawBytes == null || rawBytes.isEmpty()) {
+                            metaFile.delete()
+                            imgFile.delete()
+                            continue
+                        }
+                        val dateStr = metaJson.optString("dateStr", "").ifBlank {
+                            GenerationPipExpandPolicy.todayDate()
+                        }
+                        val item = DriveGeneratedLibraryClient.BatchUploadItem(
+                            imageBytes = rawBytes,
+                            prepared = deserializePreparedImage(preparedObj),
+                            width = metaJson.optInt("width", 0),
+                            height = metaJson.optInt("height", 0),
+                            steps = metaJson.optInt("steps", 0),
+                            sampler = metaJson.optString("sampler", ""),
+                            seed = if (metaJson.has("seed") && !metaJson.isNull("seed")) metaJson.optLong("seed") else null,
+                            sequenceIndex = metaJson.optInt("sequenceIndex", 1),
+                            dateStr = dateStr
+                        )
+                        entries.add(
+                            SpooledUploadEntry(
+                                metaFile = metaFile,
+                                imgFile = imgFile,
+                                batchKey = metaJson.optString("batchKey", batchKey),
+                                dateStr = dateStr,
+                                item = item,
+                                perfEntry = metaJson.optJSONObject("perfEntry")
+                            )
+                        )
+                    }
+                    if (entries.isEmpty()) continue
+
+                    val batchStartNs = System.nanoTime()
+                    val uploadedIds = DriveGeneratedLibraryClient.uploadGeneratedImageBatch(
+                        context = appContext,
+                        items = entries.map { it.item },
+                        maxConcurrency = 4
+                    )
+                    val driveUploadSec = kotlin.math.round(((System.nanoTime() - batchStartNs) / 1_000_000_000.0) * 1000.0) / 1000.0
+
+                    var savedCount = 0
+                    var failedCount = 0
+                    var perfObjToLog: JSONObject? = null
+                    entries.forEachIndexed { idx, entry ->
+                        if (uploadedIds.getOrNull(idx) != null) {
+                            entry.imgFile.delete()
+                            entry.metaFile.delete()
+                            savedCount++
+                            if (entry.perfEntry != null) {
+                                perfObjToLog = entry.perfEntry
+                            }
+                        } else {
+                            // 失敗分はディスクにそのまま保持して後で再試行
+                            failedCount++
+                        }
+                    }
+
+                    pendingDriveUploadCount = countPendingDriveSpoolFiles()
+
+                    if (savedCount > 0) {
+                        consecutiveBatchFailures = 0
+                        refreshGeneratedFoldersAndNotify(entries.first().dateStr)
+                        perfObjToLog?.let { perfObj ->
+                            perfObj.put("savedCount", savedCount)
+                            perfObj.put("driveUploadSec", driveUploadSec)
+                            perfObj.put("diskSpooled", true)
+                            perfObj.put("parallelBatchUpload", true)
+                            perfObj.put("webpDirectUpload", true)
+                            runCatching {
+                                ModalImageGenClient.appendPerfLogToDrive(appContext, perfObj)
+                            }
+                        }
+                    }
+
+                    if (failedCount > 0 && savedCount == 0) {
+                        consecutiveBatchFailures++
+                        Log.w(TAG, "Drive batch upload failed for $batchKey ($failedCount items preserved on disk)")
+                        if (consecutiveBatchFailures >= 2) {
+                            lastDrainEndedWithFailure = true
+                            scheduleDriveSpoolRetry(20_000L)
+                            return
+                        }
+                    }
+                }
+            }
+
+            pendingDriveUploadCount = countPendingDriveSpoolFiles()
+        }
+    }
+
     private fun ensurePngBytes(rawBytes: ByteArray): ByteArray {
         // Fast check for PNG magic header (89 50 4E 47)
         if (rawBytes.size >= 4 &&
@@ -2019,6 +2383,7 @@ class ModalVisualBridge private constructor(
 
     companion object {
         private const val TAG = "ModalVisualBridge"
+        private const val DRIVE_SPOOL_DIR_NAME = "pending_drive_uploads"
         private val INLINE_LORA_REGEX = Regex("""<lora:([^:>]+)(?::([^>]+))?>""", RegexOption.IGNORE_CASE)
 
         @Volatile
