@@ -301,9 +301,15 @@ class MusicLockOverlayService : AccessibilityService() {
         super.onServiceConnected()
         runCatching {
             windowManager = getSystemService(WindowManager::class.java)
-            MusicLibraryStore.ensureLoaded(applicationContext)
-            MusicWallpaperLayoutStore.ensureLoaded(applicationContext)
-            MusicTapSoundPlayer.preload(applicationContext)
+            // バックグラウンド接続時の ANR（外部ストレージ I/O によるメインスレッド専有）を防ぐため IO スレッドで初期化する
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching { MusicLibraryStore.ensureLoaded(applicationContext) }
+                runCatching { MusicWallpaperLayoutStore.ensureLoaded(applicationContext) }
+                runCatching { MusicTapSoundPlayer.preload(applicationContext) }
+                mainHandler.post {
+                    runCatching { syncOverlayVisibility() }
+                }
+            }
 
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_ON)

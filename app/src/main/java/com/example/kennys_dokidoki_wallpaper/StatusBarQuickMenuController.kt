@@ -19,7 +19,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -38,8 +37,9 @@ import kotlin.math.hypot
  *   限定配置することで、左右端の「戻る」ジェスチャー・角のアシスタント・アプリ下部タブとの衝突を回避。
  * - 下バーの上方向スワイプは即座に GLOBAL_ACTION_HOME へ、上スワイプ＋約220ms保持は
  *   GLOBAL_ACTION_RECENTS（アプリ履歴）へ橋渡し。
- * - ソフトキーボード（IME）表示中は AccessibilityWindowInfo.TYPE_INPUT_METHOD を検知し、
- *   下バーのみ自動で一時非表示にして文字入力を妨げない。
+ * - ソフトキーボード（IME）表示中も、下バーはナビゲーションバー中央の白いジェスチャーバー上のみに
+ *   限定配置されるため（左端のキーボード閉じるボタン・右端の切替ボタン・キー配列と非干渉）、
+ *   そのままダブルタップでクイックメニューを呼び出せる。
  * - 画面録画中にダブルタップした場合は、メニューを出さずに即座に録画停止＆保存する。
  */
 internal class StatusBarQuickMenuController(
@@ -129,9 +129,8 @@ internal class StatusBarQuickMenuController(
 
         val wantTop = zone == StatusBarQuickMenuStore.TriggerZone.TOP_ONLY ||
             zone == StatusBarQuickMenuStore.TriggerZone.BOTH
-        val imeVisible = isImeVisible()
-        val wantBottom = (zone == StatusBarQuickMenuStore.TriggerZone.BOTTOM_ONLY ||
-            zone == StatusBarQuickMenuStore.TriggerZone.BOTH) && !imeVisible
+        val wantBottom = zone == StatusBarQuickMenuStore.TriggerZone.BOTTOM_ONLY ||
+            zone == StatusBarQuickMenuStore.TriggerZone.BOTH
 
         if (wantTop) {
             ensureTopStripAttached()
@@ -162,14 +161,6 @@ internal class StatusBarQuickMenuController(
         screenRecordOverlay.destroy()
         voiceInputOverlay.destroy()
         removeAllStrips()
-    }
-
-    private fun isImeVisible(): Boolean {
-        return runCatching {
-            service.windows?.any { window ->
-                window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
-            } == true
-        }.getOrDefault(false)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -574,6 +565,7 @@ internal class StatusBarQuickMenuController(
                 topMargin = dpPx(10)
             }
             setOnClickListener {
+                voiceInputOverlay.suppressSoftKeyboardForVoiceInput()
                 dismissQuickMenuPopup()
                 mainHandler.postDelayed({ voiceInputOverlay.startVoiceInput() }, 80L)
             }

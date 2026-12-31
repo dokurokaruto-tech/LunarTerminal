@@ -247,7 +247,7 @@ internal object LunarCrashReporter {
                 if (traceText.isNotBlank()) {
                     appendLine()
                     appendLine("--- System Trace ---")
-                    append(traceText.take(MAX_STACK_CHARS))
+                    append(traceText.take(MAX_EXIT_TRACE_BYTES))
                 }
             }
             val fileName = "exit_${reasonName.lowercase(Locale.US)}_${fileStamp}_${sanitizedModel()}.txt"

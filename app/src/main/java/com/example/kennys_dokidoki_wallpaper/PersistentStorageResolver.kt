@@ -25,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 enum class StorageLocationMode(val wireName: String, val label: String) {
     AUTO("auto", "Auto-detect"),
@@ -104,6 +105,24 @@ internal object PersistentStorageResolver {
     private const val ANDROID_DATA_MARKER = "/Android/data/"
     private const val COLOR_CARD_BG = 0xFF1A1B22.toInt()
     private const val COLOR_BORDER = 0x26FFFFFF
+    private const val STORAGE_CACHE_TTL_MS = 30_000L
+
+    @Volatile
+    private var cachedInternalBaseDir: File? = null
+
+    @Volatile
+    private var cachedSdBaseDir: File? = null
+
+    @Volatile
+    private var cachedSdCheckedAtMs: Long = 0L
+
+    private data class CachedBaseDir(val dir: File, val checkedAtMs: Long)
+    private val cachedResolvedDirs = ConcurrentHashMap<StorageDataCategory, CachedBaseDir>()
+
+    fun invalidateCache() {
+        cachedSdCheckedAtMs = 0L
+        cachedResolvedDirs.clear()
+    }
 
     fun getMode(context: Context): StorageLocationMode = getMode(context, StorageDataCategory.MUSIC)
 
@@ -153,6 +172,7 @@ internal object PersistentStorageResolver {
             .edit()
             .putString(key, mode.wireName)
             .apply()
+        invalidateCache()
         if (persistToExternal) {
             PersistentSyncConfigStore.saveCurrentConfig(app)
         }
@@ -183,27 +203,47 @@ internal object PersistentStorageResolver {
         }
     }
 
-    fun internalBaseDir(): File = File(Environment.getExternalStorageDirectory(), APP_STORAGE_DIR_NAME)
+    fun internalBaseDir(): File {
+        cachedInternalBaseDir?.let { return it }
+        val dir = File(Environment.getExternalStorageDirectory(), APP_STORAGE_DIR_NAME)
+        cachedInternalBaseDir = dir
+        return dir
+    }
 
     fun sdCardBaseDir(context: Context): File? {
-        val sdRoot = detectRemovableRoot(context.applicationContext) ?: return null
-        return File(sdRoot, APP_STORAGE_DIR_NAME)
+        val now = System.currentTimeMillis()
+        val checkedAt = cachedSdCheckedAtMs
+        if (checkedAt > 0L && now - checkedAt < STORAGE_CACHE_TTL_MS) {
+            return cachedSdBaseDir
+        }
+        val sdRoot = detectRemovableRoot(context.applicationContext)
+        val result = sdRoot?.let { File(it, APP_STORAGE_DIR_NAME) }
+        cachedSdBaseDir = result
+        cachedSdCheckedAtMs = now
+        return result
     }
 
     fun resolveBaseDir(context: Context): File = resolveBaseDir(context, StorageDataCategory.MUSIC)
 
     fun resolveBaseDir(context: Context, category: StorageDataCategory): File {
         val app = context.applicationContext
+        val now = System.currentTimeMillis()
+        cachedResolvedDirs[category]?.let { cached ->
+            if (now - cached.checkedAtMs < STORAGE_CACHE_TTL_MS) {
+                return cached.dir
+            }
+        }
         if (!hasAllFilesAccess()) {
             return app.filesDir
         }
         val internalDir = internalBaseDir()
-        val sdDir = sdCardBaseDir(app)
-        return when (getMode(app, category)) {
+        val resolved = when (getMode(app, category)) {
             StorageLocationMode.INTERNAL -> internalDir
-            StorageLocationMode.SD_CARD -> sdDir ?: internalDir
-            StorageLocationMode.AUTO -> selectAutoBaseDirFor(internalDir, sdDir, category)
+            StorageLocationMode.SD_CARD -> sdCardBaseDir(app) ?: internalDir
+            StorageLocationMode.AUTO -> selectAutoBaseDirFor(internalDir, sdCardBaseDir(app), category)
         }
+        cachedResolvedDirs[category] = CachedBaseDir(resolved, now)
+        return resolved
     }
 
     fun musicDir(context: Context): File =
@@ -667,9 +707,18 @@ internal object PersistentStorageResolver {
         if (sdDir == null) {
             return internalDir
         }
-        val internalCount = measureCategoryStats(internalDir, category).fileCount
-        val sdCount = measureCategoryStats(sdDir, category).fileCount
+        val internalCount = countCategoryEntriesFast(internalDir, category)
+        val sdCount = countCategoryEntriesFast(sdDir, category)
         return if (sdCount > internalCount) sdDir else internalDir
+    }
+
+    private fun countCategoryEntriesFast(baseDir: File, category: StorageDataCategory): Int {
+        val target = when (category) {
+            StorageDataCategory.MUSIC -> File(File(baseDir, DIR_MUSIC), DIR_AUDIO)
+            StorageDataCategory.VISUAL -> File(File(baseDir, DIR_VISUAL), DIR_IMAGES)
+        }
+        if (!target.isDirectory) return 0
+        return target.list()?.size ?: 0
     }
 
     private fun measureCategoryStats(baseDir: File, category: StorageDataCategory): VolumeCategoryStats {
@@ -726,7 +775,7 @@ internal object PersistentStorageResolver {
 
     private fun detectRemovableRoot(app: Context): File? {
         val dirs = runCatching { app.getExternalFilesDirs(null) }.getOrNull() ?: return null
-        val primaryPath = runCatching { Environment.getExternalStorageDirectory().absolutePath }
+        val primaryPath = runCatching { internalBaseDir().parentFile?.absolutePath ?: Environment.getExternalStorageDirectory().absolutePath }
             .getOrNull() ?: return null
         for (dir in dirs) {
             if (dir == null) {

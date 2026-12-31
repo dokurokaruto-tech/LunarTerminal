@@ -26,14 +26,17 @@ class KennysApplication : Application() {
         ChatRealtimeCloudSync.installGlobalSettingsObserver(this)
         OriginalImageMemoryCache.initialize(this)
         ImageMemoryGovernor.start(this)
-        // ストリーム再生用の一時キャッシュ破棄は起動描画をブロックしないよう裏スレッドで実行
-        Thread({ runCatching { MusicOnlineSearchService.clearEphemeralCache(this@KennysApplication) } }, "LunarStartupCleanup").start()
-        // 共有ストレージに保存された Drive 接続・保存先設定があれば再インストール後も自動復元する
-        runCatching { PersistentSyncConfigStore.restoreIfNeeded(this) }
-        // Drive 認証キャッシュが期限切れ／残り僅かな場合のみ裏で1回プリウォームする
-        runCatching { DriveSessionCache.warmUpInBackground(this) }
-        // アプリ更新後の初回起動時のみ、既存の devices/registry.json へこの端末のバージョンを1回自動反映する
-        runCatching { DeviceProfileStore.syncRegistryIfAppVersionChangedAsync(this) }
+        // 起動描画やメインスレッドの ANR を防ぐため、共有ストレージ I/O や Drive 初期化は裏スレッドで順次実行する
+        Thread({
+            // 共有ストレージに保存された Drive 接続・保存先設定があれば再インストール後も自動復元する
+            runCatching { PersistentSyncConfigStore.restoreIfNeeded(this@KennysApplication) }
+            // ストリーム再生用の一時キャッシュ破棄
+            runCatching { MusicOnlineSearchService.clearEphemeralCache(this@KennysApplication) }
+            // Drive 認証キャッシュが期限切れ／残り僅かな場合のみ裏で1回プリウォームする
+            runCatching { DriveSessionCache.warmUpInBackground(this@KennysApplication) }
+            // アプリ更新後の初回起動時のみ、既存の devices/registry.json へこの端末のバージョンを1回自動反映する
+            runCatching { DeviceProfileStore.syncRegistryIfAppVersionChangedAsync(this@KennysApplication) }
+        }, "LunarStartupInit").start()
         // 開いていない間は心拍・監視・RAM画像を全て捨てる省電力思想の入り口。
         AppPowerGovernor.install(this)
         // アプリ内全画面の演出オーバーレイ機構（システムオーバーレイ権限不要）を登録

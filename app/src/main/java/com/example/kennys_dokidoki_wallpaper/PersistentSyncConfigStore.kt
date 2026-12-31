@@ -32,6 +32,9 @@ internal object PersistentSyncConfigStore {
     @Volatile
     private var restoredOnce = false
 
+    @Volatile
+    private var storageModesRestoreAttempted = false
+
     fun isPersistEnabled(context: Context): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return prefs.getBoolean(KEY_PERSIST_CONFIG, true)
@@ -89,10 +92,14 @@ internal object PersistentSyncConfigStore {
      * 本体 / SD の `MyDigitalRecord/config/sync_config.json` から自動復元する。
      */
     fun restoreStorageModesIfMissing(context: Context): Boolean {
+        if (storageModesRestoreAttempted) {
+            return false
+        }
         val app = context.applicationContext
         if (!PersistentStorageResolver.hasAllFilesAccess()) {
             return false
         }
+        storageModesRestoreAttempted = true
         val file = findNewestConfigFile(app) ?: return false
         val raw = AtomicFiles.readUtf8(file) ?: return false
         val cfg = parse(raw) ?: return false

@@ -101,6 +101,8 @@ internal class StatusBarVoiceInputOverlay(
 
     private var cloudProofreadEnabled: Boolean = false
     private var liveStreamEnabled: Boolean = true
+    private var softKeyboardHiddenByUs: Boolean = false
+    private var previousSoftKeyboardShowMode: Int = AccessibilityService.SHOW_MODE_AUTO
 
     // リアルタイム入力用セッション状態
     private var liveTargetKey: String? = null
@@ -114,6 +116,36 @@ internal class StatusBarVoiceInputOverlay(
 
     fun destroy() {
         closeAndDismiss()
+        restoreSoftKeyboardMode()
+    }
+
+    /**
+     * 音声入力バーの表示中（およびクイックメニューから音声入力を選択した直後）に
+     * 端末のバーチャルキーボード（IME）が自動で立ち上がらないよう OS レベルで抑止する。
+     */
+    fun suppressSoftKeyboardForVoiceInput() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        runCatching {
+            val controller = service.softKeyboardController
+            if (!softKeyboardHiddenByUs) {
+                previousSoftKeyboardShowMode = controller.showMode
+            }
+            if (controller.setShowMode(AccessibilityService.SHOW_MODE_HIDDEN)) {
+                softKeyboardHiddenByUs = true
+            }
+        }
+    }
+
+    private fun restoreSoftKeyboardMode() {
+        if (!softKeyboardHiddenByUs) return
+        softKeyboardHiddenByUs = false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        runCatching {
+            val targetMode = previousSoftKeyboardShowMode.takeIf {
+                it != AccessibilityService.SHOW_MODE_HIDDEN
+            } ?: AccessibilityService.SHOW_MODE_AUTO
+            service.softKeyboardController.setShowMode(targetMode)
+        }
     }
 
     fun startVoiceInput() {
@@ -123,6 +155,7 @@ internal class StatusBarVoiceInputOverlay(
         }
 
         if (ContextCompat.checkSelfPermission(service, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            restoreSoftKeyboardMode()
             Toast.makeText(
                 service.applicationContext,
                 "マイク権限が未許可です。LunarTerminal の設定からマイク権限を許可してください。",
@@ -132,6 +165,7 @@ internal class StatusBarVoiceInputOverlay(
         }
 
         if (!TinyAsrNative.isLibraryAvailable()) {
+            restoreSoftKeyboardMode()
             Toast.makeText(
                 service.applicationContext,
                 "TinyASR ネイティブエンジンが未組込です。最新ビルド APK をインストールしてください。",
@@ -141,6 +175,7 @@ internal class StatusBarVoiceInputOverlay(
         }
 
         if (!TinyAsrModelManager.isReadyForRecognition(service)) {
+            restoreSoftKeyboardMode()
             Toast.makeText(
                 service.applicationContext,
                 "音声モデルが未導入です。LunarTerminal の「総合設定 → AI・モデル → 音声入力モデル」から取得してください。",
@@ -163,7 +198,11 @@ internal class StatusBarVoiceInputOverlay(
 
     @SuppressLint("ClickableViewAccessibility")
     private fun showFloatingVoiceBar(autoStartMic: Boolean) {
-        val wm = service.getSystemService(WindowManager::class.java) ?: return
+        val wm = service.getSystemService(WindowManager::class.java) ?: run {
+            restoreSoftKeyboardMode()
+            return
+        }
+        suppressSoftKeyboardForVoiceInput()
         resetLiveStreamState()
         lastFinalText = ""
 
@@ -488,6 +527,7 @@ internal class StatusBarVoiceInputOverlay(
         }.getOrDefault(false)
 
         if (!attached) {
+            restoreSoftKeyboardMode()
             onStateChanged()
             return
         }
@@ -710,7 +750,10 @@ internal class StatusBarVoiceInputOverlay(
     }
 
     private fun dismissOverlayOnly() {
-        val v = overlayView ?: return
+        val v = overlayView ?: run {
+            restoreSoftKeyboardMode()
+            return
+        }
         overlayView = null
         overlayParams = null
         statusLabelView = null
@@ -724,6 +767,7 @@ internal class StatusBarVoiceInputOverlay(
         runCatching {
             service.getSystemService(WindowManager::class.java)?.removeViewImmediate(v)
         }
+        restoreSoftKeyboardMode()
         mainHandler.post { onStateChanged() }
     }
 
