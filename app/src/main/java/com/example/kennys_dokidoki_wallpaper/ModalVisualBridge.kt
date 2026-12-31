@@ -852,6 +852,7 @@ class ModalVisualBridge private constructor(
 
     private suspend fun drainBurstQueue() {
         var totalSaved = 0
+        var skippedAcquireBatches = 0
         var lastError: String? = null
         try {
             while (true) {
@@ -871,9 +872,36 @@ class ModalVisualBridge private constructor(
                     overallTotal = totalQueuedInBurst.coerceAtLeast(completedInBurst + next.preparedImages.size)
                 )
                 totalSaved += outcome.first
-                if (outcome.second != null) lastError = outcome.second
                 completedInBurst += next.preparedImages.size
                 onNotifyModal("telemetry_updated")
+
+                val errText = outcome.second
+                val isSafeAcquireSkip = outcome.third
+                if (errText != null) {
+                    lastError = errText
+                    if (isSafeAcquireSkip) {
+                        skippedAcquireBatches += 1
+                        val hasRemaining = synchronized(queueLock) { burstQueue.isNotEmpty() }
+                        if (hasRemaining && !GenerationProgressManager.shouldInterrupt && !GenerationProgressManager.shouldStopGracefully) {
+                            withContext(Dispatchers.Main.immediate) {
+                                GenerationProgressManager.updateState(
+                                    isGenerating = true,
+                                    progress = completedInBurst.toFloat() / totalQueuedInBurst.coerceAtLeast(1).toFloat(),
+                                    currentImage = GenerationProgressManager.state.value.currentImage,
+                                    statusText = "⚠️ GPU確保失敗（安全キャンセル済）→ 次のバッチへ進みます...",
+                                    currentImageProgress = 0.0f,
+                                    completedCount = completedInBurst
+                                )
+                            }
+                            onNotifyModal("gen_progress")
+                            delay(1_200L)
+                        }
+                    } else {
+                        // サーバー状態が未確定なエラー（タイムアウト・504・409等）は二重課金防止のため残りキューを安全停止
+                        clearBurstQueue()
+                        break
+                    }
+                }
 
                 if (GenerationProgressManager.shouldStopGracefully) {
                     clearBurstQueue()
@@ -902,11 +930,21 @@ class ModalVisualBridge private constructor(
 
         withContext(Dispatchers.Main) {
             if (totalSaved > 0) {
-                val suffix = if (lastError != null) "（一部エラーあり）" else ""
+                val suffix = when {
+                    skippedAcquireBatches > 0 -> "（GPU確保失敗 ${skippedAcquireBatches}バッチキャンセル済）"
+                    lastError != null -> "（一部エラーあり）"
+                    else -> ""
+                }
                 Toast.makeText(
                     appContext,
                     "Modal並列生成完了: ${totalSaved}枚$suffix",
                     Toast.LENGTH_SHORT
+                ).show()
+            } else if (skippedAcquireBatches > 0) {
+                Toast.makeText(
+                    appContext,
+                    "GPU確保失敗のためキャンセルしました（${skippedAcquireBatches}バッチ・課金なし）",
+                    Toast.LENGTH_LONG
                 ).show()
             } else if (lastError != null) {
                 Toast.makeText(
@@ -994,10 +1032,19 @@ class ModalVisualBridge private constructor(
                     overallTotal = total
                 )
                 savedCount += outcome.first
-                if (outcome.second != null) lastError = outcome.second
                 offset = end
                 completedInBurst = offset
                 onNotifyModal("telemetry_updated")
+                if (outcome.second != null) {
+                    lastError = outcome.second
+                    if (outcome.third) {
+                        if (offset < effectivePrepared.size && !GenerationProgressManager.shouldInterrupt && !GenerationProgressManager.shouldStopGracefully) {
+                            delay(1_200L)
+                        }
+                    } else {
+                        break
+                    }
+                }
                 if (GenerationProgressManager.shouldStopGracefully) break
             }
         } catch (err: Exception) {
@@ -1034,7 +1081,7 @@ class ModalVisualBridge private constructor(
         chunkSeeds: List<Long?>,
         completedBefore: Int,
         overallTotal: Int
-    ): Pair<Int, String?> {
+    ): Triple<Int, String?, Boolean> {
         val modalSettings = ModalImageGenStore.load(appContext)
         val n = chunkPrepared.size.coerceAtLeast(1)
         val humanStart = completedBefore + 1
@@ -1049,7 +1096,6 @@ class ModalVisualBridge private constructor(
         val parallelLabel = if (n > 1) "${n}枚並列" else "1枚"
 
         val statusGeneratingText = "Modal ${modalSettings.gpuTier.apiValue} $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
-        val liveStatusTextRef = java.util.concurrent.atomic.AtomicReference(statusGeneratingText)
         withContext(Dispatchers.Main.immediate) {
             GenerationProgressManager.updateBatchProgress(humanStart, overallTotal, completedCount = completedBefore)
             GenerationProgressManager.updateState(
@@ -1076,7 +1122,7 @@ class ModalVisualBridge private constructor(
                     isGenerating = true,
                     progress = overallFrac,
                     currentImage = GenerationProgressManager.state.value.currentImage,
-                    statusText = liveStatusTextRef.get(),
+                    statusText = statusGeneratingText,
                     currentImageProgress = frac,
                     completedCount = completedBefore
                 )
@@ -1096,22 +1142,7 @@ class ModalVisualBridge private constructor(
                 steps = snapshot.steps,
                 cfgScale = chunkPrepared.first().cfgScale,
                 sampler = snapshot.sampler,
-                idleTimeoutSecondsOverride = idleOverrideBurst,
-                onRetryStatus = { attempt, maxRetries, _ ->
-                    val retryLabel = "🔄 Modal ${modalSettings.gpuTier.apiValue} 確保リトライ ($attempt/$maxRetries) · $parallelLabel ($humanStart〜$humanEnd/$overallTotal)"
-                    liveStatusTextRef.set(retryLabel)
-                    scope.launch(Dispatchers.Main.immediate) {
-                        GenerationProgressManager.updateState(
-                            isGenerating = true,
-                            progress = GenerationProgressManager.state.value.progress,
-                            currentImage = GenerationProgressManager.state.value.currentImage,
-                            statusText = retryLabel,
-                            currentImageProgress = GenerationProgressManager.state.value.currentImageProgress,
-                            completedCount = completedBefore
-                        )
-                    }
-                    onNotifyModal("gen_progress")
-                }
+                idleTimeoutSecondsOverride = idleOverrideBurst
             )
         } finally {
             progressTickerJob.cancel()
@@ -1119,6 +1150,7 @@ class ModalVisualBridge private constructor(
 
         var savedInChunk = 0
         var errMsg: String? = null
+        var isSafeAcquireSkip = false
 
         result.onSuccess { response ->
             val elapsed = response.elapsedSec ?: 0.0
@@ -1263,10 +1295,11 @@ class ModalVisualBridge private constructor(
         }.onFailure { err ->
             if (GenerationProgressManager.shouldInterrupt || err is CancellationException) {
                 Log.i(TAG, "Modal parallel chunk cancelled by user")
-                return 0 to null
+                return Triple(0, null, false)
             }
-            errMsg = err.message ?: err.javaClass.simpleName
-            Log.e(TAG, "Modal parallel chunk failed", err)
+            isSafeAcquireSkip = (err is ModalGpuAcquireSkippedException)
+            errMsg = if (err is ModalGpuAcquireSkippedException) err.detail else (err.message ?: err.javaClass.simpleName)
+            Log.e(TAG, "Modal parallel chunk failed (safeAcquireSkip=$isSafeAcquireSkip)", err)
             val detailedError = buildString {
                 appendLine("Exception: ${err.javaClass.name}: ${err.message ?: "(no message)"}")
                 err.cause?.let { c ->
@@ -1291,7 +1324,7 @@ class ModalVisualBridge private constructor(
             )
         }
 
-        return savedInChunk to errMsg
+        return Triple(savedInChunk, errMsg, isSafeAcquireSkip)
     }
 
     /**
