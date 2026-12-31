@@ -53,6 +53,7 @@ internal class StatusBarQuickMenuController(
         private const val COLOR_TEXT_SECONDARY = 0xFF9E9EA6.toInt()
         private const val COLOR_ACCENT = 0xFF5AC8FA.toInt()
         private const val COLOR_BUTTON_BG = 0xFF2563EB.toInt()
+        private const val COLOR_VOICE_BG = 0xFF7C3AED.toInt()
         private const val COLOR_RECORD_BG = 0xFFE11D48.toInt()
     }
 
@@ -60,6 +61,12 @@ internal class StatusBarQuickMenuController(
     private var popupView: View? = null
 
     private val screenRecordOverlay = StatusBarScreenRecordOverlay(
+        service = service,
+        mainHandler = mainHandler,
+        onStateChanged = { syncStripVisibility() }
+    )
+
+    private val voiceInputOverlay = StatusBarVoiceInputOverlay(
         service = service,
         mainHandler = mainHandler,
         onStateChanged = { syncStripVisibility() }
@@ -85,11 +92,12 @@ internal class StatusBarQuickMenuController(
         if (!enabled || !interactive || locked || detoxActive) {
             dismissQuickMenuPopup()
             screenRecordOverlay.dismissCropSelector(notifyState = false)
+            voiceInputOverlay.destroy()
             removeStrip()
             return
         }
 
-        if (popupView != null || screenRecordOverlay.isCropSelectorVisible()) {
+        if (popupView != null || screenRecordOverlay.isCropSelectorVisible() || voiceInputOverlay.isVisible()) {
             removeStrip()
             return
         }
@@ -110,6 +118,7 @@ internal class StatusBarQuickMenuController(
     fun destroy() {
         dismissQuickMenuPopup()
         screenRecordOverlay.destroy()
+        voiceInputOverlay.destroy()
         removeStrip()
     }
 
@@ -213,6 +222,10 @@ internal class StatusBarQuickMenuController(
     }
 
     private fun handleStatusBarDoubleTap() {
+        if (voiceInputOverlay.isVisible()) {
+            voiceInputOverlay.startVoiceInput()
+            return
+        }
         if (FocusVideoRecordService.isRecording) {
             screenRecordOverlay.dismissRecordingPill()
             FocusVideoRecordService.requestStop(
@@ -326,6 +339,30 @@ internal class StatusBarQuickMenuController(
             }
         }
         card.addView(openMenuButton)
+
+        val voiceButton = TextView(service).apply {
+            text = "🎙 音声入力（TinyASR）"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(COLOR_VOICE_BG)
+                cornerRadius = dpFloat(14f)
+            }
+            setPadding(dpPx(18), dpPx(14), dpPx(18), dpPx(14))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dpPx(10)
+            }
+            setOnClickListener {
+                dismissQuickMenuPopup()
+                mainHandler.postDelayed({ voiceInputOverlay.startVoiceInput() }, 80L)
+            }
+        }
+        card.addView(voiceButton)
 
         val recordButton = TextView(service).apply {
             text = "● 画面録画（範囲指定）"

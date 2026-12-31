@@ -2373,10 +2373,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
     }
 
-    // Gemini API 音声入力用状態
+    // Telegram TinyASR 音声入力用状態
     private val REQUEST_CODE_VOICE_AUDIO = 9401
     private var btnVoiceMic: AppleMusicVoiceButton? = null
-    private var activeVoiceSession: ChatGeminiVoiceManager.VoiceSession? = null
+    private var activeVoiceSession: VoiceInputSession? = null
     private var isVoiceRecording: Boolean = false
     private var isVoiceProcessing: Boolean = false
     private var voiceBaseInputText: String = ""
@@ -7831,11 +7831,10 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             localName
         )
         val retryShort = ChatGenerationManager.formatAutoRetriesShort(this)
-        val voiceCfg = ChatGeminiVoiceManager.loadConfig(this)
-        val voiceStateLabel = if (voiceCfg.apiKey.isNotBlank()) "設定済 · ${voiceCfg.mode.label}" else "APIキー未設定"
+        val voiceStateLabel = TinyAsrModelManager.buildShortStatusForChat(this)
         val entries = buildList<Pair<String, () -> Unit>> {
             add("ビジュアル設定" to { showVisualConfigDialog() })
-            add("Gemini 音声入力設定（$voiceStateLabel）" to { showGeminiVoiceSettingsDialog() })
+            add("音声入力設定（TinyASR · $voiceStateLabel）" to { TinyAsrSettingsUi.showSettingsDialog(this, fullScreen = false) })
             add("チャットの結びつけ" to { showSessionSelectionDialog() })
             add("性格を選択" to {
                 if (!maybeShowTagVariantPicker(force = true)) {
@@ -8894,7 +8893,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             rootContainer.addView(btnRemoteConfig)
 
             val voiceTitle = TextView(md3Context).apply {
-                text = "Gemini 音声入力（リアルタイム＆スタイル変換）"
+                text = "音声入力（Telegram TinyASR オフライン認識）"
                 textSize = 13.5f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
@@ -8903,9 +8902,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             rootContainer.addView(voiceTitle)
 
             val btnVoiceConfig = TextView(md3Context).apply {
-                val vCfg = ChatGeminiVoiceManager.loadConfig(this@ChatOverlayActivity)
-                val keyState = if (vCfg.apiKey.isNotBlank()) "キー設定済" else "キー未設定"
-                text = "🎙 音声入力設定を開く（$keyState / ${vCfg.mode.label}）"
+                val statusShort = TinyAsrModelManager.buildShortStatusForChat(this@ChatOverlayActivity)
+                text = "🎙 音声入力設定を開く（$statusShort）"
                 textSize = 13f
                 gravity = android.view.Gravity.CENTER
                 setTextColor(Color.WHITE)
@@ -8916,7 +8914,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     setColor(Color.parseColor("#2A2A34"))
                     setStroke(1.dp(), Color.parseColor("#55FFFFFF"))
                 }
-                setOnClickListener { showGeminiVoiceSettingsDialog() }
+                setOnClickListener { TinyAsrSettingsUi.showSettingsDialog(this@ChatOverlayActivity, fullScreen = false) }
             }
             rootContainer.addView(btnVoiceConfig)
         }
@@ -9292,7 +9290,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 }
             }
             ChatRemoteController.Action.VOICE_INPUT_TOGGLE -> {
-                toggleGeminiVoiceInput()
+                toggleTinyAsrVoiceInput()
             }
         }
     }
@@ -10169,13 +10167,13 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         val inputContainer = findViewById<LinearLayout>(R.id.input_container) ?: return
         if (btnVoiceMic != null) return
         val micBtn = AppleMusicVoiceButton(this).apply {
-            contentDescription = "Gemini音声入力（長押しで設定）"
+            contentDescription = "TinyASR音声入力（長押しで設定）"
             layoutParams = LinearLayout.LayoutParams(38.dp(), 38.dp()).apply {
                 marginEnd = 5.dp()
             }
-            setOnClickListener { toggleGeminiVoiceInput() }
+            setOnClickListener { toggleTinyAsrVoiceInput() }
             setOnLongClickListener {
-                showGeminiVoiceSettingsDialog()
+                TinyAsrSettingsUi.showSettingsDialog(this@ChatOverlayActivity, fullScreen = false)
                 true
             }
         }
@@ -10204,38 +10202,41 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         btnVoiceMic?.setVoiceState(isVoiceRecording, isVoiceProcessing)
     }
 
-    private fun toggleGeminiVoiceInput() {
+    private fun toggleTinyAsrVoiceInput() {
         if (isVoiceProcessing) {
-            Toast.makeText(this, "音声を変換中です…", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "音声を確定中です…", Toast.LENGTH_SHORT).show()
             return
         }
         if (isVoiceRecording) {
             isVoiceRecording = false
             isVoiceProcessing = true
             updateVoiceMicVisual()
-            activeVoiceSession?.stopAndProcess()
+            chatInput.hint = "認識を確定中…"
+            activeVoiceSession?.stopAndFinish()
             return
         }
-        val cfg = ChatGeminiVoiceManager.loadConfig(this)
-        if (cfg.apiKey.isBlank()) {
-            Toast.makeText(this, "先に Gemini API キーを設定してください。", Toast.LENGTH_SHORT).show()
-            showGeminiVoiceSettingsDialog()
+        if (!TinyAsrNative.isLibraryAvailable()) {
+            Toast.makeText(this, "TinyASR ネイティブエンジンが未組込です。最新ビルド APK を使用してください。", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!TinyAsrModelManager.isReadyForRecognition(this)) {
+            Toast.makeText(this, "音声モデルが未導入です。先に日本語モデルをダウンロードしてください。", Toast.LENGTH_SHORT).show()
+            TinyAsrSettingsUi.showSettingsDialog(this, fullScreen = false)
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_CODE_VOICE_AUDIO)
             return
         }
-        startGeminiVoiceSession(cfg)
+        startTinyAsrVoiceSession()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_CODE_VOICE_AUDIO) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                val cfg = ChatGeminiVoiceManager.loadConfig(this)
-                if (cfg.apiKey.isNotBlank()) {
-                    startGeminiVoiceSession(cfg)
+                if (TinyAsrModelManager.isReadyForRecognition(this)) {
+                    startTinyAsrVoiceSession()
                 }
             } else {
                 Toast.makeText(this, "音声入力にはマイク権限が必要です。", Toast.LENGTH_SHORT).show()
@@ -10243,14 +10244,14 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         }
     }
 
-    private fun startGeminiVoiceSession(cfg: ChatGeminiVoiceManager.VoiceConfig) {
+    private fun startTinyAsrVoiceSession() {
         cancelActiveVoiceSession()
-        val preset = ChatGeminiVoiceManager.activePreset(this)
-        val extraVocab = mutableListOf<String>()
+        val settings = TinyAsrModelManager.loadSettings(this)
         val settingsPrefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
-        settingsPrefs.getString("chat_character_name", null)?.takeIf { it.isNotBlank() }?.let { extraVocab.add(it) }
+        val charName = settingsPrefs.getString("chat_character_name", null)?.takeIf { it.isNotBlank() }
         val personaPrefs = getSharedPreferences("user_persona_prefs", Context.MODE_PRIVATE)
-        personaPrefs.getString("user_name", null)?.takeIf { it.isNotBlank() }?.let { extraVocab.add(it) }
+        val userName = personaPrefs.getString("user_name", null)?.takeIf { it.isNotBlank() }
+        val captionHints = listOfNotNull(charName, userName).joinToString(", ").takeIf { it.isNotBlank() }
 
         voiceBaseInputText = chatInput.text?.toString().orEmpty()
         isVoiceRecording = true
@@ -10258,19 +10259,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         setRemoteFocusTarget(REMOTE_FOCUS_INPUT_BOX)
         updateVoiceMicVisual()
 
-        val session = ChatGeminiVoiceManager.VoiceSession(
-            config = cfg,
-            preset = preset,
-            extraVocab = extraVocab,
-            callbacks = object : ChatGeminiVoiceManager.SessionCallbacks {
+        val session = VoiceInputSession(
+            context = this,
+            contextTitle = charName,
+            contextCaption = captionHints,
+            callbacks = object : VoiceInputSession.Callbacks {
                 override fun onStatusChanged(status: String) {
                     if (isFinishing || isDestroyed) return
                     chatInput.hint = status
                 }
 
-                override fun onInterimText(text: String) {
+                override fun onPartialText(text: String) {
                     if (isFinishing || isDestroyed) return
-                    val merged = if (voiceBaseInputText.isBlank()) text else "$voiceBaseInputText $text"
+                    val merged = if (voiceBaseInputText.isBlank()) text else "$voiceBaseInputText$text"
                     chatInput.setText(merged)
                     chatInput.setSelection(chatInput.text?.length ?: 0)
                     if (merged.isNotBlank()) {
@@ -10278,7 +10279,7 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     }
                 }
 
-                override fun onFinalResult(text: String, usedFallback: Boolean) {
+                override fun onFinalText(text: String) {
                     if (isFinishing || isDestroyed) return
                     isVoiceRecording = false
                     isVoiceProcessing = false
@@ -10286,20 +10287,30 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     chatInput.hint = defaultChatInputHint
                     updateVoiceMicVisual()
 
-                    val finalMerged = if (voiceBaseInputText.isBlank()) text else "$voiceBaseInputText $text"
-                    chatInput.setText(finalMerged)
-                    chatInput.setSelection(chatInput.text?.length ?: 0)
-                    if (finalMerged.isNotBlank()) {
-                        setRemoteFocusTarget(REMOTE_FOCUS_INPUT_BOX)
+                    if (text.isBlank()) {
+                        if (voiceBaseInputText.isBlank()) {
+                            updateInputBoxRemoteFocusVisual()
+                        }
+                        return
                     }
 
-                    if (usedFallback) {
-                        Toast.makeText(this@ChatOverlayActivity, "ローカル♡辞書フォールバックで反映しました", Toast.LENGTH_SHORT).show()
-                    }
-                    if (cfg.autoSend && finalMerged.isNotBlank()) {
+                    val finalMerged = if (voiceBaseInputText.isBlank()) text else "$voiceBaseInputText$text"
+                    chatInput.setText(finalMerged)
+                    chatInput.setSelection(chatInput.text?.length ?: 0)
+                    setRemoteFocusTarget(REMOTE_FOCUS_INPUT_BOX)
+
+                    if (settings.chatAutoSend && finalMerged.isNotBlank()) {
                         submitOutgoingUserMessage(finalMerged)
                         chatInput.setText("")
                     }
+                }
+
+                override fun onAutoStopTriggered(reason: String) {
+                    if (isFinishing || isDestroyed || !isVoiceRecording) return
+                    isVoiceRecording = false
+                    isVoiceProcessing = true
+                    updateVoiceMicVisual()
+                    chatInput.hint = "認識を確定中…"
                 }
 
                 override fun onError(message: String) {
@@ -10310,27 +10321,6 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                     chatInput.hint = defaultChatInputHint
                     updateVoiceMicVisual()
                     Toast.makeText(this@ChatOverlayActivity, message, Toast.LENGTH_LONG).show()
-                }
-
-                override fun onAutoStopTriggered(reason: String) {
-                    if (isFinishing || isDestroyed || !isVoiceRecording) return
-                    isVoiceRecording = false
-                    isVoiceProcessing = true
-                    updateVoiceMicVisual()
-                    chatInput.hint = "変換中…"
-                    Toast.makeText(this@ChatOverlayActivity, reason, Toast.LENGTH_SHORT).show()
-                    activeVoiceSession?.stopAndProcess()
-                }
-
-                override fun onAutoCancelled(reason: String) {
-                    if (isFinishing || isDestroyed) return
-                    isVoiceRecording = false
-                    isVoiceProcessing = false
-                    activeVoiceSession = null
-                    chatInput.hint = defaultChatInputHint
-                    updateVoiceMicVisual()
-                    updateInputBoxRemoteFocusVisual()
-                    Toast.makeText(this@ChatOverlayActivity, reason, Toast.LENGTH_SHORT).show()
                 }
             }
         )
@@ -10347,428 +10337,6 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
             chatInput.hint = defaultChatInputHint
         }
         updateVoiceMicVisual()
-    }
-
-    private fun showGeminiVoiceSettingsDialog() {
-        val rootScroll = ScrollView(md3Context)
-        val container = LinearLayout(md3Context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(18.dp(), 14.dp(), 18.dp(), 14.dp())
-        }
-        rootScroll.addView(container)
-
-        fun sectionTitle(label: String): TextView = TextView(md3Context).apply {
-            text = label
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#E6E1E5"))
-            setPadding(0, 12.dp(), 0, 5.dp())
-        }
-
-        fun styledEditText(hintStr: String, multiLine: Boolean = false, minLinesCount: Int = 1): EditText =
-            EditText(md3Context).apply {
-                hint = hintStr
-                textSize = 13f
-                setTextColor(Color.WHITE)
-                setHintTextColor(Color.parseColor("#7E7A8A"))
-                setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
-                background = GradientDrawable().apply {
-                    cornerRadius = 10.dp().toFloat()
-                    setColor(Color.parseColor("#1E1E26"))
-                    setStroke(1.dp(), Color.parseColor("#33FFFFFF"))
-                }
-                if (multiLine) {
-                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                    minLines = minLinesCount
-                    gravity = android.view.Gravity.TOP or android.view.Gravity.START
-                } else {
-                    isSingleLine = true
-                }
-            }
-
-        fun miniBtn(label: String, onClick: () -> Unit): TextView = TextView(md3Context).apply {
-            text = label
-            textSize = 12f
-            setTextColor(Color.parseColor("#E6E1E5"))
-            setPadding(11.dp(), 7.dp(), 11.dp(), 7.dp())
-            background = GradientDrawable().apply {
-                cornerRadius = 8.dp().toFloat()
-                setColor(Color.parseColor("#2A2A32"))
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = 8.dp() }
-            setOnClickListener { onClick() }
-        }
-
-        var cfg = ChatGeminiVoiceManager.loadConfig(this)
-
-        // 1. Gemini API Key
-        container.addView(sectionTitle("Gemini API キー（Google AI Studio）"))
-        val etApiKey = styledEditText("AIza...").apply {
-            setText(cfg.apiKey)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        container.addView(etApiKey)
-
-        var keyVisible = false
-        val tvToggleKey = TextView(md3Context).apply {
-            text = "APIキーを表示"
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#FA2D48"))
-            setPadding(2.dp(), 5.dp(), 0, 4.dp())
-            setOnClickListener {
-                keyVisible = !keyVisible
-                etApiKey.inputType = if (keyVisible) {
-                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                } else {
-                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                }
-                etApiKey.setSelection(etApiKey.text?.length ?: 0)
-                text = if (keyVisible) "APIキーを隠す" else "APIキーを表示"
-            }
-        }
-        container.addView(tvToggleKey)
-
-        // 2. Mode selector (案1 / 案2 / 素文字起こし)
-        container.addView(sectionTitle("音声入力モード（案1・案2 切替）"))
-        val modeScroll = HorizontalScrollView(md3Context).apply { isHorizontalScrollBarEnabled = false }
-        val modeRow = LinearLayout(md3Context).apply { orientation = LinearLayout.HORIZONTAL }
-        modeScroll.addView(modeRow)
-        container.addView(modeScroll)
-
-        val tvModeDesc = TextView(md3Context).apply {
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#9E98A6"))
-            setPadding(0, 6.dp(), 0, 4.dp())
-        }
-        container.addView(tvModeDesc)
-
-        // 3. Model selector
-        container.addView(sectionTitle("スタイル変換／音声解析モデル"))
-        val modelChipScroll = HorizontalScrollView(md3Context).apply { isHorizontalScrollBarEnabled = false }
-        val modelChipRow = LinearLayout(md3Context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 6.dp())
-        }
-        modelChipScroll.addView(modelChipRow)
-        container.addView(modelChipScroll)
-
-        val etStyleModel = styledEditText(ChatGeminiVoiceManager.DEFAULT_STYLE_MODEL).apply {
-            setText(cfg.styleModel)
-        }
-        container.addView(etStyleModel)
-
-        val swAutoSend = SwitchCompat(md3Context).apply {
-            text = "変換完了後にそのまま自動送信する"
-            textSize = 13f
-            setTextColor(Color.parseColor("#E6E1E5"))
-            setPadding(0, 10.dp(), 0, 4.dp())
-            isChecked = cfg.autoSend
-        }
-        container.addView(swAutoSend)
-
-        // Safety timer section (prevents accidental billing on idle recording)
-        container.addView(sectionTitle("安全タイマー（無音・放置課金防止）"))
-        val swSilenceAutoStop = SwitchCompat(md3Context).apply {
-            text = "無音オートストップを有効にする（案1・案2共通）"
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#E6E1E5"))
-            setPadding(0, 4.dp(), 0, 6.dp())
-            isChecked = cfg.silenceAutoStopEnabled
-        }
-        container.addView(swSilenceAutoStop)
-
-        val timerRow = LinearLayout(md3Context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 6.dp())
-        }
-        val etSilenceSec = styledEditText("8").apply {
-            setText(cfg.silenceTimeoutSec.toString())
-            inputType = InputType.TYPE_CLASS_NUMBER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 8.dp()
-            }
-        }
-        val etMaxRecordSec = styledEditText("60").apply {
-            setText(cfg.maxRecordSec.toString())
-            inputType = InputType.TYPE_CLASS_NUMBER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val timerCol1 = LinearLayout(md3Context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 8.dp()
-            }
-            addView(TextView(md3Context).apply {
-                text = "無音停止（秒: 3〜30）"
-                textSize = 11f
-                setTextColor(Color.parseColor("#9E98A6"))
-                setPadding(2.dp(), 0, 0, 3.dp())
-            })
-            addView(etSilenceSec.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            })
-        }
-        val timerCol2 = LinearLayout(md3Context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            addView(TextView(md3Context).apply {
-                text = "最大録音上限（秒: 15〜180）"
-                textSize = 11f
-                setTextColor(Color.parseColor("#9E98A6"))
-                setPadding(2.dp(), 0, 0, 3.dp())
-            })
-            addView(etMaxRecordSec.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            })
-        }
-        timerRow.addView(timerCol1)
-        timerRow.addView(timerCol2)
-        container.addView(timerRow)
-
-        // 4. Style / Few-shot Presets
-        container.addView(sectionTitle("スタイル・事前例文プリセット"))
-        val presetScroll = HorizontalScrollView(md3Context).apply { isHorizontalScrollBarEnabled = false }
-        val presetChipRow = LinearLayout(md3Context).apply { orientation = LinearLayout.HORIZONTAL }
-        presetScroll.addView(presetChipRow)
-        container.addView(presetScroll)
-
-        val presetActionRow = LinearLayout(md3Context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 8.dp(), 0, 4.dp())
-        }
-        container.addView(presetActionRow)
-
-        val swRichMarkup = SwitchCompat(md3Context).apply {
-            text = "リッチ表示記法（♡・~ささやき~・**強調**）の使用を許可"
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#CAC4D0"))
-            setPadding(0, 4.dp(), 0, 4.dp())
-        }
-        container.addView(swRichMarkup)
-
-        container.addView(sectionTitle("スタイル指示（変換ルール）"))
-        val etSystemInst = styledEditText("例: 支離滅裂な言い淀みを残し、甘い言葉の後に♡を付ける", multiLine = true, minLinesCount = 3)
-        container.addView(etSystemInst)
-
-        container.addView(sectionTitle("事前例文（Before → After）"))
-        val etExamples = styledEditText("入力: ...\n出力: ...", multiLine = true, minLinesCount = 5)
-        container.addView(etExamples)
-
-        // 5. Custom vocabulary & Local Heart fallback
-        container.addView(sectionTitle("固有名詞ヒント（カンマ区切り・キャラ名は自動追加）"))
-        val etVocab = styledEditText("ケニー, キャラ名, 世界観の用語").apply {
-            setText(cfg.customVocabulary)
-        }
-        container.addView(etVocab)
-
-        val swHeartFallback = SwitchCompat(md3Context).apply {
-            text = "安全フィルター回避時のローカル♡辞書フォールバック"
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#E6E1E5"))
-            setPadding(0, 10.dp(), 0, 4.dp())
-            isChecked = cfg.localHeartFallbackEnabled
-        }
-        container.addView(swHeartFallback)
-
-        val etHeartKeywords = styledEditText("可愛い,好き,えっち,触って...", multiLine = true, minLinesCount = 2).apply {
-            setText(cfg.localHeartKeywords)
-        }
-        container.addView(etHeartKeywords)
-
-        var currentPresetId = cfg.activePresetId
-
-        fun persistCurrentPresetEdits() {
-            val presets = ChatGeminiVoiceManager.loadPresets(this)
-            val target = presets.firstOrNull { it.id == currentPresetId } ?: return
-            ChatGeminiVoiceManager.updatePreset(
-                this,
-                target.copy(
-                    systemInstruction = etSystemInst.text?.toString().orEmpty(),
-                    examplesText = etExamples.text?.toString().orEmpty(),
-                    enableRichMarkup = swRichMarkup.isChecked
-                )
-            )
-        }
-
-        var rebuildVoiceUi: (() -> Unit)? = null
-        rebuildVoiceUi = {
-            modeRow.removeAllViews()
-            for (m in ChatGeminiVoiceManager.VoiceMode.entries) {
-                val sel = m == cfg.mode
-                val chip = TextView(md3Context).apply {
-                    text = m.label
-                    textSize = 12f
-                    setTextColor(if (sel) Color.WHITE else Color.parseColor("#CAC4D0"))
-                    setTypeface(null, if (sel) Typeface.BOLD else Typeface.NORMAL)
-                    setPadding(11.dp(), 7.dp(), 11.dp(), 7.dp())
-                    background = GradientDrawable().apply {
-                        cornerRadius = 14.dp().toFloat()
-                        setColor(if (sel) Color.parseColor("#FA2D48") else Color.parseColor("#2A2A32"))
-                    }
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginEnd = 8.dp() }
-                    setOnClickListener {
-                        cfg = cfg.copy(mode = m)
-                        rebuildVoiceUi?.invoke()
-                    }
-                }
-                modeRow.addView(chip)
-            }
-            tvModeDesc.text = cfg.mode.desc
-
-            modelChipRow.removeAllViews()
-            val quickModels = listOf(
-                ChatGeminiVoiceManager.DEFAULT_STYLE_MODEL to "3.5 Flash-Lite（最速・最安）",
-                ChatGeminiVoiceManager.ALT_STYLE_MODEL to "3.8 Flash（高精度）",
-                "gemini-4-hydrogen" to "4 Hydrogen（最新Gemini 4）"
-            )
-            val currentModelStr = etStyleModel.text?.toString()?.trim().orEmpty()
-            for ((modelId, label) in quickModels) {
-                val sel = currentModelStr == modelId
-                val chip = TextView(md3Context).apply {
-                    text = label
-                    textSize = 11.5f
-                    setTextColor(if (sel) Color.WHITE else Color.parseColor("#CAC4D0"))
-                    setPadding(10.dp(), 6.dp(), 10.dp(), 6.dp())
-                    background = GradientDrawable().apply {
-                        cornerRadius = 12.dp().toFloat()
-                        setColor(if (sel) Color.parseColor("#6B4EFF") else Color.parseColor("#2A2A32"))
-                    }
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginEnd = 8.dp() }
-                    setOnClickListener {
-                        etStyleModel.setText(modelId)
-                        rebuildVoiceUi?.invoke()
-                    }
-                }
-                modelChipRow.addView(chip)
-            }
-
-            val presets = ChatGeminiVoiceManager.loadPresets(this)
-            val active = presets.firstOrNull { it.id == currentPresetId } ?: presets.first()
-            currentPresetId = active.id
-            cfg = cfg.copy(activePresetId = active.id)
-
-            presetChipRow.removeAllViews()
-            for (p in presets) {
-                val sel = p.id == active.id
-                val chip = TextView(md3Context).apply {
-                    text = p.name
-                    textSize = 12f
-                    setTextColor(if (sel) Color.WHITE else Color.parseColor("#CAC4D0"))
-                    setTypeface(null, if (sel) Typeface.BOLD else Typeface.NORMAL)
-                    setPadding(11.dp(), 7.dp(), 11.dp(), 7.dp())
-                    background = GradientDrawable().apply {
-                        cornerRadius = 14.dp().toFloat()
-                        setColor(if (sel) Color.parseColor("#FA2D48") else Color.parseColor("#2A2A32"))
-                    }
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginEnd = 8.dp() }
-                    setOnClickListener {
-                        persistCurrentPresetEdits()
-                        currentPresetId = p.id
-                        cfg = cfg.copy(activePresetId = p.id)
-                        rebuildVoiceUi?.invoke()
-                    }
-                }
-                presetChipRow.addView(chip)
-            }
-
-            presetActionRow.removeAllViews()
-            presetActionRow.addView(miniBtn("＋ 追加") {
-                persistCurrentPresetEdits()
-                val input = EditText(md3Context).apply {
-                    hint = "例: ツンデレ照れ隠し"
-                    setTextColor(Color.WHITE)
-                    setHintTextColor(Color.parseColor("#888896"))
-                }
-                ApplePopupAlertDialogBuilder(md3Context)
-                    .setTitle("スタイルプリセットを追加")
-                    .setView(input)
-                    .setPositiveButton("追加") { _, _ ->
-                        val created = ChatGeminiVoiceManager.addPreset(this, input.text.toString())
-                        currentPresetId = created.id
-                        cfg = cfg.copy(activePresetId = created.id)
-                        rebuildVoiceUi?.invoke()
-                    }
-                    .setNegativeButton("キャンセル", null)
-                    .show()
-            })
-            presetActionRow.addView(miniBtn("名前変更") {
-                persistCurrentPresetEdits()
-                val input = EditText(md3Context).apply {
-                    setText(active.name)
-                    setTextColor(Color.WHITE)
-                }
-                ApplePopupAlertDialogBuilder(md3Context)
-                    .setTitle("プリセット名を変更")
-                    .setView(input)
-                    .setPositiveButton("保存") { _, _ ->
-                        val nn = input.text.toString().trim()
-                        if (nn.isNotEmpty()) {
-                            ChatGeminiVoiceManager.updatePreset(this, active.copy(name = nn))
-                            rebuildVoiceUi?.invoke()
-                        }
-                    }
-                    .setNegativeButton("キャンセル", null)
-                    .show()
-            })
-            if (presets.size > 1) {
-                presetActionRow.addView(miniBtn("削除") {
-                    ChatGeminiVoiceManager.deletePreset(this, active.id)
-                    currentPresetId = ChatGeminiVoiceManager.loadPresets(this).first().id
-                    cfg = cfg.copy(activePresetId = currentPresetId)
-                    rebuildVoiceUi?.invoke()
-                })
-            }
-
-            swRichMarkup.isChecked = active.enableRichMarkup
-            etSystemInst.setText(active.systemInstruction)
-            etExamples.setText(active.examplesText)
-        }
-
-        rebuildVoiceUi.invoke()
-
-        ApplePopupAlertDialogBuilder(md3Context)
-            .setTitle("Gemini 音声入力設定")
-            .setView(rootScroll)
-            .setPositiveButton("保存") { _, _ ->
-                persistCurrentPresetEdits()
-                val updatedCfg = cfg.copy(
-                    apiKey = etApiKey.text?.toString().orEmpty().trim(),
-                    styleModel = etStyleModel.text?.toString().orEmpty().trim()
-                        .ifBlank { ChatGeminiVoiceManager.DEFAULT_STYLE_MODEL },
-                    autoSend = swAutoSend.isChecked,
-                    localHeartFallbackEnabled = swHeartFallback.isChecked,
-                    localHeartKeywords = etHeartKeywords.text?.toString().orEmpty(),
-                    customVocabulary = etVocab.text?.toString().orEmpty(),
-                    activePresetId = currentPresetId,
-                    silenceAutoStopEnabled = swSilenceAutoStop.isChecked,
-                    silenceTimeoutSec = etSilenceSec.text?.toString()?.trim()?.toIntOrNull()
-                        ?.coerceIn(3, 30) ?: ChatGeminiVoiceManager.DEFAULT_SILENCE_TIMEOUT_SEC,
-                    maxRecordSec = etMaxRecordSec.text?.toString()?.trim()?.toIntOrNull()
-                        ?.coerceIn(15, 180) ?: ChatGeminiVoiceManager.DEFAULT_MAX_RECORD_SEC
-                )
-                ChatGeminiVoiceManager.saveConfig(this, updatedCfg)
-                Toast.makeText(this, "Gemini 音声入力設定を保存しました。", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
     }
 
 

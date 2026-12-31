@@ -2623,7 +2623,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             ),
             SettingsCategorySpec(
                 title = "AI・モデル",
-                subtitle = "APIキー・プロンプト・ローカルLLM",
+                subtitle = "APIキー・音声モデル・ローカルLLM",
                 iconRes = R.drawable.ic_settings_ai,
                 accentColor = SettingsHubBuilder.ACCENT_AI,
                 rows = {
@@ -2633,6 +2633,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                         },
                         SettingsRowSpec("システムプロンプトの編集", "AI への基本指示をカスタマイズ") {
                             showAiPromptDialog()
+                        },
+                        SettingsRowSpec(
+                            "音声入力モデル（TinyASR）",
+                            TinyAsrModelManager.buildSummaryLabel(this)
+                        ) {
+                            TinyAsrSettingsUi.showSettingsDialog(this, fullScreen = true) {
+                                SettingsHubBuilder.refreshRootView(settingsLayout)
+                            }
                         },
                         SettingsRowSpec("ローカル LLM モデルの管理", "端末内モデルのダウンロード・切替") {
                             startActivity(Intent(this, LocalModelActivity::class.java))

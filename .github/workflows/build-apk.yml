@@ -76,6 +76,67 @@ jobs:
           echo "apk_name=LunarTerminal-v${VERSION_NAME}-b${VERSION_CODE}.apk" >> "$GITHUB_OUTPUT"
           echo "Detected version: v${VERSION_NAME} (build ${VERSION_CODE})"
 
+      - name: Cache TinyASR Rust Static Library (arm64-v8a)
+        id: cache-tinyasr
+        uses: actions/cache@v4
+        with:
+          path: /tmp/tinyasr-prebuilt
+          key: tinyasr-arm64-v8a-v1
+
+      - name: Build TinyASR Native Library (arm64-v8a)
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_HOME:-}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            echo "Android NDK not found; installing ndk;27.2.12479018..."
+            yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/27.2.12479018"
+          fi
+          echo "Using Android NDK: $NDK_DIR"
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG="$TOOLCHAIN/aarch64-linux-android26-clang"
+          LLVM_AR="$TOOLCHAIN/llvm-ar"
+          LLVM_STRIP="$TOOLCHAIN/llvm-strip"
+
+          PREBUILT_DIR="/tmp/tinyasr-prebuilt"
+          if [ ! -f "$PREBUILT_DIR/libtinyasr.a" ] || [ ! -d "$PREBUILT_DIR/include" ]; then
+            echo "Cache miss: building dkaraush/tinyasr for aarch64-linux-android..."
+            rustup target add aarch64-linux-android
+            TINYASR_DIR="/tmp/tinyasr-src"
+            rm -rf "$TINYASR_DIR"
+            git clone --depth 1 https://github.com/dkaraush/tinyasr.git "$TINYASR_DIR"
+
+            pushd "$TINYASR_DIR"
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG" \
+            CC_aarch64_linux_android="$CLANG" \
+            AR_aarch64_linux_android="$LLVM_AR" \
+              cargo build --release --target aarch64-linux-android --features c-api
+            popd
+
+            mkdir -p "$PREBUILT_DIR"
+            cp "$TINYASR_DIR/target/aarch64-linux-android/release/libtinyasr.a" "$PREBUILT_DIR/libtinyasr.a"
+            cp -r "$TINYASR_DIR/include" "$PREBUILT_DIR/include"
+          else
+            echo "Cache hit: reusing prebuilt libtinyasr.a from $PREBUILT_DIR"
+          fi
+
+          test -f "$PREBUILT_DIR/libtinyasr.a"
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          "$CLANG" -shared -fPIC -O3 \
+            -I"$PREBUILT_DIR/include" \
+            app/src/main/tinyasr_jni.c \
+            "$PREBUILT_DIR/libtinyasr.a" \
+            -llog -lm -ldl -lc \
+            -Wl,--gc-sections \
+            -Wl,-z,max-page-size=16384 \
+            -o app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so
+          "$LLVM_STRIP" --strip-unneeded app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so
+
       - name: Build Debug APK
         shell: bash
         run: |
