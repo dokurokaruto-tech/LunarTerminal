@@ -11,14 +11,16 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -41,13 +43,62 @@ import kotlin.random.Random
  *
  * WebView からは `window.LunarModal` として公開される。
  */
-class ModalVisualBridge(
-    private val activity: AppCompatActivity,
-    private val scope: CoroutineScope,
-    private val onNotifyModal: (String) -> Unit,
-    private val onNotifyBuilder: (String) -> Unit,
-    private val onLibraryUpdated: () -> Unit
+class ModalVisualBridge private constructor(
+    private val appContext: Context
 ) {
+    private data class UiCallbacks(
+        val ownerToken: Int,
+        val onNotifyModal: (String) -> Unit,
+        val onNotifyBuilder: (String) -> Unit,
+        val onLibraryUpdated: () -> Unit
+    )
+
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var uiCallbacks: UiCallbacks? = null
+
+    private fun runOnUi(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun onNotifyModal(reason: String) {
+        uiCallbacks?.onNotifyModal?.invoke(reason)
+    }
+
+    private fun onNotifyBuilder(reason: String) {
+        uiCallbacks?.onNotifyBuilder?.invoke(reason)
+    }
+
+    private fun onLibraryUpdated() {
+        uiCallbacks?.onLibraryUpdated?.invoke()
+    }
+
+    fun attachUi(
+        ownerToken: Int,
+        onNotifyModal: (String) -> Unit,
+        onNotifyBuilder: (String) -> Unit,
+        onLibraryUpdated: () -> Unit
+    ) {
+        uiCallbacks = UiCallbacks(
+            ownerToken = ownerToken,
+            onNotifyModal = onNotifyModal,
+            onNotifyBuilder = onNotifyBuilder,
+            onLibraryUpdated = onLibraryUpdated
+        )
+    }
+
+    fun detachUi(ownerToken: Int) {
+        val cur = uiCallbacks
+        if (cur != null && cur.ownerToken == ownerToken) {
+            uiCallbacks = null
+        }
+    }
     private data class QueuedCloudBatch(
         val snapshot: GeneratedImageTagBinding.Snapshot,
         val preparedImages: List<GeneratedImageTagBinding.PreparedImage>,
@@ -141,23 +192,17 @@ class ModalVisualBridge(
     private var queueWorkerJob: Job? = null
 
     fun onDestroy() {
-        probeJob?.cancel()
-        catalogJob?.cancel()
-        queueWorkerJob?.cancel()
-        thumbBatchCancelRequested.set(true)
-        thumbBatchJob?.cancel()
-        synchronized(queueLock) {
-            burstQueue.clear()
-            queuedBatchesCount = 0
-        }
+        // Activity 終了（ホームへ戻る等）でクラウドGPU生成・連打キュー・サムネ一括生成を止めない。
+        // キャンセルはUI上のキャンセルボタン（cancelModalGenerationNow / cancelModalGeneration / cancelMissingThumbBatch）のみで行う。
+        uiCallbacks = null
     }
 
     @JavascriptInterface
     fun getModalStateJson(): String {
         return try {
-            val settings = ModalImageGenStore.load(activity)
-            val catalog = ModalImageGenStore.loadCachedCatalog(activity)
-            val stats = ModalImageGenStore.loadStats(activity)
+            val settings = ModalImageGenStore.load(appContext)
+            val catalog = ModalImageGenStore.loadCachedCatalog(appContext)
+            val stats = ModalImageGenStore.loadStats(appContext)
             val genState = GenerationProgressManager.state.value
             val probe = lastProbe
 
@@ -184,7 +229,7 @@ class ModalVisualBridge(
                 put("selectedLoras", JSONArray().apply {
                     settings.selectedLoras.forEach { put(it.normalized().toJson()) }
                 })
-                put("summaryLabel", ModalImageGenStore.buildSummaryLabel(activity))
+                put("summaryLabel", ModalImageGenStore.buildSummaryLabel(appContext))
                 put("catalog", JSONObject().apply {
                     put("checkpoints", JSONArray(catalog.checkpoints))
                     put("loras", JSONArray(catalog.loras))
@@ -246,7 +291,7 @@ class ModalVisualBridge(
     fun setImageGenBackend(backendPref: String): Boolean {
         return try {
             val target = ImageGenBackend.fromPref(backendPref)
-            ModalImageGenStore.setBackend(activity, target)
+            ModalImageGenStore.setBackend(appContext, target)
             onNotifyModal("backend_changed")
             onNotifyBuilder("modal_backend")
             true
@@ -263,13 +308,13 @@ class ModalVisualBridge(
         triggerModePref: String
     ): Boolean {
         return try {
-            val cur = ModalImageGenStore.load(activity)
+            val cur = ModalImageGenStore.load(appContext)
             val updated = cur.copy(
                 parallelBatchSize = parallelBatchSize.coerceIn(1, 16),
                 batchRandomMode = ModalBatchRandomMode.fromPref(randomModePref),
                 triggerMode = ModalGenTriggerMode.fromPref(triggerModePref)
             )
-            ModalImageGenStore.save(activity, updated)
+            ModalImageGenStore.save(appContext, updated)
             onNotifyModal("cloud_mode_changed")
             true
         } catch (e: Exception) {
@@ -283,16 +328,16 @@ class ModalVisualBridge(
         return try {
             val isRunning = GenerationProgressManager.state.value.isGenerating || (queueWorkerJob?.isActive == true)
             if (isRunning) {
-                activity.runOnUiThread {
+                runOnUi {
                     Toast.makeText(
-                        activity,
+                        appContext,
                         "生成中はGPUを切り替えられません（完了後に切り替えてください）",
                         Toast.LENGTH_SHORT
                     ).show()
                 }
                 return false
             }
-            val cur = ModalImageGenStore.load(activity)
+            val cur = ModalImageGenStore.load(appContext)
             val target = ModalGpuTier.fromApi(tierRaw)
             if (target == cur.gpuTier) {
                 onNotifyModal("gpu_tier_unchanged")
@@ -300,26 +345,26 @@ class ModalVisualBridge(
             }
             val adjustedParallel = cur.parallelBatchSize.coerceAtMost(target.maxSafeParallel).coerceIn(1, 16)
             ModalImageGenStore.save(
-                activity,
+                appContext,
                 cur.copy(
                     gpuTier = target,
                     parallelBatchSize = adjustedParallel
                 )
             )
             // 二重課金防止ガード：切り替え前のGPUが稼働していれば即スリープ送信（停止中なら課金ゼロのまま）
-            ModalImageGenStore.markGpuSleptNow(activity)
+            ModalImageGenStore.markGpuSleptNow(appContext)
             val prevTier = cur.gpuTier.apiValue
             if (cur.isConfigured) {
                 scope.launch {
-                    runCatching { ModalImageGenClient.sleepGpuNow(activity, targetGpu = prevTier) }
+                    runCatching { ModalImageGenClient.sleepGpuNow(appContext, targetGpu = prevTier) }
                 }
             }
             onNotifyModal("gpu_tier_changed")
             onNotifyBuilder("modal_gpu_tier")
-            activity.runOnUiThread {
+            runOnUi {
                 val parallelNote = if (adjustedParallel != cur.parallelBatchSize) " · ${adjustedParallel}枚並列へ調整" else ""
                 Toast.makeText(
-                    activity,
+                    appContext,
                     "GPUを ${target.apiValue} (${target.hourlyHint}) へ切替${parallelNote}",
                     Toast.LENGTH_SHORT
                 ).show()
@@ -334,9 +379,9 @@ class ModalVisualBridge(
     @JavascriptInterface
     fun setIdleShutdownSeconds(seconds: Int): Boolean {
         return try {
-            val cur = ModalImageGenStore.load(activity)
+            val cur = ModalImageGenStore.load(appContext)
             val clamped = seconds.coerceIn(0, 180)
-            ModalImageGenStore.save(activity, cur.copy(idleShutdownSeconds = clamped))
+            ModalImageGenStore.save(appContext, cur.copy(idleShutdownSeconds = clamped))
             onNotifyModal("idle_timeout_changed")
             true
         } catch (e: Exception) {
@@ -359,16 +404,16 @@ class ModalVisualBridge(
             queueWorkerJob = null
             GenerationProgressManager.endGeneration(force = true)
             if (stopGpuToo) {
-                ModalImageGenStore.markGpuSleptNow(activity)
+                ModalImageGenStore.markGpuSleptNow(appContext)
                 scope.launch {
-                    runCatching { ModalImageGenClient.sleepGpuNow(activity, targetGpu = "ALL", force = true) }
+                    runCatching { ModalImageGenClient.sleepGpuNow(appContext, targetGpu = "ALL", force = true) }
                 }
             }
             onNotifyModal("gen_cancelled")
             onNotifyBuilder("gen_done")
-            activity.runOnUiThread {
+            runOnUi {
                 Toast.makeText(
-                    activity,
+                    appContext,
                     if (stopGpuToo) "クラウド生成を強制中止し、GPU停止を送信しました" else "クラウド生成を中止しました",
                     Toast.LENGTH_SHORT
                 ).show()
@@ -383,15 +428,15 @@ class ModalVisualBridge(
     @JavascriptInterface
     fun sleepModalGpuNow(showToast: Boolean) {
         scope.launch {
-            val res = ModalImageGenClient.sleepGpuNow(activity)
+            val res = ModalImageGenClient.sleepGpuNow(appContext)
             onNotifyModal("gpu_slept")
             if (showToast) {
                 withContext(Dispatchers.Main) {
                     res.onSuccess { msg ->
-                        Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                        Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
                     }.onFailure { err ->
                         Toast.makeText(
-                            activity,
+                            appContext,
                             "GPU停止エラー: ${err.message ?: err.javaClass.simpleName}",
                             Toast.LENGTH_LONG
                         ).show()
@@ -404,7 +449,7 @@ class ModalVisualBridge(
     @JavascriptInterface
     fun resetEfficiencyStats(): Boolean {
         return try {
-            ModalImageGenStore.resetStats(activity)
+            ModalImageGenStore.resetStats(appContext)
             onNotifyModal("stats_reset")
             true
         } catch (e: Exception) {
@@ -414,8 +459,8 @@ class ModalVisualBridge(
     }
 
     private fun recordModalError(action: String, detail: String, extra: Map<String, Any?> = emptyMap()) {
-        val settings = ModalImageGenStore.load(activity)
-        val stats = ModalImageGenStore.loadStats(activity)
+        val settings = ModalImageGenStore.load(appContext)
+        val stats = ModalImageGenStore.loadStats(appContext)
         val warmRem = if (stats.lastFinishedAtMs > 0L) {
             ((stats.warmTtlSec * 1000L - (System.currentTimeMillis() - stats.lastFinishedAtMs)) / 1000L).coerceAtLeast(0L)
         } else 0L
@@ -443,7 +488,7 @@ class ModalVisualBridge(
 
         scope.launch {
             val ok = ModalImageGenClient.uploadErrorLogToDrive(
-                context = activity,
+                context = appContext,
                 action = action,
                 endpointUrl = settings.baseUrl,
                 errorDetail = formatted,
@@ -459,10 +504,10 @@ class ModalVisualBridge(
         val text = lastErrorText
         if (text.isBlank()) return false
         return try {
-            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("LunarTerminal Modal Error", text))
-            activity.runOnUiThread {
-                Toast.makeText(activity, "エラーログをコピーしました", Toast.LENGTH_SHORT).show()
+            runOnUi {
+                Toast.makeText(appContext, "エラーログをコピーしました", Toast.LENGTH_SHORT).show()
             }
             true
         } catch (e: Exception) {
@@ -486,7 +531,7 @@ class ModalVisualBridge(
         onNotifyModal("probe_start")
         probeJob = scope.launch {
             try {
-                val res = ModalImageGenClient.probe(activity)
+                val res = ModalImageGenClient.probe(appContext)
                 lastProbe = res
                 lastProbeAtMs = System.currentTimeMillis()
                 isProbing = false
@@ -498,7 +543,7 @@ class ModalVisualBridge(
                         } else {
                             "Modal 接続エラー: ${res.message}"
                         }
-                        Toast.makeText(activity, text, Toast.LENGTH_SHORT).show()
+                        Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show()
                     }
                 }
             } catch (e: Exception) {
@@ -523,7 +568,7 @@ class ModalVisualBridge(
         onNotifyModal("catalog_start")
         catalogJob = scope.launch {
             try {
-                val res = ModalImageGenClient.fetchCatalog(activity)
+                val res = ModalImageGenClient.fetchCatalog(appContext)
                 isLoadingCatalog = false
                 res.onSuccess { cat ->
                     lastCatalogError = ""
@@ -532,7 +577,7 @@ class ModalVisualBridge(
                     if (showToast) {
                         withContext(Dispatchers.Main) {
                             Toast.makeText(
-                                activity,
+                                appContext,
                                 "クラウドモデル取得完了: ベース ${cat.checkpoints.size}件 / LoRA ${cat.loras.size}件",
                                 Toast.LENGTH_SHORT
                             ).show()
@@ -544,7 +589,7 @@ class ModalVisualBridge(
                     if (showToast) {
                         withContext(Dispatchers.Main) {
                             Toast.makeText(
-                                activity,
+                                appContext,
                                 "クラウドモデル取得失敗: $lastCatalogError",
                                 Toast.LENGTH_LONG
                             ).show()
@@ -563,9 +608,9 @@ class ModalVisualBridge(
     @JavascriptInterface
     fun selectModalCheckpoint(checkpointName: String): Boolean {
         return try {
-            val current = ModalImageGenStore.load(activity)
+            val current = ModalImageGenStore.load(appContext)
             val updated = current.copy(selectedCheckpoint = checkpointName.trim())
-            ModalImageGenStore.save(activity, updated)
+            ModalImageGenStore.save(appContext, updated)
             onNotifyModal("checkpoint_changed")
             onNotifyBuilder("modal_checkpoint")
             true
@@ -579,8 +624,8 @@ class ModalVisualBridge(
     fun saveModalLorasJson(lorasJson: String): Boolean {
         return try {
             val parsed = ModalImageGenProtocol.decodeLorasJson(lorasJson)
-            val current = ModalImageGenStore.load(activity)
-            ModalImageGenStore.save(activity, current.copy(selectedLoras = parsed))
+            val current = ModalImageGenStore.load(appContext)
+            ModalImageGenStore.save(appContext, current.copy(selectedLoras = parsed))
             onNotifyModal("loras_changed")
             onNotifyBuilder("modal_loras")
             true
@@ -599,7 +644,7 @@ class ModalVisualBridge(
         autoSaveToGallery: Boolean
     ): Boolean {
         return try {
-            val current = ModalImageGenStore.load(activity)
+            val current = ModalImageGenStore.load(appContext)
             val resolvedToken = if (keepExistingToken && apiToken.isBlank()) {
                 current.apiToken
             } else {
@@ -611,7 +656,7 @@ class ModalVisualBridge(
                 timeoutSeconds = timeoutSeconds.coerceIn(30, 600),
                 autoSaveToGallery = autoSaveToGallery
             )
-            ModalImageGenStore.save(activity, updated)
+            ModalImageGenStore.save(appContext, updated)
             onNotifyModal("config_saved")
             onNotifyBuilder("modal_config")
             true
@@ -623,8 +668,8 @@ class ModalVisualBridge(
 
     @JavascriptInterface
     fun openNativeModalSettings() {
-        activity.runOnUiThread {
-            ModalImageGenSettingsUi.showSettingsDialog(activity, fullScreen = false) {
+        runOnUi {
+            ModalImageGenSettingsUi.showSettingsDialog(appContext, fullScreen = false) {
                 onNotifyModal("native_settings_closed")
                 onNotifyBuilder("modal_config")
             }
@@ -661,7 +706,7 @@ class ModalVisualBridge(
      */
     @JavascriptInterface
     fun triggerGachaTap(): String {
-        val settings = ModalImageGenStore.load(activity)
+        val settings = ModalImageGenStore.load(appContext)
         if (!settings.isConfigured) {
             onNotifyModal("config_required")
             return JSONObject().put("ok", false).put("reason", "unconfigured").toString()
@@ -672,9 +717,9 @@ class ModalVisualBridge(
             if (lv > 0) card to lv else null
         }
         if (selected.isEmpty() && PromptCardManager.randomEnabledCategories.isEmpty()) {
-            activity.runOnUiThread {
+            runOnUi {
                 Toast.makeText(
-                    activity,
+                    appContext,
                     "プロンプトカードを選ぶか、カテゴリランダムをONにしてください。",
                     Toast.LENGTH_SHORT
                 ).show()
@@ -729,7 +774,7 @@ class ModalVisualBridge(
     }
 
     private fun buildCurrentBuilderSnapshot(batchCount: Int): GeneratedImageTagBinding.Snapshot {
-        val prefs = activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val prefs = appContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
         val gen = BuilderGenSettingPolicy.sanitize(
             BuilderGenSettingPolicy.Settings(
                 width = prefs.getInt("gen_width", BuilderGenSettingPolicy.DEFAULT_WIDTH),
@@ -837,10 +882,10 @@ class ModalVisualBridge(
                 queuedBatchesCount = 0
             }
             GenerationProgressManager.endGeneration(force = true)
-            if (ModalImageGenStore.load(activity).idleShutdownSeconds <= 0) {
-                ModalImageGenStore.markGpuSleptNow(activity)
+            if (ModalImageGenStore.load(appContext).idleShutdownSeconds <= 0) {
+                ModalImageGenStore.markGpuSleptNow(appContext)
                 scope.launch {
-                    runCatching { ModalImageGenClient.sleepGpuNow(activity) }
+                    runCatching { ModalImageGenClient.sleepGpuNow(appContext) }
                 }
             }
             onNotifyModal("gen_end")
@@ -851,13 +896,13 @@ class ModalVisualBridge(
             if (totalSaved > 0) {
                 val suffix = if (lastError != null) "（一部エラーあり）" else ""
                 Toast.makeText(
-                    activity,
+                    appContext,
                     "Modal並列生成完了: ${totalSaved}枚$suffix",
                     Toast.LENGTH_SHORT
                 ).show()
             } else if (lastError != null) {
                 Toast.makeText(
-                    activity,
+                    appContext,
                     "Modal生成失敗: $lastError",
                     Toast.LENGTH_LONG
                 ).show()
@@ -882,14 +927,14 @@ class ModalVisualBridge(
         startSnapshot: GeneratedImageTagBinding.Snapshot,
         preparedImages: List<GeneratedImageTagBinding.PreparedImage>
     ) {
-        val modalSettings = ModalImageGenStore.load(activity)
+        val modalSettings = ModalImageGenStore.load(appContext)
         if (!modalSettings.isConfigured) {
             GenerationProgressManager.endGeneration(force = true)
             onNotifyModal("config_required")
             onNotifyBuilder("gen_end")
             withContext(Dispatchers.Main) {
                 Toast.makeText(
-                    activity,
+                    appContext,
                     "Modal エンドポイント URL が未設定です。クラウド設定から登録してください。",
                     Toast.LENGTH_LONG
                 ).show()
@@ -961,13 +1006,13 @@ class ModalVisualBridge(
             if (savedCount > 0) {
                 val suffix = if (lastError != null) "（一部エラーあり）" else ""
                 Toast.makeText(
-                    activity,
+                    appContext,
                     "Modal並列生成完了: $savedCount/${effectivePrepared.size}枚$suffix（完成イラストへ保存しました）",
                     Toast.LENGTH_LONG
                 ).show()
             } else {
                 Toast.makeText(
-                    activity,
+                    appContext,
                     "Modal生成に失敗しました: ${lastError ?: "不明なエラー"}",
                     Toast.LENGTH_LONG
                 ).show()
@@ -982,7 +1027,7 @@ class ModalVisualBridge(
         completedBefore: Int,
         overallTotal: Int
     ): Pair<Int, String?> {
-        val modalSettings = ModalImageGenStore.load(activity)
+        val modalSettings = ModalImageGenStore.load(appContext)
         val n = chunkPrepared.size.coerceAtLeast(1)
         val humanStart = completedBefore + 1
         val humanEnd = (completedBefore + n).coerceAtMost(overallTotal)
@@ -1030,10 +1075,10 @@ class ModalVisualBridge(
         }
 
         val hasMoreBurstPending = synchronized(queueLock) { burstQueue.isNotEmpty() }
-        val idleOverrideBurst = if (hasMoreBurstPending && ModalImageGenStore.load(activity).idleShutdownSeconds <= 0) 30 else null
+        val idleOverrideBurst = if (hasMoreBurstPending && ModalImageGenStore.load(appContext).idleShutdownSeconds <= 0) 30 else null
         val result = try {
             ModalImageGenClient.generateBatch(
-                context = activity,
+                context = appContext,
                 prompts = chunkPrepared.map { it.prompt },
                 negativePrompts = chunkPrepared.map { it.negativePrompt },
                 seeds = chunkSeeds,
@@ -1064,7 +1109,7 @@ class ModalVisualBridge(
             lastUsedCompel = response.usedCompel
 
             ModalImageGenStore.recordGenerationTelemetry(
-                context = activity,
+                context = appContext,
                 imagesCount = response.images.size,
                 elapsedSec = elapsed,
                 inferenceSec = infSec,
@@ -1098,7 +1143,7 @@ class ModalVisualBridge(
                             val uploadBytes = ensurePngBytes(imgBytes.pngBytes)
                             val uploadedId = runCatching {
                                 DriveGeneratedLibraryClient.uploadGeneratedImage(
-                                    context = activity,
+                                    context = appContext,
                                     pngBytes = uploadBytes,
                                     prepared = prepared,
                                     width = snapshot.width,
@@ -1121,8 +1166,8 @@ class ModalVisualBridge(
 
                 if (uploadedCount > 0) {
                     runCatching {
-                        val fetched = DriveGeneratedLibraryClient.fetchFolders(activity)
-                        activity.getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                        val fetched = DriveGeneratedLibraryClient.fetchFolders(appContext)
+                        appContext.getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
                             .putString(
                                 GeneratedFolderCachePolicy.KEY,
                                 GeneratedFolderCachePolicy.encode(
@@ -1174,7 +1219,7 @@ class ModalVisualBridge(
                         }
                     }
                 }
-                ModalImageGenClient.appendPerfLogToDrive(activity, perfEntry)
+                ModalImageGenClient.appendPerfLogToDrive(appContext, perfEntry)
             }
 
             val elapsedLabel = String.format(Locale.US, "%.1fs", elapsed)
@@ -1344,7 +1389,7 @@ class ModalVisualBridge(
             }
             "content" -> {
                 val ok = runCatching {
-                    activity.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    appContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
                         afd.length != 0L
                     } ?: false
                 }.getOrDefault(false)
@@ -1361,7 +1406,7 @@ class ModalVisualBridge(
     @JavascriptInterface
     fun getMissingThumbCardsJson(): String {
         return try {
-            val settings = ModalImageGenStore.load(activity)
+            val settings = ModalImageGenStore.load(appContext)
             val cards = PromptCardManager.promptCards.toList()
             val missingArr = JSONArray()
             val allArr = JSONArray()
@@ -1431,16 +1476,16 @@ class ModalVisualBridge(
         sizePx: Int,
         steps: Int
     ): Boolean {
-        val settings = ModalImageGenStore.load(activity)
+        val settings = ModalImageGenStore.load(appContext)
         if (!settings.isConfigured) {
-            activity.runOnUiThread {
-                Toast.makeText(activity, "Modal エンドポイント URL が未設定です", Toast.LENGTH_SHORT).show()
+            runOnUi {
+                Toast.makeText(appContext, "Modal エンドポイント URL が未設定です", Toast.LENGTH_SHORT).show()
             }
             return false
         }
         if (thumbBatchRunning) {
-            activity.runOnUiThread {
-                Toast.makeText(activity, "サムネイル一括生成はすでに実行中です", Toast.LENGTH_SHORT).show()
+            runOnUi {
+                Toast.makeText(appContext, "サムネイル一括生成はすでに実行中です", Toast.LENGTH_SHORT).show()
             }
             return false
         }
@@ -1476,8 +1521,8 @@ class ModalVisualBridge(
         }
 
         if (targetCards.isEmpty()) {
-            activity.runOnUiThread {
-                Toast.makeText(activity, "生成対象の未設定カードがありません", Toast.LENGTH_SHORT).show()
+            runOnUi {
+                Toast.makeText(appContext, "生成対象の未設定カードがありません", Toast.LENGTH_SHORT).show()
             }
             return false
         }
@@ -1517,7 +1562,7 @@ class ModalVisualBridge(
 
         thumbBatchJob = scope.launch(Dispatchers.IO) {
             try {
-                val thumbDir = ThumbnailLocalCache.cacheDir(activity)
+                val thumbDir = ThumbnailLocalCache.cacheDir(appContext)
                 if (!thumbDir.exists()) thumbDir.mkdirs()
                 val tsFmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
 
@@ -1548,9 +1593,9 @@ class ModalVisualBridge(
                     val seeds = chunk.map { Random.nextLong(1L, Int.MAX_VALUE.toLong()) }
 
                     val hasMoreThumbChunks = chunkIdx < executionPlan.lastIndex && !thumbBatchCancelRequested.get()
-                    val idleOverrideThumb = if (hasMoreThumbChunks && ModalImageGenStore.load(activity).idleShutdownSeconds <= 0) 30 else null
+                    val idleOverrideThumb = if (hasMoreThumbChunks && ModalImageGenStore.load(appContext).idleShutdownSeconds <= 0) 30 else null
                     val res = ModalImageGenClient.generateBatch(
-                        context = activity,
+                        context = appContext,
                         prompts = prompts,
                         negativePrompts = negatives,
                         seeds = seeds,
@@ -1566,7 +1611,7 @@ class ModalVisualBridge(
 
                     res.onSuccess { response ->
                         ModalImageGenStore.recordGenerationTelemetry(
-                            context = activity,
+                            context = appContext,
                             imagesCount = response.images.size,
                             elapsedSec = response.elapsedSec ?: 0.0,
                             inferenceSec = response.inferenceSec ?: (response.elapsedSec ?: 0.0),
@@ -1585,7 +1630,7 @@ class ModalVisualBridge(
                                 val savedFile = saveThumbnailJpeg(thumbDir, stamp, chunkIdx, idx, imgObj.pngBytes)
                                 if (savedFile != null) {
                                     ThumbnailBinder.replaceWithLocal(
-                                        context = activity,
+                                        context = appContext,
                                         target = ThumbnailBindPolicy.Target.card(card.id),
                                         local = Uri.fromFile(savedFile),
                                         persist = false
@@ -1599,7 +1644,7 @@ class ModalVisualBridge(
                             thumbBatchCompleted++
                         }
                         if (boundAny) {
-                            PromptCardManager.saveCards(activity)
+                            PromptCardManager.saveCards(appContext)
                             onNotifyBuilder("cards")
                         }
                     }.onFailure { err ->
@@ -1621,21 +1666,21 @@ class ModalVisualBridge(
                 val tot = thumbBatchTotal
                 thumbBatchRunning = false
                 thumbBatchCurrentLabel = ""
-                if (ModalImageGenStore.load(activity).idleShutdownSeconds <= 0) {
-                    ModalImageGenStore.markGpuSleptNow(activity)
+                if (ModalImageGenStore.load(appContext).idleShutdownSeconds <= 0) {
+                    ModalImageGenStore.markGpuSleptNow(appContext)
                     scope.launch {
-                        runCatching { ModalImageGenClient.sleepGpuNow(activity) }
+                        runCatching { ModalImageGenClient.sleepGpuNow(appContext) }
                     }
                 }
                 onNotifyModal("thumb_batch_done")
                 onNotifyBuilder("cards")
-                activity.runOnUiThread {
+                runOnUi {
                     val msg = if (cancelled) {
                         "サムネイル一括生成を中止しました（完了 $ok / $tot 枚）"
                     } else {
                         "サムネイル一括生成が完了しました（成功 $ok / $tot 枚）"
                     }
-                    Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                    Toast.makeText(appContext, msg, Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -1689,5 +1734,29 @@ class ModalVisualBridge(
     companion object {
         private const val TAG = "ModalVisualBridge"
         private val INLINE_LORA_REGEX = Regex("""<lora:([^:>]+)(?::([^>]+))?>""", RegexOption.IGNORE_CASE)
+
+        @Volatile
+        private var sharedInstance: ModalVisualBridge? = null
+
+        fun obtain(
+            context: Context,
+            ownerToken: Int,
+            onNotifyModal: (String) -> Unit,
+            onNotifyBuilder: (String) -> Unit,
+            onLibraryUpdated: () -> Unit
+        ): ModalVisualBridge {
+            val instance = sharedInstance ?: synchronized(this) {
+                sharedInstance ?: ModalVisualBridge(context.applicationContext).also {
+                    sharedInstance = it
+                }
+            }
+            instance.attachUi(
+                ownerToken = ownerToken,
+                onNotifyModal = onNotifyModal,
+                onNotifyBuilder = onNotifyBuilder,
+                onLibraryUpdated = onLibraryUpdated
+            )
+            return instance
+        }
     }
 }

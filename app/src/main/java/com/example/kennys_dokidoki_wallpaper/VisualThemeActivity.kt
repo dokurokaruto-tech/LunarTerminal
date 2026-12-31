@@ -149,9 +149,9 @@ class VisualThemeActivity : AppCompatActivity() {
             )
         }
 
-        modalVisualBridge = ModalVisualBridge(
-            activity = this,
-            scope = lifecycleScope,
+        modalVisualBridge = ModalVisualBridge.obtain(
+            context = applicationContext,
+            ownerToken = System.identityHashCode(this),
             onNotifyModal = { reason -> notifyModalUpdated(reason) },
             onNotifyBuilder = { reason -> notifyBuilderUpdated(reason) },
             onLibraryUpdated = { refreshOrderedImages() }
@@ -1336,7 +1336,7 @@ class VisualThemeActivity : AppCompatActivity() {
         GenerationPipPresence.removeListener(pipPresenceListener)
         tagAiGenerateJob?.cancel()
         tagAiModelsJob?.cancel()
-        if (::modalVisualBridge.isInitialized) modalVisualBridge.onDestroy()
+        if (::modalVisualBridge.isInitialized) modalVisualBridge.detachUi(System.identityHashCode(this))
         if (::webView.isInitialized) {
             // NOTE: Do NOT call loadUrl("about:blank") right before destroy() on a detached WebView.
             // VisualThemeActivity.onDestroy() runs right after MenuThemeActivity.onResume(), and starting
