@@ -889,15 +889,72 @@ class ModalVisualBridge private constructor(
         }
     }
 
+    /**
+     * キュー実行直前に現在のプロンプトビルダー状態を読み直し、
+     * 予約時からカード選択・ウェイト・色・ランダム設定・生成設定が変わっていたら
+     * 最新のプロンプト＆タグ・カード状態メタデータで丸ごと再構築する。
+     */
+    private suspend fun resolveLiveBatchIfChanged(
+        fallbackSnapshot: GeneratedImageTagBinding.Snapshot,
+        fallbackPrepared: List<GeneratedImageTagBinding.PreparedImage>,
+        fallbackSeeds: List<Long?>,
+        lastAppliedFingerprint: String?
+    ): Triple<QueuedCloudBatch, String, Boolean> {
+        val count = fallbackPrepared.size.coerceIn(1, 16)
+        val fallbackFp = LiveBatchPromptPolicy.fingerprint(fallbackSnapshot)
+        val liveSnapshot = withContext(Dispatchers.Main.immediate) {
+            buildCurrentBuilderSnapshot(count)
+        }
+        val liveFp = LiveBatchPromptPolicy.fingerprint(liveSnapshot)
+        if (liveFp == fallbackFp) {
+            return Triple(
+                QueuedCloudBatch(fallbackSnapshot, fallbackPrepared, fallbackSeeds),
+                liveFp,
+                false
+            )
+        }
+        val hasLivePromptSource =
+            liveSnapshot.selected.isNotEmpty() || liveSnapshot.randomEnabledCategories.isNotEmpty()
+        if (!hasLivePromptSource) {
+            // 編集途中で全解除した瞬間などは安全に元のキューを使う
+            return Triple(
+                QueuedCloudBatch(fallbackSnapshot, fallbackPrepared, fallbackSeeds),
+                fallbackFp,
+                false
+            )
+        }
+        val randomMode = ModalImageGenStore.load(appContext).batchRandomMode
+        val (livePrepared, liveSeeds) = buildPreparedForParallelBatch(
+            snapshot = liveSnapshot,
+            count = count,
+            randomMode = randomMode
+        )
+        if (livePrepared.isEmpty()) {
+            return Triple(
+                QueuedCloudBatch(fallbackSnapshot, fallbackPrepared, fallbackSeeds),
+                fallbackFp,
+                false
+            )
+        }
+        val isNewLiveChange = lastAppliedFingerprint != liveFp
+        Log.i(TAG, "Live prompt builder change applied to next cloud GPU batch (count=$count, newChange=$isNewLiveChange)")
+        return Triple(
+            QueuedCloudBatch(liveSnapshot, livePrepared, liveSeeds),
+            liveFp,
+            isNewLiveChange
+        )
+    }
+
     private suspend fun drainBurstQueue() {
         var totalSaved = 0
         var skippedAcquireBatches = 0
         var lastError: String? = null
+        var lastAppliedLiveFingerprint: String? = null
         val gpuLabel = ModalImageGenStore.load(appContext).gpuTier.apiValue
         try {
             while (true) {
                 if (GenerationProgressManager.shouldInterrupt) break
-                val next = synchronized(queueLock) {
+                val rawNext = synchronized(queueLock) {
                     val item = if (burstQueue.isNotEmpty()) burstQueue.removeFirst() else null
                     queuedBatchesCount = burstQueue.size
                     if (item != null) {
@@ -908,6 +965,23 @@ class ModalVisualBridge private constructor(
                     }
                     item
                 } ?: break
+
+                val (next, appliedFp, shouldNotifyLiveSwap) = resolveLiveBatchIfChanged(
+                    fallbackSnapshot = rawNext.snapshot,
+                    fallbackPrepared = rawNext.preparedImages,
+                    fallbackSeeds = rawNext.seeds,
+                    lastAppliedFingerprint = lastAppliedLiveFingerprint
+                )
+                lastAppliedLiveFingerprint = appliedFp
+                if (shouldNotifyLiveSwap) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            appContext,
+                            "✨ 変更後の最新プロンプトを次のキューに適用しました",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
 
                 onNotifyModal("queue_batch_start")
                 val outcome = executeParallelChunk(
@@ -1090,23 +1164,48 @@ class ModalVisualBridge private constructor(
 
         try {
             var offset = 0
+            var lastAppliedLiveFingerprint: String? = LiveBatchPromptPolicy.fingerprint(startSnapshot)
             while (offset < effectivePrepared.size) {
                 if (GenerationProgressManager.shouldInterrupt) break
                 currentAttemptInBurst += 1
                 val end = (offset + chunkSize).coerceAtMost(effectivePrepared.size)
-                val chunk = effectivePrepared.subList(offset, end)
-                val baseSeed = chunk.first().seed?.takeIf { it >= 0L } ?: Random.nextLong(1L, Int.MAX_VALUE.toLong())
-                val seeds = chunk.mapIndexed { i, p ->
+                val fallbackChunk = effectivePrepared.subList(offset, end)
+                val baseSeed = fallbackChunk.first().seed?.takeIf { it >= 0L } ?: Random.nextLong(1L, Int.MAX_VALUE.toLong())
+                val fallbackSeeds = fallbackChunk.mapIndexed { i, p ->
                     if (modalSettings.batchRandomMode == ModalBatchRandomMode.SAME_DRAW) {
                         baseSeed + offset + i
                     } else {
                         p.seed?.takeIf { it >= 0L } ?: Random.nextLong(1L, Int.MAX_VALUE.toLong())
                     }
                 }
+                val (resolvedChunkBatch, appliedFp, shouldNotifyLiveSwap) = if (offset > 0) {
+                    resolveLiveBatchIfChanged(
+                        fallbackSnapshot = startSnapshot,
+                        fallbackPrepared = fallbackChunk,
+                        fallbackSeeds = fallbackSeeds,
+                        lastAppliedFingerprint = lastAppliedLiveFingerprint
+                    )
+                } else {
+                    Triple(
+                        QueuedCloudBatch(startSnapshot, fallbackChunk, fallbackSeeds),
+                        lastAppliedLiveFingerprint ?: LiveBatchPromptPolicy.fingerprint(startSnapshot),
+                        false
+                    )
+                }
+                lastAppliedLiveFingerprint = appliedFp
+                if (shouldNotifyLiveSwap) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            appContext,
+                            "✨ 変更後の最新プロンプトを次のバッチに適用しました",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
                 val outcome = executeParallelChunk(
-                    snapshot = startSnapshot,
-                    chunkPrepared = chunk,
-                    chunkSeeds = seeds,
+                    snapshot = resolvedChunkBatch.snapshot,
+                    chunkPrepared = resolvedChunkBatch.preparedImages,
+                    chunkSeeds = resolvedChunkBatch.seeds,
                     completedBefore = offset,
                     overallTotal = total,
                     attemptIndex = currentAttemptInBurst,
