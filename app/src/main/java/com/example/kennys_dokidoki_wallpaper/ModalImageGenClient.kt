@@ -371,6 +371,7 @@ object ModalImageGenClient {
             put("request_id", UUID.randomUUID().toString())
             put("acquire_timeout_sec", DEFAULT_ACQUIRE_TIMEOUT_SEC)
             put("server_timeout_sec", DEFAULT_SERVER_EXEC_TIMEOUT_SEC)
+            put("expires_in_sec", 45)
         }
         val effectiveTimeoutSec = maxOf(settings.timeoutSeconds, if (prompts.size >= 8) 260 else 240)
         val httpClient = buildClient(timeoutSec = effectiveTimeoutSec)
@@ -409,6 +410,14 @@ object ModalImageGenClient {
                                     gpu = settings.gpuTier.apiValue,
                                     detail = detail,
                                     message = "$detail (HTTP ${res.code}, elapsed=${elapsedNowSec}s)"
+                                )
+                            }
+                            val reason = errJson?.optString("reason", "").orEmpty()
+                            if (res.code == 409 && reason == "backlog_not_empty") {
+                                val backlog = errJson?.optInt("backlog", -1) ?: -1
+                                val countLabel = if (backlog > 0) "${backlog}件" else "複数"
+                                throw IOException(
+                                    "Modal ${settings.gpuTier.apiValue} に過去の待機ジョブが${countLabel}残っているため一時ブロック中です（自動で消化されるまで待つか、A10G / L40S / H100 に切替えてください） [elapsed=${elapsedNowSec}s]"
                                 )
                             }
                             throw IOException("Modal 生成失敗 (HTTP ${res.code}, GPU=${settings.gpuTier.apiValue}, batch=${prompts.size}, elapsed=${elapsedNowSec}s, timeout=${effectiveTimeoutSec}s): ${raw.take(4000).ifBlank { res.message }}")

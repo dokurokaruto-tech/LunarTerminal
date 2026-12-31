@@ -82,6 +82,7 @@ ALL_GPU_TIERS: tuple[str, ...] = (
 )
 
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
+call_tracker = modal.Dict.from_name("lunar-sd-calls", create_if_missing=True)
 app = modal.App(APP_NAME, image=image)
 
 
@@ -937,14 +938,28 @@ class LunarSDXLWorker:
 
     @modal.method()
     def generate(self, payload: dict[str, Any]) -> dict[str, Any]:
-        import torch
-
+        # Zombie-job guard: check expiry BEFORE importing torch or loading checkpoints (0.001s, zero wasted GPU billing)
         raw_idle = payload.get("idle_timeout_sec")
         if raw_idle is not None:
             try:
                 self.idle_timeout_sec = max(0, min(180, int(raw_idle)))
             except Exception:
                 pass
+        expires_at = payload.get("expires_at")
+        if expires_at is not None:
+            try:
+                if time.time() > float(expires_at):
+                    age_sec = round(time.time() - float(expires_at), 1)
+                    print(f"[LunarSDXLWorker:{self.GPU_LABEL}] Dropping expired queued job (expired {age_sec}s ago)")
+                    self.last_activity_ts = time.monotonic()
+                    raise RuntimeError(f"EXPIRED_QUEUED_JOB: このジョブは有効期限切れのためGPU推論前に自動破棄されました (+{age_sec}s)")
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+
+        import torch
+
         self.is_busy = True
         self.last_activity_ts = time.monotonic()
         try:
@@ -1277,10 +1292,58 @@ def web():
         except Exception:
             return False
 
+    def _record_tracked_call(tier: str, call_obj: Any) -> str | None:
+        cid = getattr(call_obj, "object_id", None)
+        if not cid:
+            return None
+        try:
+            existing = list(call_tracker.get(tier, []) or [])
+            if cid not in existing:
+                existing.append(cid)
+                # Keep bounded list of recent call IDs per GPU tier
+                call_tracker[tier] = existing[-50:]
+        except Exception as exc:
+            print(f"[LunarSDXLWeb] Failed to record call_id in modal.Dict: {exc}")
+        return str(cid)
+
+    def _remove_tracked_call(tier: str, cid: str | None) -> None:
+        if not cid:
+            return
+        try:
+            existing = list(call_tracker.get(tier, []) or [])
+            if cid in existing:
+                updated = [x for x in existing if x != cid]
+                call_tracker[tier] = updated
+        except Exception:
+            pass
+
+    def _sweep_tracked_calls(tier: str) -> int:
+        cancelled_count = 0
+        try:
+            tracked = list(call_tracker.get(tier, []) or [])
+        except Exception:
+            tracked = []
+        if not tracked:
+            return 0
+        for cid in tracked:
+            try:
+                fc = modal.FunctionCall.from_id(cid)
+                if _safe_cancel_call(fc, terminate_containers=True):
+                    cancelled_count += 1
+            except Exception:
+                pass
+        try:
+            call_tracker[tier] = []
+        except Exception:
+            pass
+        return cancelled_count
+
     def _cancel_active_call(tier: str) -> bool:
         with active_calls_lock:
             c = active_calls.pop(tier, None)
-        return _safe_cancel_call(c, terminate_containers=True)
+        ok = _safe_cancel_call(c, terminate_containers=True)
+        swept = _sweep_tracked_calls(tier)
+        return bool(ok or swept > 0)
 
     def _sleep_tier_if_warm(tier: str, force: bool = False) -> dict[str, Any]:
         """Never wake a sleeping GPU container just to stop it."""
@@ -1471,8 +1534,13 @@ def web():
                     },
                 )
 
-            # Layer 3: Backlog check before spawning (never stack a second job on a non-empty queue)
+            # Layer 3: Backlog check + automatic stale-call sweep before spawning
             pre_runners, pre_backlog = _get_tier_stats(target_gpu)
+            if pre_backlog > 0 and pre_runners == 0:
+                swept = _sweep_tracked_calls(target_gpu)
+                if swept > 0:
+                    time.sleep(0.6)
+                    pre_runners, pre_backlog = _get_tier_stats(target_gpu)
             if pre_backlog > 0:
                 return JSONResponse(
                     status_code=409,
@@ -1485,8 +1553,8 @@ def web():
                         "runners": pre_runners,
                         "backlog": pre_backlog,
                         "detail": (
-                            f"Modal {target_gpu} に待機中ジョブが残っているため (backlog={pre_backlog})、"
-                            f"二重課金防止のため新規起動をブロックしました。"
+                            f"Modal {target_gpu} に過去の待機ジョブが {pre_backlog} 件残っているため、"
+                            f"二重課金防止のため一時ブロックしました（消化されるまで待つか、別のGPUへ切り替えてください）。"
                         ),
                     },
                 )
@@ -1503,9 +1571,17 @@ def web():
             except Exception:
                 exec_timeout_sec = 210.0
 
+            raw_expires_in = payload.get("expires_in_sec")
+            try:
+                expires_in_sec = max(25.0, min(180.0, float(raw_expires_in))) if raw_expires_in is not None else 60.0
+            except Exception:
+                expires_in_sec = 60.0
+            payload["expires_at"] = time.time() + expires_in_sec
+
             was_warm_before = pre_runners > 0
             t_spawn = time.monotonic()
             call = worker_obj.generate.spawn(payload)
+            tracked_cid = _record_tracked_call(target_gpu, call)
             with active_calls_lock:
                 active_calls[target_gpu] = call
 
@@ -1574,6 +1650,8 @@ def web():
                 )
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         finally:
+            if 'tracked_cid' in locals() and tracked_cid:
+                _remove_tracked_call(target_gpu, tracked_cid)
             with active_calls_lock:
                 cur = active_calls.get(target_gpu)
                 if cur is call or cur == "RESERVING":
