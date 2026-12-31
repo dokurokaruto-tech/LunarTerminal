@@ -21,22 +21,40 @@ import java.util.Locale
 /**
  * TinyASR の認識結果に対して「語尾・絵文字・口調」の後処理を行うハイブリッドスタイリスト。
  * - Google ドライブ (`My digital record/user data/stt_personality_rules.json`) から
- *   指示書をほぼリアルタイムで自動同期し、アプリ再ビルドなしで口調ルールを差し替え可能
- * - 軽量ルール変換（完全オフライン・0ms）
- * - AI リライト（OpenRouter / Gemini API のみ使用。xAI は一切使用しない）
- * - 両方を並べて比較する見比べモード
+ *   指示書（personaSummary / styleRules / fewShotExamples / temperature / オフライン辞書）を
+ *   ほぼリアルタイムで自動同期し、アプリ再ビルドなしで口調ルールを差し替え可能
+ * - クラウド LLM（OpenRouter / Gemini API のみ使用。xAI は一切使用しない）では、
+ *   相手キャラ名・直近会話コンテキスト・実会話形式 Few-Shot を使って高精度に口調を再現
+ * - オフライン時は確実な範囲（語彙・語尾辞書置換＋謝罪ワード時の❤抑止）に絞って安全フォールバック
  */
 internal object TinyAsrPersonalityStylist {
     private const val TAG = "TinyAsrStylist"
     private const val PREFS_NAME = "settings"
     private const val DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-flash:free"
     private const val AI_TIMEOUT_MS = 12_000
+    private const val DEFAULT_AI_TEMPERATURE = 0.65
+    private const val DEFAULT_AI_MAX_TOKENS = 320
 
     const val DRIVE_RULES_FILENAME = "stt_personality_rules.json"
     private const val PREF_DRIVE_RULES_JSON = "tinyasr_drive_rules_json"
     private const val PREF_DRIVE_RULES_MODIFIED_MS = "tinyasr_drive_rules_modified_ms"
     private const val PREF_DRIVE_RULES_SYNCED_AT_MS = "tinyasr_drive_rules_synced_at_ms"
     private const val AUTO_SYNC_MIN_INTERVAL_MS = 15_000L
+
+    private val DEFAULT_NO_HEART_KEYWORDS = listOf(
+        "ごめん", "すみません", "すいません", "失格", "ダメ", "だめ", "謝", "悲し", "泣", "反省", "申し訳"
+    )
+
+    data class RewriteContext(
+        val characterName: String? = null,
+        val userName: String? = null,
+        val recentDialogue: List<Pair<Boolean, String>> = emptyList()
+    )
+
+    data class FewShotExample(
+        val input: String,
+        val output: String
+    )
 
     data class ComparisonResult(
         val raw: String,
@@ -50,7 +68,13 @@ internal object TinyAsrPersonalityStylist {
     data class DriveRuleConfig(
         val ruleEnding: String?,
         val ruleReplacements: String?,
+        val noHeartKeywords: List<String>,
         val aiPrompt: String?,
+        val personaSummary: String?,
+        val styleRules: List<String>,
+        val fewShotExamples: List<FewShotExample>,
+        val temperature: Double?,
+        val maxTokens: Int?,
         val preferredMode: String?,
         val modifiedTimeMs: Long
     )
@@ -72,7 +96,6 @@ internal object TinyAsrPersonalityStylist {
     /**
      * Google ドライブ (`My digital record/user data/stt_personality_rules.json`) から
      * 口調・絵文字変換の指示書を同期する。
-     * 録音開始時にバックグラウンドで呼ぶことで、発話終了時の待ち時間ゼロで最新指示書を反映できる。
      */
     suspend fun syncFromDriveIfNeeded(
         context: Context,
@@ -141,11 +164,11 @@ internal object TinyAsrPersonalityStylist {
                     .apply()
 
                 val pairCount = parseReplacementPairs(parsed.ruleReplacements.orEmpty()).size
-                val endingLabel = parsed.ruleEnding?.ifBlank { "なし" } ?: "端末設定"
+                val shotCount = parsed.fewShotExamples.size
                 DriveSyncResult(
                     ok = true,
                     updated = true,
-                    message = "同期完了（語尾ルール ${pairCount}件 / 文末: $endingLabel）"
+                    message = "同期完了（Few-Shot ${shotCount}件 / 辞書 ${pairCount}件）"
                 )
             } catch (e: Exception) {
                 Log.w(TAG, "Drive personality rules sync failed", e)
@@ -248,8 +271,54 @@ internal object TinyAsrPersonalityStylist {
                 }
                 else -> obj.optString("ruleReplacements")
             }
+            val noHeartKeywords = buildList {
+                val arr = obj.optJSONArray("noHeartKeywords")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val kw = arr.optString(i).trim()
+                        if (kw.isNotEmpty()) add(kw)
+                    }
+                }
+            }
             val aiPrompt = if (obj.has("aiPrompt") && !obj.isNull("aiPrompt")) {
                 obj.optString("aiPrompt").trim()
+            } else {
+                null
+            }
+            val personaSummary = if (obj.has("personaSummary") && !obj.isNull("personaSummary")) {
+                obj.optString("personaSummary").trim().takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val styleRules = buildList {
+                val arr = obj.optJSONArray("styleRules")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val rule = arr.optString(i).trim()
+                        if (rule.isNotEmpty()) add(rule)
+                    }
+                }
+            }
+            val fewShotExamples = buildList {
+                val arr = obj.optJSONArray("fewShotExamples")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val inp = item.optString("input").trim()
+                        val out = item.optString("output").trim()
+                        if (inp.isNotEmpty() && out.isNotEmpty()) {
+                            add(FewShotExample(input = inp, output = out))
+                        }
+                    }
+                }
+            }
+            val temperature = if (obj.has("temperature") && !obj.isNull("temperature")) {
+                obj.optDouble("temperature", DEFAULT_AI_TEMPERATURE).coerceIn(0.0, 1.2)
+            } else {
+                null
+            }
+            val maxTokens = if (obj.has("maxTokens") && !obj.isNull("maxTokens")) {
+                obj.optInt("maxTokens", DEFAULT_AI_MAX_TOKENS).coerceIn(64, 1024)
             } else {
                 null
             }
@@ -261,7 +330,13 @@ internal object TinyAsrPersonalityStylist {
             DriveRuleConfig(
                 ruleEnding = ruleEnding,
                 ruleReplacements = ruleReplacements,
+                noHeartKeywords = noHeartKeywords,
                 aiPrompt = aiPrompt,
+                personaSummary = personaSummary,
+                styleRules = styleRules,
+                fewShotExamples = fewShotExamples,
+                temperature = temperature,
+                maxTokens = maxTokens,
                 preferredMode = preferredMode,
                 modifiedTimeMs = modifiedTimeMs
             )
@@ -271,12 +346,14 @@ internal object TinyAsrPersonalityStylist {
     }
 
     /**
-     * 完全オフライン・0ms の軽量ルール変換。
-     * 「前→後」のカンマ区切りルールを文末・句点前に適用し、必要なら文末絵文字を添える。
+     * 完全オフライン・0ms の確実な軽量ルール変換。
+     * - 辞書置換（語彙・語尾）を適用
+     * - 謝罪・気弱キーワードが含まれるときはハートを付けず「…」で自然に抑止
      */
     fun applyRuleStyle(
         rawText: String,
-        settings: TinyAsrModelManager.Settings
+        settings: TinyAsrModelManager.Settings,
+        noHeartKeywords: List<String> = DEFAULT_NO_HEART_KEYWORDS
     ): String {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return ""
@@ -299,19 +376,23 @@ internal object TinyAsrPersonalityStylist {
             }
         }
 
-        // 2) 複文（句点区切り）の中間の語尾にも適用
+        // 2) 文中の明示的な語彙置換・複文の句点前にも適用
         for ((from, to) in sortedPairs) {
             if (from.isNotEmpty()) {
                 body = body.replace("$from。", "$to。")
+                if (from.length >= 2 && !from.endsWith("よ") && !from.endsWith("ね") && from != "かな") {
+                    body = body.replace(from, to)
+                }
             }
         }
 
-        // 語尾置換後の末尾にすでに記号や絵文字がある場合は元の句点を重ねない
+        val suppressHeart = noHeartKeywords.any { kw -> kw.isNotEmpty() && trimmed.contains(kw) }
+
         val endsWithSymbol = body.isNotEmpty() && (
             body.endsWith("♡") || body.endsWith("❤") || body.endsWith("❤️") ||
                 body.endsWith("💕") || body.endsWith("✨") || body.endsWith("！") ||
                 body.endsWith("!") || body.endsWith("？") || body.endsWith("?") ||
-                body.endsWith("。")
+                body.endsWith("。") || body.endsWith("…")
             )
         text = if (endsWithSymbol || (replacedAtEnd && trailingPunct == "。")) {
             body
@@ -319,11 +400,20 @@ internal object TinyAsrPersonalityStylist {
             body + trailingPunct
         }
 
-        // 3) 文末絵文字・ハート付与
+        // 3) 謝罪・気弱な文にはハートを付けず「…」に留める
+        if (suppressHeart) {
+            if (!text.endsWith("…") && !text.endsWith("?") && !text.endsWith("？")) {
+                text = text.trimEnd('。', '．', '.') + "…"
+            }
+            return text.trim()
+        }
+
+        // 4) 文末絵文字・ハート付与
         val ending = settings.personalityRuleEnding.trim()
         if (ending.isNotEmpty() && ending != "なし") {
             val alreadyHasHeartOrEmoji = text.endsWith(ending) ||
-                text.endsWith("♡") || text.endsWith("💕") || text.endsWith("❤️") || text.endsWith("✨")
+                text.endsWith("♡") || text.endsWith("❤") || text.endsWith("💕") ||
+                text.endsWith("❤️") || text.endsWith("✨")
             if (!alreadyHasHeartOrEmoji) {
                 text = if (text.endsWith("。")) {
                     text.dropLast(1) + ending
@@ -337,26 +427,32 @@ internal object TinyAsrPersonalityStylist {
     }
 
     /**
-     * OpenRouter または Gemini API を使って自然リライトする（xAI は一切使用しない）。
+     * OpenRouter または Gemini API を使って高精度に口調リライトする（xAI は一切使用しない）。
+     * - ドライブ指示書の personaSummary / styleRules / fewShotExamples を構造化して投入
+     * - 相手キャラ名・直近会話コンテキストを活用してテンションと表現を最適化
      */
     suspend fun applyAiRewrite(
         context: Context,
         rawText: String,
-        settings: TinyAsrModelManager.Settings
+        settings: TinyAsrModelManager.Settings,
+        rewriteContext: RewriteContext? = null
     ): Triple<String?, String, String?> = withContext(Dispatchers.IO) {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return@withContext Triple("", "空テキスト", null)
 
         val effective = resolveEffectiveSettings(context, settings)
-        val stylePrompt = effective.personalityAiPrompt.trim().ifEmpty {
-            TinyAsrModelManager.DEFAULT_PERSONALITY_AI_PROMPT
-        }
-        val systemPrompt = buildString {
-            append("あなたは音声入力テキストの口調リライターです。")
-            append("ユーザーの発話内容・意味・固有名詞は一切変えず、以下のスタイル指示に沿って自然な日本語へ軽く整えてください。")
-            append("説明や前置き、引用符、Markdown は一切付けず、整形後のテキスト本体だけを1回出力してください。\n")
-            append("スタイル指示: ").append(stylePrompt)
-        }
+        val driveConfig = if (effective.useDrivePersonalityRules) loadCachedDriveConfig(context) else null
+        val partnerName = rewriteContext?.characterName?.trim()?.takeIf { it.isNotEmpty() }
+
+        val systemPrompt = buildStructuredSystemPrompt(
+            effective = effective,
+            driveConfig = driveConfig,
+            rewriteContext = rewriteContext
+        )
+        val fewShots = buildResolvedFewShots(driveConfig, partnerName)
+        val userPayload = buildUserPayload(trimmed, rewriteContext)
+        val temperature = driveConfig?.temperature ?: DEFAULT_AI_TEMPERATURE
+        val maxTokens = driveConfig?.maxTokens ?: DEFAULT_AI_MAX_TOKENS
 
         val providersToTry: List<String> = when (effective.personalityAiProvider) {
             TinyAsrModelManager.AiRewriteProvider.OPENROUTER_FIRST -> listOf("OPENROUTER", "GEMINI")
@@ -379,7 +475,10 @@ internal object TinyAsrPersonalityStylist {
                             apiKey = apiKey,
                             modelName = modelName,
                             systemPrompt = systemPrompt,
-                            userText = trimmed
+                            fewShots = fewShots,
+                            userPayload = userPayload,
+                            temperature = temperature,
+                            maxTokens = maxTokens
                         )
                         if (!out.isNullOrBlank()) {
                             runCatching { OpenRouterManager.countFreeUsage(context, apiKey, modelName) }
@@ -399,7 +498,10 @@ internal object TinyAsrPersonalityStylist {
                             apiKey = geminiKey,
                             modelName = modelName,
                             systemPrompt = systemPrompt,
-                            userText = trimmed
+                            fewShots = fewShots,
+                            userPayload = userPayload,
+                            temperature = temperature,
+                            maxTokens = maxTokens
                         )
                         if (!out.isNullOrBlank()) {
                             return@withContext Triple(cleanAiOutput(out), "Gemini ($modelName)", null)
@@ -411,27 +513,6 @@ internal object TinyAsrPersonalityStylist {
             } catch (e: Exception) {
                 Log.w(TAG, "AI rewrite failed via $provider", e)
                 lastError = "$provider: ${e.message ?: "接続エラー"}"
-            }
-        }
-
-        // ローカル LLM がロード済みなら完全オフラインでフォールバック
-        if (LlmInferenceEngine.isModelLoaded()) {
-            try {
-                val fullPrompt = "$systemPrompt\n\n元の発話:\n$trimmed\n\n整形後:"
-                val sb = StringBuilder()
-                LlmInferenceEngine.generate(
-                    prompt = fullPrompt,
-                    onToken = { sb.append(it) },
-                    onComplete = {},
-                    onError = { lastError = "ローカルLLM: $it" }
-                )
-                val out = cleanAiOutput(sb.toString())
-                if (out.isNotBlank()) {
-                    return@withContext Triple(out, "ローカル LLM", null)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Local LLM rewrite failed", e)
-                lastError = "ローカルLLM: ${e.message ?: "推論エラー"}"
             }
         }
 
@@ -448,7 +529,8 @@ internal object TinyAsrPersonalityStylist {
     suspend fun generateComparison(
         context: Context,
         rawText: String,
-        settings: TinyAsrModelManager.Settings
+        settings: TinyAsrModelManager.Settings,
+        rewriteContext: RewriteContext? = null
     ): ComparisonResult {
         if (settings.useDrivePersonalityRules) {
             withTimeoutOrNull(2_500L) {
@@ -456,10 +538,11 @@ internal object TinyAsrPersonalityStylist {
             }
         }
         val effective = resolveEffectiveSettings(context, settings)
+        val noHeartKws = resolveNoHeartKeywords(context, effective)
         val cleanRaw = rawText.trim()
-        val ruleStyled = applyRuleStyle(cleanRaw, effective)
+        val ruleStyled = applyRuleStyle(cleanRaw, effective, noHeartKws)
         val t0 = SystemClock.elapsedRealtime()
-        val (aiStyled, providerLabel, aiErr) = applyAiRewrite(context, cleanRaw, effective)
+        val (aiStyled, providerLabel, aiErr) = applyAiRewrite(context, cleanRaw, effective, rewriteContext)
         val elapsed = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
         return ComparisonResult(
             raw = cleanRaw,
@@ -472,13 +555,14 @@ internal object TinyAsrPersonalityStylist {
     }
 
     /**
-     * 実運用向け：設定モードに応じて整形済みテキストを返す（AI 失敗時はルール変換へ安全フォールバック）。
+     * 実運用向け：設定モードに応じて整形済みテキストを返す（AI 失敗時は確実なルール変換へ安全フォールバック）。
      */
     suspend fun styleForDelivery(
         context: Context,
         rawText: String,
         settings: TinyAsrModelManager.Settings,
-        isQuickMenu: Boolean
+        isQuickMenu: Boolean,
+        rewriteContext: RewriteContext? = null
     ): String {
         val cleanRaw = rawText.trim()
         if (cleanRaw.isEmpty()) return ""
@@ -490,15 +574,112 @@ internal object TinyAsrPersonalityStylist {
             }
         }
         val effective = resolveEffectiveSettings(context, settings)
+        val noHeartKws = resolveNoHeartKeywords(context, effective)
 
         return when (effective.personalityMode) {
             TinyAsrModelManager.PersonalityMode.OFF -> cleanRaw
-            TinyAsrModelManager.PersonalityMode.RULE -> applyRuleStyle(cleanRaw, effective)
+            TinyAsrModelManager.PersonalityMode.RULE -> applyRuleStyle(cleanRaw, effective, noHeartKws)
             TinyAsrModelManager.PersonalityMode.AI_REWRITE,
             TinyAsrModelManager.PersonalityMode.COMPARE -> {
-                val (aiOut, _, _) = applyAiRewrite(context, cleanRaw, effective)
-                if (!aiOut.isNullOrBlank()) aiOut else applyRuleStyle(cleanRaw, effective)
+                val (aiOut, _, _) = applyAiRewrite(context, cleanRaw, effective, rewriteContext)
+                if (!aiOut.isNullOrBlank()) aiOut else applyRuleStyle(cleanRaw, effective, noHeartKws)
             }
+        }
+    }
+
+    fun resolveNoHeartKeywords(
+        context: Context,
+        settings: TinyAsrModelManager.Settings
+    ): List<String> {
+        if (!settings.useDrivePersonalityRules) return DEFAULT_NO_HEART_KEYWORDS
+        val cfg = loadCachedDriveConfig(context)
+        return if (cfg != null && cfg.noHeartKeywords.isNotEmpty()) {
+            cfg.noHeartKeywords
+        } else {
+            DEFAULT_NO_HEART_KEYWORDS
+        }
+    }
+
+    private fun buildStructuredSystemPrompt(
+        effective: TinyAsrModelManager.Settings,
+        driveConfig: DriveRuleConfig?,
+        rewriteContext: RewriteContext?
+    ): String {
+        val partnerName = rewriteContext?.characterName?.trim()?.takeIf { it.isNotEmpty() }
+        val userName = rewriteContext?.userName?.trim()?.takeIf { it.isNotEmpty() }
+        val sb = StringBuilder()
+        sb.append("あなたは音声認識（Speech-to-Text）で入力されたユーザー発話を、指定キャラクターの口調へ言い換える専用リライターです。\n")
+        sb.append("重要: 会話相手に返信したり、新しい出来事を創作したりせず、与えられた【変換する発話】の意味・意図を保ったまま口調だけを整えて、変換後のセリフ本体のみを1回出力してください。\n")
+
+        if (partnerName != null) {
+            sb.append("現在の会話相手（呼びかけ先）: ").append(partnerName).append("\n")
+        }
+        if (userName != null) {
+            sb.append("ユーザー名: ").append(userName).append("\n")
+        }
+
+        val persona = driveConfig?.personaSummary?.takeIf { it.isNotBlank() }
+        if (persona != null) {
+            sb.append("\n【キャラクター口調・性格】\n")
+            sb.append(replacePartnerPlaceholder(persona, partnerName)).append("\n")
+        }
+
+        val rules = driveConfig?.styleRules.orEmpty()
+        if (rules.isNotEmpty()) {
+            sb.append("\n【変換ルール】\n")
+            for (r in rules) {
+                sb.append("- ").append(replacePartnerPlaceholder(r, partnerName)).append("\n")
+            }
+        } else {
+            val stylePrompt = effective.personalityAiPrompt.trim().ifEmpty {
+                TinyAsrModelManager.DEFAULT_PERSONALITY_AI_PROMPT
+            }
+            sb.append("\n【スタイル指示】\n")
+            sb.append(replacePartnerPlaceholder(stylePrompt, partnerName)).append("\n")
+        }
+
+        sb.append("\n説明・前置き・引用符・話者名（「ケニー「」」等）・Markdown は一切付けず、整形後のセリフ本体だけを出力してください。")
+        return sb.toString()
+    }
+
+    private fun buildResolvedFewShots(
+        driveConfig: DriveRuleConfig?,
+        partnerName: String?
+    ): List<FewShotExample> {
+        val raw = driveConfig?.fewShotExamples.orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        return raw.take(8).map { ex ->
+            FewShotExample(
+                input = "【変換する発話】\n${ex.input}",
+                output = replacePartnerPlaceholder(ex.output, partnerName)
+            )
+        }
+    }
+
+    private fun buildUserPayload(rawText: String, rewriteContext: RewriteContext?): String {
+        val recent = rewriteContext?.recentDialogue.orEmpty().filter { it.second.isNotBlank() }.takeLast(3)
+        if (recent.isEmpty()) {
+            return "【変換する発話】\n$rawText"
+        }
+        val partnerLabel = rewriteContext?.characterName?.trim()?.takeIf { it.isNotEmpty() } ?: "相手"
+        val sb = StringBuilder()
+        sb.append("【直前の会話の流れ（雰囲気・文脈の参考のみ。返信はしないこと）】\n")
+        for ((isUser, msg) in recent) {
+            val speaker = if (isUser) "自分" else partnerLabel
+            sb.append(speaker).append(": ").append(msg.replace("\n", " ").take(140)).append("\n")
+        }
+        sb.append("\n【変換する発話】\n").append(rawText)
+        return sb.toString()
+    }
+
+    private fun replacePartnerPlaceholder(text: String, partnerName: String?): String {
+        return if (!partnerName.isNullOrBlank()) {
+            text.replace("{{partner}}", partnerName)
+        } else {
+            text.replace("{{partner}}ちゃん！", "")
+                .replace("{{partner}}ちゃん", "きみ")
+                .replace("{{partner}}っち", "きみ")
+                .replace("{{partner}}", "きみ")
         }
     }
 
@@ -506,7 +687,10 @@ internal object TinyAsrPersonalityStylist {
         apiKey: String,
         modelName: String,
         systemPrompt: String,
-        userText: String
+        fewShots: List<FewShotExample>,
+        userPayload: String,
+        temperature: Double,
+        maxTokens: Int
     ): String? {
         val conn = (URL("https://openrouter.ai/api/v1/chat/completions").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -521,13 +705,17 @@ internal object TinyAsrPersonalityStylist {
         return try {
             val messages = JSONArray().apply {
                 put(JSONObject().apply { put("role", "system"); put("content", systemPrompt) })
-                put(JSONObject().apply { put("role", "user"); put("content", userText) })
+                for (ex in fewShots) {
+                    put(JSONObject().apply { put("role", "user"); put("content", ex.input) })
+                    put(JSONObject().apply { put("role", "assistant"); put("content", ex.output) })
+                }
+                put(JSONObject().apply { put("role", "user"); put("content", userPayload) })
             }
             val body = JSONObject().apply {
                 put("model", modelName)
                 put("messages", messages)
-                put("max_tokens", 256)
-                put("temperature", 0.5)
+                put("max_tokens", maxTokens)
+                put("temperature", temperature)
                 put("stream", false)
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
@@ -549,7 +737,10 @@ internal object TinyAsrPersonalityStylist {
         apiKey: String,
         modelName: String,
         systemPrompt: String,
-        userText: String
+        fewShots: List<FewShotExample>,
+        userPayload: String,
+        temperature: Double,
+        maxTokens: Int
     ): String? {
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
         val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$encodedKey"
@@ -561,6 +752,28 @@ internal object TinyAsrPersonalityStylist {
             doOutput = true
         }
         return try {
+            val contents = JSONArray().apply {
+                for (ex in fewShots) {
+                    put(
+                        JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().apply { put(JSONObject().apply { put("text", ex.input) }) })
+                        }
+                    )
+                    put(
+                        JSONObject().apply {
+                            put("role", "model")
+                            put("parts", JSONArray().apply { put(JSONObject().apply { put("text", ex.output) }) })
+                        }
+                    )
+                }
+                put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().apply { put(JSONObject().apply { put("text", userPayload) }) })
+                    }
+                )
+            }
             val body = JSONObject().apply {
                 put(
                     "systemInstruction",
@@ -568,22 +781,12 @@ internal object TinyAsrPersonalityStylist {
                         put("parts", JSONArray().apply { put(JSONObject().apply { put("text", systemPrompt) }) })
                     }
                 )
-                put(
-                    "contents",
-                    JSONArray().apply {
-                        put(
-                            JSONObject().apply {
-                                put("role", "user")
-                                put("parts", JSONArray().apply { put(JSONObject().apply { put("text", userText) }) })
-                            }
-                        )
-                    }
-                )
+                put("contents", contents)
                 put(
                     "generationConfig",
                     JSONObject().apply {
-                        put("temperature", 0.5)
-                        put("maxOutputTokens", 256)
+                        put("temperature", temperature)
+                        put("maxOutputTokens", maxTokens)
                     }
                 )
             }
@@ -612,6 +815,10 @@ internal object TinyAsrPersonalityStylist {
         var s = raw.trim()
         if (s.startsWith("```")) {
             s = s.substringAfter("\n", s).substringBeforeLast("```").trim()
+        }
+        // 万が一「ケニー「...」」のような話者ラベルが付いた場合は剥がす
+        if (s.startsWith("ケニー「") && s.endsWith("」")) {
+            s = s.removePrefix("ケニー「").removeSuffix("」").trim()
         }
         if ((s.startsWith("「") && s.endsWith("」")) ||
             (s.startsWith("\"") && s.endsWith("\""))

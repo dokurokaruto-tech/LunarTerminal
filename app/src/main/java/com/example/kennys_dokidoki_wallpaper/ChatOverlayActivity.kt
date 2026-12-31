@@ -10304,6 +10304,19 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         this@ChatOverlayActivity,
                         baseSettings
                     )
+                    val recentDialogue = displayMessages
+                        .asReversed()
+                        .asSequence()
+                        .filter { it.node.text.isNotBlank() }
+                        .take(3)
+                        .toList()
+                        .asReversed()
+                        .map { it.node.isUser to it.node.text.trim().take(140) }
+                    val rewriteContext = TinyAsrPersonalityStylist.RewriteContext(
+                        characterName = charName,
+                        userName = userName,
+                        recentDialogue = recentDialogue
+                    )
                     when (latestSettings.personalityMode) {
                         TinyAsrModelManager.PersonalityMode.OFF -> {
                             isVoiceProcessing = false
@@ -10315,7 +10328,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                             isVoiceProcessing = false
                             chatInput.hint = defaultChatInputHint
                             updateVoiceMicVisual()
-                            val styled = TinyAsrPersonalityStylist.applyRuleStyle(text, latestSettings)
+                            val noHeartKws = TinyAsrPersonalityStylist.resolveNoHeartKeywords(
+                                this@ChatOverlayActivity,
+                                latestSettings
+                            )
+                            val styled = TinyAsrPersonalityStylist.applyRuleStyle(text, latestSettings, noHeartKws)
                             applyFinalVoiceTextToChat(styled, latestSettings)
                         }
                         TinyAsrModelManager.PersonalityMode.AI_REWRITE -> {
@@ -10327,7 +10344,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                                     context = this@ChatOverlayActivity,
                                     rawText = text,
                                     settings = latestSettings,
-                                    isQuickMenu = false
+                                    isQuickMenu = false,
+                                    rewriteContext = rewriteContext
                                 )
                                 if (isFinishing || isDestroyed) return@launch
                                 isVoiceProcessing = false
@@ -10344,7 +10362,8 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                                 val cmp = TinyAsrPersonalityStylist.generateComparison(
                                     context = this@ChatOverlayActivity,
                                     rawText = text,
-                                    settings = latestSettings
+                                    settings = latestSettings,
+                                    rewriteContext = rewriteContext
                                 )
                                 if (isFinishing || isDestroyed) return@launch
                                 isVoiceProcessing = false
