@@ -150,7 +150,7 @@ class VisualThemeActivity : AppCompatActivity() {
         }
 
         modalVisualBridge = ModalVisualBridge.obtain(
-            context = applicationContext,
+            activity = this,
             ownerToken = System.identityHashCode(this),
             onNotifyModal = { reason -> notifyModalUpdated(reason) },
             onNotifyBuilder = { reason -> notifyBuilderUpdated(reason) },

@@ -16,6 +16,8 @@ import android.os.Looper
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +50,7 @@ class ModalVisualBridge private constructor(
 ) {
     private data class UiCallbacks(
         val ownerToken: Int,
+        val activityRef: WeakReference<AppCompatActivity>,
         val onNotifyModal: (String) -> Unit,
         val onNotifyBuilder: (String) -> Unit,
         val onLibraryUpdated: () -> Unit
@@ -80,6 +83,7 @@ class ModalVisualBridge private constructor(
     }
 
     fun attachUi(
+        activity: AppCompatActivity,
         ownerToken: Int,
         onNotifyModal: (String) -> Unit,
         onNotifyBuilder: (String) -> Unit,
@@ -87,6 +91,7 @@ class ModalVisualBridge private constructor(
     ) {
         uiCallbacks = UiCallbacks(
             ownerToken = ownerToken,
+            activityRef = WeakReference(activity),
             onNotifyModal = onNotifyModal,
             onNotifyBuilder = onNotifyBuilder,
             onLibraryUpdated = onLibraryUpdated
@@ -669,9 +674,12 @@ class ModalVisualBridge private constructor(
     @JavascriptInterface
     fun openNativeModalSettings() {
         runOnUi {
-            ModalImageGenSettingsUi.showSettingsDialog(appContext, fullScreen = false) {
-                onNotifyModal("native_settings_closed")
-                onNotifyBuilder("modal_config")
+            val act = uiCallbacks?.activityRef?.get()
+            if (act != null && !act.isFinishing && !act.isDestroyed) {
+                ModalImageGenSettingsUi.showSettingsDialog(act, fullScreen = false) {
+                    onNotifyModal("native_settings_closed")
+                    onNotifyBuilder("modal_config")
+                }
             }
         }
     }
@@ -1739,18 +1747,19 @@ class ModalVisualBridge private constructor(
         private var sharedInstance: ModalVisualBridge? = null
 
         fun obtain(
-            context: Context,
+            activity: AppCompatActivity,
             ownerToken: Int,
             onNotifyModal: (String) -> Unit,
             onNotifyBuilder: (String) -> Unit,
             onLibraryUpdated: () -> Unit
         ): ModalVisualBridge {
             val instance = sharedInstance ?: synchronized(this) {
-                sharedInstance ?: ModalVisualBridge(context.applicationContext).also {
+                sharedInstance ?: ModalVisualBridge(activity.applicationContext).also {
                     sharedInstance = it
                 }
             }
             instance.attachUi(
+                activity = activity,
                 ownerToken = ownerToken,
                 onNotifyModal = onNotifyModal,
                 onNotifyBuilder = onNotifyBuilder,
