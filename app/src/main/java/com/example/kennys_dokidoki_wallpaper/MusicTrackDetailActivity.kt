@@ -82,6 +82,8 @@ class MusicTrackDetailActivity : AppCompatActivity() {
     private var introSkipUserEdited: Boolean = false
     private var introSkipAnalyzing: Boolean = false
     private var pausedMainPlayerForCue: Boolean = false
+    private var trackInactive: Boolean = false
+    private var suppressInactiveSwitchEvent: Boolean = false
     private var loopEnabled: Boolean = false
     private var loopStartMs: Long = 0L
     private var loopEndMs: Long = 0L
@@ -103,6 +105,8 @@ class MusicTrackDetailActivity : AppCompatActivity() {
     private lateinit var chipGroupTags: ChipGroup
     private lateinit var tvTagPoolEmpty: TextView
     private lateinit var tvAutoTags: TextView
+    private lateinit var switchInactive: SwitchMaterial
+    private lateinit var tvInactiveStatus: TextView
     private lateinit var switchLoop: SwitchMaterial
     private lateinit var loopControlsContainer: View
     private lateinit var btnPreviewPlay: ImageButton
@@ -158,6 +162,7 @@ class MusicTrackDetailActivity : AppCompatActivity() {
         introSkipMs = found.leadingSilenceMs.coerceAtLeast(0L)
         introSkipUserEdited = false
         introSkipAnalyzing = found.leadingSilenceMs < 0L
+        trackInactive = found.isInactive
         loopEnabled = found.loopEnabled
         loopStartMs = found.loopStartMs.coerceAtLeast(0L)
         loopEndMs = if (found.loopEndMs > 0L) {
@@ -338,6 +343,35 @@ class MusicTrackDetailActivity : AppCompatActivity() {
         }
         tagCard.addView(tvAutoTags)
         content.addView(tagCard)
+
+        // ライブラリ状態（非アクティブ化＝実質削除）カード
+        content.addView(sectionHeader("LIBRARY STATUS", dp))
+        val statusCard = cardBox(dp)
+        switchInactive = SwitchMaterial(this).apply {
+            text = "非アクティブ化（実質削除）"
+            setTextColor(Color.WHITE)
+            textSize = 14.5f
+            setOnCheckedChangeListener { _, checked ->
+                if (suppressInactiveSwitchEvent) {
+                    return@setOnCheckedChangeListener
+                }
+                onInactiveToggled(checked)
+            }
+        }
+        statusCard.addView(switchInactive)
+        statusCard.addView(TextView(this).apply {
+            text = "端末のファイルは残したままランダム再生から除外し、Google Drive の非アクティブ曲ログへ自動アップロードします。あとからAIにリスト確認・完全削除を依頼できます。"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#9A96A8"))
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+        })
+        tvInactiveStatus = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#8E8A9B"))
+            setPadding(0, (2 * dp).toInt(), 0, 0)
+        }
+        statusCard.addView(tvInactiveStatus)
+        content.addView(statusCard)
 
         // 再生タイミング・先頭スキップ・シームレスループカード
         content.addView(sectionHeader("PLAYBACK & SEAMLESS LOOP", dp))
@@ -679,9 +713,54 @@ class MusicTrackDetailActivity : AppCompatActivity() {
             "Auto tags: None"
         }
 
+        suppressInactiveSwitchEvent = true
+        switchInactive.isChecked = trackInactive
+        suppressInactiveSwitchEvent = false
+        updateInactiveStatusLabel(syncNote = null)
+
         switchLoop.isChecked = loopEnabled
         loopControlsContainer.visibility = if (loopEnabled) View.VISIBLE else View.GONE
         refreshLoopLabels()
+    }
+
+    private fun updateInactiveStatusLabel(syncNote: String?) {
+        val base = if (trackInactive) {
+            "状態: 非アクティブ（ランダム再生から除外中）"
+        } else {
+            "状態: アクティブ（通常どおり再生対象）"
+        }
+        tvInactiveStatus.text = if (syncNote.isNullOrBlank()) base else "$base · $syncNote"
+        tvInactiveStatus.setTextColor(
+            if (trackInactive) Color.parseColor("#FF9F0A") else Color.parseColor("#8E8A9B")
+        )
+    }
+
+    private fun onInactiveToggled(inactive: Boolean) {
+        trackInactive = inactive
+        updateInactiveStatusLabel("Driveログ送信中...")
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                MusicLibraryStore.setTrackInactive(this@MusicTrackDetailActivity, originalTrack.id, inactive)
+                MusicLibraryStore.flushPersistNow()
+            }
+            val uploadResult = MusicTagCloudSync.uploadInactiveTracksLog(this@MusicTrackDetailActivity)
+            uploadResult.onSuccess { count ->
+                val msg = if (inactive) {
+                    "非アクティブ化しました（Driveログ更新: 計${count}曲）"
+                } else {
+                    "アクティブに戻しました（Driveログ更新: 残り${count}曲）"
+                }
+                updateInactiveStatusLabel("Driveログ反映済み（計${count}曲）")
+                Toast.makeText(this@MusicTrackDetailActivity, msg, Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                updateInactiveStatusLabel("端末保存済み（Drive送信保留: ${err.message ?: "未接続"}）")
+                Toast.makeText(
+                    this@MusicTrackDetailActivity,
+                    "端末に保存しました（Driveログ送信失敗: ${err.message ?: "未接続"}）",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 
     private fun observePlayback() {

@@ -32,6 +32,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -1044,8 +1045,18 @@ class MusicActivity : AppCompatActivity() {
 
     private fun startInPlaceCloudCheck() {
         renderCloudSyncButton(CloudSyncBtnState.SCANNING)
-        val scanStartSig = librarySyncSignature(MusicLibraryStore.snapshot.value)
         lifecycleScope.launch {
+            val purgedCount = withContext(Dispatchers.IO) {
+                MusicTagCloudSync.processPendingPurgeQueue(this@MusicActivity)
+            }
+            if (purgedCount > 0) {
+                Toast.makeText(
+                    this@MusicActivity,
+                    "完全削除キューから ${purgedCount} 曲を端末から削除しました",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            val scanStartSig = librarySyncSignature(MusicLibraryStore.snapshot.value)
             val (scan, tagPair) = coroutineScope {
                 val driveDeferred = async(Dispatchers.IO) {
                     MusicDriveDiffSync.scanDiffs(this@MusicActivity) {}

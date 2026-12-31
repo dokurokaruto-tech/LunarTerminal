@@ -383,6 +383,9 @@ internal object MusicTagCloudSync {
     private const val MAX_EDIT_MAP_ENTRIES = 500
     private const val PC_SYNC_FILE = "music_tags_pc.json"
     private const val FALLBACK_LIBRARY_FILE = "music_library_latest.json"
+    internal const val INACTIVE_LOG_FILE = "music_inactive_tracks.json"
+    internal const val PURGE_QUEUE_FILE = "music_purge_queue.json"
+    private const val KEY_LAST_PROCESSED_PURGE_ID = "last_processed_purge_id_v1"
     private const val KEY_PC_UPDATED_AT_MS = "pcUpdatedAtMs"
     private const val KEY_UPDATED_AT_MS = "updatedAtMs"
     private const val KEY_LOOP_ENABLED = "loopEnabled"
@@ -491,6 +494,142 @@ internal object MusicTagCloudSync {
         return localEnabled != remoteEnabled ||
             localStartMs != remoteStartMs ||
             localEndMs != remoteEndMs
+    }
+
+    /** 非アクティブ化（実質削除）された楽曲一覧を Google Drive の user data/music/music_inactive_tracks.json へ自動アップロードする */
+    suspend fun uploadInactiveTracksLog(context: Context): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val app = context.applicationContext
+            MusicLibraryStore.ensureLoaded(app)
+            val (gasUrl, gasToken) = MusicLibraryStore.loadDriveSyncConfig(app)
+            if (gasUrl.isBlank() || gasToken.isBlank()) {
+                throw IllegalStateException("Drive Sync Settings (GAS) が未設定です")
+            }
+            val inactiveTracks = MusicLibraryStore.snapshot.value.inactiveTracks()
+            val nowMs = System.currentTimeMillis()
+            val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+            val root = JSONObject().apply {
+                put("schemaVersion", 1)
+                put("updatedAtMs", nowMs)
+                put("updatedAtIso", isoFmt.format(Date(nowMs)))
+                put("deviceId", DeviceProfileStore.getDeviceId(app))
+                put("deviceName", DeviceProfileStore.getDeviceNickname(app))
+                put("inactiveCount", inactiveTracks.size)
+                put("tracks", JSONArray().apply {
+                    for (t in inactiveTracks) {
+                        put(JSONObject().apply {
+                            put("id", t.id)
+                            put("driveFileId", t.driveFileId ?: JSONObject.NULL)
+                            put("artDriveFileId", t.artDriveFileId ?: JSONObject.NULL)
+                            put("title", t.title)
+                            put("artist", t.artist)
+                            put("album", t.album)
+                            put("fileName", File(t.localPath).name)
+                            put("localPath", t.localPath)
+                            put("artPath", t.artPath ?: JSONObject.NULL)
+                            put("thumbPath", t.thumbPath ?: JSONObject.NULL)
+                            put("tags", JSONArray(t.tags))
+                            put("isFavorite", t.isFavorite)
+                            put("durationMs", t.durationMs)
+                            put("inactiveAtMs", t.inactiveAtMs)
+                            put(
+                                "inactiveAtIso",
+                                if (t.inactiveAtMs > 0L) isoFmt.format(Date(t.inactiveAtMs)) else JSONObject.NULL
+                            )
+                        })
+                    }
+                })
+            }
+            DriveSessionCache.withValidSession(app, gasUrl, gasToken) { session ->
+                val diaryMediaFolderId = session.folderIds[VaultMediaCategory.DIARY]
+                    ?: throw IllegalStateException("Drive の user data フォルダを特定できませんでした")
+                GoogleDriveClient.upsertMusicUserDataJsonDirect(
+                    accessToken = session.accessToken,
+                    diaryMediaFolderId = diaryMediaFolderId,
+                    fileName = INACTIVE_LOG_FILE,
+                    jsonText = root.toString(2)
+                ) ?: throw IllegalStateException("$INACTIVE_LOG_FILE のアップロードに失敗しました")
+            }
+            inactiveTracks.size
+        }
+    }
+
+    /**
+     * Google Drive の user data/music/music_purge_queue.json に pending の完全削除指示があれば実行し、
+     * 端末内の音声・ジャケット・サムネイル・ライブラリ情報を完全に削除して完了ステータスを書き戻す。
+     */
+    suspend fun processPendingPurgeQueue(context: Context): Int = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        MusicLibraryStore.ensureLoaded(app)
+        val (gasUrl, gasToken) = MusicLibraryStore.loadDriveSyncConfig(app)
+        if (gasUrl.isBlank() || gasToken.isBlank()) {
+            return@withContext 0
+        }
+        runCatching {
+            DriveSessionCache.withValidSession(app, gasUrl, gasToken) { session ->
+                val diaryMediaFolderId = session.folderIds[VaultMediaCategory.DIARY]
+                    ?: return@withValidSession 0
+                val queueInfo = GoogleDriveClient.findMusicLibraryLatestDirect(
+                    session.accessToken,
+                    diaryMediaFolderId,
+                    fileName = PURGE_QUEUE_FILE
+                ) ?: return@withValidSession 0
+                val raw = GoogleDriveClient.downloadFileTextDirect(session.accessToken, queueInfo.fileId)
+                val obj = JSONObject(raw)
+                val status = obj.optString("status", "").trim().lowercase(Locale.ROOT)
+                val purgeId = obj.optString("purgeId", "").trim()
+                if (status != "pending" || purgeId.isEmpty()) {
+                    return@withValidSession 0
+                }
+                val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                if (prefs.getString(KEY_LAST_PROCESSED_PURGE_ID, "") == purgeId) {
+                    return@withValidSession 0
+                }
+                val trackIds = HashSet<String>()
+                obj.optJSONArray("trackIds")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { trackIds.add(it) }
+                    }
+                }
+                val driveFileIds = HashSet<String>()
+                obj.optJSONArray("driveFileIds")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { driveFileIds.add(it) }
+                    }
+                }
+                val purgeAllInactive = obj.optBoolean("purgeAllInactive", false)
+                if (purgeAllInactive) {
+                    MusicLibraryStore.snapshot.value.inactiveTracks().forEach { t ->
+                        trackIds.add(t.id)
+                    }
+                }
+                val result = MusicLibraryStore.purgeTracksCompletely(
+                    context = app,
+                    trackIds = trackIds,
+                    driveFileIds = driveFileIds
+                )
+                val nowMs = System.currentTimeMillis()
+                val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+                obj.put("status", "completed")
+                obj.put("completedAtMs", nowMs)
+                obj.put("completedAtIso", isoFmt.format(Date(nowMs)))
+                obj.put("completedDeviceId", DeviceProfileStore.getDeviceId(app))
+                obj.put("removedCount", result.removedTracks.size)
+                obj.put("deletedAudioFiles", result.deletedAudioFiles)
+                obj.put("deletedArtFiles", result.deletedArtFiles)
+                obj.put("deletedThumbFiles", result.deletedThumbFiles)
+                obj.put("removedTitles", JSONArray(result.removedTracks.map { it.title }))
+                GoogleDriveClient.upsertMusicUserDataJsonDirect(
+                    accessToken = session.accessToken,
+                    diaryMediaFolderId = diaryMediaFolderId,
+                    fileName = PURGE_QUEUE_FILE,
+                    jsonText = obj.toString(2)
+                )
+                prefs.edit().putString(KEY_LAST_PROCESSED_PURGE_ID, purgeId).apply()
+                uploadInactiveTracksLog(app)
+                result.removedTracks.size
+            }
+        }.getOrDefault(0)
     }
 
     suspend fun fetchTagDiff(context: Context): Pair<MusicTagSyncDiff?, String?> = withContext(Dispatchers.IO) {

@@ -19,6 +19,13 @@ enum class SilenceUpdateMode {
     USER_EDIT
 }
 
+data class MusicPurgeResult(
+    val removedTracks: List<MusicTrack>,
+    val deletedAudioFiles: Int,
+    val deletedArtFiles: Int,
+    val deletedThumbFiles: Int
+)
+
 /**
  * 楽曲・プレイリスト・Google Drive フォルダ参照の永続化とインメモリ状態を管理する。
  * `filesDir/music/library.json` と端末側バックアップ `library.backup.json` へ原子的に書き出し、
@@ -228,7 +235,9 @@ object MusicLibraryStore {
                     loopEndMs = if (track.loopEndMs > 0L) track.loopEndMs else existing.loopEndMs,
                     leadingSilenceMs = resolveMergedSilenceMs(existing, track),
                     artDriveFileId = if (artPathChanged) track.artDriveFileId else (track.artDriveFileId ?: existing.artDriveFileId),
-                    artMd5 = if (artPathChanged) track.artMd5 else (track.artMd5 ?: existing.artMd5)
+                    artMd5 = if (artPathChanged) track.artMd5 else (track.artMd5 ?: existing.artMd5),
+                    isInactive = existing.isInactive,
+                    inactiveAtMs = existing.inactiveAtMs
                 )
             } else {
                 requiresManualSync = true
@@ -277,7 +286,9 @@ object MusicLibraryStore {
                         loopEndMs = existing.loopEndMs,
                         leadingSilenceMs = resolveMergedSilenceMs(existing, track),
                         artDriveFileId = if (artPathChanged) track.artDriveFileId else (track.artDriveFileId ?: existing.artDriveFileId),
-                        artMd5 = if (artPathChanged) track.artMd5 else (track.artMd5 ?: existing.artMd5)
+                        artMd5 = if (artPathChanged) track.artMd5 else (track.artMd5 ?: existing.artMd5),
+                        isInactive = existing.isInactive,
+                        inactiveAtMs = existing.inactiveAtMs
                     )
                 } else {
                     track
@@ -648,6 +659,113 @@ object MusicLibraryStore {
         }
     }
 
+    /** 楽曲の非アクティブ化（実質削除・端末ファイルは残しつつランダム再生から除外）を切り替える */
+    fun setTrackInactive(context: Context, trackId: String, inactive: Boolean): MusicTrack? {
+        val now = if (inactive) System.currentTimeMillis() else 0L
+        var updatedTrack: MusicTrack? = null
+        update(context) { current ->
+            current.copy(
+                tracks = current.tracks.map { track ->
+                    if (track.id == trackId) {
+                        track.copy(isInactive = inactive, inactiveAtMs = now).also { updatedTrack = it }
+                    } else {
+                        track
+                    }
+                }
+            )
+        }
+        CloudDirtyTracker.markAutoBackupDirty(context, "inactive:$trackId")
+        MusicPlayerController.syncLibrary(_snapshot.value.tracks)
+        return updatedTrack
+    }
+
+    /**
+     * 指定された楽曲（trackIds / driveFileIds）を端末ローカルの音声・ジャケット・サムネイル・
+     * ライブラリJSON・プレイリスト・タグ並び順から完全に痕跡なく削除する。
+     */
+    fun purgeTracksCompletely(
+        context: Context,
+        trackIds: Set<String> = emptySet(),
+        driveFileIds: Set<String> = emptySet()
+    ): MusicPurgeResult {
+        val app = context.applicationContext
+        ensureLoaded(app)
+        if (trackIds.isEmpty() && driveFileIds.isEmpty()) {
+            return MusicPurgeResult(emptyList(), 0, 0, 0)
+        }
+        val currentTracks = _snapshot.value.tracks
+        val targets = currentTracks.filter { t ->
+            t.id in trackIds || (!t.driveFileId.isNullOrBlank() && t.driveFileId in driveFileIds)
+        }
+        if (targets.isEmpty()) {
+            return MusicPurgeResult(emptyList(), 0, 0, 0)
+        }
+        val targetIdSet = targets.mapTo(HashSet()) { it.id }
+        val remainingTracks = currentTracks.filterNot { it.id in targetIdSet }
+        val remainingArtPaths = remainingTracks.mapNotNull { it.artPath?.takeIf { p -> p.isNotBlank() } }.toHashSet()
+        val remainingThumbPaths = remainingTracks.mapNotNull { it.thumbPath?.takeIf { p -> p.isNotBlank() } }.toHashSet()
+
+        var deletedAudio = 0
+        var deletedArt = 0
+        var deletedThumb = 0
+        for (target in targets) {
+            if (target.localPath.isNotBlank()) {
+                val f = File(target.localPath)
+                if (f.exists() && runCatching { f.delete() }.getOrDefault(false)) {
+                    deletedAudio++
+                }
+                MusicFileHashCache.removePath(target.localPath)
+            }
+            val artCandidates = linkedSetOf<String>()
+            target.artPath?.takeIf { it.isNotBlank() }?.let { artCandidates.add(it) }
+            artCandidates.add(artFileFor(app, target.id).absolutePath)
+            for (artP in artCandidates) {
+                if (artP !in remainingArtPaths) {
+                    val f = File(artP)
+                    if (f.exists() && runCatching { f.delete() }.getOrDefault(false)) {
+                        deletedArt++
+                    }
+                }
+            }
+            val thumbCandidates = linkedSetOf<String>()
+            target.thumbPath?.takeIf { it.isNotBlank() }?.let { thumbCandidates.add(it) }
+            thumbCandidates.add(thumbFileFor(app, target.id).absolutePath)
+            for (thumbP in thumbCandidates) {
+                if (thumbP !in remainingThumbPaths) {
+                    val f = File(thumbP)
+                    if (f.exists() && runCatching { f.delete() }.getOrDefault(false)) {
+                        deletedThumb++
+                    }
+                }
+            }
+        }
+
+        update(app, triggerAutoBackup = true) { current ->
+            val cleanedOrders = LinkedHashMap<String, List<String>>()
+            current.tagTrackOrders.forEach { (k, ids) ->
+                val kept = ids.filterNot { it in targetIdSet }
+                if (kept.isNotEmpty()) {
+                    cleanedOrders[k] = kept
+                }
+            }
+            current.copy(
+                tracks = current.tracks.filterNot { it.id in targetIdSet },
+                playlists = current.playlists.map { pl ->
+                    pl.copy(trackIds = pl.trackIds.filterNot { it in targetIdSet })
+                },
+                tagTrackOrders = cleanedOrders
+            )
+        }
+        flushPersistNow()
+        MusicPlayerController.syncLibrary(_snapshot.value.tracks)
+        return MusicPurgeResult(
+            removedTracks = targets,
+            deletedAudioFiles = deletedAudio,
+            deletedArtFiles = deletedArt,
+            deletedThumbFiles = deletedThumb
+        )
+    }
+
     fun deleteTrack(context: Context, trackId: String) {
         val target = _snapshot.value.tracks.firstOrNull { it.id == trackId }
         if (target != null) {
@@ -888,6 +1006,8 @@ object MusicLibraryStore {
                     put("leadingSilenceMs", t.leadingSilenceMs)
                     put("artDriveFileId", t.artDriveFileId ?: JSONObject.NULL)
                     put("artMd5", t.artMd5 ?: JSONObject.NULL)
+                    put("isInactive", t.isInactive)
+                    put("inactiveAtMs", t.inactiveAtMs)
                 })
             }
         })
@@ -976,7 +1096,9 @@ object MusicLibraryStore {
                                 MusicLeadingSilencePolicy.UNANALYZED_MS
                             ),
                             artDriveFileId = o.optString("artDriveFileId").takeIf { it.isNotEmpty() && it != "null" },
-                            artMd5 = o.optString("artMd5").takeIf { it.isNotEmpty() && it != "null" }
+                            artMd5 = o.optString("artMd5").takeIf { it.isNotEmpty() && it != "null" },
+                            isInactive = o.optBoolean("isInactive", false),
+                            inactiveAtMs = o.optLong("inactiveAtMs", 0L)
                         )
                     )
                 }

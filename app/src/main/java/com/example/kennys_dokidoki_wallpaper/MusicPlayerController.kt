@@ -445,9 +445,14 @@ object MusicPlayerController {
             }
             val isShuffled = mode == PlaybackMode.SHUFFLE
             val queue = if (isShuffled) {
-                val head = tracks[clamped]
-                val rest = tracks.filterIndexed { i, _ -> i != clamped }.shuffled()
-                listOf(head) + rest
+                if (startShuffled) {
+                    val active = tracks.filterNot { it.isInactive }
+                    if (active.isNotEmpty()) active.shuffled() else tracks.shuffled()
+                } else {
+                    val head = tracks[clamped]
+                    val rest = tracks.filterIndexed { i, t -> i != clamped && !t.isInactive }.shuffled()
+                    listOf(head) + rest
+                }
             } else {
                 tracks.toList()
             }
@@ -607,7 +612,8 @@ object MusicPlayerController {
             val current = _state.value
             originalQueue = tracks.toList()
             val nextQueue = if (current.playbackMode == PlaybackMode.SHUFFLE) {
-                tracks.shuffled()
+                val active = tracks.filterNot { it.isInactive }
+                if (active.isNotEmpty()) active.shuffled() else tracks.shuffled()
             } else {
                 tracks.toList()
             }
@@ -931,7 +937,7 @@ object MusicPlayerController {
                         originalQueue = currentQueue.toList()
                     }
                     val head = activeTrack ?: currentQueue.getOrNull(current.queueIndex) ?: currentQueue.first()
-                    val rest = currentQueue.filter { it.id != head.id }.shuffled()
+                    val rest = currentQueue.filter { it.id != head.id && !it.isInactive }.shuffled()
                     (listOf(head) + rest) to 0
                 }
             }
@@ -1185,8 +1191,14 @@ object MusicPlayerController {
         runOnMain {
             val byId = tracks.associateBy { it.id }
             val current = _state.value
-            val updatedQueue = current.queue.mapNotNull { t ->
+            val curId = current.currentTrack?.id
+            val rawUpdatedQueue = current.queue.mapNotNull { t ->
                 if (t.isEphemeralStream) t else byId[t.id]
+            }
+            val updatedQueue = if (current.playbackMode == PlaybackMode.SHUFFLE) {
+                rawUpdatedQueue.filter { !it.isInactive || it.id == curId }
+            } else {
+                rawUpdatedQueue
             }
             originalQueue = originalQueue.mapNotNull { t ->
                 if (t.isEphemeralStream) t else byId[t.id]
@@ -2563,11 +2575,18 @@ object MusicPlayerController {
             startTrackAt(currentState.queueIndex, HistoryMode.SKIP)
             return
         }
-        // SHUFFLE 時はキュー自体がシャッフル済みのため、表示順どおり次へ進み末尾でループする
-        val nextIndex = if (currentState.queueIndex + 1 < queue.size) {
+        // SHUFFLE 時はキュー自体がシャッフル済みのため、非アクティブ曲を飛ばしつつ次へ進み末尾でループする
+        var nextIndex = if (currentState.queueIndex + 1 < queue.size) {
             currentState.queueIndex + 1
         } else {
             0
+        }
+        if (currentState.playbackMode == PlaybackMode.SHUFFLE && queue.size > 1) {
+            var attempts = 0
+            while (attempts < queue.size && queue[nextIndex].isInactive) {
+                nextIndex = if (nextIndex + 1 < queue.size) nextIndex + 1 else 0
+                attempts++
+            }
         }
         if (trigger == AdvanceTrigger.USER_SKIP && trySwapToStandbyNext(nextIndex)) {
             return

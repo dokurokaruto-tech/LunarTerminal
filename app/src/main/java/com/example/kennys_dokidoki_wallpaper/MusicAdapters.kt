@@ -183,7 +183,12 @@ internal class MusicTrackAdapter(
         } else {
             ""
         }
-        holder.subtitle.text = "${track.artist}$duration"
+        holder.subtitle.text = if (track.isInactive) {
+            "非アクティブ · ${track.artist}$duration"
+        } else {
+            "${track.artist}$duration"
+        }
+        holder.itemView.alpha = if (track.isInactive) 0.45f else 1.0f
 
         MusicArtworkBinder.bind(holder.art, holder.placeholder, track.thumbPath, track.artPath)
 

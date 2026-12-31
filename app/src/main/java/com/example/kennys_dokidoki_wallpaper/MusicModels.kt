@@ -78,7 +78,9 @@ data class MusicTrack(
     val isEphemeralStream: Boolean = false,
     val leadingSilenceMs: Long = MusicLeadingSilencePolicy.UNANALYZED_MS,
     val artDriveFileId: String? = null,
-    val artMd5: String? = null
+    val artMd5: String? = null,
+    val isInactive: Boolean = false,
+    val inactiveAtMs: Long = 0L
 ) {
     fun hasValidCustomLoop(): Boolean =
         loopEnabled && loopStartMs >= 0L && loopEndMs > loopStartMs + 200L
@@ -163,6 +165,10 @@ data class MusicLibrarySnapshot(
     val tagCustomCovers: Map<String, String> = emptyMap()
 ) {
     fun favoriteTracks(): List<MusicTrack> = tracks.filter { it.isFavorite }
+
+    fun activeTracks(): List<MusicTrack> = tracks.filterNot { it.isInactive }
+
+    fun inactiveTracks(): List<MusicTrack> = tracks.filter { it.isInactive }.sortedByDescending { it.inactiveAtMs }
 
     fun tracksWithTag(tag: String): List<MusicTrack> {
         val matched = tracks.filter { it.hasTag(tag) }

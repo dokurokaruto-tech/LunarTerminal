@@ -462,6 +462,8 @@ internal object TerminalLiveDriveWorker {
             "screen_open_url" -> handleScreenOpenUrl(cmd, onLog)
             "screen_wait_and_tap" -> handleScreenWaitAndTap(cmd, onLog)
             "screen_scroll_to_tap" -> handleScreenScrollToTap(cmd, onLog)
+            "music_list_inactive" -> handleMusicListInactive(context)
+            "music_purge_tracks" -> handleMusicPurgeTracks(context, cmd, readOnly, onLog)
             else -> JSONObject().put("ok", false).put("action", action).put("error", "未対応のアクション: $action")
         }
     }
@@ -1066,6 +1068,92 @@ internal object TerminalLiveDriveWorker {
             .put("totalBytes", totalBytes)
             .put("totalHuman", TerminalBridgePolicy.formatBytes(totalBytes))
             .put("results", outcomes)
+    }
+
+    private fun handleMusicListInactive(context: Context): JSONObject {
+        MusicLibraryStore.ensureLoaded(context)
+        val inactive = MusicLibraryStore.snapshot.value.inactiveTracks()
+        val arr = JSONArray()
+        for (t in inactive) {
+            arr.put(JSONObject().apply {
+                put("id", t.id)
+                put("driveFileId", t.driveFileId ?: JSONObject.NULL)
+                put("artDriveFileId", t.artDriveFileId ?: JSONObject.NULL)
+                put("title", t.title)
+                put("artist", t.artist)
+                put("album", t.album)
+                put("fileName", File(t.localPath).name)
+                put("localPath", t.localPath)
+                put("artPath", t.artPath ?: JSONObject.NULL)
+                put("tags", JSONArray(t.tags))
+                put("inactiveAtMs", t.inactiveAtMs)
+            })
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("action", "music_list_inactive")
+            .put("inactiveCount", inactive.size)
+            .put("tracks", arr)
+    }
+
+    private suspend fun handleMusicPurgeTracks(
+        context: Context,
+        cmd: JSONObject,
+        readOnly: Boolean,
+        onLog: (String) -> Unit
+    ): JSONObject {
+        if (readOnly) {
+            return JSONObject().put("ok", false).put("action", "music_purge_tracks")
+                .put("error", "読み取り専用モードのため完全削除できません")
+        }
+        if (!cmd.optBoolean("ack", false)) {
+            return JSONObject().put("ok", false).put("action", "music_purge_tracks")
+                .put("error", "ack=true が必要です")
+        }
+        MusicLibraryStore.ensureLoaded(context)
+        val trackIds = HashSet<String>()
+        cmd.optJSONArray("trackIds")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i, "").trim().takeIf { it.isNotEmpty() }?.let { trackIds.add(it) }
+            }
+        }
+        val driveFileIds = HashSet<String>()
+        cmd.optJSONArray("driveFileIds")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i, "").trim().takeIf { it.isNotEmpty() }?.let { driveFileIds.add(it) }
+            }
+        }
+        if (cmd.optBoolean("purgeAllInactive", false)) {
+            MusicLibraryStore.snapshot.value.inactiveTracks().forEach { trackIds.add(it.id) }
+        }
+        if (trackIds.isEmpty() && driveFileIds.isEmpty()) {
+            return JSONObject().put("ok", false).put("action", "music_purge_tracks")
+                .put("error", "削除対象の trackIds / driveFileIds が指定されていません")
+        }
+        val result = MusicLibraryStore.purgeTracksCompletely(
+            context = context,
+            trackIds = trackIds,
+            driveFileIds = driveFileIds
+        )
+        onLog("LunarTune 完全削除: ${result.removedTracks.size}曲 (audio=${result.deletedAudioFiles}, art=${result.deletedArtFiles}, thumb=${result.deletedThumbFiles})")
+        MusicTagCloudSync.uploadInactiveTracksLog(context)
+        val removedArr = JSONArray()
+        for (t in result.removedTracks) {
+            removedArr.put(JSONObject().apply {
+                put("id", t.id)
+                put("driveFileId", t.driveFileId ?: JSONObject.NULL)
+                put("title", t.title)
+                put("artist", t.artist)
+            })
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("action", "music_purge_tracks")
+            .put("removedCount", result.removedTracks.size)
+            .put("deletedAudioFiles", result.deletedAudioFiles)
+            .put("deletedArtFiles", result.deletedArtFiles)
+            .put("deletedThumbFiles", result.deletedThumbFiles)
+            .put("removedTracks", removedArr)
     }
 
     private fun handleTrash(
