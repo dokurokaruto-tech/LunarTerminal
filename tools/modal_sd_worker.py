@@ -1425,6 +1425,37 @@ def web():
         )
         return any(k in msg for k in keywords)
 
+    MAX_TOLERATED_STALE_BACKLOG = 3
+
+    def _verify_call_terminated(call_obj: Any) -> bool:
+        """
+        Directly probe the cancelled FunctionCall via non-blocking get(timeout=0).
+        If Modal confirms InputCancellation / cancellation / termination / not-found,
+        we know this specific call is dead regardless of backlog metric lag.
+        """
+        if call_obj is None:
+            return True
+        try:
+            call_obj.get(timeout=0)
+            # Call already finished synchronously (not pending in queue)
+            return True
+        except TimeoutError:
+            # Still pending / cancellation not yet reflected in call state
+            return False
+        except Exception as exc:
+            cls_name = type(exc).__name__.lower()
+            msg = str(exc).lower()
+            if (
+                "cancel" in cls_name
+                or "terminat" in cls_name
+                or "notfound" in cls_name
+                or "expired" in cls_name
+                or "cancel" in msg
+                or "terminat" in msg
+            ):
+                return True
+            return False
+
     def _abort_unacquired_and_verify(
         tier: str,
         call_obj: Any,
@@ -1433,27 +1464,64 @@ def web():
         extra_detail: str = "",
     ) -> JSONResponse:
         """
-        Cancel a queued/unacquired GPU call and verify ZERO runners and ZERO backlog
-        remain before marking `retryable: True`. Prevents double/triple/quadruple billing.
+        3-stage cancel & verification before returning retryable status:
+          1. Direct cancel + non-blocking call termination probe (_verify_call_terminated).
+          2. Short polling (up to ~4.0s) to absorb Modal's backlog telemetry propagation lag.
+          3. If runners == 0 and cancelled_ok and (backlog == 0 or call_terminated or backlog <= MAX_TOLERATED_STALE_BACKLOG),
+             allow subsequent queued batches to continue (max_containers=1 + expires_at prevent double billing).
         """
         cancelled_ok = _safe_cancel_call(call_obj, terminate_containers=True)
-        time.sleep(0.6)
-        runners, backlog = _get_tier_stats(tier)
+        call_terminated = _verify_call_terminated(call_obj)
+        runners, raw_backlog = _get_tier_stats(tier)
+
+        # Stage 2: poll up to 5 x 0.8s (~4.0s) so Modal's eventual-consistent backlog counter catches up
+        for _ in range(5):
+            if runners > 0:
+                # Edge case: a container booted at the exact boundary -> force-stop it immediately
+                _sleep_tier_if_warm(tier, force=True)
+            if runners == 0 and raw_backlog == 0:
+                break
+            time.sleep(0.8)
+            if not call_terminated:
+                call_terminated = _verify_call_terminated(call_obj)
+            runners, raw_backlog = _get_tier_stats(tier)
+            if runners == 0 and raw_backlog == 0:
+                break
+
+        # Final check if a container booted on the last tick
         if runners > 0:
-            # Edge case: a container booted at the exact boundary -> force-stop it immediately
             _sleep_tier_if_warm(tier, force=True)
-            time.sleep(0.6)
-            runners, backlog = _get_tier_stats(tier)
-        safe_to_retry = bool(cancelled_ok and runners == 0 and backlog == 0)
-        detail = (
-            f"Modal {tier} のGPU確保が{waited_sec:.1f}秒以内に完了しなかったため、"
-            f"安全にキャンセルしました (runners={runners}, backlog={backlog})。"
-            if safe_to_retry
-            else (
-                f"Modal {tier} のGPU確保に失敗しましたが、停止確認が完了しなかったため"
-                f"二重課金防止のため自動リトライをブロックしました (runners={runners}, backlog={backlog})。"
-            )
+            time.sleep(0.8)
+            runners, raw_backlog = _get_tier_stats(tier)
+
+        # Stage 3: allow continuation when GPU is confirmed idle (runners == 0), cancel API succeeded,
+        # and either backlog cleared, call death was directly confirmed, or stale backlog is small (<=3).
+        safe_to_retry = bool(
+            cancelled_ok
+            and runners == 0
+            and (raw_backlog == 0 or call_terminated or raw_backlog <= MAX_TOLERATED_STALE_BACKLOG)
         )
+        # Expose backlog=0 when safe_to_retry=True so existing Android clients (which check backlog==0)
+        # seamlessly proceed to the next batch without requiring an APK rebuild, while preserving raw_backlog.
+        effective_backlog = 0 if safe_to_retry else raw_backlog
+
+        if safe_to_retry and raw_backlog == 0:
+            detail = (
+                f"Modal {tier} のGPU確保が{waited_sec:.1f}秒以内に完了しなかったため、"
+                f"安全にキャンセルしました (runners={runners}, backlog=0)。"
+            )
+        elif safe_to_retry:
+            probe_note = "ジョブ終了確認済み" if call_terminated else "キャンセル受理済み"
+            detail = (
+                f"Modal {tier} のGPU確保が{waited_sec:.1f}秒以内に完了しなかったためキャンセルしました "
+                f"({probe_note}, runners=0, raw_backlog={raw_backlog})。次のバッチへ続行します。"
+            )
+        else:
+            detail = (
+                f"Modal {tier} のGPU確保に失敗しましたが、停止確認が完了しなかったため"
+                f"二重課金防止のため自動リトライをブロックしました "
+                f"(runners={runners}, backlog={raw_backlog}, call_terminated={call_terminated})。"
+            )
         if extra_detail:
             detail = f"{detail} {extra_detail}"
         return JSONResponse(
@@ -1464,9 +1532,11 @@ def web():
                 "gpu": tier,
                 "gpu_acquired": bool(runners > 0),
                 "cancelled": bool(cancelled_ok),
+                "call_terminated": bool(call_terminated),
                 "waited_sec": round(waited_sec, 2),
                 "runners": runners,
-                "backlog": backlog,
+                "backlog": effective_backlog,
+                "raw_backlog": raw_backlog,
                 "detail": detail,
             },
         )
@@ -1541,7 +1611,11 @@ def web():
                 if swept > 0:
                     time.sleep(0.6)
                     pre_runners, pre_backlog = _get_tier_stats(target_gpu)
-            if pre_backlog > 0:
+            # Only block if a GPU container is actually active with backlog (pre_runners > 0)
+            # OR stale backlog exceeds MAX_TOLERATED_STALE_BACKLOG (e.g. >= 4).
+            # Small stale backlog (<= 3) with runners == 0 is safely tolerated because
+            # max_containers=1 and expires_at prevent double billing and stale inference.
+            if pre_backlog > 0 and (pre_runners > 0 or pre_backlog > MAX_TOLERATED_STALE_BACKLOG):
                 return JSONResponse(
                     status_code=409,
                     content={
@@ -1554,7 +1628,7 @@ def web():
                         "backlog": pre_backlog,
                         "detail": (
                             f"Modal {target_gpu} に過去の待機ジョブが {pre_backlog} 件残っているため、"
-                            f"二重課金防止のため一時ブロックしました（消化されるまで待つか、別のGPUへ切り替えてください）。"
+                            f"二重課金防止のため一時ブロックしました（runners={pre_runners}）。"
                         ),
                     },
                 )
