@@ -152,8 +152,9 @@ internal object TinyAsrSettingsUi {
                         testBtn.text = "🎙 マイクで認識テストを開始"
                         if (text.isNotBlank()) {
                             lastRecognizedRawText = text
-                            val styledPreview = if (latest.personalityMode == TinyAsrModelManager.PersonalityMode.RULE) {
-                                "\nルール整形: ${TinyAsrPersonalityStylist.applyRuleStyle(text, latest)}"
+                            val effective = TinyAsrPersonalityStylist.resolveEffectiveSettings(context, latest)
+                            val styledPreview = if (effective.personalityMode == TinyAsrModelManager.PersonalityMode.RULE) {
+                                "\nルール整形: ${TinyAsrPersonalityStylist.applyRuleStyle(text, effective)}"
                             } else {
                                 ""
                             }
@@ -251,6 +252,32 @@ internal object TinyAsrSettingsUi {
             }
         }
         AppleMusicSettingsUi.addCardRow(context, personalityGroup, personalityModeRow, showDivider = true)
+
+        val (driveRulesToggleRow, _) = AppleMusicSettingsUi.toggleRow(
+            context = context,
+            title = "Google ドライブの指示書を自動同期",
+            subtitle = "user data/stt_personality_rules.json の編集を再ビルドなしで即時反映",
+            initialChecked = draft.useDrivePersonalityRules
+        ) { checked ->
+            draft = draft.copy(useDrivePersonalityRules = checked)
+        }
+        AppleMusicSettingsUi.addCardRow(context, personalityGroup, driveRulesToggleRow, showDivider = true)
+
+        lateinit var driveSyncNowRow: LinearLayout
+        driveSyncNowRow = AppleMusicSettingsUi.actionRow(
+            context = context,
+            title = "ドライブ指示書を今すぐ同期",
+            subtitle = "My digital record/user data/stt_personality_rules.json",
+            trailingValue = TinyAsrPersonalityStylist.buildDriveSyncStatusLabel(context)
+        ) {
+            updateTrailingText(driveSyncNowRow, "同期中…")
+            scope.launch {
+                val res = TinyAsrPersonalityStylist.syncFromDriveIfNeeded(context, force = true)
+                updateTrailingText(driveSyncNowRow, TinyAsrPersonalityStylist.buildDriveSyncStatusLabel(context))
+                Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+            }
+        }
+        AppleMusicSettingsUi.addCardRow(context, personalityGroup, driveSyncNowRow, showDivider = true)
 
         lateinit var aiProviderRow: LinearLayout
         aiProviderRow = AppleMusicSettingsUi.actionRow(

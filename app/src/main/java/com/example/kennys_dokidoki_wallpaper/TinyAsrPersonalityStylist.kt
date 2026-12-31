@@ -4,24 +4,39 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * TinyASR の認識結果に対して「語尾・絵文字・口調」の後処理を行うハイブリッドスタイリスト。
+ * - Google ドライブ (`My digital record/user data/stt_personality_rules.json`) から
+ *   指示書をほぼリアルタイムで自動同期し、アプリ再ビルドなしで口調ルールを差し替え可能
  * - 軽量ルール変換（完全オフライン・0ms）
  * - AI リライト（OpenRouter / Gemini API のみ使用。xAI は一切使用しない）
  * - 両方を並べて比較する見比べモード
  */
 internal object TinyAsrPersonalityStylist {
     private const val TAG = "TinyAsrStylist"
+    private const val PREFS_NAME = "settings"
     private const val DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-flash:free"
     private const val AI_TIMEOUT_MS = 12_000
+
+    const val DRIVE_RULES_FILENAME = "stt_personality_rules.json"
+    private const val PREF_DRIVE_RULES_JSON = "tinyasr_drive_rules_json"
+    private const val PREF_DRIVE_RULES_MODIFIED_MS = "tinyasr_drive_rules_modified_ms"
+    private const val PREF_DRIVE_RULES_SYNCED_AT_MS = "tinyasr_drive_rules_synced_at_ms"
+    private const val AUTO_SYNC_MIN_INTERVAL_MS = 15_000L
 
     data class ComparisonResult(
         val raw: String,
@@ -31,6 +46,229 @@ internal object TinyAsrPersonalityStylist {
         val aiElapsedMs: Long,
         val aiError: String?
     )
+
+    data class DriveRuleConfig(
+        val ruleEnding: String?,
+        val ruleReplacements: String?,
+        val aiPrompt: String?,
+        val preferredMode: String?,
+        val modifiedTimeMs: Long
+    )
+
+    data class DriveSyncResult(
+        val ok: Boolean,
+        val updated: Boolean,
+        val message: String
+    )
+
+    private val syncMutex = Mutex()
+
+    @Volatile
+    private var cachedDriveConfig: DriveRuleConfig? = null
+
+    @Volatile
+    private var lastAutoCheckElapsedMs: Long = 0L
+
+    /**
+     * Google ドライブ (`My digital record/user data/stt_personality_rules.json`) から
+     * 口調・絵文字変換の指示書を同期する。
+     * 録音開始時にバックグラウンドで呼ぶことで、発話終了時の待ち時間ゼロで最新指示書を反映できる。
+     */
+    suspend fun syncFromDriveIfNeeded(
+        context: Context,
+        force: Boolean = false
+    ): DriveSyncResult = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!force && lastAutoCheckElapsedMs > 0L && (nowElapsed - lastAutoCheckElapsedMs) < AUTO_SYNC_MIN_INTERVAL_MS) {
+            return@withContext DriveSyncResult(ok = true, updated = false, message = "同期済（直近確認済）")
+        }
+
+        syncMutex.withLock {
+            val recheckElapsed = SystemClock.elapsedRealtime()
+            if (!force && lastAutoCheckElapsedMs > 0L && (recheckElapsed - lastAutoCheckElapsedMs) < AUTO_SYNC_MIN_INTERVAL_MS) {
+                return@withLock DriveSyncResult(ok = true, updated = false, message = "同期済（直近確認済）")
+            }
+
+            try {
+                val (url, token) = MusicLibraryStore.loadDriveSyncConfig(app)
+                if (url.isBlank() || token.isBlank()) {
+                    return@withLock DriveSyncResult(ok = false, updated = false, message = "Google ドライブ同期が未設定です")
+                }
+
+                val direct = DriveSessionCache.acquire(app, url, token, SessionFetchMode.USE_CACHE)
+                    ?: return@withLock DriveSyncResult(ok = false, updated = false, message = "Google ドライブ認証を取得できませんでした")
+
+                val diaryMediaFolderId = resolveDiaryMediaFolderId(app, direct)
+                    ?: return@withLock DriveSyncResult(ok = false, updated = false, message = "user data フォルダを特定できませんでした")
+
+                val remote = GoogleDriveClient.findUserDataJsonDirect(
+                    accessToken = direct.accessToken,
+                    diaryMediaFolderId = diaryMediaFolderId,
+                    fileName = DRIVE_RULES_FILENAME
+                )
+                lastAutoCheckElapsedMs = SystemClock.elapsedRealtime()
+
+                if (remote == null) {
+                    return@withLock DriveSyncResult(
+                        ok = false,
+                        updated = false,
+                        message = "ドライブの user data に $DRIVE_RULES_FILENAME が見つかりません"
+                    )
+                }
+
+                val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val savedModMs = prefs.getLong(PREF_DRIVE_RULES_MODIFIED_MS, 0L)
+                val savedJson = prefs.getString(PREF_DRIVE_RULES_JSON, "").orEmpty()
+
+                if (!force && savedJson.isNotBlank() && remote.modifiedTimeMs > 0L && remote.modifiedTimeMs == savedModMs) {
+                    if (cachedDriveConfig == null) {
+                        cachedDriveConfig = parseDriveRuleJson(savedJson, savedModMs)
+                    }
+                    prefs.edit().putLong(PREF_DRIVE_RULES_SYNCED_AT_MS, System.currentTimeMillis()).apply()
+                    return@withLock DriveSyncResult(ok = true, updated = false, message = "ドライブ指示書は最新です")
+                }
+
+                val rawJson = GoogleDriveClient.downloadFileTextDirect(direct.accessToken, remote.fileId)
+                val parsed = parseDriveRuleJson(rawJson, remote.modifiedTimeMs)
+                    ?: return@withLock DriveSyncResult(ok = false, updated = false, message = "指示書 JSON の形式が不正です")
+
+                cachedDriveConfig = parsed
+                prefs.edit()
+                    .putString(PREF_DRIVE_RULES_JSON, rawJson)
+                    .putLong(PREF_DRIVE_RULES_MODIFIED_MS, remote.modifiedTimeMs)
+                    .putLong(PREF_DRIVE_RULES_SYNCED_AT_MS, System.currentTimeMillis())
+                    .apply()
+
+                val pairCount = parseReplacementPairs(parsed.ruleReplacements.orEmpty()).size
+                val endingLabel = parsed.ruleEnding?.ifBlank { "なし" } ?: "端末設定"
+                DriveSyncResult(
+                    ok = true,
+                    updated = true,
+                    message = "同期完了（語尾ルール ${pairCount}件 / 文末: $endingLabel）"
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Drive personality rules sync failed", e)
+                DriveSyncResult(ok = false, updated = false, message = "同期失敗: ${e.message ?: "通信エラー"}")
+            }
+        }
+    }
+
+    /**
+     * 同期済みのドライブ指示書があれば、ローカル設定の上へ重ねて有効な設定を返す（0ms・オフライン安全）。
+     */
+    fun resolveEffectiveSettings(
+        context: Context,
+        base: TinyAsrModelManager.Settings
+    ): TinyAsrModelManager.Settings {
+        if (!base.useDrivePersonalityRules) return base
+        val remote = loadCachedDriveConfig(context) ?: return base
+        val resolvedMode = remote.preferredMode
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { id -> TinyAsrModelManager.PersonalityMode.entries.firstOrNull { it.id == id } }
+            ?: base.personalityMode
+
+        return base.copy(
+            personalityMode = resolvedMode,
+            personalityRuleEnding = remote.ruleEnding ?: base.personalityRuleEnding,
+            personalityRuleReplacements = remote.ruleReplacements ?: base.personalityRuleReplacements,
+            personalityAiPrompt = remote.aiPrompt?.takeIf { it.isNotBlank() } ?: base.personalityAiPrompt
+        )
+    }
+
+    fun buildDriveSyncStatusLabel(context: Context): String {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val syncedAt = prefs.getLong(PREF_DRIVE_RULES_SYNCED_AT_MS, 0L)
+        val hasJson = !prefs.getString(PREF_DRIVE_RULES_JSON, "").isNullOrBlank()
+        if (!hasJson || syncedAt <= 0L) {
+            return "未同期（タップで取得）"
+        }
+        val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+        return "同期済 (${fmt.format(Date(syncedAt))})"
+    }
+
+    private suspend fun resolveDiaryMediaFolderId(
+        app: Context,
+        direct: DriveDirectSession
+    ): String? {
+        val rootPair = DriveRootResolver.getRootFolder(app)
+        if (rootPair != null) {
+            val layout = runCatching {
+                DriveRootResolver.resolveLayoutCached(
+                    context = app,
+                    accessToken = direct.accessToken,
+                    rootFolderId = rootPair.first,
+                    rootFolderName = rootPair.second
+                )
+            }.getOrNull()
+            layout?.diaryMediaFolderId?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return direct.folderIds[VaultMediaCategory.DIARY]?.takeIf { it.isNotBlank() }
+    }
+
+    private fun loadCachedDriveConfig(context: Context): DriveRuleConfig? {
+        cachedDriveConfig?.let { return it }
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(PREF_DRIVE_RULES_JSON, "").orEmpty()
+        if (raw.isBlank()) return null
+        val modMs = prefs.getLong(PREF_DRIVE_RULES_MODIFIED_MS, 0L)
+        return parseDriveRuleJson(raw, modMs)?.also { cachedDriveConfig = it }
+    }
+
+    private fun parseDriveRuleJson(rawJson: String, modifiedTimeMs: Long): DriveRuleConfig? {
+        return runCatching {
+            val obj = JSONObject(rawJson)
+            val ruleEnding = if (obj.has("ruleEnding") && !obj.isNull("ruleEnding")) {
+                obj.optString("ruleEnding")
+            } else {
+                null
+            }
+            val ruleReplacements: String? = when {
+                !obj.has("ruleReplacements") || obj.isNull("ruleReplacements") -> null
+                obj.optJSONArray("ruleReplacements") != null -> {
+                    val arr = obj.getJSONArray("ruleReplacements")
+                    val parts = ArrayList<String>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val entry = arr.opt(i)
+                        when (entry) {
+                            is JSONObject -> {
+                                val from = entry.optString("from").trim()
+                                val to = entry.optString("to").trim()
+                                if (from.isNotEmpty() && to.isNotEmpty()) {
+                                    parts.add("$from→$to")
+                                }
+                            }
+                            is String -> {
+                                if (entry.isNotBlank()) parts.add(entry.trim())
+                            }
+                        }
+                    }
+                    parts.joinToString(", ")
+                }
+                else -> obj.optString("ruleReplacements")
+            }
+            val aiPrompt = if (obj.has("aiPrompt") && !obj.isNull("aiPrompt")) {
+                obj.optString("aiPrompt").trim()
+            } else {
+                null
+            }
+            val preferredMode = if (obj.has("preferredMode") && !obj.isNull("preferredMode")) {
+                obj.optString("preferredMode").trim()
+            } else {
+                null
+            }
+            DriveRuleConfig(
+                ruleEnding = ruleEnding,
+                ruleReplacements = ruleReplacements,
+                aiPrompt = aiPrompt,
+                preferredMode = preferredMode,
+                modifiedTimeMs = modifiedTimeMs
+            )
+        }.onFailure {
+            Log.w(TAG, "Failed to parse $DRIVE_RULES_FILENAME", it)
+        }.getOrNull()
+    }
 
     /**
      * 完全オフライン・0ms の軽量ルール変換。
@@ -109,7 +347,8 @@ internal object TinyAsrPersonalityStylist {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return@withContext Triple("", "空テキスト", null)
 
-        val stylePrompt = settings.personalityAiPrompt.trim().ifEmpty {
+        val effective = resolveEffectiveSettings(context, settings)
+        val stylePrompt = effective.personalityAiPrompt.trim().ifEmpty {
             TinyAsrModelManager.DEFAULT_PERSONALITY_AI_PROMPT
         }
         val systemPrompt = buildString {
@@ -119,14 +358,14 @@ internal object TinyAsrPersonalityStylist {
             append("スタイル指示: ").append(stylePrompt)
         }
 
-        val providersToTry: List<String> = when (settings.personalityAiProvider) {
+        val providersToTry: List<String> = when (effective.personalityAiProvider) {
             TinyAsrModelManager.AiRewriteProvider.OPENROUTER_FIRST -> listOf("OPENROUTER", "GEMINI")
             TinyAsrModelManager.AiRewriteProvider.GEMINI_FIRST -> listOf("GEMINI", "OPENROUTER")
             TinyAsrModelManager.AiRewriteProvider.OPENROUTER_ONLY -> listOf("OPENROUTER")
             TinyAsrModelManager.AiRewriteProvider.GEMINI_ONLY -> listOf("GEMINI")
         }
 
-        val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var lastError: String? = null
 
         for (provider in providersToTry) {
@@ -151,9 +390,9 @@ internal object TinyAsrPersonalityStylist {
                         lastError = "OpenRouter API キー未設定"
                     }
                 } else if (provider == "GEMINI") {
-                    val geminiKey = settings.geminiApiKey.trim()
+                    val geminiKey = effective.geminiApiKey.trim()
                     if (geminiKey.isNotEmpty()) {
-                        val modelName = settings.geminiStyleModel.trim()
+                        val modelName = effective.geminiStyleModel.trim()
                             .removePrefix("models/")
                             .ifBlank { TinyAsrModelManager.DEFAULT_GEMINI_STYLE_MODEL }
                         val out = callGemini(
@@ -211,10 +450,16 @@ internal object TinyAsrPersonalityStylist {
         rawText: String,
         settings: TinyAsrModelManager.Settings
     ): ComparisonResult {
+        if (settings.useDrivePersonalityRules) {
+            withTimeoutOrNull(2_500L) {
+                syncFromDriveIfNeeded(context, force = false)
+            }
+        }
+        val effective = resolveEffectiveSettings(context, settings)
         val cleanRaw = rawText.trim()
-        val ruleStyled = applyRuleStyle(cleanRaw, settings)
+        val ruleStyled = applyRuleStyle(cleanRaw, effective)
         val t0 = SystemClock.elapsedRealtime()
-        val (aiStyled, providerLabel, aiErr) = applyAiRewrite(context, cleanRaw, settings)
+        val (aiStyled, providerLabel, aiErr) = applyAiRewrite(context, cleanRaw, effective)
         val elapsed = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
         return ComparisonResult(
             raw = cleanRaw,
@@ -239,13 +484,20 @@ internal object TinyAsrPersonalityStylist {
         if (cleanRaw.isEmpty()) return ""
         if (isQuickMenu && !settings.personalityApplyToQuickMenu) return cleanRaw
 
-        return when (settings.personalityMode) {
+        if (settings.useDrivePersonalityRules) {
+            withTimeoutOrNull(2_500L) {
+                syncFromDriveIfNeeded(context, force = false)
+            }
+        }
+        val effective = resolveEffectiveSettings(context, settings)
+
+        return when (effective.personalityMode) {
             TinyAsrModelManager.PersonalityMode.OFF -> cleanRaw
-            TinyAsrModelManager.PersonalityMode.RULE -> applyRuleStyle(cleanRaw, settings)
+            TinyAsrModelManager.PersonalityMode.RULE -> applyRuleStyle(cleanRaw, effective)
             TinyAsrModelManager.PersonalityMode.AI_REWRITE,
             TinyAsrModelManager.PersonalityMode.COMPARE -> {
-                val (aiOut, _, _) = applyAiRewrite(context, cleanRaw, settings)
-                if (!aiOut.isNullOrBlank()) aiOut else applyRuleStyle(cleanRaw, settings)
+                val (aiOut, _, _) = applyAiRewrite(context, cleanRaw, effective)
+                if (!aiOut.isNullOrBlank()) aiOut else applyRuleStyle(cleanRaw, effective)
             }
         }
     }

@@ -10259,6 +10259,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         setRemoteFocusTarget(REMOTE_FOCUS_INPUT_BOX)
         updateVoiceMicVisual()
 
+        // 録音中にバックグラウンドでドライブの口調指示書を最新同期（発話完了時の待ち時間ゼロ）
+        coroutineScope.launch(Dispatchers.IO) {
+            TinyAsrPersonalityStylist.syncFromDriveIfNeeded(this@ChatOverlayActivity, force = false)
+        }
+
         val session = VoiceInputSession(
             context = this,
             contextTitle = charName,
@@ -10294,7 +10299,11 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                         return
                     }
 
-                    val latestSettings = TinyAsrModelManager.loadSettings(this@ChatOverlayActivity)
+                    val baseSettings = TinyAsrModelManager.loadSettings(this@ChatOverlayActivity)
+                    val latestSettings = TinyAsrPersonalityStylist.resolveEffectiveSettings(
+                        this@ChatOverlayActivity,
+                        baseSettings
+                    )
                     when (latestSettings.personalityMode) {
                         TinyAsrModelManager.PersonalityMode.OFF -> {
                             isVoiceProcessing = false
