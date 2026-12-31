@@ -10282,26 +10282,68 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
                 override fun onFinalText(text: String) {
                     if (isFinishing || isDestroyed) return
                     isVoiceRecording = false
-                    isVoiceProcessing = false
                     activeVoiceSession = null
-                    chatInput.hint = defaultChatInputHint
-                    updateVoiceMicVisual()
 
                     if (text.isBlank()) {
+                        isVoiceProcessing = false
+                        chatInput.hint = defaultChatInputHint
+                        updateVoiceMicVisual()
                         if (voiceBaseInputText.isBlank()) {
                             updateInputBoxRemoteFocusVisual()
                         }
                         return
                     }
 
-                    val finalMerged = if (voiceBaseInputText.isBlank()) text else "$voiceBaseInputText$text"
-                    chatInput.setText(finalMerged)
-                    chatInput.setSelection(chatInput.text?.length ?: 0)
-                    setRemoteFocusTarget(REMOTE_FOCUS_INPUT_BOX)
-
-                    if (settings.chatAutoSend && finalMerged.isNotBlank()) {
-                        submitOutgoingUserMessage(finalMerged)
-                        chatInput.setText("")
+                    val latestSettings = TinyAsrModelManager.loadSettings(this@ChatOverlayActivity)
+                    when (latestSettings.personalityMode) {
+                        TinyAsrModelManager.PersonalityMode.OFF -> {
+                            isVoiceProcessing = false
+                            chatInput.hint = defaultChatInputHint
+                            updateVoiceMicVisual()
+                            applyFinalVoiceTextToChat(text, latestSettings)
+                        }
+                        TinyAsrModelManager.PersonalityMode.RULE -> {
+                            isVoiceProcessing = false
+                            chatInput.hint = defaultChatInputHint
+                            updateVoiceMicVisual()
+                            val styled = TinyAsrPersonalityStylist.applyRuleStyle(text, latestSettings)
+                            applyFinalVoiceTextToChat(styled, latestSettings)
+                        }
+                        TinyAsrModelManager.PersonalityMode.AI_REWRITE -> {
+                            isVoiceProcessing = true
+                            chatInput.hint = "AI が口調を整形中…"
+                            updateVoiceMicVisual()
+                            coroutineScope.launch(Dispatchers.Main) {
+                                val styled = TinyAsrPersonalityStylist.styleForDelivery(
+                                    context = this@ChatOverlayActivity,
+                                    rawText = text,
+                                    settings = latestSettings,
+                                    isQuickMenu = false
+                                )
+                                if (isFinishing || isDestroyed) return@launch
+                                isVoiceProcessing = false
+                                chatInput.hint = defaultChatInputHint
+                                updateVoiceMicVisual()
+                                applyFinalVoiceTextToChat(styled, latestSettings)
+                            }
+                        }
+                        TinyAsrModelManager.PersonalityMode.COMPARE -> {
+                            isVoiceProcessing = true
+                            chatInput.hint = "ルール版と AI 版を比較生成中…"
+                            updateVoiceMicVisual()
+                            coroutineScope.launch(Dispatchers.Main) {
+                                val cmp = TinyAsrPersonalityStylist.generateComparison(
+                                    context = this@ChatOverlayActivity,
+                                    rawText = text,
+                                    settings = latestSettings
+                                )
+                                if (isFinishing || isDestroyed) return@launch
+                                isVoiceProcessing = false
+                                chatInput.hint = defaultChatInputHint
+                                updateVoiceMicVisual()
+                                showVoicePersonalityCompareDialog(cmp, latestSettings)
+                            }
+                        }
                     }
                 }
 
@@ -10326,6 +10368,44 @@ class ChatOverlayActivity : androidx.appcompat.app.AppCompatActivity(), SharedPr
         )
         activeVoiceSession = session
         session.start()
+    }
+
+    private fun applyFinalVoiceTextToChat(
+        recognizedText: String,
+        settings: TinyAsrModelManager.Settings
+    ) {
+        val finalMerged = if (voiceBaseInputText.isBlank()) recognizedText else "$voiceBaseInputText$recognizedText"
+        chatInput.setText(finalMerged)
+        chatInput.setSelection(chatInput.text?.length ?: 0)
+        setRemoteFocusTarget(REMOTE_FOCUS_INPUT_BOX)
+
+        if (settings.chatAutoSend && finalMerged.isNotBlank()) {
+            submitOutgoingUserMessage(finalMerged)
+            chatInput.setText("")
+        }
+    }
+
+    private fun showVoicePersonalityCompareDialog(
+        cmp: TinyAsrPersonalityStylist.ComparisonResult,
+        settings: TinyAsrModelManager.Settings
+    ) {
+        val items = mutableListOf<Pair<String, String>>()
+        items.add("⚡ 軽量ルール (0ms)\n${cmp.ruleStyled}" to cmp.ruleStyled)
+        if (!cmp.aiStyled.isNullOrBlank()) {
+            items.add("✨ AI リライト (${cmp.aiProviderLabel} · ${cmp.aiElapsedMs}ms)\n${cmp.aiStyled}" to cmp.aiStyled)
+        } else {
+            items.add("✨ AI リライト（利用不可: ${cmp.aiError ?: "未設定"}）→ 原文を使用" to cmp.raw)
+        }
+        items.add("📝 原文そのまま\n${cmp.raw}" to cmp.raw)
+
+        ApplePopupAlertDialogBuilder(md3Context)
+            .setTitle("音声入力の見比べ選択")
+            .setItems(items.map { it.first }.toTypedArray()) { _, which ->
+                val chosen = items.getOrNull(which)?.second ?: cmp.raw
+                applyFinalVoiceTextToChat(chosen, settings)
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
     }
 
     private fun cancelActiveVoiceSession() {

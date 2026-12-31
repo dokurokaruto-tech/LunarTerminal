@@ -42,11 +42,19 @@ internal object TinyAsrModelManager {
     private const val KEY_CHAT_AUTO_SEND = "tinyasr_chat_auto_send"
     private const val KEY_CUSTOM_VOCAB = "tinyasr_custom_vocab"
     private const val KEY_QUICK_MENU_INSERT_MODE = "tinyasr_quick_menu_insert_mode"
+    private const val KEY_PERSONALITY_MODE = "tinyasr_personality_mode"
+    private const val KEY_PERSONALITY_APPLY_QUICK_MENU = "tinyasr_personality_apply_quick_menu"
+    private const val KEY_PERSONALITY_RULE_ENDING = "tinyasr_personality_rule_ending"
+    private const val KEY_PERSONALITY_RULE_REPLACEMENTS = "tinyasr_personality_rule_replacements"
+    private const val KEY_PERSONALITY_AI_PROMPT = "tinyasr_personality_ai_prompt"
 
     const val DEFAULT_SILENCE_TIMEOUT_SEC = 6
     const val DEFAULT_MAX_RECORD_SEC = 60
     const val DEFAULT_IDLE_UNLOAD_MIN = 3
     const val DEFAULT_BEAM_SIZE = 4
+    const val DEFAULT_PERSONALITY_RULE_ENDING = "♡"
+    const val DEFAULT_PERSONALITY_RULE_REPLACEMENTS = "だよ→なの, だね→だね♡, かな→かな？, ありがとう→ありがとう♡"
+    const val DEFAULT_PERSONALITY_AI_PROMPT = "意味や情報は変えず、自然で可愛らしい柔らかい口調に整えて、自然な位置にハート（♡）を1〜2個添えて。変換後の文章だけを出力すること。"
 
     enum class ModelKind {
         LANGUAGE,
@@ -69,6 +77,18 @@ internal object TinyAsrModelManager {
         companion object {
             fun fromId(id: String?): QuickMenuInsertMode =
                 entries.firstOrNull { it.id == id } ?: DIRECT_OR_CLIPBOARD
+        }
+    }
+
+    enum class PersonalityMode(val id: String, val label: String, val shortTag: String) {
+        OFF("off", "オフ（認識文そのまま）", ""),
+        RULE("rule", "軽量ルール（オフライン・0秒）", "ルール"),
+        AI_REWRITE("ai", "AI リライト（既存チャットAI）", "AI整形"),
+        COMPARE("compare", "両方見比べ（毎回選んで採用）", "見比べ");
+
+        companion object {
+            fun fromId(id: String?): PersonalityMode =
+                entries.firstOrNull { it.id == id } ?: OFF
         }
     }
 
@@ -95,7 +115,12 @@ internal object TinyAsrModelManager {
         val idleUnloadMinutes: Int = DEFAULT_IDLE_UNLOAD_MIN,
         val chatAutoSend: Boolean = false,
         val customVocabulary: String = "",
-        val quickMenuInsertMode: QuickMenuInsertMode = QuickMenuInsertMode.DIRECT_OR_CLIPBOARD
+        val quickMenuInsertMode: QuickMenuInsertMode = QuickMenuInsertMode.DIRECT_OR_CLIPBOARD,
+        val personalityMode: PersonalityMode = PersonalityMode.OFF,
+        val personalityApplyToQuickMenu: Boolean = false,
+        val personalityRuleEnding: String = DEFAULT_PERSONALITY_RULE_ENDING,
+        val personalityRuleReplacements: String = DEFAULT_PERSONALITY_RULE_REPLACEMENTS,
+        val personalityAiPrompt: String = DEFAULT_PERSONALITY_AI_PROMPT
     )
 
     val MODEL_VAD = ModelSpec(
@@ -212,7 +237,14 @@ internal object TinyAsrModelManager {
             customVocabulary = prefs.getString(KEY_CUSTOM_VOCAB, "").orEmpty(),
             quickMenuInsertMode = QuickMenuInsertMode.fromId(
                 prefs.getString(KEY_QUICK_MENU_INSERT_MODE, QuickMenuInsertMode.DIRECT_OR_CLIPBOARD.id)
-            )
+            ),
+            personalityMode = PersonalityMode.fromId(
+                prefs.getString(KEY_PERSONALITY_MODE, PersonalityMode.OFF.id)
+            ),
+            personalityApplyToQuickMenu = prefs.getBoolean(KEY_PERSONALITY_APPLY_QUICK_MENU, false),
+            personalityRuleEnding = prefs.getString(KEY_PERSONALITY_RULE_ENDING, DEFAULT_PERSONALITY_RULE_ENDING).orEmpty(),
+            personalityRuleReplacements = prefs.getString(KEY_PERSONALITY_RULE_REPLACEMENTS, DEFAULT_PERSONALITY_RULE_REPLACEMENTS).orEmpty(),
+            personalityAiPrompt = prefs.getString(KEY_PERSONALITY_AI_PROMPT, DEFAULT_PERSONALITY_AI_PROMPT).orEmpty()
         )
     }
 
@@ -229,6 +261,11 @@ internal object TinyAsrModelManager {
             .putBoolean(KEY_CHAT_AUTO_SEND, settings.chatAutoSend)
             .putString(KEY_CUSTOM_VOCAB, settings.customVocabulary.trim())
             .putString(KEY_QUICK_MENU_INSERT_MODE, settings.quickMenuInsertMode.id)
+            .putString(KEY_PERSONALITY_MODE, settings.personalityMode.id)
+            .putBoolean(KEY_PERSONALITY_APPLY_QUICK_MENU, settings.personalityApplyToQuickMenu)
+            .putString(KEY_PERSONALITY_RULE_ENDING, settings.personalityRuleEnding.trim())
+            .putString(KEY_PERSONALITY_RULE_REPLACEMENTS, settings.personalityRuleReplacements.trim())
+            .putString(KEY_PERSONALITY_AI_PROMPT, settings.personalityAiPrompt.trim())
             .apply()
     }
 
@@ -265,7 +302,9 @@ internal object TinyAsrModelManager {
         val active = activeLanguageSpec(context)
         val s = loadSettings(context)
         val mode = if (s.beamSize <= 1) "高速" else "高精度"
-        return "${active.langCode?.uppercase(Locale.US) ?: "JA"} · $mode"
+        val base = "${active.langCode?.uppercase(Locale.US) ?: "JA"} · $mode"
+        val pTag = s.personalityMode.shortTag
+        return if (pTag.isNotEmpty()) "$base · $pTag" else base
     }
 
     fun deleteModel(context: Context, spec: ModelSpec): Boolean {

@@ -180,8 +180,8 @@ internal object LunarTerminalUpdater {
     private const val NOTIF_CHANNEL_ID = "lunar_terminal_updates"
     private const val NOTIF_ID_READY = 9041
 
-    private const val POLL_INITIAL_WARMUP_MS = 90_000L
-    private const val POLL_INITIAL_INTERVAL_MS = 40_000L
+    private const val POLL_INITIAL_WARMUP_MS = 60_000L
+    private const val POLL_INITIAL_INTERVAL_MS = 30_000L
     private const val POLL_INTERVAL_MS = 5_000L
     private const val RELEASES_LATEST_WEB_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
 
@@ -1513,7 +1513,7 @@ internal object LunarTerminalUpdater {
 
             manualPollWakeup.set(false)
             while (System.currentTimeMillis() < deadlineMs) {
-                // ビルド序盤(最初の90秒)は40秒おき、以降は5秒おきに確認（手動ボタン押下時は即座に起床して問い合わせ）
+                // ビルド序盤(最初の60秒)は30秒おき、以降は5秒おきに確認（TinyASRキャッシュ有効時の高速ビルドに最適化）
                 val elapsedMs = System.currentTimeMillis() - pollStartedMs
                 val nextIntervalMs = if (elapsedMs < POLL_INITIAL_WARMUP_MS) {
                     POLL_INITIAL_INTERVAL_MS

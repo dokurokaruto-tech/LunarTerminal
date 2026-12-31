@@ -22,6 +22,11 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * ステータスバーのダブルタップクイックメニューから起動する、
@@ -49,6 +54,7 @@ internal class StatusBarVoiceInputOverlay(
         private const val POST_DISMISS_INSERT_DELAY_MS = 120L
     }
 
+    private val styleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var overlayView: View? = null
     private var activeSession: VoiceInputSession? = null
     private var forceClipboardOnFinish = false
@@ -288,15 +294,44 @@ internal class StatusBarVoiceInputOverlay(
                 override fun onFinalText(text: String) {
                     val copyOnlyRequested = forceClipboardOnFinish
                     activeSession = null
-                    dismissOverlayOnly()
                     if (text.isBlank()) {
+                        dismissOverlayOnly()
                         Toast.makeText(service.applicationContext, "音声が認識されませんでした", Toast.LENGTH_SHORT).show()
                         return
                     }
-                    // オーバーレイ破棄後に背後アプリへウィンドウフォーカスが戻るのを待ってから入力する
-                    mainHandler.postDelayed({
-                        deliverRecognizedText(text, forceClipboardOnly = copyOnlyRequested)
-                    }, POST_DISMISS_INSERT_DELAY_MS)
+                    val settings = TinyAsrModelManager.loadSettings(service)
+                    if (settings.personalityApplyToQuickMenu &&
+                        settings.personalityMode != TinyAsrModelManager.PersonalityMode.OFF
+                    ) {
+                        if (settings.personalityMode == TinyAsrModelManager.PersonalityMode.RULE) {
+                            val styled = TinyAsrPersonalityStylist.applyRuleStyle(text, settings)
+                            dismissOverlayOnly()
+                            mainHandler.postDelayed({
+                                deliverRecognizedText(styled, forceClipboardOnly = copyOnlyRequested)
+                            }, POST_DISMISS_INSERT_DELAY_MS)
+                        } else {
+                            statusLabel.text = "TinyASR · 口調を整形中…"
+                            styleScope.launch {
+                                val styled = withContext(Dispatchers.IO) {
+                                    TinyAsrPersonalityStylist.styleForDelivery(
+                                        context = service.applicationContext,
+                                        rawText = text,
+                                        settings = settings,
+                                        isQuickMenu = true
+                                    )
+                                }
+                                dismissOverlayOnly()
+                                mainHandler.postDelayed({
+                                    deliverRecognizedText(styled, forceClipboardOnly = copyOnlyRequested)
+                                }, POST_DISMISS_INSERT_DELAY_MS)
+                            }
+                        }
+                    } else {
+                        dismissOverlayOnly()
+                        mainHandler.postDelayed({
+                            deliverRecognizedText(text, forceClipboardOnly = copyOnlyRequested)
+                        }, POST_DISMISS_INSERT_DELAY_MS)
+                    }
                 }
 
                 override fun onError(message: String) {

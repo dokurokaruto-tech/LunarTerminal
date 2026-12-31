@@ -29,10 +29,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Telegram TinyASR 音声入力モデル管理＆設定 UI。
  * - 総合設定（AI・モデル）からは Full-Screen（fullScreen = true）
  * - AIキャラチャットからは Apple Music 風ポップアップ（fullScreen = false）
+ * - 口調・パーソナリティ整形（軽量ルール / AIリライト / 見比べモード）と並べて見比べテストを搭載
  */
 internal object TinyAsrSettingsUi {
 
     private const val REQ_CODE_TINYASR_MIC = 4109
+    private const val SAMPLE_COMPARE_TEXT = "今日はすごく楽しかったよ。また明日も一緒に話そうね。"
 
     private fun dp(context: Context, v: Int): Int =
         (v * context.resources.displayMetrics.density).toInt()
@@ -47,6 +49,7 @@ internal object TinyAsrSettingsUi {
         var activeCancelFlag: AtomicBoolean? = null
         var activeTestSession: VoiceInputSession? = null
         var isTestingMic = false
+        var lastRecognizedRawText = ""
 
         var draft = TinyAsrModelManager.loadSettings(context)
 
@@ -68,17 +71,27 @@ internal object TinyAsrSettingsUi {
         rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "音声認識モデル（Hugging Face から取得）", topMarginDp = 4))
         rootContainer.addView(modelCardsHost)
 
-        // 動作テストカード
-        rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "動作テスト"))
+        // 動作テスト＆見比べカード
+        rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "動作テスト・口調見比べ"))
         val testCard = AppleMusicSettingsUi.cardGroup(context).apply {
             setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12))
         }
         val testResultView = TextView(context).apply {
-            text = "モデル導入後、ここでそのまま音声認識の精度を試せます"
+            text = "モデル導入後、ここでそのまま音声認識や「ルール vs AIリライト」の見比べを試せます"
             textSize = 13.5f
             setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
             setPadding(0, 0, 0, dp(context, 10))
         }
+
+        lateinit var personalityModeRow: LinearLayout
+        lateinit var ruleReplInput: android.widget.EditText
+        lateinit var aiPromptInput: android.widget.EditText
+
+        fun currentDraftWithEdits(): TinyAsrModelManager.Settings = draft.copy(
+            personalityRuleReplacements = ruleReplInput.text?.toString().orEmpty().trim(),
+            personalityAiPrompt = aiPromptInput.text?.toString().orEmpty().trim()
+        )
+
         lateinit var testBtn: TextView
         testBtn = AppleMusicSettingsUi.secondaryButton(context, "🎙 マイクで認識テストを開始") {
             if (isTestingMic) {
@@ -104,7 +117,9 @@ internal object TinyAsrSettingsUi {
                 Toast.makeText(context, "先に日本語モデル（または英語モデル）をダウンロードしてください。", Toast.LENGTH_SHORT).show()
                 return@secondaryButton
             }
-            TinyAsrModelManager.saveSettings(context, draft)
+            val latest = currentDraftWithEdits()
+            draft = latest
+            TinyAsrModelManager.saveSettings(context, latest)
             isTestingMic = true
             testBtn.text = "■ 録音を停止して確定"
             testResultView.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
@@ -130,10 +145,16 @@ internal object TinyAsrSettingsUi {
                         isTestingMic = false
                         activeTestSession = null
                         testBtn.text = "🎙 マイクで認識テストを開始"
-                        testResultView.text = if (text.isNotBlank()) {
-                            "認識結果: $text"
+                        if (text.isNotBlank()) {
+                            lastRecognizedRawText = text
+                            val styledPreview = if (latest.personalityMode == TinyAsrModelManager.PersonalityMode.RULE) {
+                                "\nルール整形: ${TinyAsrPersonalityStylist.applyRuleStyle(text, latest)}"
+                            } else {
+                                ""
+                            }
+                            testResultView.text = "認識結果: $text$styledPreview"
                         } else {
-                            "（音声が認識されませんでした）"
+                            testResultView.text = "（音声が認識されませんでした）"
                         }
                     }
 
@@ -153,9 +174,129 @@ internal object TinyAsrSettingsUi {
             activeTestSession = session
             session.start()
         }
+
+        val compareBtn = AppleMusicSettingsUi.secondaryButton(context, "⚖️ ルール vs AI リライトを見比べテスト") {
+            val latest = currentDraftWithEdits()
+            draft = latest
+            val sourceText = lastRecognizedRawText.ifBlank { SAMPLE_COMPARE_TEXT }
+            testResultView.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            testResultView.text = "軽量ルール版と AI リライト版を生成して比較中…"
+
+            scope.launch {
+                val res = TinyAsrPersonalityStylist.generateComparison(context, sourceText, latest)
+                val aiBlock = if (!res.aiStyled.isNullOrBlank()) {
+                    "✨ AIリライト (${res.aiProviderLabel} · ${res.aiElapsedMs}ms):\n${res.aiStyled}"
+                } else {
+                    "✨ AIリライト: 利用不可 (${res.aiError ?: "未設定"})"
+                }
+                testResultView.setTextColor(AppleMusicSettingsUi.COLOR_TEXT_PRIMARY)
+                testResultView.text = "📝 原文: ${res.raw}\n\n⚡ 軽量ルール (0ms):\n${res.ruleStyled}\n\n$aiBlock"
+
+                val choices = mutableListOf<Pair<String, TinyAsrModelManager.PersonalityMode>>().apply {
+                    add("⚡ 軽量ルールを採用する（オフライン・0ms）" to TinyAsrModelManager.PersonalityMode.RULE)
+                    if (!res.aiStyled.isNullOrBlank()) {
+                        add("✨ AI リライトを採用する（${res.aiProviderLabel}）" to TinyAsrModelManager.PersonalityMode.AI_REWRITE)
+                    }
+                    add("⚖️ 毎回見比べて選ぶモードにする" to TinyAsrModelManager.PersonalityMode.COMPARE)
+                    add("📝 整形オフ（原文そのまま）にする" to TinyAsrModelManager.PersonalityMode.OFF)
+                }
+                AppleMusicSettingsUi.showChoicePopup(
+                    context = context,
+                    title = "見比べ結果から方式を選択",
+                    options = choices.map { it.first }.toTypedArray(),
+                    selectedIndex = choices.indexOfFirst { it.second == draft.personalityMode }.coerceAtLeast(0)
+                ) { idx ->
+                    val chosen = choices[idx].second
+                    draft = currentDraftWithEdits().copy(personalityMode = chosen)
+                    TinyAsrModelManager.saveSettings(context, draft)
+                    updateTrailingText(personalityModeRow, chosen.label)
+                    Toast.makeText(context, "口調整形を「${chosen.label}」に切り替えました", Toast.LENGTH_SHORT).show()
+                    onUpdated()
+                }
+            }
+        }
+        val cmpLp = (compareBtn.layoutParams as? LinearLayout.LayoutParams) ?: LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        cmpLp.topMargin = dp(context, 8)
+        compareBtn.layoutParams = cmpLp
+
         testCard.addView(testResultView)
         testCard.addView(testBtn)
+        testCard.addView(compareBtn)
         rootContainer.addView(testCard)
+
+        // 口調・パーソナリティ整形（ハイブリッド）
+        rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "口調・パーソナリティ整形（ハイブリッド）"))
+        val personalityGroup = AppleMusicSettingsUi.cardGroup(context)
+
+        personalityModeRow = AppleMusicSettingsUi.actionRow(
+            context = context,
+            title = "口調・絵文字の整形方式",
+            subtitle = "オフライン軽量ルール・AIリライト・毎回見比べを自由に切り替え",
+            trailingValue = draft.personalityMode.label
+        ) {
+            val modes = TinyAsrModelManager.PersonalityMode.entries
+            val labels = modes.map { it.label }.toTypedArray()
+            val curIdx = modes.indexOf(draft.personalityMode).coerceAtLeast(0)
+            AppleMusicSettingsUi.showChoicePopup(context, "口調・絵文字の整形方式", labels, curIdx) { idx ->
+                draft = draft.copy(personalityMode = modes[idx])
+                updateTrailingText(personalityModeRow, draft.personalityMode.label)
+            }
+        }
+        AppleMusicSettingsUi.addCardRow(context, personalityGroup, personalityModeRow, showDivider = true)
+
+        val (quickMenuStyleRow, _) = AppleMusicSettingsUi.toggleRow(
+            context = context,
+            title = "クイックメニュー（他アプリ入力）にも適用",
+            subtitle = "オフ推奨：AIキャラチャットだけ口調整形し、他アプリへは素の文章を入力",
+            initialChecked = draft.personalityApplyToQuickMenu
+        ) { checked ->
+            draft = draft.copy(personalityApplyToQuickMenu = checked)
+        }
+        AppleMusicSettingsUi.addCardRow(context, personalityGroup, quickMenuStyleRow, showDivider = true)
+
+        lateinit var endingEmojiRow: LinearLayout
+        endingEmojiRow = AppleMusicSettingsUi.actionRow(
+            context = context,
+            title = "軽量ルール：文末の絵文字・ハート",
+            subtitle = "オフライン変換時に文末へ自動付与する記号",
+            trailingValue = draft.personalityRuleEnding.ifBlank { "なし" }
+        ) {
+            val options = arrayOf("♡", "💕", "❤️", "✨", "♪", "なし")
+            val curIdx = options.indexOf(draft.personalityRuleEnding.ifBlank { "なし" }).coerceAtLeast(0)
+            AppleMusicSettingsUi.showChoicePopup(context, "文末の絵文字・ハート", options, curIdx) { idx ->
+                draft = draft.copy(personalityRuleEnding = options[idx])
+                updateTrailingText(endingEmojiRow, draft.personalityRuleEnding)
+            }
+        }
+        AppleMusicSettingsUi.addCardRow(context, personalityGroup, endingEmojiRow, showDivider = false)
+        rootContainer.addView(personalityGroup)
+
+        rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "軽量ルール：語尾変換（前→後、カンマ区切り）", topMarginDp = 12))
+        ruleReplInput = AppleMusicSettingsUi.inputField(
+            context = context,
+            hint = "例: だよ→なの, だね→だね♡, かな→かな？",
+            initialText = draft.personalityRuleReplacements,
+            singleLine = false,
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        ).apply {
+            minLines = 2
+        }
+        rootContainer.addView(ruleReplInput)
+
+        rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "AI リライト用スタイル指示（既存チャットAI流用）", topMarginDp = 12))
+        aiPromptInput = AppleMusicSettingsUi.inputField(
+            context = context,
+            hint = "例: 意味は変えず可愛い口調にして、自然な位置に♡を1〜2個添えて",
+            initialText = draft.personalityAiPrompt,
+            singleLine = false,
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        ).apply {
+            minLines = 2
+        }
+        rootContainer.addView(aiPromptInput)
 
         // 認識・挙動設定
         rootContainer.addView(AppleMusicSettingsUi.sectionHeader(context, "認識・動作設定"))
@@ -315,7 +456,9 @@ internal object TinyAsrSettingsUi {
         )
 
         val saveAction: (Dialog) -> Unit = {
-            draft = draft.copy(customVocabulary = vocabInput.text?.toString().orEmpty().trim())
+            draft = currentDraftWithEdits().copy(
+                customVocabulary = vocabInput.text?.toString().orEmpty().trim()
+            )
             TinyAsrModelManager.saveSettings(context, draft)
             Toast.makeText(context, "TinyASR 音声入力設定を保存しました", Toast.LENGTH_SHORT).show()
             onUpdated()
@@ -335,7 +478,7 @@ internal object TinyAsrSettingsUi {
             AppleMusicSettingsUi.showPopup(
                 context = context,
                 title = "音声入力設定（TinyASR）",
-                subtitle = "オフライン高精度・API不要",
+                subtitle = "オフライン高精度・ハイブリッド口調整形",
                 contentView = rootContainer,
                 positiveLabel = "保存",
                 negativeLabel = "閉じる",
