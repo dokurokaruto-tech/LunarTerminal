@@ -173,10 +173,10 @@ object DriveGeneratedLibraryClient {
         }
     }
 
-    private fun trashDateMetadataFolder(accessToken: String, date: String) {
+    private suspend fun trashDateMetadataFolder(accessToken: String, date: String) {
         val metaRootId = metadataRootIdCache?.takeIf { it.isNotBlank() } ?: return
-        val safeMetaRoot = metaRootId.trim().replace("'", "\'")
-        val safeDate = date.trim().replace("'", "\'")
+        val safeMetaRoot = metaRootId.trim().replace("'", "\\'")
+        val safeDate = date.trim().replace("'", "\\'")
         val folderQuery = URLEncoder.encode(
             "'$safeMetaRoot' in parents and trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '$safeDate'",
             "UTF-8"
