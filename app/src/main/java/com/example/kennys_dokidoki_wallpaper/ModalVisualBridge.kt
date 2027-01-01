@@ -283,10 +283,13 @@ class ModalVisualBridge private constructor(
             } else {
                 settings.gpuTier.apiValue
             }
-            val effectiveMaxParallel = if (settings.isColabBackend) {
-                cachedColab?.maxParallel ?: if (effectiveGpuLabel.contains("L4", true)) 2 else 4
+            val smartPlan = computeSmartParallelPlan(settings, cachedColab)
+            val smartAutoEnabled = isSmartAutoParallelEnabled()
+            val effectiveMaxParallel = smartPlan.maxSafe
+            val effectiveParallelNow = if (smartAutoEnabled) {
+                smartPlan.recommended
             } else {
-                settings.gpuTier.maxSafeParallel
+                settings.parallelBatchSize.coerceIn(1, smartPlan.maxSafe)
             }
 
             JSONObject().apply {
@@ -310,6 +313,12 @@ class ModalVisualBridge private constructor(
                 put("gpuTier", effectiveGpuLabel)
                 put("gpuTierLabel", if (settings.isColabBackend) "Colab $effectiveGpuLabel" else settings.gpuTier.displayLabel)
                 put("gpuMaxSafeParallel", effectiveMaxParallel)
+                put("smartAutoParallel", smartAutoEnabled)
+                put("smartRecommendedParallel", smartPlan.recommended)
+                put("smartEffectiveParallel", effectiveParallelNow)
+                put("smartVramGb", smartPlan.vramGb)
+                put("smartGenWidth", smartPlan.width)
+                put("smartGenHeight", smartPlan.height)
                 put("gpuUsdPerSec", if (settings.isColabBackend) 0.0 else settings.gpuTier.usdPerSec)
                 put("gpuHourlyHint", if (settings.isColabBackend) "Google AI Pro CU" else settings.gpuTier.hourlyHint)
                 put("colab", JSONObject().apply {
@@ -489,6 +498,120 @@ class ModalVisualBridge private constructor(
                     }
                 }
             }
+        }
+    }
+
+    private data class SmartParallelPlan(
+        val maxSafe: Int,
+        val recommended: Int,
+        val vramGb: Double,
+        val width: Int,
+        val height: Int,
+        val megapixels: Double
+    )
+
+    @JavascriptInterface
+    fun isSmartAutoParallelEnabled(): Boolean {
+        val prefs = appContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        return prefs.getBoolean("modal_smart_auto_parallel", true)
+    }
+
+    @JavascriptInterface
+    fun setSmartAutoParallel(enabled: Boolean): Boolean {
+        return try {
+            appContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("modal_smart_auto_parallel", enabled)
+                .apply()
+            onNotifyModal("smart_parallel_changed")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "setSmartAutoParallel failed", e)
+            false
+        }
+    }
+
+    private fun inferGpuVramGb(
+        settings: ModalImageGenSettings,
+        cachedColab: ColabEndpointInfo?
+    ): Double {
+        if (settings.isColabBackend) {
+            if (cachedColab != null && ColabBridgePolicy.isEndpointLive(cachedColab) && cachedColab.vramGb > 0.0) {
+                return cachedColab.vramGb
+            }
+            val label = settings.colabGpuLabel.ifBlank { settings.colabPreferredGpu }.uppercase()
+            return when {
+                label.contains("80") -> 80.0
+                label.contains("A100") -> 40.0
+                label.contains("L4") -> 24.0
+                label.contains("T4") -> 16.0
+                else -> 40.0
+            }
+        }
+        return when (settings.gpuTier) {
+            ModalGpuTier.B300 -> 288.0
+            ModalGpuTier.B200 -> 192.0
+            ModalGpuTier.H100 -> 80.0
+            ModalGpuTier.L40S -> 48.0
+            ModalGpuTier.L4 -> 24.0
+            else -> 40.0
+        }
+    }
+
+    private fun computeSmartParallelPlan(
+        settings: ModalImageGenSettings,
+        cachedColab: ColabEndpointInfo? = ModalImageGenStore.loadCachedColabEndpoint(appContext)
+    ): SmartParallelPlan {
+        val prefs = appContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val gen = BuilderGenSettingPolicy.sanitize(
+            BuilderGenSettingPolicy.Settings(
+                width = prefs.getInt("gen_width", BuilderGenSettingPolicy.DEFAULT_WIDTH),
+                height = prefs.getInt("gen_height", BuilderGenSettingPolicy.DEFAULT_HEIGHT),
+                steps = prefs.getInt("gen_steps", BuilderGenSettingPolicy.DEFAULT_STEPS),
+                batch = 1,
+                sampler = prefs.getString("gen_sampler", BuilderGenSettingPolicy.DEFAULT_SAMPLER)
+                    ?: BuilderGenSettingPolicy.DEFAULT_SAMPLER
+            )
+        )
+        val vramGb = inferGpuVramGb(settings, cachedColab)
+        val megapixels = (gen.width.toDouble() * gen.height.toDouble()) / 1_000_000.0
+        // 1080x1920 = 2.0736 MP を基準(1.0)として解像度面積比で1枚あたりVRAM負荷を動的にスケーリング
+        val mpFactor = (megapixels / 2.0736).coerceIn(0.28, 2.5)
+        val hardwareCeiling = when {
+            vramGb >= 70.0 -> 16
+            vramGb >= 36.0 -> 8
+            vramGb >= 20.0 -> 4
+            else -> 2
+        }
+        val usableVram = (vramGb - 11.5).coerceAtLeast(2.0)
+        val perImageVram = 4.8 * mpFactor
+        val rawMax = (usableVram / perImageVram).toInt().coerceIn(1, hardwareCeiling)
+        val maxSafe = when {
+            rawMax >= 16 -> 16
+            rawMax >= 8 -> 8
+            rawMax >= 4 -> 4
+            rawMax >= 2 -> 2
+            else -> 1
+        }
+        return SmartParallelPlan(
+            maxSafe = maxSafe,
+            recommended = maxSafe,
+            vramGb = vramGb,
+            width = gen.width,
+            height = gen.height,
+            megapixels = megapixels
+        )
+    }
+
+    private fun resolveEffectiveBatchSize(
+        settings: ModalImageGenSettings,
+        cachedColab: ColabEndpointInfo? = ModalImageGenStore.loadCachedColabEndpoint(appContext)
+    ): Int {
+        val plan = computeSmartParallelPlan(settings, cachedColab)
+        return if (isSmartAutoParallelEnabled()) {
+            plan.recommended
+        } else {
+            settings.parallelBatchSize.coerceIn(1, plan.maxSafe)
         }
     }
 
@@ -806,7 +929,12 @@ class ModalVisualBridge private constructor(
                 onNotifyModal("gpu_tier_unchanged")
                 return true
             }
-            val adjustedParallel = cur.parallelBatchSize.coerceAtMost(target.maxSafeParallel).coerceIn(1, 16)
+            val targetPlan = computeSmartParallelPlan(cur.copy(gpuTier = target), null)
+            val adjustedParallel = if (isSmartAutoParallelEnabled()) {
+                targetPlan.recommended
+            } else {
+                cur.parallelBatchSize.coerceAtMost(targetPlan.maxSafe).coerceIn(1, 16)
+            }
             ModalImageGenStore.save(
                 appContext,
                 cur.copy(
@@ -1206,7 +1334,7 @@ class ModalVisualBridge private constructor(
             return JSONObject().put("ok", false).put("reason", "no_cards").toString()
         }
 
-        val batchSize = settings.parallelBatchSize.coerceIn(1, 16)
+        val batchSize = resolveEffectiveBatchSize(settings)
         val baseSnapshot = buildCurrentBuilderSnapshot(batchSize)
         val (effectiveSnapshot, lockedRandomIds) = if (safeRepeats > 1) {
             lockLoraRandomCategoriesForRepeat(baseSnapshot)
@@ -1485,7 +1613,7 @@ class ModalVisualBridge private constructor(
         val startSettings = ModalImageGenStore.load(appContext)
         val backendShort = startSettings.activeBackendShortName
         val gpuLabel = startSettings.activeGpuLabel
-        val initParallel = startSettings.parallelBatchSize.coerceIn(1, 16)
+        val initParallel = resolveEffectiveBatchSize(startSettings)
         val (initBatches, initTotalImgs) = synchronized(queueLock) {
             totalAttemptsInBurst.coerceAtLeast(1) to totalQueuedInBurst.coerceAtLeast(initParallel)
         }
@@ -1688,7 +1816,7 @@ class ModalVisualBridge private constructor(
             return
         }
 
-        val chunkSize = modalSettings.parallelBatchSize.coerceIn(1, 16)
+        val chunkSize = resolveEffectiveBatchSize(modalSettings)
         val effectivePrepared = if (modalSettings.batchRandomMode == ModalBatchRandomMode.SAME_DRAW && preparedImages.isNotEmpty()) {
             // Apply SAME_DRAW per parallel chunk so each 4-image chunk draws 1 fresh combination at full parallel speed
             preparedImages.chunked(chunkSize).flatMap { chunk ->
