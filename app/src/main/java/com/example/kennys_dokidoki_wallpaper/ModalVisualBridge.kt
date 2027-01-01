@@ -328,6 +328,7 @@ class ModalVisualBridge private constructor(
                     put("statusMessage", colabStatusMessage)
                     put("hostStatus", cachedColab?.hostStatus.orEmpty())
                     put("hostMessage", cachedColab?.hostMessage.orEmpty())
+                    put("strictGpuRetry", isColabStrictGpuRetryEnabled())
                 })
                 put("selectedCheckpoint", settings.selectedCheckpoint)
                 put("selectedLoras", JSONArray().apply {
@@ -491,6 +492,21 @@ class ModalVisualBridge private constructor(
         }
     }
 
+    private fun isColabStrictGpuRetryEnabled(): Boolean {
+        return appContext.getSharedPreferences("modal_image_gen_prefs", Context.MODE_PRIVATE)
+            .getBoolean("colab_strict_gpu_retry", true)
+    }
+
+    @JavascriptInterface
+    fun setColabStrictGpuRetry(enabled: Boolean): Boolean {
+        appContext.getSharedPreferences("modal_image_gen_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("colab_strict_gpu_retry", enabled)
+            .apply()
+        onNotifyModal("colab_config_updated")
+        return true
+    }
+
     @JavascriptInterface
     fun setPendingColabAutoRepeat(repeatCount: Int) {
         pendingColabAutoRepeatCount = if (repeatCount > 0) repeatCount.coerceIn(1, 100) else 0
@@ -513,77 +529,134 @@ class ModalVisualBridge private constructor(
         val targetGpu = ColabBridgePolicy.normalizePreferredGpu(
             preferredGpu.ifBlank { ModalImageGenStore.load(appContext).colabPreferredGpu }
         )
+        val strictRetry = isColabStrictGpuRetryEnabled()
+        val maxAttempts = if (strictRetry) 5 else 1
+        val perAttemptTimeoutMs = 360_000L // 6 minutes per attempt (avoids 4-min false timeouts)
+
         colabPollJob = scope.launch {
             isColabStarting = true
-            colabStatusMessage = "親PCホストへ $targetGpu 起動指示を送信中…"
-            onNotifyModal("colab_start_requested")
-
-            val sentAtMs = System.currentTimeMillis()
-            val sendRes = ColabBridgeClient.sendControlCommand(
-                context = appContext,
-                action = "start",
-                preferredGpu = targetGpu
-            )
-            if (sendRes.isFailure) {
-                isColabStarting = false
-                pendingColabAutoRepeatCount = 0
-                val errMsg = sendRes.exceptionOrNull()?.message ?: "送信失敗"
-                colabStatusMessage = "起動指示エラー: $errMsg"
-                onNotifyModal("colab_start_failed")
-                if (showToast) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(appContext, "Colab 起動指示失敗: $errMsg", Toast.LENGTH_LONG).show()
-                    }
-                }
-                return@launch
-            }
-
-            if (showToast) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(appContext, "Colab ($targetGpu) の起動リクエストを送信しました", Toast.LENGTH_SHORT).show()
-                }
-            }
-
-            val deadlineMs = System.currentTimeMillis() + 240_000L
             var becameReady = false
-            var assignedGpuLabel = targetGpu
-            while (System.currentTimeMillis() < deadlineMs) {
-                delay(5_000L)
-                val pollRes = ColabBridgeClient.fetchEndpointFromDrive(appContext)
-                val info = pollRes.getOrNull()
-                if (info != null) {
-                    val isFresh = maxOf(info.updatedAtMs, info.startedAtMs) >= (sentAtMs - 10_000L)
-                    if (isFresh && ColabBridgePolicy.isEndpointLive(info)) {
-                        becameReady = true
-                        assignedGpuLabel = info.gpu.ifBlank { targetGpu }
-                        val isRequestedGpu = assignedGpuLabel.uppercase(Locale.US).contains(targetGpu.uppercase(Locale.US))
-                        colabStatusMessage = if (isRequestedGpu) {
-                            "GPU確保完了: Colab $assignedGpuLabel（接続OK）"
-                        } else {
-                            "GPU確保完了: Colab $assignedGpuLabel（希望 $targetGpu から切替）"
-                        }
-                        val probe = ModalImageGenClient.probe(appContext)
-                        lastProbe = probe
-                        lastProbeAtMs = System.currentTimeMillis()
-                        runCatching { ModalImageGenClient.fetchCatalog(appContext) }
-                        break
-                    } else if (isFresh && info.status.equals("error", ignoreCase = true)) {
-                        colabStatusMessage = "起動エラー: ${info.hostMessage.ifBlank { info.stopReason }}"
-                        break
-                    } else if (info.hostMessage.isNotBlank()) {
-                        colabStatusMessage = info.hostMessage
-                    } else {
-                        val elapsed = (System.currentTimeMillis() - sentAtMs) / 1000L
-                        colabStatusMessage = "Colab ($targetGpu) 起動待機中… (${elapsed}秒)"
-                    }
-                    onNotifyModal("colab_start_polling")
+            var finalErrorSet = false
+
+            for (attempt in 1..maxAttempts) {
+                val attemptTag = if (maxAttempts > 1 && attempt > 1) " ($attempt/${maxAttempts}回目)" else ""
+                colabStatusMessage = "親PCホストへ $targetGpu 起動指示を送信中…$attemptTag"
+                onNotifyModal(if (attempt == 1) "colab_start_requested" else "colab_start_polling")
+
+                val sentAtMs = System.currentTimeMillis()
+                val sendRes = ColabBridgeClient.sendControlCommand(
+                    context = appContext,
+                    action = "start",
+                    preferredGpu = targetGpu
+                )
+                if (sendRes.isFailure) {
+                    val errMsg = sendRes.exceptionOrNull()?.message ?: "送信失敗"
+                    colabStatusMessage = "起動指示エラー: $errMsg"
+                    finalErrorSet = true
+                    break
                 }
+
+                if (showToast && attempt == 1) {
+                    withContext(Dispatchers.Main) {
+                        val strictHint = if (strictRetry) "（別GPU時は自動再取得）" else ""
+                        Toast.makeText(
+                            appContext,
+                            "Colab ($targetGpu) の起動リクエストを送信しました$strictHint",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+
+                val deadlineMs = System.currentTimeMillis() + perAttemptTimeoutMs
+                var attemptGotWrongGpu = false
+                var wrongGpuLabel = ""
+                var attemptHadError = false
+
+                while (System.currentTimeMillis() < deadlineMs) {
+                    delay(5_000L)
+                    val pollRes = ColabBridgeClient.fetchEndpointFromDrive(appContext)
+                    val info = pollRes.getOrNull()
+                    if (info != null) {
+                        val isFresh = maxOf(info.updatedAtMs, info.startedAtMs) >= (sentAtMs - 10_000L)
+                        if (isFresh && ColabBridgePolicy.isEndpointLive(info)) {
+                            val assignedGpuLabel = info.gpu.ifBlank { targetGpu }
+                            val isRequestedGpu = assignedGpuLabel.uppercase(Locale.US)
+                                .contains(targetGpu.uppercase(Locale.US))
+                            if (!isRequestedGpu && strictRetry) {
+                                attemptGotWrongGpu = true
+                                wrongGpuLabel = assignedGpuLabel
+                                break
+                            }
+                            becameReady = true
+                            colabStatusMessage = if (isRequestedGpu) {
+                                "GPU確保完了: Colab $assignedGpuLabel（接続OK）"
+                            } else {
+                                "GPU確保完了: Colab $assignedGpuLabel（希望 $targetGpu から切替）"
+                            }
+                            val probe = ModalImageGenClient.probe(appContext)
+                            lastProbe = probe
+                            lastProbeAtMs = System.currentTimeMillis()
+                            runCatching { ModalImageGenClient.fetchCatalog(appContext) }
+                            break
+                        } else if (isFresh && info.status.equals("error", ignoreCase = true)) {
+                            colabStatusMessage = "起動エラー: ${info.hostMessage.ifBlank { info.stopReason }}"
+                            attemptHadError = true
+                            finalErrorSet = true
+                            break
+                        } else if (info.hostMessage.isNotBlank()) {
+                            colabStatusMessage = "${info.hostMessage}$attemptTag"
+                        } else {
+                            val elapsed = (System.currentTimeMillis() - sentAtMs) / 1000L
+                            colabStatusMessage = "Colab ($targetGpu) 起動待機中… (${elapsed}秒)$attemptTag"
+                        }
+                        onNotifyModal("colab_start_polling")
+                    }
+                }
+
+                if (becameReady || attemptHadError) {
+                    break
+                }
+
+                if (attemptGotWrongGpu) {
+                    // Immediately disconnect the unwanted GPU (T4/L4) so it stops consuming CU
+                    val retryMsg = if (attempt < maxAttempts) {
+                        "Colab $wrongGpuLabel を回避 → 即切断して $targetGpu を再取得 ($attempt/$maxAttempts)…"
+                    } else {
+                        "$targetGpu を ${maxAttempts}回試行しましたが確保できませんでした（$wrongGpuLabel は自動切断済）"
+                    }
+                    colabStatusMessage = retryMsg
+                    onNotifyModal("colab_start_polling")
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(appContext, retryMsg, Toast.LENGTH_LONG).show()
+                    }
+                    runCatching { ColabBridgeClient.shutdownColabSession(appContext, force = false) }
+                    // Wait until parent PC finishes stopping the unwanted runtime before retrying
+                    val stopWaitDeadline = System.currentTimeMillis() + 30_000L
+                    while (System.currentTimeMillis() < stopWaitDeadline) {
+                        delay(4_000L)
+                        val stopInfo = ColabBridgeClient.fetchEndpointFromDrive(appContext).getOrNull()
+                        if (stopInfo == null || !ColabBridgePolicy.isEndpointLive(stopInfo)) {
+                            break
+                        }
+                    }
+                    if (attempt < maxAttempts) {
+                        // Brief cooldown before next start request so Colab doesn't throttle
+                        delay(10_000L)
+                        continue
+                    } else {
+                        finalErrorSet = true
+                        break
+                    }
+                }
+
+                // Timed out waiting for this attempt
+                break
             }
 
             isColabStarting = false
             if (!becameReady) {
                 pendingColabAutoRepeatCount = 0
-                if (!colabStatusMessage.startsWith("起動エラー")) {
+                if (!finalErrorSet && !colabStatusMessage.startsWith("起動エラー")) {
                     colabStatusMessage = "起動待ちタイムアウト（親PCホストまたはColabを確認してください）"
                 }
             }
