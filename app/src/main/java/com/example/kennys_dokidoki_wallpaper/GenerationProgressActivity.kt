@@ -19,6 +19,7 @@ import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -35,6 +36,7 @@ class GenerationProgressActivity : AppCompatActivity() {
     private lateinit var tvBatchCount: TextView
     private lateinit var llControls: View
     private lateinit var gestureDetector: GestureDetector
+    private var isReceiverRegistered: Boolean = false
 
     companion object {
         const val ACTION_STOP = "com.example.ACTION_STOP_GEN"
@@ -60,6 +62,12 @@ class GenerationProgressActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!GenerationProgressManager.state.value.isGenerating &&
+            !GenerationAgentClient.hasPendingJob(this)
+        ) {
+            finishPipTask()
+            return
+        }
         isPipActive = true
         setContentView(R.layout.activity_generation_progress)
 
@@ -80,6 +88,7 @@ class GenerationProgressActivity : AppCompatActivity() {
                 addAction(ACTION_MAXIMIZE)
                 addAction(ACTION_RESTORE_PIP)
             }, RECEIVER_NOT_EXPORTED)
+            isReceiverRegistered = true
         }
         
         // 開始したらすぐにPiPに入るわよ！
@@ -134,7 +143,17 @@ class GenerationProgressActivity : AppCompatActivity() {
             putExtra(GenerationPipExpandPolicy.EXTRA_ALLOW_EMPTY_FOLDER, true)
         }
         startActivities(arrayOf(main, picker))
-        finish()
+        finishPipTask()
+    }
+
+    private fun finishPipTask() {
+        isPipActive = false
+        if (isFinishing || isDestroyed) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            finishAndRemoveTask()
+        } else {
+            finish()
+        }
     }
 
     private fun setupGestures() {
@@ -189,9 +208,9 @@ class GenerationProgressActivity : AppCompatActivity() {
         lifecycleScope.launch {
             GenerationProgressManager.state.collectLatest { state ->
                 if (!state.isGenerating) {
-                    // 生成が終わったらこの画面も閉じるわ！
-                    // PiPモード中でも関係なく、お仕事終了よ♪
-                    finish()
+                    // 生成が終わったらタスクごと完全に破棄する（再起動後に履歴へ亡霊タブが残るのを防ぐ）
+                    finishPipTask()
+                    return@collectLatest
                 }
                 ivProgress.setImageBitmap(state.currentImage)
                 pbGeneration.progress = (state.progress * 100).toInt()
@@ -259,6 +278,11 @@ class GenerationProgressActivity : AppCompatActivity() {
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (!isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED) {
+            // PiPウィンドウを×やスワイプで閉じた場合はバックグラウンドにタスクを残さず完全破棄する
+            finishPipTask()
+            return
+        }
         if (isInPictureInPictureMode) {
             llControls.visibility = View.GONE // PiP中はRemoteActionを使うわ
             pbGeneration.visibility = View.GONE
@@ -272,6 +296,9 @@ class GenerationProgressActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         isPipActive = false
-        unregisterReceiver(receiver)
+        if (isReceiverRegistered) {
+            isReceiverRegistered = false
+            runCatching { unregisterReceiver(receiver) }
+        }
     }
 }

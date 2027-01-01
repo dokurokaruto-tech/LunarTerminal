@@ -188,6 +188,10 @@
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
             android:supportsPictureInPicture="true"
             android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:autoRemoveFromRecents="true"
+            android:persistableMode="persistNever"
             android:exported="false"
             android:theme="@style/Theme.AppCompat.NoActionBar" />
 
@@ -197,6 +201,8 @@
             android:exported="false"
             android:taskAffinity=""
             android:excludeFromRecents="true"
+            android:autoRemoveFromRecents="true"
+            android:persistableMode="persistNever"
             android:launchMode="singleInstance"
             android:windowSoftInputMode="stateHidden|adjustResize" />
 
@@ -211,6 +217,8 @@
             android:taskAffinity=""
             android:launchMode="singleInstance"
             android:excludeFromRecents="true"
+            android:autoRemoveFromRecents="true"
+            android:persistableMode="persistNever"
             android:exported="false" />
 
         <activity
@@ -220,6 +228,8 @@
             android:launchMode="singleInstance"
             android:showWhenLocked="true"
             android:excludeFromRecents="true"
+            android:autoRemoveFromRecents="true"
+            android:persistableMode="persistNever"
             android:exported="false" />
 
         <activity

@@ -234,6 +234,9 @@ class ModalVisualBridge private constructor(
     private var pendingColabHdRegen: PendingColabHdRegen? = null
 
     @Volatile
+    private var lastColabDeadTunnelRecoveryMs: Long = 0L
+
+    @Volatile
     private var colabStatusMessage: String = ""
 
     private var colabPollJob: Job? = null
@@ -1896,6 +1899,7 @@ class ModalVisualBridge private constructor(
         var totalSaved = 0
         var skippedAcquireBatches = 0
         var lastError: String? = null
+        var autoRestartRecoveryMessage: String? = null
         var lastAppliedLiveFingerprint: String? = null
         val startSettings = ModalImageGenStore.load(appContext)
         val backendShort = startSettings.activeBackendShortName
@@ -2000,6 +2004,49 @@ class ModalVisualBridge private constructor(
                             onNotifyModal("gen_progress")
                             delay(1_200L)
                         }
+                    } else if (
+                        startSettings.isColabBackend &&
+                        isColabDeadTunnelError(errText) &&
+                        (System.currentTimeMillis() - lastColabDeadTunnelRecoveryMs) > 45_000L
+                    ) {
+                        // Colab がアイドル終了して trycloudflare.com トンネルが落ちていた場合（HTTP 530 / error 1033 等）は
+                        // 残りバッチを保持したまま自動再起動→完了後に自動再開する
+                        lastColabDeadTunnelRecoveryMs = System.currentTimeMillis()
+                        val remainingBatches = synchronized(queueLock) {
+                            val list = mutableListOf(next)
+                            while (burstQueue.isNotEmpty()) {
+                                list.add(burstQueue.removeFirst())
+                            }
+                            queuedBatchesCount = 0
+                            list
+                        }
+                        ModalImageGenStore.markGpuSleptNow(appContext)
+                        lastErrorText = ""
+                        lastErrorUploadedToDrive = false
+                        val prefGpu = startSettings.colabPreferredGpu.ifBlank { "A100" }
+                        if (next.lockToPrepared) {
+                            val allPrepared = remainingBatches.flatMap { it.preparedImages }
+                            val lead = allPrepared.firstOrNull()
+                            pendingColabAutoRepeatCount = 0
+                            pendingColabHdRegen = if (allPrepared.isNotEmpty()) {
+                                PendingColabHdRegen(
+                                    preparedItems = allPrepared,
+                                    targetWidth = lead?.width?.takeIf { it > 0 } ?: 1080,
+                                    targetHeight = lead?.height?.takeIf { it > 0 } ?: 1920,
+                                    targetSteps = lead?.steps?.takeIf { it > 0 } ?: 40
+                                )
+                            } else null
+                            autoRestartRecoveryMessage =
+                                "Colabが自動スリープ済みでした。再起動後に高画質再生成（${allPrepared.size}枚）を自動再開します"
+                        } else {
+                            pendingColabHdRegen = null
+                            pendingColabAutoRepeatCount = remainingBatches.size.coerceIn(1, 100)
+                            autoRestartRecoveryMessage =
+                                "Colabが自動スリープ済みでした。再起動後に生成（残り${remainingBatches.size}回）を自動再開します"
+                        }
+                        requestColabStartInternal(prefGpu, showToast = false)
+                        lastError = null
+                        break
                     } else {
                         // サーバー状態が未確定なエラー（タイムアウト・504・409等）は二重課金防止のため残りキューを安全停止
                         lastError = errText
@@ -2065,6 +2112,12 @@ class ModalVisualBridge private constructor(
                     appContext,
                     "$gpuLabel 混雑のため ${skippedAcquireBatches}/${finalAttempts}回スキップしました（課金なし）",
                     Toast.LENGTH_SHORT
+                ).show()
+            } else if (autoRestartRecoveryMessage != null) {
+                Toast.makeText(
+                    appContext,
+                    autoRestartRecoveryMessage,
+                    Toast.LENGTH_LONG
                 ).show()
             } else if (lastError != null) {
                 Toast.makeText(
@@ -2492,9 +2545,15 @@ class ModalVisualBridge private constructor(
             }
             isSafeAcquireSkip = (err is ModalGpuAcquireSkippedException)
             errMsg = if (err is ModalGpuAcquireSkippedException) err.detail else (err.message ?: err.javaClass.simpleName)
+            val isColabTunnelSleep = modalSettings.isColabBackend &&
+                isColabDeadTunnelError(errMsg) &&
+                (System.currentTimeMillis() - lastColabDeadTunnelRecoveryMs) > 45_000L
             if (isSafeAcquireSkip) {
                 // 混雑による正常スキップはエラーログに残さず（赤いエラー枠やDriveエラー保存を行わず）静かに次へ進む
                 Log.i(TAG, "Modal GPU acquire skipped due to congestion (attempt=$attemptIndex/$totalAttempts): $errMsg")
+            } else if (isColabTunnelSleep) {
+                // Colab アイドル終了後の死んだトンネル（HTTP 530 / error 1033 等）は自動再起動で復帰するためエラー枠を出さない
+                Log.i(TAG, "Colab tunnel appears offline (idle shutdown); delegating to auto-restart recovery: $errMsg")
             } else {
                 Log.e(TAG, "Modal parallel chunk failed (safeAcquireSkip=false)", err)
                 val detailedError = buildString {
@@ -2523,6 +2582,17 @@ class ModalVisualBridge private constructor(
         }
 
         return Triple(savedInChunk, errMsg, isSafeAcquireSkip)
+    }
+
+    private fun isColabDeadTunnelError(errText: String?): Boolean {
+        if (errText.isNullOrBlank()) return false
+        val lower = errText.lowercase(Locale.US)
+        return lower.contains("http 530") ||
+            lower.contains("error code: 1033") ||
+            lower.contains("argo tunnel") ||
+            (lower.contains("http 502") && lower.contains("cloudflare")) ||
+            lower.contains("unknownhostexception") ||
+            lower.contains("connectexception")
     }
 
     /**
