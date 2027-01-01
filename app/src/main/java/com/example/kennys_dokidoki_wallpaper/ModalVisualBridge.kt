@@ -34,6 +34,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
+import java.util.ConcurrentModificationException
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -115,7 +116,14 @@ class ModalVisualBridge private constructor(
         val snapshot: GeneratedImageTagBinding.Snapshot,
         val preparedImages: List<GeneratedImageTagBinding.PreparedImage>,
         val seeds: List<Long?>,
-        val lockToPrepared: Boolean = false
+        val lockToPrepared: Boolean = false,
+        val lockedLoraIds: Set<String> = emptySet()
+    )
+
+    private class LiveLoraLockState(
+        var fingerprint: String? = null,
+        var lockedSnapshot: GeneratedImageTagBinding.Snapshot? = null,
+        var lockedRandomIds: Set<String> = emptySet()
     )
 
     private data class PendingColabHdRegen(
@@ -1371,11 +1379,8 @@ class ModalVisualBridge private constructor(
             return JSONObject().put("ok", false).put("reason", "unconfigured").toString()
         }
 
-        val selected = PromptCardManager.promptCards.mapNotNull { card ->
-            val lv = PromptCardManager.selectionLevels[card.id] ?: 0
-            if (lv > 0) card to lv else null
-        }
-        if (selected.isEmpty() && PromptCardManager.randomEnabledCategories.isEmpty()) {
+
+        if (baseSnapshot.selected.isEmpty() && baseSnapshot.randomEnabledCategories.isEmpty()) {
             runOnUi {
                 Toast.makeText(
                     appContext,
@@ -1413,8 +1418,16 @@ class ModalVisualBridge private constructor(
                 } else {
                     rawPrepared
                 }
-                // Keep baseSnapshot as fallback snapshot so resolveLiveBatchIfChanged only re-rolls when the user edits cards mid-run
-                builtBatches.add(QueuedCloudBatch(baseSnapshot, preparedList, seedsList))
+                // Keep baseSnapshot as fallback snapshot so resolveLiveBatchIfChanged only re-rolls when the user edits cards mid-run,
+                // and carry lockedRandomIds so mid-run non-LoRA edits preserve the already-loaded LoRA without reloading.
+                builtBatches.add(
+                    QueuedCloudBatch(
+                        snapshot = baseSnapshot,
+                        preparedImages = preparedList,
+                        seeds = seedsList,
+                        lockedLoraIds = lockedRandomIds
+                    )
+                )
                 addedImagesTotal += preparedList.size
             }
         }
@@ -1712,17 +1725,19 @@ class ModalVisualBridge private constructor(
      * これによりポーズ・表情などの非LoRAカテゴリは毎回変化させつつ、GPU側でのLoRA再読み込み時間をゼロに保つ。
      */
     private fun lockLoraRandomCategoriesForRepeat(
-        snapshot: GeneratedImageTagBinding.Snapshot
+        snapshot: GeneratedImageTagBinding.Snapshot,
+        preferredLockedIds: Set<String> = emptySet()
     ): Pair<GeneratedImageTagBinding.Snapshot, Set<String>> {
         val lockedIds = linkedSetOf<String>()
         val pinnedSelected = mutableListOf<Pair<GeneratedImageTagBinding.FrozenCard, Int>>()
         val chosenIds = hashSetOf<String>()
 
         // 1. Roll individual-randomizer LoRA cards once so they stay consistent across all repeats
+        // (preserve already-pinned LoRA cards when the user edits unrelated cards mid-run)
         snapshot.selected.forEach { (card, lv) ->
             val hasLora = card.mainPrompt.contains("<lora:", ignoreCase = true)
             if (card.useIndividualRandomizer && hasLora) {
-                if (Random.nextInt(100) < card.randomizerProbability) {
+                if (card.id in preferredLockedIds || Random.nextInt(100) < card.randomizerProbability) {
                     pinnedSelected.add(card.copy(useIndividualRandomizer = false) to lv)
                     chosenIds.add(card.id)
                     lockedIds.add(card.id)
@@ -1749,7 +1764,10 @@ class ModalVisualBridge private constructor(
             val pool = basePool.filter { !it.useIndividualRandomizer || it.id in chosenIds }
                 .ifEmpty { basePool }
             if (pool.isNotEmpty()) {
-                val picked = pool[Random.nextInt(pool.size)]
+                val preferred = if (preferredLockedIds.isNotEmpty()) {
+                    pool.firstOrNull { it.id in preferredLockedIds }
+                } else null
+                val picked = preferred ?: pool[Random.nextInt(pool.size)]
                 if (!isExplicitLoraCategory && !picked.mainPrompt.contains("<lora:", ignoreCase = true)) {
                     remainingRandomCats.add(category)
                     return@forEach
@@ -1788,15 +1806,34 @@ class ModalVisualBridge private constructor(
             null
         }
         val baseNegative = prefs.getString("gen_base_negative", "") ?: ""
-        val selected = PromptCardManager.promptCards.mapNotNull { card ->
-            val lv = PromptCardManager.selectionLevels[card.id] ?: 0
+        var cardsCopy = emptyList<PromptCard>()
+        var levelsCopy = emptyMap<String, Int>()
+        var randomCatsCopy = emptySet<String>()
+        var includedCopy = emptySet<String>()
+        var colorsCopy = emptyMap<String, CardColorPolicy.ColorConfig>()
+        var weightsCopy = emptyMap<String, Float>()
+        for (attempt in 0 until 3) {
+            try {
+                cardsCopy = ArrayList(PromptCardManager.promptCards)
+                levelsCopy = HashMap(PromptCardManager.selectionLevels)
+                randomCatsCopy = HashSet(PromptCardManager.randomEnabledCategories)
+                includedCopy = HashSet(PromptCardManager.randomizerIncludedIds)
+                colorsCopy = HashMap(PromptCardManager.cardColorConfigs)
+                weightsCopy = HashMap(PromptCardManager.cardWeightOverrides)
+                break
+            } catch (_: ConcurrentModificationException) {
+                if (attempt == 2) Log.w(TAG, "PromptCardManager concurrent read retry exhausted")
+            }
+        }
+        val selected = cardsCopy.mapNotNull { card ->
+            val lv = levelsCopy[card.id] ?: 0
             if (lv > 0) card to lv else null
         }
         return GeneratedImageTagBinding.snapshotAtStart(
             selected = selected,
-            roster = PromptCardManager.promptCards.toList(),
-            randomEnabledCategories = PromptCardManager.randomEnabledCategories.toSet(),
-            randomizerIncludedIds = PromptCardManager.randomizerIncludedIds.toSet(),
+            roster = cardsCopy,
+            randomEnabledCategories = randomCatsCopy,
+            randomizerIncludedIds = includedCopy,
             width = gen.width,
             height = gen.height,
             steps = gen.steps,
@@ -1805,8 +1842,8 @@ class ModalVisualBridge private constructor(
             cfgScale = cfgScale,
             seed = seedLock,
             baseNegativePrompt = baseNegative,
-            cardColorConfigs = PromptCardManager.cardColorConfigs.toMap(),
-            cardWeightOverrides = PromptCardManager.cardWeightOverrides.toMap()
+            cardColorConfigs = colorsCopy,
+            cardWeightOverrides = weightsCopy
         )
     }
 
@@ -1845,11 +1882,14 @@ class ModalVisualBridge private constructor(
      * 最新のプロンプト＆タグ・カード状態メタデータで丸ごと再構築する。
      */
     private suspend fun resolveLiveBatchIfChanged(
-        fallbackSnapshot: GeneratedImageTagBinding.Snapshot,
-        fallbackPrepared: List<GeneratedImageTagBinding.PreparedImage>,
-        fallbackSeeds: List<Long?>,
-        lastAppliedFingerprint: String?
+        fallbackBatch: QueuedCloudBatch,
+        lastAppliedFingerprint: String?,
+        keepLoraLockedForRepeat: Boolean,
+        liveLoraLockState: LiveLoraLockState
     ): Triple<QueuedCloudBatch, String, Boolean> {
+        val fallbackSnapshot = fallbackBatch.snapshot
+        val fallbackPrepared = fallbackBatch.preparedImages
+        val fallbackSeeds = fallbackBatch.seeds
         val count = fallbackPrepared.size.coerceIn(1, 16)
         val fallbackFp = LiveBatchPromptPolicy.fingerprint(fallbackSnapshot)
         val liveSnapshot = withContext(Dispatchers.Main.immediate) {
@@ -1857,39 +1897,62 @@ class ModalVisualBridge private constructor(
         }
         val liveFp = LiveBatchPromptPolicy.fingerprint(liveSnapshot)
         if (liveFp == fallbackFp) {
-            return Triple(
-                QueuedCloudBatch(fallbackSnapshot, fallbackPrepared, fallbackSeeds),
-                liveFp,
-                false
-            )
+            return Triple(fallbackBatch, liveFp, false)
         }
         val hasLivePromptSource =
             liveSnapshot.selected.isNotEmpty() || liveSnapshot.randomEnabledCategories.isNotEmpty()
         if (!hasLivePromptSource) {
             // 編集途中で全解除した瞬間などは安全に元のキューを使う
-            return Triple(
-                QueuedCloudBatch(fallbackSnapshot, fallbackPrepared, fallbackSeeds),
-                fallbackFp,
-                false
-            )
+            return Triple(fallbackBatch, fallbackFp, false)
+        }
+        val (effectiveLiveSnapshot, lockedRandomIds) = if (keepLoraLockedForRepeat) {
+            if (liveLoraLockState.fingerprint == liveFp && liveLoraLockState.lockedSnapshot != null) {
+                liveLoraLockState.lockedSnapshot!! to liveLoraLockState.lockedRandomIds
+            } else {
+                val preferredIds = liveLoraLockState.lockedRandomIds.ifEmpty { fallbackBatch.lockedLoraIds }
+                val (lockedSnap, lockedIds) = lockLoraRandomCategoriesForRepeat(
+                    snapshot = liveSnapshot,
+                    preferredLockedIds = preferredIds
+                )
+                liveLoraLockState.fingerprint = liveFp
+                liveLoraLockState.lockedSnapshot = lockedSnap
+                liveLoraLockState.lockedRandomIds = lockedIds
+                lockedSnap to lockedIds
+            }
+        } else {
+            liveSnapshot to emptySet()
         }
         val randomMode = ModalImageGenStore.load(appContext).batchRandomMode
-        val (livePrepared, liveSeeds) = buildPreparedForParallelBatch(
-            snapshot = liveSnapshot,
+        val (rawLivePrepared, liveSeeds) = buildPreparedForParallelBatch(
+            snapshot = effectiveLiveSnapshot,
             count = count,
             randomMode = randomMode
         )
-        if (livePrepared.isEmpty()) {
-            return Triple(
-                QueuedCloudBatch(fallbackSnapshot, fallbackPrepared, fallbackSeeds),
-                fallbackFp,
-                false
-            )
+        if (rawLivePrepared.isEmpty()) {
+            return Triple(fallbackBatch, fallbackFp, false)
+        }
+        val livePrepared = if (lockedRandomIds.isNotEmpty()) {
+            rawLivePrepared.map { img ->
+                img.copy(
+                    randomPickedIds = img.randomPickedIds + lockedRandomIds,
+                    randomEnabledCategories = liveSnapshot.randomEnabledCategories
+                )
+            }
+        } else {
+            rawLivePrepared
         }
         val isNewLiveChange = lastAppliedFingerprint != liveFp
-        Log.i(TAG, "Live prompt builder change applied to next cloud GPU batch (count=$count, newChange=$isNewLiveChange)")
+        Log.i(
+            TAG,
+            "Live prompt builder change applied to next cloud GPU batch (count=$count, newChange=$isNewLiveChange, lockedLoraCount=${lockedRandomIds.size})"
+        )
         return Triple(
-            QueuedCloudBatch(liveSnapshot, livePrepared, liveSeeds),
+            QueuedCloudBatch(
+                snapshot = liveSnapshot,
+                preparedImages = livePrepared,
+                seeds = liveSeeds,
+                lockedLoraIds = lockedRandomIds
+            ),
             liveFp,
             isNewLiveChange
         )
@@ -1901,6 +1964,7 @@ class ModalVisualBridge private constructor(
         var lastError: String? = null
         var autoRestartRecoveryMessage: String? = null
         var lastAppliedLiveFingerprint: String? = null
+        val liveLoraLockState = LiveLoraLockState()
         val startSettings = ModalImageGenStore.load(appContext)
         val backendShort = startSettings.activeBackendShortName
         val gpuLabel = startSettings.activeGpuLabel
@@ -1942,14 +2006,17 @@ class ModalVisualBridge private constructor(
                     item
                 } ?: break
 
+                val keepLoraLockedForRepeat = totalAttemptsInBurst > 1 ||
+                    synchronized(queueLock) { burstQueue.isNotEmpty() } ||
+                    rawNext.lockedLoraIds.isNotEmpty()
                 val (next, appliedFp, shouldNotifyLiveSwap) = if (rawNext.lockToPrepared) {
                     Triple(rawNext, lastAppliedLiveFingerprint ?: "", false)
                 } else {
                     resolveLiveBatchIfChanged(
-                        fallbackSnapshot = rawNext.snapshot,
-                        fallbackPrepared = rawNext.preparedImages,
-                        fallbackSeeds = rawNext.seeds,
-                        lastAppliedFingerprint = lastAppliedLiveFingerprint
+                        fallbackBatch = rawNext,
+                        lastAppliedFingerprint = lastAppliedLiveFingerprint,
+                        keepLoraLockedForRepeat = keepLoraLockedForRepeat,
+                        liveLoraLockState = liveLoraLockState
                     )
                 }
                 lastAppliedLiveFingerprint = appliedFp
