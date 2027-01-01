@@ -114,21 +114,25 @@ object ModalImageGenClient {
     /** GET {baseUrl}/health で接続・GPU・モデル数を診断する。 */
     suspend fun probe(context: Context): ModalProbeResult = withContext(Dispatchers.IO) {
         val settings = ModalImageGenStore.load(context)
-        if (!settings.isConfigured) {
+        if (!settings.isActiveEndpointConfigured) {
             return@withContext ModalProbeResult(
                 ok = false,
                 statusCode = 0,
-                message = "Modal エンドポイント URL が未設定です。"
+                message = "${settings.activeBackendShortName} エンドポイント URL が未設定です。"
             )
         }
-        val url = "${settings.baseUrl}/health?gpu=${settings.gpuTier.apiValue}"
+        val url = if (settings.isColabBackend) {
+            "${settings.activeEndpointUrl}/health"
+        } else {
+            "${settings.activeEndpointUrl}/health?gpu=${settings.gpuTier.apiValue}"
+        }
         val started = System.currentTimeMillis()
         try {
             val client = buildClient(timeoutSec = 30)
             val request = Request.Builder()
                 .url(url)
                 .get()
-                .applyAuth(settings.apiToken)
+                .applyAuth(settings.activeApiToken)
                 .build()
             client.newCall(request).execute().use { response ->
                 val latency = System.currentTimeMillis() - started
@@ -170,16 +174,16 @@ object ModalImageGenClient {
     /** GET {baseUrl}/models で Modal Volume 内の Checkpoint / LoRA 一覧を取得しキャッシュする。 */
     suspend fun fetchCatalog(context: Context): Result<ModalCatalog> = withContext(Dispatchers.IO) {
         val settings = ModalImageGenStore.load(context)
-        if (!settings.isConfigured) {
-            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
+        if (!settings.isActiveEndpointConfigured) {
+            return@withContext Result.failure(IllegalStateException("${settings.activeBackendShortName} エンドポイント URL が未設定です。"))
         }
-        val url = "${settings.baseUrl}/models"
+        val url = "${settings.activeEndpointUrl}/models"
         runCatching {
             val client = buildClient(timeoutSec = 60)
             val request = Request.Builder()
                 .url(url)
                 .get()
-                .applyAuth(settings.apiToken)
+                .applyAuth(settings.activeApiToken)
                 .build()
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
@@ -208,10 +212,10 @@ object ModalImageGenClient {
         batchCount: Int = 1
     ): Result<ModalGenerateResponse> = withContext(Dispatchers.IO) {
         val settings = ModalImageGenStore.load(context)
-        if (!settings.isConfigured) {
-            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
+        if (!settings.isActiveEndpointConfigured) {
+            return@withContext Result.failure(IllegalStateException("${settings.activeBackendShortName} エンドポイント URL が未設定です。"))
         }
-        val url = "${settings.baseUrl}/generate"
+        val url = "${settings.activeEndpointUrl}/generate"
         val payload = ModalImageGenProtocol.buildGenerateRequestJson(
             prompt = prompt,
             negativePrompt = negativePrompt,
@@ -224,7 +228,7 @@ object ModalImageGenClient {
             checkpoint = settings.selectedCheckpoint,
             loras = settings.activeLoras,
             batchCount = batchCount,
-            idleTimeoutSeconds = settings.idleShutdownSeconds,
+            idleTimeoutSeconds = settings.activeIdleTimeoutSec,
             gpuTier = settings.gpuTier
         )
         val startedNs = System.nanoTime()
@@ -233,7 +237,7 @@ object ModalImageGenClient {
             val request = Request.Builder()
                 .url(url)
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .applyAuth(settings.apiToken)
+                .applyAuth(settings.activeApiToken)
                 .build()
             val call = client.newCall(request)
             activeGenerateCall = call
@@ -346,16 +350,16 @@ object ModalImageGenClient {
         denoisingStrength: Float? = null
     ): Result<ModalGenerateResponse> = withContext(Dispatchers.IO) {
         val settings = ModalImageGenStore.load(context)
-        if (!settings.isConfigured) {
-            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
+        if (!settings.isActiveEndpointConfigured) {
+            return@withContext Result.failure(IllegalStateException("${settings.activeBackendShortName} エンドポイント URL が未設定です。"))
         }
         if (!isGenerateInFlight.compareAndSet(false, true)) {
             return@withContext Result.failure(
-                IOException("二重課金防止ガード: 別の Modal 生成リクエストが実行中のため新規送信をブロックしました。")
+                IOException("二重課金防止ガード: 別の ${settings.activeBackendShortName} 生成リクエストが実行中のため新規送信をブロックしました。")
             )
         }
         cancelRequested.set(false)
-        val url = "${settings.baseUrl}/generate"
+        val url = "${settings.activeEndpointUrl}/generate"
         val payload = ModalImageGenProtocol.buildBatchGenerateRequestJson(
             prompts = prompts,
             negativePrompts = negativePrompts,
@@ -367,7 +371,7 @@ object ModalImageGenClient {
             sampler = sampler,
             checkpoint = settings.selectedCheckpoint,
             loras = settings.selectedLoras,
-            idleTimeoutSeconds = idleTimeoutSecondsOverride ?: settings.idleShutdownSeconds,
+            idleTimeoutSeconds = idleTimeoutSecondsOverride ?: settings.activeIdleTimeoutSec,
             gpuTier = settings.gpuTier
         ).apply {
             put("request_id", UUID.randomUUID().toString())
@@ -396,7 +400,7 @@ object ModalImageGenClient {
                 val req = Request.Builder()
                     .url(url)
                     .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                    .applyAuth(settings.apiToken)
+                    .applyAuth(settings.activeApiToken)
                     .build()
                 val call = httpClient.newCall(req)
                 activeGenerateCall = call
@@ -482,10 +486,10 @@ object ModalImageGenClient {
         force: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val settings = ModalImageGenStore.load(context)
-        if (!settings.isConfigured) {
-            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
+        if (!settings.isActiveEndpointConfigured) {
+            return@withContext Result.failure(IllegalStateException("${settings.activeBackendShortName} エンドポイント URL が未設定です。"))
         }
-        val url = "${settings.baseUrl}/sleep"
+        val url = "${settings.activeEndpointUrl}/sleep"
         val sleepBody = JSONObject()
             .put("gpu", targetGpu.ifBlank { "ALL" })
             .put("force", force)
@@ -495,7 +499,7 @@ object ModalImageGenClient {
             val req = Request.Builder()
                 .url(url)
                 .post(sleepBody.toRequestBody(JSON_MEDIA_TYPE))
-                .applyAuth(settings.apiToken)
+                .applyAuth(settings.activeApiToken)
                 .build()
             httpClient.newCall(req).execute().use { res ->
                 val raw = res.body?.string().orEmpty()
