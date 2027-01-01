@@ -3204,7 +3204,7 @@ class VisualThemeActivity : AppCompatActivity() {
                         return@launch
                     }
 
-                    if (ModalImageGenStore.isModalActive(this@VisualThemeActivity)) {
+                    if (ModalImageGenStore.isCloudGpuActive(this@VisualThemeActivity)) {
                         modalVisualBridge.runModalGenerationBatch(startSnapshot, preparedImages)
                         return@launch
                     }
