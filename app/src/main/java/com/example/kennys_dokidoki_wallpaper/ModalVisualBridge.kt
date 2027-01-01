@@ -220,6 +220,9 @@ class ModalVisualBridge private constructor(
     private var isColabStarting: Boolean = false
 
     @Volatile
+    private var pendingColabAutoRepeatCount: Int = 0
+
+    @Volatile
     private var colabStatusMessage: String = ""
 
     private var colabPollJob: Job? = null
@@ -489,7 +492,23 @@ class ModalVisualBridge private constructor(
     }
 
     @JavascriptInterface
+    fun setPendingColabAutoRepeat(repeatCount: Int) {
+        pendingColabAutoRepeatCount = if (repeatCount > 0) repeatCount.coerceIn(1, 100) else 0
+    }
+
+    @JavascriptInterface
     fun requestColabStart(preferredGpu: String, showToast: Boolean) {
+        pendingColabAutoRepeatCount = 0
+        requestColabStartInternal(preferredGpu, showToast)
+    }
+
+    @JavascriptInterface
+    fun requestColabStartAndGenerate(preferredGpu: String, repeatCount: Int, showToast: Boolean) {
+        pendingColabAutoRepeatCount = repeatCount.coerceIn(1, 100)
+        requestColabStartInternal(preferredGpu, showToast)
+    }
+
+    private fun requestColabStartInternal(preferredGpu: String, showToast: Boolean) {
         colabPollJob?.cancel()
         val targetGpu = ColabBridgePolicy.normalizePreferredGpu(
             preferredGpu.ifBlank { ModalImageGenStore.load(appContext).colabPreferredGpu }
@@ -507,6 +526,7 @@ class ModalVisualBridge private constructor(
             )
             if (sendRes.isFailure) {
                 isColabStarting = false
+                pendingColabAutoRepeatCount = 0
                 val errMsg = sendRes.exceptionOrNull()?.message ?: "送信失敗"
                 colabStatusMessage = "起動指示エラー: $errMsg"
                 onNotifyModal("colab_start_failed")
@@ -526,6 +546,7 @@ class ModalVisualBridge private constructor(
 
             val deadlineMs = System.currentTimeMillis() + 240_000L
             var becameReady = false
+            var assignedGpuLabel = targetGpu
             while (System.currentTimeMillis() < deadlineMs) {
                 delay(5_000L)
                 val pollRes = ColabBridgeClient.fetchEndpointFromDrive(appContext)
@@ -534,7 +555,13 @@ class ModalVisualBridge private constructor(
                     val isFresh = maxOf(info.updatedAtMs, info.startedAtMs) >= (sentAtMs - 10_000L)
                     if (isFresh && ColabBridgePolicy.isEndpointLive(info)) {
                         becameReady = true
-                        colabStatusMessage = "起動完了 (${info.gpu}) · 接続OK"
+                        assignedGpuLabel = info.gpu.ifBlank { targetGpu }
+                        val isRequestedGpu = assignedGpuLabel.uppercase(Locale.US).contains(targetGpu.uppercase(Locale.US))
+                        colabStatusMessage = if (isRequestedGpu) {
+                            "GPU確保完了: Colab $assignedGpuLabel（接続OK）"
+                        } else {
+                            "GPU確保完了: Colab $assignedGpuLabel（希望 $targetGpu から切替）"
+                        }
                         val probe = ModalImageGenClient.probe(appContext)
                         lastProbe = probe
                         lastProbeAtMs = System.currentTimeMillis()
@@ -554,14 +581,30 @@ class ModalVisualBridge private constructor(
             }
 
             isColabStarting = false
-            if (!becameReady && !colabStatusMessage.startsWith("起動エラー")) {
-                colabStatusMessage = "起動待ちタイムアウト（親PCホストまたはColabを確認してください）"
+            if (!becameReady) {
+                pendingColabAutoRepeatCount = 0
+                if (!colabStatusMessage.startsWith("起動エラー")) {
+                    colabStatusMessage = "起動待ちタイムアウト（親PCホストまたはColabを確認してください）"
+                }
+            }
+            val autoRepeatsToRun = if (becameReady) {
+                val r = pendingColabAutoRepeatCount
+                pendingColabAutoRepeatCount = 0
+                r
+            } else {
+                0
             }
             onNotifyModal(if (becameReady) "colab_ready" else "colab_start_timeout")
-            if (showToast) {
+            if (showToast || becameReady) {
                 withContext(Dispatchers.Main) {
                     Toast.makeText(appContext, colabStatusMessage, Toast.LENGTH_LONG).show()
                 }
+            }
+            if (becameReady && autoRepeatsToRun > 0) {
+                // Brief pause so the GPU-acquired toast is visible before the generation-start toast appears
+                delay(1_800L)
+                runCatching { triggerGachaTapRepeat(autoRepeatsToRun) }
+                    .onFailure { Log.e(TAG, "Auto-enqueue after Colab start failed", it) }
             }
         }
     }
@@ -571,6 +614,7 @@ class ModalVisualBridge private constructor(
         colabPollJob?.cancel()
         colabPollJob = null
         isColabStarting = false
+        pendingColabAutoRepeatCount = 0
         colabStatusMessage = "起動待機をキャンセルしました"
         onNotifyModal("colab_start_cancelled")
         return true
@@ -581,6 +625,7 @@ class ModalVisualBridge private constructor(
         colabPollJob?.cancel()
         colabPollJob = null
         isColabStarting = false
+        pendingColabAutoRepeatCount = 0
         scope.launch {
             colabStatusMessage = "Colab GPU を切断中…"
             onNotifyModal("colab_shutdown_start")
@@ -1323,6 +1368,24 @@ class ModalVisualBridge private constructor(
         val startSettings = ModalImageGenStore.load(appContext)
         val backendShort = startSettings.activeBackendShortName
         val gpuLabel = startSettings.activeGpuLabel
+        val initParallel = startSettings.parallelBatchSize.coerceIn(1, 16)
+        val (initBatches, initTotalImgs) = synchronized(queueLock) {
+            totalAttemptsInBurst.coerceAtLeast(1) to totalQueuedInBurst.coerceAtLeast(initParallel)
+        }
+        withContext(Dispatchers.Main) {
+            val detail = if (initBatches > 1) {
+                "${initParallel}枚並列 × ${initBatches}回・計${initTotalImgs}枚"
+            } else if (initParallel > 1) {
+                "${initParallel}枚並列"
+            } else {
+                "1枚"
+            }
+            Toast.makeText(
+                appContext,
+                "生成開始: $gpuLabel（$detail）",
+                Toast.LENGTH_LONG
+            ).show()
+        }
         try {
             while (true) {
                 if (GenerationProgressManager.shouldInterrupt) break
@@ -1539,6 +1602,14 @@ class ModalVisualBridge private constructor(
         val backendShort = modalSettings.activeBackendShortName
         val gpuLabel = modalSettings.activeGpuLabel
         onNotifyModal("gen_start")
+        withContext(Dispatchers.Main) {
+            val detail = if (chunkSize > 1) "${chunkSize}枚並列・計${total}枚" else "計${total}枚"
+            Toast.makeText(
+                appContext,
+                "生成開始: $gpuLabel（$detail）",
+                Toast.LENGTH_LONG
+            ).show()
+        }
 
         try {
             var offset = 0
