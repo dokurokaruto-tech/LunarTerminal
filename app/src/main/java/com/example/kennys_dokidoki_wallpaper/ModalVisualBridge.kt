@@ -114,7 +114,8 @@ class ModalVisualBridge private constructor(
     private data class QueuedCloudBatch(
         val snapshot: GeneratedImageTagBinding.Snapshot,
         val preparedImages: List<GeneratedImageTagBinding.PreparedImage>,
-        val seeds: List<Long?>
+        val seeds: List<Long?>,
+        val lockToPrepared: Boolean = false
     )
 
     private val queueLock = Any()
@@ -221,6 +222,9 @@ class ModalVisualBridge private constructor(
 
     @Volatile
     private var pendingColabAutoRepeatCount: Int = 0
+
+    @Volatile
+    private var pendingColabHdRegenBatches: List<QueuedCloudBatch>? = null
 
     @Volatile
     private var colabStatusMessage: String = ""
@@ -573,8 +577,19 @@ class ModalVisualBridge private constructor(
                     ?: BuilderGenSettingPolicy.DEFAULT_SAMPLER
             )
         )
+        return computeSmartParallelPlanForDimensions(settings, gen.width, gen.height, cachedColab)
+    }
+
+    private fun computeSmartParallelPlanForDimensions(
+        settings: ModalImageGenSettings,
+        width: Int,
+        height: Int,
+        cachedColab: ColabEndpointInfo? = ModalImageGenStore.loadCachedColabEndpoint(appContext)
+    ): SmartParallelPlan {
+        val safeW = width.coerceIn(256, 2048)
+        val safeH = height.coerceIn(256, 2048)
         val vramGb = inferGpuVramGb(settings, cachedColab)
-        val megapixels = (gen.width.toDouble() * gen.height.toDouble()) / 1_000_000.0
+        val megapixels = (safeW.toDouble() * safeH.toDouble()) / 1_000_000.0
         // 1080x1920 = 2.0736 MP を基準(1.0)として解像度面積比で1枚あたりVRAM負荷を動的にスケーリング
         val mpFactor = (megapixels / 2.0736).coerceIn(0.28, 2.5)
         val hardwareCeiling = when {
@@ -597,8 +612,8 @@ class ModalVisualBridge private constructor(
             maxSafe = maxSafe,
             recommended = maxSafe,
             vramGb = vramGb,
-            width = gen.width,
-            height = gen.height,
+            width = safeW,
+            height = safeH,
             megapixels = megapixels
         )
     }
@@ -818,6 +833,7 @@ class ModalVisualBridge private constructor(
             isColabStarting = false
             if (!becameReady) {
                 pendingColabAutoRepeatCount = 0
+                pendingColabHdRegenBatches = null
                 if (!finalErrorSet && !colabStatusMessage.startsWith("起動エラー")) {
                     colabStatusMessage = "起動待ちタイムアウト（親PCホストまたはColabを確認してください）"
                 }
@@ -829,13 +845,24 @@ class ModalVisualBridge private constructor(
             } else {
                 0
             }
+            val hdBatchesToRun = if (becameReady) {
+                val b = pendingColabHdRegenBatches
+                pendingColabHdRegenBatches = null
+                b
+            } else {
+                null
+            }
             onNotifyModal(if (becameReady) "colab_ready" else "colab_start_timeout")
             if (showToast || becameReady) {
                 withContext(Dispatchers.Main) {
                     Toast.makeText(appContext, colabStatusMessage, Toast.LENGTH_LONG).show()
                 }
             }
-            if (becameReady && autoRepeatsToRun > 0) {
+            if (becameReady && !hdBatchesToRun.isNullOrEmpty()) {
+                delay(1_800L)
+                runCatching { enqueuePreparedCloudBatchesNow(hdBatchesToRun) }
+                    .onFailure { Log.e(TAG, "Auto-enqueue HD regen after Colab start failed", it) }
+            } else if (becameReady && autoRepeatsToRun > 0) {
                 // Brief pause so the GPU-acquired toast is visible before the generation-start toast appears
                 delay(1_800L)
                 runCatching { triggerGachaTapRepeat(autoRepeatsToRun) }
@@ -850,6 +877,7 @@ class ModalVisualBridge private constructor(
         colabPollJob = null
         isColabStarting = false
         pendingColabAutoRepeatCount = 0
+        pendingColabHdRegenBatches = null
         colabStatusMessage = "起動待機をキャンセルしました"
         onNotifyModal("colab_start_cancelled")
         return true
@@ -1416,6 +1444,173 @@ class ModalVisualBridge private constructor(
             .toString()
     }
 
+    private fun enqueuePreparedCloudBatchesNow(builtBatches: List<QueuedCloudBatch>): Pair<Int, Int> {
+        var newDepth = 0
+        var newTotal = 0
+        synchronized(queueLock) {
+            if (queueWorkerJob?.isActive != true) {
+                completedInBurst = 0
+                totalQueuedInBurst = 0
+                currentAttemptInBurst = 0
+                totalAttemptsInBurst = 0
+                succeededBatchesInBurst = 0
+                skippedAcquireBatchesInBurst = 0
+                lastRunSummaryText = ""
+                lastRunWasCongestionSkip = false
+            }
+            builtBatches.forEach { batch ->
+                burstQueue.addLast(batch)
+                totalQueuedInBurst += batch.preparedImages.size
+                totalAttemptsInBurst += 1
+            }
+            queuedBatchesCount = burstQueue.size
+            newDepth = queuedBatchesCount
+            newTotal = totalQueuedInBurst
+            if (queueWorkerJob?.isActive != true) {
+                GenerationProgressManager.shouldInterrupt = false
+                GenerationProgressManager.shouldStopGracefully = false
+                GenerationProgressManager.startGeneration(batchMode = true, total = newTotal.coerceAtLeast(1))
+                queueWorkerJob = scope.launch { drainBurstQueue() }
+            } else {
+                GenerationProgressManager.updateBatchProgress(
+                    current = (completedInBurst + 1).coerceAtMost(newTotal),
+                    total = newTotal,
+                    completedCount = completedInBurst
+                )
+            }
+        }
+        onNotifyModal("gacha_enqueued")
+        onNotifyBuilder("gen_start")
+        return newDepth to newTotal
+    }
+
+    /**
+     * 仕分け画面の「✨ HD再生成」から呼ばれる一括高画質再生成キュー投入。
+     * 元画像のプロンプト・ネガティブ・シードを維持しつつ解像度＆ステップを引き上げ、
+     * 同じLoRA同士で自動グループ化＋ターゲット解像度に合わせた安全並列サイズで一括実行する。
+     */
+    @JavascriptInterface
+    fun enqueueHdRegenBatch(
+        itemsJson: String,
+        targetWidth: Int,
+        targetHeight: Int,
+        targetSteps: Int
+    ): String {
+        return try {
+            val settings = ModalImageGenStore.load(appContext)
+            if (!settings.isActiveEndpointConfigured) {
+                onNotifyModal("config_required")
+                return JSONObject().put("ok", false).put("reason", "unconfigured").toString()
+            }
+            val arr = JSONArray(itemsJson)
+            if (arr.length() == 0) {
+                return JSONObject().put("ok", false).put("reason", "empty").toString()
+            }
+            val safeW = (targetWidth.coerceIn(512, 2048) / 8) * 8
+            val safeH = (targetHeight.coerceIn(512, 2048) / 8) * 8
+            val safeSteps = targetSteps.coerceIn(10, 100)
+            val prefs = appContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+            val defaultSampler = prefs.getString("gen_sampler", BuilderGenSettingPolicy.DEFAULT_SAMPLER)
+                ?: BuilderGenSettingPolicy.DEFAULT_SAMPLER
+            val baseNegative = prefs.getString("gen_base_negative", "") ?: ""
+            val defaultCfg = prefs.getFloat("gen_cfg_scale", BuilderGenSettingPolicy.DEFAULT_CFG_SCALE)
+
+            val preparedItems = mutableListOf<GeneratedImageTagBinding.PreparedImage>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val prompt = obj.optString("prompt", "").trim()
+                if (prompt.isEmpty()) continue
+                val neg = obj.optString("negativePrompt", "").trim().ifEmpty { baseNegative }
+                val sampler = obj.optString("sampler", "").trim().ifEmpty { defaultSampler }
+                val cfg = obj.optDouble("cfgScale", defaultCfg.toDouble()).toFloat().coerceIn(1f, 30f)
+                val seedRaw = obj.optLong("seed", -1L)
+                val seedVal = if (seedRaw >= 0L) seedRaw else null
+                preparedItems.add(
+                    GeneratedImageTagBinding.PreparedImage(
+                        prompt = prompt,
+                        negativePrompt = neg,
+                        tags = emptyList(),
+                        cardStates = emptyMap(),
+                        cardWeightOverrides = emptyMap(),
+                        randomPickedIds = emptySet(),
+                        randomEnabledCategories = emptySet(),
+                        width = safeW,
+                        height = safeH,
+                        steps = safeSteps,
+                        sampler = sampler,
+                        cfgScale = cfg,
+                        seed = seedVal
+                    )
+                )
+            }
+            if (preparedItems.isEmpty()) {
+                return JSONObject().put("ok", false).put("reason", "no_valid_prompts").toString()
+            }
+
+            // Group by LoRA signature so identical LoRA stacks share parallel chunks with minimal GPU reloads
+            val sortedItems = preparedItems.sortedBy { extractLoraSignatureKey(it.prompt) }
+            val cachedColab = ModalImageGenStore.loadCachedColabEndpoint(appContext)
+            val hdPlan = computeSmartParallelPlanForDimensions(settings, safeW, safeH, cachedColab)
+            val chunkSize = hdPlan.recommended.coerceIn(1, 16)
+            val baseSnapshot = buildCurrentBuilderSnapshot(chunkSize)
+
+            val builtBatches = sortedItems.chunked(chunkSize).map { chunk ->
+                val seeds = chunk.map { p ->
+                    p.seed?.takeIf { it >= 0L } ?: Random.nextLong(1L, Int.MAX_VALUE.toLong())
+                }
+                QueuedCloudBatch(
+                    snapshot = baseSnapshot,
+                    preparedImages = chunk,
+                    seeds = seeds,
+                    lockToPrepared = true
+                )
+            }
+
+            val colabNeedsStart = settings.isColabBackend && !ColabBridgePolicy.isEndpointLive(cachedColab)
+            if (colabNeedsStart) {
+                pendingColabHdRegenBatches = builtBatches
+                val prefGpu = settings.colabPreferredGpu.ifBlank { "A100" }
+                val idleSec = settings.colabIdleTimeoutSec.coerceIn(60, 1800)
+                startColabOnHost(prefGpu, idleSec, true)
+                runOnUi {
+                    Toast.makeText(
+                        appContext,
+                        "✨ Colab起動後に高画質再生成（${sortedItems.size}枚・${safeW}×${safeH}・${safeSteps}st）を自動開始します",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                return JSONObject()
+                    .put("ok", true)
+                    .put("deferredForColabStart", true)
+                    .put("totalImages", sortedItems.size)
+                    .put("enqueuedBatches", builtBatches.size)
+                    .put("chunkSize", chunkSize)
+                    .toString()
+            }
+
+            val (newDepth, newTotal) = enqueuePreparedCloudBatchesNow(builtBatches)
+            runOnUi {
+                Toast.makeText(
+                    appContext,
+                    "✨ 高画質再生成を投入: ${sortedItems.size}枚（${safeW}×${safeH}・${safeSteps}st・${chunkSize}枚並列）",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            JSONObject()
+                .put("ok", true)
+                .put("deferredForColabStart", false)
+                .put("totalImages", sortedItems.size)
+                .put("enqueuedBatches", builtBatches.size)
+                .put("chunkSize", chunkSize)
+                .put("queuedBatches", newDepth)
+                .put("totalQueued", newTotal)
+                .toString()
+        } catch (e: Exception) {
+            Log.e(TAG, "enqueueHdRegenBatch failed", e)
+            JSONObject().put("ok", false).put("reason", e.message ?: "error").toString()
+        }
+    }
+
     /**
      * 1タップの連続回数指定（×2回〜×100回）において、LoRAを含むランダムカテゴリ（キャラLoRA・画風LoRA等）および
      * LoRA付き個別ランダマイザーの抽選結果を1回だけ引いて全回数で固定する。
@@ -1646,12 +1841,16 @@ class ModalVisualBridge private constructor(
                     item
                 } ?: break
 
-                val (next, appliedFp, shouldNotifyLiveSwap) = resolveLiveBatchIfChanged(
-                    fallbackSnapshot = rawNext.snapshot,
-                    fallbackPrepared = rawNext.preparedImages,
-                    fallbackSeeds = rawNext.seeds,
-                    lastAppliedFingerprint = lastAppliedLiveFingerprint
-                )
+                val (next, appliedFp, shouldNotifyLiveSwap) = if (rawNext.lockToPrepared) {
+                    Triple(rawNext, lastAppliedLiveFingerprint ?: "", false)
+                } else {
+                    resolveLiveBatchIfChanged(
+                        fallbackSnapshot = rawNext.snapshot,
+                        fallbackPrepared = rawNext.preparedImages,
+                        fallbackSeeds = rawNext.seeds,
+                        lastAppliedFingerprint = lastAppliedLiveFingerprint
+                    )
+                }
                 lastAppliedLiveFingerprint = appliedFp
                 if (shouldNotifyLiveSwap) {
                     withContext(Dispatchers.Main) {
