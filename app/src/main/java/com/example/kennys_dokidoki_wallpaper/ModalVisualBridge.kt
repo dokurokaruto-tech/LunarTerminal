@@ -571,6 +571,7 @@ class ModalVisualBridge private constructor(
                 var attemptGotWrongGpu = false
                 var wrongGpuLabel = ""
                 var attemptHadError = false
+                var announcedTargetLoading = false
 
                 while (System.currentTimeMillis() < deadlineMs) {
                     delay(5_000L)
@@ -578,6 +579,10 @@ class ModalVisualBridge private constructor(
                     val info = pollRes.getOrNull()
                     if (info != null) {
                         val isFresh = maxOf(info.updatedAtMs, info.startedAtMs) >= (sentAtMs - 10_000L)
+                        val isLoadingPhase = info.status.equals("loading", ignoreCase = true) ||
+                            info.hostMessage.contains("確保完了") ||
+                            info.hostMessage.contains("読込中")
+                        val loadingGpu = info.gpu.trim()
                         if (isFresh && ColabBridgePolicy.isEndpointLive(info)) {
                             val assignedGpuLabel = info.gpu.ifBlank { targetGpu }
                             val isRequestedGpu = assignedGpuLabel.uppercase(Locale.US)
@@ -603,11 +608,40 @@ class ModalVisualBridge private constructor(
                             attemptHadError = true
                             finalErrorSet = true
                             break
-                        } else if (info.hostMessage.isNotBlank()) {
-                            colabStatusMessage = "${info.hostMessage}$attemptTag"
+                        } else if (strictRetry &&
+                            isLoadingPhase &&
+                            info.updatedAtMs >= sentAtMs &&
+                            loadingGpu.isNotEmpty() &&
+                            !loadingGpu.uppercase(Locale.US).contains(targetGpu.uppercase(Locale.US))
+                        ) {
+                            // Fast-path: parent PC already reported actual GPU during "loading" phase -> cancel before model download finishes!
+                            attemptGotWrongGpu = true
+                            wrongGpuLabel = loadingGpu
+                            break
                         } else {
-                            val elapsed = (System.currentTimeMillis() - sentAtMs) / 1000L
-                            colabStatusMessage = "Colab ($targetGpu) 起動待機中… (${elapsed}秒)$attemptTag"
+                            if (isLoadingPhase &&
+                                info.updatedAtMs >= sentAtMs &&
+                                loadingGpu.isNotEmpty() &&
+                                loadingGpu.uppercase(Locale.US).contains(targetGpu.uppercase(Locale.US)) &&
+                                !announcedTargetLoading
+                            ) {
+                                announcedTargetLoading = true
+                                if (showToast) {
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(
+                                            appContext,
+                                            "Colab $loadingGpu を確保！モデル読込中…",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
+                            if (info.hostMessage.isNotBlank()) {
+                                colabStatusMessage = "${info.hostMessage}$attemptTag"
+                            } else {
+                                val elapsed = (System.currentTimeMillis() - sentAtMs) / 1000L
+                                colabStatusMessage = "Colab ($targetGpu) 起動待機中… (${elapsed}秒)$attemptTag"
+                            }
                         }
                         onNotifyModal("colab_start_polling")
                     }
@@ -620,7 +654,7 @@ class ModalVisualBridge private constructor(
                 if (attemptGotWrongGpu) {
                     // Immediately disconnect the unwanted GPU (T4/L4) so it stops consuming CU
                     val retryMsg = if (attempt < maxAttempts) {
-                        "Colab $wrongGpuLabel を回避 → 即切断して $targetGpu を再取得 ($attempt/$maxAttempts)…"
+                        "Colab $wrongGpuLabel を読込中に回避 → 即切断して $targetGpu を再取得 ($attempt/$maxAttempts)…"
                     } else {
                         "$targetGpu を ${maxAttempts}回試行しましたが確保できませんでした（$wrongGpuLabel は自動切断済）"
                     }
@@ -630,12 +664,17 @@ class ModalVisualBridge private constructor(
                         Toast.makeText(appContext, retryMsg, Toast.LENGTH_LONG).show()
                     }
                     runCatching { ColabBridgeClient.shutdownColabSession(appContext, force = false) }
-                    // Wait until parent PC finishes stopping the unwanted runtime before retrying
-                    val stopWaitDeadline = System.currentTimeMillis() + 30_000L
+                    // Wait until parent PC finishes stopping the unwanted runtime (handles both "loading" and "ready" cancels)
+                    val stopWaitDeadline = System.currentTimeMillis() + 35_000L
                     while (System.currentTimeMillis() < stopWaitDeadline) {
                         delay(4_000L)
                         val stopInfo = ColabBridgeClient.fetchEndpointFromDrive(appContext).getOrNull()
-                        if (stopInfo == null || !ColabBridgePolicy.isEndpointLive(stopInfo)) {
+                        val stLower = stopInfo?.status?.lowercase(Locale.US).orEmpty()
+                        val isFullyStopped = stopInfo == null ||
+                            (!ColabBridgePolicy.isEndpointLive(stopInfo) &&
+                                stLower != "loading" &&
+                                stLower != "starting")
+                        if (isFullyStopped) {
                             break
                         }
                     }
