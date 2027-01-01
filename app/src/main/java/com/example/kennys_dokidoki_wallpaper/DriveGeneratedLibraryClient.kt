@@ -144,20 +144,52 @@ object DriveGeneratedLibraryClient {
             dateFolderIdCache.clear()
             subfolders.forEach { (id, name) -> dateFolderIdCache[name] = id }
 
+            val todayStr = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
             val gate = Semaphore(6)
             coroutineScope {
                 subfolders.map { (folderId, dateName) ->
                     async {
                         gate.withPermit {
                             val summary = fetchDateFolderSummary(accessToken, folderId)
-                            AgentGeneratedFolder(
-                                date = dateName,
-                                count = summary.first,
-                                thumbnailUrl = summary.second
-                            )
+                            if (summary.first <= 0) {
+                                dateFolderIdCache.remove(dateName)
+                                metadataIndexCache.remove(dateName)
+                                if (dateName != todayStr) {
+                                    runCatching { GoogleDriveClient.trashFileDirect(accessToken, folderId) }
+                                    runCatching { trashDateMetadataFolder(accessToken, dateName) }
+                                }
+                                null
+                            } else {
+                                AgentGeneratedFolder(
+                                    date = dateName,
+                                    count = summary.first,
+                                    thumbnailUrl = summary.second
+                                )
+                            }
                         }
                     }
-                }.awaitAll()
+                }.awaitAll().filterNotNull()
+            }
+        }
+    }
+
+    private fun trashDateMetadataFolder(accessToken: String, date: String) {
+        val metaRootId = metadataRootIdCache?.takeIf { it.isNotBlank() } ?: return
+        val safeMetaRoot = metaRootId.trim().replace("'", "\'")
+        val safeDate = date.trim().replace("'", "\'")
+        val folderQuery = URLEncoder.encode(
+            "'$safeMetaRoot' in parents and trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '$safeDate'",
+            "UTF-8"
+        )
+        val folderRes = getDriveJson(
+            accessToken,
+            "https://www.googleapis.com/drive/v3/files?q=$folderQuery&fields=files(id)&pageSize=5"
+        )
+        val files = folderRes.optJSONArray("files") ?: return
+        for (i in 0 until files.length()) {
+            val id = files.optJSONObject(i)?.optString("id")?.trim().orEmpty()
+            if (id.isNotEmpty()) {
+                runCatching { GoogleDriveClient.trashFileDirect(accessToken, id) }
             }
         }
     }
