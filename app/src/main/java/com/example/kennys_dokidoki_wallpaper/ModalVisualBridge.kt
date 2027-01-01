@@ -1023,7 +1023,11 @@ class ModalVisualBridge private constructor(
      * 生成中でも画面遷移せずそのまま連打可能。
      */
     @JavascriptInterface
-    fun triggerGachaTap(): String {
+    fun triggerGachaTap(): String = triggerGachaTapRepeat(1)
+
+    @JavascriptInterface
+    fun triggerGachaTapRepeat(repeatCount: Int): String {
+        val safeRepeats = repeatCount.coerceIn(1, 100)
         val settings = ModalImageGenStore.load(appContext)
         if (!settings.isActiveEndpointConfigured) {
             onNotifyModal("config_required")
@@ -1046,13 +1050,38 @@ class ModalVisualBridge private constructor(
         }
 
         val batchSize = settings.parallelBatchSize.coerceIn(1, 16)
-        val snapshot = buildCurrentBuilderSnapshot(batchSize)
-        val (preparedList, seedsList) = buildPreparedForParallelBatch(
-            snapshot = snapshot,
-            count = batchSize,
-            randomMode = settings.batchRandomMode
-        )
-        if (preparedList.isEmpty()) {
+        val baseSnapshot = buildCurrentBuilderSnapshot(batchSize)
+        val (effectiveSnapshot, lockedRandomIds) = if (safeRepeats > 1) {
+            lockLoraRandomCategoriesForRepeat(baseSnapshot)
+        } else {
+            baseSnapshot to emptySet()
+        }
+
+        val builtBatches = ArrayList<QueuedCloudBatch>(safeRepeats)
+        var addedImagesTotal = 0
+        repeat(safeRepeats) {
+            val (rawPrepared, seedsList) = buildPreparedForParallelBatch(
+                snapshot = effectiveSnapshot,
+                count = batchSize,
+                randomMode = settings.batchRandomMode
+            )
+            if (rawPrepared.isNotEmpty()) {
+                val preparedList = if (lockedRandomIds.isNotEmpty()) {
+                    rawPrepared.map { img ->
+                        img.copy(
+                            randomPickedIds = img.randomPickedIds + lockedRandomIds,
+                            randomEnabledCategories = baseSnapshot.randomEnabledCategories
+                        )
+                    }
+                } else {
+                    rawPrepared
+                }
+                // Keep baseSnapshot as fallback snapshot so resolveLiveBatchIfChanged only re-rolls when the user edits cards mid-run
+                builtBatches.add(QueuedCloudBatch(baseSnapshot, preparedList, seedsList))
+                addedImagesTotal += preparedList.size
+            }
+        }
+        if (builtBatches.isEmpty()) {
             return JSONObject().put("ok", false).put("reason", "empty_prompt").toString()
         }
 
@@ -1069,10 +1098,12 @@ class ModalVisualBridge private constructor(
                 lastRunSummaryText = ""
                 lastRunWasCongestionSkip = false
             }
-            burstQueue.addLast(QueuedCloudBatch(snapshot, preparedList, seedsList))
+            builtBatches.forEach { batch ->
+                burstQueue.addLast(batch)
+                totalQueuedInBurst += batch.preparedImages.size
+                totalAttemptsInBurst += 1
+            }
             queuedBatchesCount = burstQueue.size
-            totalQueuedInBurst += preparedList.size
-            totalAttemptsInBurst += 1
             newDepth = queuedBatchesCount
             newTotal = totalQueuedInBurst
             if (queueWorkerJob?.isActive != true) {
@@ -1092,10 +1123,70 @@ class ModalVisualBridge private constructor(
         onNotifyBuilder("gen_start")
         return JSONObject()
             .put("ok", true)
-            .put("addedImages", preparedList.size)
+            .put("addedImages", addedImagesTotal)
+            .put("enqueuedBatches", builtBatches.size)
+            .put("lockedLoraCount", lockedRandomIds.size)
             .put("queuedBatches", newDepth)
             .put("totalQueued", newTotal)
             .toString()
+    }
+
+    /**
+     * 1タップの連続回数指定（×2回〜×100回）において、LoRAを含むランダムカテゴリ（キャラLoRA・画風LoRA等）および
+     * LoRA付き個別ランダマイザーの抽選結果を1回だけ引いて全回数で固定する。
+     * これによりポーズ・表情などの非LoRAカテゴリは毎回変化させつつ、GPU側でのLoRA再読み込み時間をゼロに保つ。
+     */
+    private fun lockLoraRandomCategoriesForRepeat(
+        snapshot: GeneratedImageTagBinding.Snapshot
+    ): Pair<GeneratedImageTagBinding.Snapshot, Set<String>> {
+        val lockedIds = linkedSetOf<String>()
+        val pinnedSelected = mutableListOf<Pair<GeneratedImageTagBinding.FrozenCard, Int>>()
+        val chosenIds = hashSetOf<String>()
+
+        // 1. Roll individual-randomizer LoRA cards once so they stay consistent across all repeats
+        snapshot.selected.forEach { (card, lv) ->
+            val hasLora = card.mainPrompt.contains("<lora:", ignoreCase = true)
+            if (card.useIndividualRandomizer && hasLora) {
+                if (Random.nextInt(100) < card.randomizerProbability) {
+                    pinnedSelected.add(card.copy(useIndividualRandomizer = false) to lv)
+                    chosenIds.add(card.id)
+                    lockedIds.add(card.id)
+                }
+            } else {
+                pinnedSelected.add(card to lv)
+                chosenIds.add(card.id)
+            }
+        }
+
+        // 2. For each random-enabled category that contains LoRA cards, draw 1 card once and pin it
+        val remainingRandomCats = linkedSetOf<String>()
+        snapshot.randomEnabledCategories.forEach { category ->
+            val inCategory = snapshot.roster.filter { it.category == category }
+            val isLoraCategory = category.contains("lora", ignoreCase = true) ||
+                inCategory.any { it.mainPrompt.contains("<lora:", ignoreCase = true) }
+            if (!isLoraCategory) {
+                remainingRandomCats.add(category)
+                return@forEach
+            }
+            val included = inCategory.filter { snapshot.randomizerIncludedIds.contains(it.id) }
+            val basePool = if (included.isNotEmpty()) included else inCategory
+            val pool = basePool.filter { !it.useIndividualRandomizer || it.id in chosenIds }
+                .ifEmpty { basePool }
+            if (pool.isNotEmpty()) {
+                val picked = pool[Random.nextInt(pool.size)]
+                if (picked.id !in chosenIds) {
+                    pinnedSelected.add(picked.copy(useIndividualRandomizer = false) to 1)
+                    chosenIds.add(picked.id)
+                }
+                lockedIds.add(picked.id)
+            }
+        }
+
+        val lockedSnapshot = snapshot.copy(
+            selected = pinnedSelected,
+            randomEnabledCategories = remainingRandomCats
+        )
+        return lockedSnapshot to lockedIds
     }
 
     private fun buildCurrentBuilderSnapshot(batchCount: Int): GeneratedImageTagBinding.Snapshot {
