@@ -244,6 +244,7 @@ class ModalVisualBridge private constructor(
 
     @Volatile
     private var pendingColabAutoRepeatCount: Int = 0
+    private val pendingColabAutoRepeatTaps = mutableListOf<Int>()
 
     @Volatile
     private var pendingColabHdRegen: PendingColabHdRegen? = null
@@ -673,19 +674,55 @@ class ModalVisualBridge private constructor(
 
     @JavascriptInterface
     fun setPendingColabAutoRepeat(repeatCount: Int) {
-        pendingColabAutoRepeatCount = if (repeatCount > 0) repeatCount.coerceIn(1, 100) else 0
+        synchronized(pendingColabAutoRepeatTaps) {
+            pendingColabAutoRepeatTaps.clear()
+            if (repeatCount > 0) {
+                val safe = repeatCount.coerceIn(1, 200)
+                pendingColabAutoRepeatTaps.add(safe)
+                pendingColabAutoRepeatCount = safe
+            } else {
+                pendingColabAutoRepeatCount = 0
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun addPendingColabAutoRepeat(repeatCount: Int): Int {
+        val add = repeatCount.coerceIn(1, 100)
+        synchronized(pendingColabAutoRepeatTaps) {
+            val curTotal = pendingColabAutoRepeatTaps.sum()
+            val remain = (200 - curTotal).coerceAtLeast(0)
+            val actualAdd = add.coerceAtMost(remain)
+            if (actualAdd > 0) {
+                pendingColabAutoRepeatTaps.add(actualAdd)
+            }
+            pendingColabAutoRepeatCount = pendingColabAutoRepeatTaps.sum()
+            return pendingColabAutoRepeatCount
+        }
     }
 
     @JavascriptInterface
     fun requestColabStart(preferredGpu: String, showToast: Boolean) {
-        pendingColabAutoRepeatCount = 0
+        synchronized(pendingColabAutoRepeatTaps) {
+            pendingColabAutoRepeatTaps.clear()
+            pendingColabAutoRepeatCount = 0
+        }
         pendingColabHdRegen = null
         requestColabStartInternal(preferredGpu, showToast)
     }
 
     @JavascriptInterface
     fun requestColabStartAndGenerate(preferredGpu: String, repeatCount: Int, showToast: Boolean) {
-        pendingColabAutoRepeatCount = repeatCount.coerceIn(1, 100)
+        if (isColabStarting) {
+            addPendingColabAutoRepeat(repeatCount)
+            return
+        }
+        val safe = repeatCount.coerceIn(1, 100)
+        synchronized(pendingColabAutoRepeatTaps) {
+            pendingColabAutoRepeatTaps.clear()
+            pendingColabAutoRepeatTaps.add(safe)
+            pendingColabAutoRepeatCount = safe
+        }
         pendingColabHdRegen = null
         requestColabStartInternal(preferredGpu, showToast)
     }
@@ -859,20 +896,19 @@ class ModalVisualBridge private constructor(
             }
 
             isColabStarting = false
-            if (!becameReady) {
+            val autoRepeatTapsToRun = synchronized(pendingColabAutoRepeatTaps) {
+                val copy = if (becameReady) pendingColabAutoRepeatTaps.toList() else emptyList()
+                pendingColabAutoRepeatTaps.clear()
                 pendingColabAutoRepeatCount = 0
+                copy
+            }
+            if (!becameReady) {
                 pendingColabHdRegen = null
                 if (!finalErrorSet && !colabStatusMessage.startsWith("起動エラー")) {
                     colabStatusMessage = "起動待ちタイムアウト（親PCホストまたはColabを確認してください）"
                 }
             }
-            val autoRepeatsToRun = if (becameReady) {
-                val r = pendingColabAutoRepeatCount
-                pendingColabAutoRepeatCount = 0
-                r
-            } else {
-                0
-            }
+            val autoRepeatsToRun = autoRepeatTapsToRun.sum()
             val hdPendingToRun = if (becameReady) {
                 val p = pendingColabHdRegen
                 pendingColabHdRegen = null
@@ -905,8 +941,11 @@ class ModalVisualBridge private constructor(
             } else if (becameReady && autoRepeatsToRun > 0) {
                 // Brief pause so the GPU-acquired toast is visible before the generation-start toast appears
                 delay(1_800L)
-                runCatching { triggerGachaTapRepeat(autoRepeatsToRun) }
-                    .onFailure { Log.e(TAG, "Auto-enqueue after Colab start failed", it) }
+                val taps = if (autoRepeatTapsToRun.isNotEmpty()) autoRepeatTapsToRun else listOf(autoRepeatsToRun)
+                for (tapRep in taps) {
+                    runCatching { triggerGachaTapRepeat(tapRep) }
+                        .onFailure { Log.e(TAG, "Auto-enqueue after Colab start failed", it) }
+                }
             }
         }
     }
@@ -916,7 +955,10 @@ class ModalVisualBridge private constructor(
         colabPollJob?.cancel()
         colabPollJob = null
         isColabStarting = false
-        pendingColabAutoRepeatCount = 0
+        synchronized(pendingColabAutoRepeatTaps) {
+            pendingColabAutoRepeatTaps.clear()
+            pendingColabAutoRepeatCount = 0
+        }
         pendingColabHdRegen = null
         colabStatusMessage = "起動待機をキャンセルしました"
         onNotifyModal("colab_start_cancelled")
@@ -928,7 +970,10 @@ class ModalVisualBridge private constructor(
         colabPollJob?.cancel()
         colabPollJob = null
         isColabStarting = false
-        pendingColabAutoRepeatCount = 0
+        synchronized(pendingColabAutoRepeatTaps) {
+            pendingColabAutoRepeatTaps.clear()
+            pendingColabAutoRepeatCount = 0
+        }
         pendingColabHdRegen = null
         scope.launch {
             colabStatusMessage = "Colab GPU を切断中…"
@@ -1673,15 +1718,72 @@ class ModalVisualBridge private constructor(
                 if (itemDenoise > 0.0 && requestedStrength == null) {
                     requestedStrength = itemDenoise.toFloat().coerceIn(0.10f, 0.95f)
                 }
+                val itemCardStates = mutableMapOf<String, Int>()
+                obj.optJSONObject("cardStates")?.let { statesObj ->
+                    val keys = statesObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = statesObj.optInt(k, 0)
+                        if (k.isNotBlank() && v > 0) itemCardStates[k] = v
+                    }
+                }
+                val itemWeightOverrides = mutableMapOf<String, Double>()
+                obj.optJSONObject("cardWeightOverrides")?.let { weightsObj ->
+                    val keys = weightsObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = weightsObj.optDouble(k, Double.NaN)
+                        if (k.isNotBlank() && !v.isNaN()) itemWeightOverrides[k] = v
+                    }
+                }
+                val itemRandomPickedIds = mutableSetOf<String>()
+                obj.optJSONArray("randomPickedIds")?.let { rArr ->
+                    for (rIdx in 0 until rArr.length()) {
+                        val rVal = rArr.optString(rIdx, "").trim()
+                        if (rVal.isNotEmpty()) itemRandomPickedIds.add(rVal)
+                    }
+                }
+                val itemRandomCategories = mutableSetOf<String>()
+                (obj.optJSONArray("randomEnabledCategories") ?: obj.optJSONArray("randomCategories"))?.let { cArr ->
+                    for (cIdx in 0 until cArr.length()) {
+                        val cVal = cArr.optString(cIdx, "").trim()
+                        if (cVal.isNotEmpty()) itemRandomCategories.add(cVal)
+                    }
+                }
+                val metaLookupUri = obj.optString("draftUri", "").trim()
+                    .ifEmpty { obj.optString("sourceUri", "").trim() }
+                if (metaLookupUri.isNotEmpty() &&
+                    (itemCardStates.isEmpty() || itemWeightOverrides.isEmpty() || itemRandomPickedIds.isEmpty() || itemRandomCategories.isEmpty())
+                ) {
+                    val resolvedMeta = runCatching {
+                        GeneratedImagePresetFactory.resolveSource(appContext, Uri.parse(metaLookupUri))
+                    }.getOrNull()
+                    if (resolvedMeta != null) {
+                        if (itemCardStates.isEmpty()) {
+                            resolvedMeta.cardStates.forEach { (k, v) ->
+                                if (k.isNotBlank() && v > 0) itemCardStates[k] = v
+                            }
+                        }
+                        if (itemWeightOverrides.isEmpty()) {
+                            itemWeightOverrides.putAll(resolvedMeta.cardWeightOverrides)
+                        }
+                        if (itemRandomPickedIds.isEmpty()) {
+                            itemRandomPickedIds.addAll(resolvedMeta.randomPickedIds)
+                        }
+                        if (itemRandomCategories.isEmpty()) {
+                            itemRandomCategories.addAll(resolvedMeta.randomEnabledCategories)
+                        }
+                    }
+                }
                 preparedItems.add(
                     GeneratedImageTagBinding.PreparedImage(
                         prompt = prompt,
                         negativePrompt = neg,
                         tags = itemTags,
-                        cardStates = emptyMap(),
-                        cardWeightOverrides = emptyMap(),
-                        randomPickedIds = emptySet(),
-                        randomEnabledCategories = emptySet(),
+                        cardStates = itemCardStates,
+                        cardWeightOverrides = itemWeightOverrides,
+                        randomPickedIds = itemRandomPickedIds,
+                        randomEnabledCategories = itemRandomCategories,
                         width = itemW,
                         height = itemH,
                         steps = safeSteps,
