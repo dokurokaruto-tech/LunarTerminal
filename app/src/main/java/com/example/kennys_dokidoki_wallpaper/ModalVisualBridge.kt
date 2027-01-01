@@ -214,6 +214,17 @@ class ModalVisualBridge private constructor(
     private var lastErrorAtMs: Long = 0L
 
     @Volatile
+    private var isColabRefreshing: Boolean = false
+
+    @Volatile
+    private var isColabStarting: Boolean = false
+
+    @Volatile
+    private var colabStatusMessage: String = ""
+
+    private var colabPollJob: Job? = null
+
+    @Volatile
     private var thumbBatchRunning: Boolean = false
 
     @Volatile
@@ -262,13 +273,30 @@ class ModalVisualBridge private constructor(
             val genState = GenerationProgressManager.state.value
             val probe = lastProbe
 
+            val cachedColab = ModalImageGenStore.loadCachedColabEndpoint(appContext)
+            val colabLive = ColabBridgePolicy.isEndpointLive(cachedColab)
+            val effectiveGpuLabel = if (settings.isColabBackend) {
+                settings.colabGpuLabel.ifBlank { settings.colabPreferredGpu }
+            } else {
+                settings.gpuTier.apiValue
+            }
+            val effectiveMaxParallel = if (settings.isColabBackend) {
+                cachedColab?.maxParallel ?: if (effectiveGpuLabel.contains("L4", true)) 2 else 4
+            } else {
+                settings.gpuTier.maxSafeParallel
+            }
+
             JSONObject().apply {
                 put("backend", settings.backend.prefValue)
                 put("backendLabel", settings.backend.displayLabel)
-                put("isModalActive", settings.backend == ImageGenBackend.MODAL_SERVERLESS)
-                put("configured", settings.isConfigured)
-                put("baseUrl", settings.baseUrl)
-                put("hasApiToken", settings.apiToken.isNotBlank())
+                put("isModalActive", settings.isCloudGpuBackend)
+                put("isModalDirectActive", settings.backend == ImageGenBackend.MODAL_SERVERLESS)
+                put("isColabActive", settings.isColabBackend)
+                put("isCloudGpuActive", settings.isCloudGpuBackend)
+                put("configured", settings.isActiveEndpointConfigured)
+                put("baseUrl", settings.activeEndpointUrl)
+                put("modalBaseUrl", settings.baseUrl)
+                put("hasApiToken", settings.activeApiToken.isNotBlank())
                 put("timeoutSeconds", settings.timeoutSeconds)
                 put("autoSaveToGallery", settings.autoSaveToGallery)
                 put("parallelBatchSize", settings.parallelBatchSize)
@@ -276,11 +304,28 @@ class ModalVisualBridge private constructor(
                 put("triggerMode", settings.triggerMode.prefValue)
                 put("localBaselineSecPerImage", settings.localBaselineSecPerImage.toDouble())
                 put("idleShutdownSeconds", settings.idleShutdownSeconds)
-                put("gpuTier", settings.gpuTier.apiValue)
-                put("gpuTierLabel", settings.gpuTier.displayLabel)
-                put("gpuMaxSafeParallel", settings.gpuTier.maxSafeParallel)
-                put("gpuUsdPerSec", settings.gpuTier.usdPerSec)
-                put("gpuHourlyHint", settings.gpuTier.hourlyHint)
+                put("gpuTier", effectiveGpuLabel)
+                put("gpuTierLabel", if (settings.isColabBackend) "Colab $effectiveGpuLabel" else settings.gpuTier.displayLabel)
+                put("gpuMaxSafeParallel", effectiveMaxParallel)
+                put("gpuUsdPerSec", if (settings.isColabBackend) 0.0 else settings.gpuTier.usdPerSec)
+                put("gpuHourlyHint", if (settings.isColabBackend) "Google AI Pro CU" else settings.gpuTier.hourlyHint)
+                put("colab", JSONObject().apply {
+                    put("sharedFolderId", settings.colabSharedFolderId)
+                    put("status", settings.colabEndpointStatus)
+                    put("url", settings.colabEndpointUrl)
+                    put("hasToken", settings.colabApiToken.isNotBlank())
+                    put("gpu", settings.colabGpuLabel)
+                    put("preferredGpu", settings.colabPreferredGpu)
+                    put("idleTimeoutSec", settings.colabIdleTimeoutSec)
+                    put("ccuBalance", settings.colabCcuBalance)
+                    put("updatedAtMs", settings.colabEndpointUpdatedAtMs)
+                    put("isLive", colabLive)
+                    put("isRefreshing", isColabRefreshing)
+                    put("isStarting", isColabStarting)
+                    put("statusMessage", colabStatusMessage)
+                    put("hostStatus", cachedColab?.hostStatus.orEmpty())
+                    put("hostMessage", cachedColab?.hostMessage.orEmpty())
+                })
                 put("selectedCheckpoint", settings.selectedCheckpoint)
                 put("selectedLoras", JSONArray().apply {
                     settings.selectedLoras.forEach { put(it.normalized().toJson()) }
@@ -355,12 +400,210 @@ class ModalVisualBridge private constructor(
         return try {
             val target = ImageGenBackend.fromPref(backendPref)
             ModalImageGenStore.setBackend(appContext, target)
+            if (target == ImageGenBackend.COLAB_BRIDGE) {
+                ModalImageGenStore.clampParallelForColabIfNeeded(appContext)
+            }
             onNotifyModal("backend_changed")
             onNotifyBuilder("modal_backend")
+            if (target == ImageGenBackend.COLAB_BRIDGE) {
+                val cur = ModalImageGenStore.load(appContext)
+                if (cur.colabSharedFolderId.isNotBlank()) {
+                    refreshColabEndpoint(false)
+                }
+            }
             true
         } catch (e: Exception) {
             Log.e(TAG, "setImageGenBackend failed", e)
             false
+        }
+    }
+
+    @JavascriptInterface
+    fun saveColabBridgeConfig(
+        sharedFolderIdOrUrl: String,
+        preferredGpu: String,
+        idleTimeoutSec: Int
+    ): Boolean {
+        return try {
+            ModalImageGenStore.saveColabConfig(
+                context = appContext,
+                sharedFolderIdOrUrl = sharedFolderIdOrUrl,
+                preferredGpu = preferredGpu,
+                idleTimeoutSec = idleTimeoutSec
+            )
+            onNotifyModal("colab_config_saved")
+            onNotifyBuilder("modal_config")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "saveColabBridgeConfig failed", e)
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun refreshColabEndpoint(showToast: Boolean) {
+        scope.launch {
+            isColabRefreshing = true
+            colabStatusMessage = "colab_endpoint.json を同期中…"
+            onNotifyModal("colab_refresh_start")
+            val res = ColabBridgeClient.fetchEndpointFromDrive(appContext)
+            isColabRefreshing = false
+            res.onSuccess { info ->
+                val live = ColabBridgePolicy.isEndpointLive(info)
+                colabStatusMessage = if (live) {
+                    "接続準備OK (${info.gpu})"
+                } else {
+                    "状態: ${info.status}${if (info.hostMessage.isNotBlank()) " · ${info.hostMessage}" else ""}"
+                }
+                onNotifyModal("colab_endpoint_loaded")
+                if (live) {
+                    val probe = ModalImageGenClient.probe(appContext)
+                    lastProbe = probe
+                    lastProbeAtMs = System.currentTimeMillis()
+                    onNotifyModal("probe_done")
+                }
+                if (showToast) {
+                    withContext(Dispatchers.Main) {
+                        val msg = if (live) {
+                            "Colab (${info.gpu}) のエンドポイントを自動適用しました"
+                        } else {
+                            "Colab は現在 ${info.status} です"
+                        }
+                        Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.onFailure { err ->
+                colabStatusMessage = err.message ?: "同期失敗"
+                onNotifyModal("colab_endpoint_error")
+                if (showToast) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            appContext,
+                            "Colab 同期エラー: ${err.message ?: err.javaClass.simpleName}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun requestColabStart(preferredGpu: String, showToast: Boolean) {
+        colabPollJob?.cancel()
+        val targetGpu = ColabBridgePolicy.normalizePreferredGpu(
+            preferredGpu.ifBlank { ModalImageGenStore.load(appContext).colabPreferredGpu }
+        )
+        colabPollJob = scope.launch {
+            isColabStarting = true
+            colabStatusMessage = "親PCホストへ $targetGpu 起動指示を送信中…"
+            onNotifyModal("colab_start_requested")
+
+            val sentAtMs = System.currentTimeMillis()
+            val sendRes = ColabBridgeClient.sendControlCommand(
+                context = appContext,
+                action = "start",
+                preferredGpu = targetGpu
+            )
+            if (sendRes.isFailure) {
+                isColabStarting = false
+                val errMsg = sendRes.exceptionOrNull()?.message ?: "送信失敗"
+                colabStatusMessage = "起動指示エラー: $errMsg"
+                onNotifyModal("colab_start_failed")
+                if (showToast) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(appContext, "Colab 起動指示失敗: $errMsg", Toast.LENGTH_LONG).show()
+                    }
+                }
+                return@launch
+            }
+
+            if (showToast) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(appContext, "Colab ($targetGpu) の起動リクエストを送信しました", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            val deadlineMs = System.currentTimeMillis() + 240_000L
+            var becameReady = false
+            while (System.currentTimeMillis() < deadlineMs) {
+                delay(5_000L)
+                val pollRes = ColabBridgeClient.fetchEndpointFromDrive(appContext)
+                val info = pollRes.getOrNull()
+                if (info != null) {
+                    val isFresh = maxOf(info.updatedAtMs, info.startedAtMs) >= (sentAtMs - 10_000L)
+                    if (isFresh && ColabBridgePolicy.isEndpointLive(info)) {
+                        becameReady = true
+                        colabStatusMessage = "起動完了 (${info.gpu}) · 接続OK"
+                        val probe = ModalImageGenClient.probe(appContext)
+                        lastProbe = probe
+                        lastProbeAtMs = System.currentTimeMillis()
+                        runCatching { ModalImageGenClient.fetchCatalog(appContext) }
+                        break
+                    } else if (isFresh && info.status.equals("error", ignoreCase = true)) {
+                        colabStatusMessage = "起動エラー: ${info.hostMessage.ifBlank { info.stopReason }}"
+                        break
+                    } else if (info.hostMessage.isNotBlank()) {
+                        colabStatusMessage = info.hostMessage
+                    } else {
+                        val elapsed = (System.currentTimeMillis() - sentAtMs) / 1000L
+                        colabStatusMessage = "Colab ($targetGpu) 起動待機中… (${elapsed}秒)"
+                    }
+                    onNotifyModal("colab_start_polling")
+                }
+            }
+
+            isColabStarting = false
+            if (!becameReady && !colabStatusMessage.startsWith("起動エラー")) {
+                colabStatusMessage = "起動待ちタイムアウト（親PCホストまたはColabを確認してください）"
+            }
+            onNotifyModal(if (becameReady) "colab_ready" else "colab_start_timeout")
+            if (showToast) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(appContext, colabStatusMessage, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun cancelColabStartWait(): Boolean {
+        colabPollJob?.cancel()
+        colabPollJob = null
+        isColabStarting = false
+        colabStatusMessage = "起動待機をキャンセルしました"
+        onNotifyModal("colab_start_cancelled")
+        return true
+    }
+
+    @JavascriptInterface
+    fun shutdownColabNow(showToast: Boolean) {
+        colabPollJob?.cancel()
+        colabPollJob = null
+        isColabStarting = false
+        scope.launch {
+            colabStatusMessage = "Colab GPU を切断中…"
+            onNotifyModal("colab_shutdown_start")
+            val res = ColabBridgeClient.shutdownColabSession(appContext, force = false)
+            res.onSuccess { msg ->
+                colabStatusMessage = msg
+                lastProbe = null
+                onNotifyModal("colab_shutdown_done")
+                if (showToast) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: err.javaClass.simpleName
+                colabStatusMessage = "切断エラー: $msg"
+                onNotifyModal("colab_shutdown_error")
+                if (showToast) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(appContext, "Colab 切断エラー: $msg", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
         }
     }
 
@@ -530,13 +773,14 @@ class ModalVisualBridge private constructor(
         val activeLoras = settings.selectedLoras.filter { it.enabled }.joinToString(", ") { "${it.name}:${it.weight}" }
         val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
         val formatted = buildString {
-            appendLine("=== LunarTerminal Modal Error ===")
+            appendLine("=== LunarTerminal ${settings.activeBackendShortName} Error ===")
             appendLine("Time: $ts")
+            appendLine("Backend: ${settings.backend.prefValue}")
             appendLine("Action: $action")
-            appendLine("GPU: ${settings.gpuTier.apiValue} (${settings.gpuTier.hourlyHint}, maxSafe=${settings.gpuTier.maxSafeParallel})")
+            appendLine("GPU: ${settings.activeGpuLabel} (${if (settings.isColabBackend) "Google AI Pro CU" else settings.gpuTier.hourlyHint})")
             appendLine("WarmState: ${if (warmRem > 0) "WARM (${warmRem}s left)" else "COLD"}")
-            appendLine("TimeoutSetting: ${settings.timeoutSeconds}s (idleShutdown=${settings.idleShutdownSeconds}s)")
-            appendLine("Endpoint: ${settings.baseUrl}")
+            appendLine("TimeoutSetting: ${settings.timeoutSeconds}s (idleShutdown=${settings.activeIdleTimeoutSec}s)")
+            appendLine("Endpoint: ${settings.activeEndpointUrl}")
             appendLine("Checkpoint: ${settings.selectedCheckpoint.ifBlank { "(auto)" }}")
             appendLine("Loras: ${activeLoras.ifBlank { "(none)" }}")
             appendLine("Batch: ${settings.parallelBatchSize} (${settings.batchRandomMode.prefValue} / ${settings.triggerMode.prefValue})")
@@ -553,7 +797,7 @@ class ModalVisualBridge private constructor(
             val ok = ModalImageGenClient.uploadErrorLogToDrive(
                 context = appContext,
                 action = action,
-                endpointUrl = settings.baseUrl,
+                endpointUrl = settings.activeEndpointUrl,
                 errorDetail = formatted,
                 extraInfo = extra
             )
@@ -607,11 +851,12 @@ class ModalVisualBridge private constructor(
                 isProbing = false
                 onNotifyModal("probe_done")
                 if (showToast) {
+                    val backendName = ModalImageGenStore.load(appContext).activeBackendShortName
                     withContext(Dispatchers.Main) {
                         val text = if (res.ok) {
-                            "Modal (${res.gpu}) 接続OK · ${res.latencyMs}ms"
+                            "$backendName (${res.gpu}) 接続OK · ${res.latencyMs}ms"
                         } else {
-                            "Modal 接続エラー: ${res.message}"
+                            "$backendName 接続エラー: ${res.message}"
                         }
                         Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show()
                     }
@@ -780,7 +1025,7 @@ class ModalVisualBridge private constructor(
     @JavascriptInterface
     fun triggerGachaTap(): String {
         val settings = ModalImageGenStore.load(appContext)
-        if (!settings.isConfigured) {
+        if (!settings.isActiveEndpointConfigured) {
             onNotifyModal("config_required")
             return JSONObject().put("ok", false).put("reason", "unconfigured").toString()
         }
@@ -984,7 +1229,9 @@ class ModalVisualBridge private constructor(
         var skippedAcquireBatches = 0
         var lastError: String? = null
         var lastAppliedLiveFingerprint: String? = null
-        val gpuLabel = ModalImageGenStore.load(appContext).gpuTier.apiValue
+        val startSettings = ModalImageGenStore.load(appContext)
+        val backendShort = startSettings.activeBackendShortName
+        val gpuLabel = startSettings.activeGpuLabel
         try {
             while (true) {
                 if (GenerationProgressManager.shouldInterrupt) break
@@ -1094,7 +1341,8 @@ class ModalVisualBridge private constructor(
                 lastRunWasCongestionSkip = false
             }
             GenerationProgressManager.endGeneration(force = true)
-            if (ModalImageGenStore.load(appContext).idleShutdownSeconds <= 0) {
+            val endSettings = ModalImageGenStore.load(appContext)
+            if (!endSettings.isColabBackend && endSettings.idleShutdownSeconds <= 0) {
                 ModalImageGenStore.markGpuSleptNow(appContext)
                 scope.launch {
                     runCatching { ModalImageGenClient.sleepGpuNow(appContext) }
@@ -1114,7 +1362,7 @@ class ModalVisualBridge private constructor(
                 }
                 Toast.makeText(
                     appContext,
-                    "Modal並列生成完了: ${totalSaved}枚$suffix",
+                    "${backendShort}並列生成完了: ${totalSaved}枚$suffix",
                     Toast.LENGTH_SHORT
                 ).show()
             } else if (skippedAcquireBatches > 0 && lastError == null) {
@@ -1126,7 +1374,7 @@ class ModalVisualBridge private constructor(
             } else if (lastError != null) {
                 Toast.makeText(
                     appContext,
-                    "Modal生成失敗: $lastError",
+                    "${backendShort}生成失敗: $lastError",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -1151,14 +1399,18 @@ class ModalVisualBridge private constructor(
         preparedImages: List<GeneratedImageTagBinding.PreparedImage>
     ) {
         val modalSettings = ModalImageGenStore.load(appContext)
-        if (!modalSettings.isConfigured) {
+        if (!modalSettings.isActiveEndpointConfigured) {
             GenerationProgressManager.endGeneration(force = true)
             onNotifyModal("config_required")
             onNotifyBuilder("gen_end")
             withContext(Dispatchers.Main) {
                 Toast.makeText(
                     appContext,
-                    "Modal エンドポイント URL が未設定です。クラウド設定から登録してください。",
+                    if (modalSettings.isColabBackend) {
+                        "Colab Bridge 共有フォルダが未設定です。クラウド設定から登録してください。"
+                    } else {
+                        "Modal エンドポイント URL が未設定です。クラウド設定から登録してください。"
+                    },
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -1193,7 +1445,8 @@ class ModalVisualBridge private constructor(
         var savedCount = 0
         var skippedAcquireBatches = 0
         var lastError: String? = null
-        val gpuLabel = modalSettings.gpuTier.apiValue
+        val backendShort = modalSettings.activeBackendShortName
+        val gpuLabel = modalSettings.activeGpuLabel
         onNotifyModal("gen_start")
 
         try {
@@ -1306,7 +1559,7 @@ class ModalVisualBridge private constructor(
                 }
                 Toast.makeText(
                     appContext,
-                    "Modal並列生成完了: $savedCount/${effectivePrepared.size}枚$suffix（完成イラストへ保存しました）",
+                    "${backendShort}並列生成完了: $savedCount/${effectivePrepared.size}枚$suffix（完成イラストへ保存しました）",
                     Toast.LENGTH_LONG
                 ).show()
             } else if (skippedAcquireBatches > 0 && lastError == null) {
@@ -1318,7 +1571,7 @@ class ModalVisualBridge private constructor(
             } else {
                 Toast.makeText(
                     appContext,
-                    "Modal生成に失敗しました: ${lastError ?: "不明なエラー"}",
+                    "${backendShort}生成に失敗しました: ${lastError ?: "不明なエラー"}",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -1348,11 +1601,13 @@ class ModalVisualBridge private constructor(
         val modelHint = if (ckptShort.isNotBlank()) " · $ckptShort" else ""
         val parallelLabel = if (n > 1) "${n}枚並列" else "1枚"
 
+        val backendShort = modalSettings.activeBackendShortName
+        val activeGpu = modalSettings.activeGpuLabel
         val statusGeneratingText = if (totalAttempts > 1 || skippedSoFar > 0) {
             val skipPart = if (skippedSoFar > 0) " · スキップ${skippedSoFar}回" else ""
-            "Modal ${modalSettings.gpuTier.apiValue} ${attemptIndex}/${totalAttempts}回目挑戦中$skipPart ($parallelLabel)$modelHint"
+            "$backendShort $activeGpu ${attemptIndex}/${totalAttempts}回目挑戦中$skipPart ($parallelLabel)$modelHint"
         } else {
-            "Modal ${modalSettings.gpuTier.apiValue} $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
+            "$backendShort $activeGpu $parallelLabel 生成中 ($humanStart〜$humanEnd/$overallTotal)$modelHint"
         }
         withContext(Dispatchers.Main.immediate) {
             GenerationProgressManager.updateBatchProgress(humanStart, overallTotal, completedCount = completedBefore)
@@ -1430,7 +1685,9 @@ class ModalVisualBridge private constructor(
                 modelLoadSec = loadSec,
                 wasColdStart = response.wasColdStart,
                 warmTtlSec = response.warmTtlSec,
-                gpuTier = ModalGpuTier.fromApi(response.gpu)
+                gpuTier = ModalGpuTier.fromApi(response.gpu),
+                chargeUsd = !modalSettings.isColabBackend,
+                gpuDisplayLabelOverride = if (modalSettings.isColabBackend) response.gpu else null
             )
 
             val gridPreviewBmp: Bitmap? = withContext(Dispatchers.Default) {
@@ -1514,7 +1771,7 @@ class ModalVisualBridge private constructor(
                     isGenerating = true,
                     progress = humanEnd.toFloat() / overallTotal.coerceAtLeast(1).toFloat(),
                     currentImage = gridPreviewBmp ?: GenerationProgressManager.state.value.currentImage,
-                    statusText = "Modal (${response.gpu} $humanEnd/$overallTotal 完了 $elapsedLabel ($perImgLabel)",
+                    statusText = "$backendShort (${response.gpu}) $humanEnd/$overallTotal 完了 $elapsedLabel ($perImgLabel)",
                     currentImageProgress = 1.0f,
                     completedCount = humanEnd
                 )
@@ -2110,8 +2367,14 @@ class ModalVisualBridge private constructor(
                 put("missingCards", missingArr)
                 put("allCards", allArr)
                 put("suggestedBaseIds", suggestedBaseIds)
-                put("gpuTier", settings.gpuTier.apiValue)
-                put("maxParallel", settings.gpuTier.maxSafeParallel)
+                val effectiveMaxP = if (settings.isColabBackend) {
+                    ModalImageGenStore.loadCachedColabEndpoint(appContext)?.maxParallel
+                        ?: ColabBridgePolicy.maxParallelForGpuLabel(settings.activeGpuLabel)
+                } else {
+                    settings.gpuTier.maxSafeParallel
+                }
+                put("gpuTier", settings.activeGpuLabel)
+                put("maxParallel", effectiveMaxP)
             }.toString()
         } catch (e: Exception) {
             Log.e(TAG, "getMissingThumbCardsJson failed", e)
@@ -2127,9 +2390,13 @@ class ModalVisualBridge private constructor(
         steps: Int
     ): Boolean {
         val settings = ModalImageGenStore.load(appContext)
-        if (!settings.isConfigured) {
+        if (!settings.isActiveEndpointConfigured) {
             runOnUi {
-                Toast.makeText(appContext, "Modal エンドポイント URL が未設定です", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    appContext,
+                    if (settings.isColabBackend) "Colab Bridge が未設定です" else "Modal エンドポイント URL が未設定です",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             return false
         }
@@ -2179,7 +2446,12 @@ class ModalVisualBridge private constructor(
 
         val clampedSize = ((sizePx.coerceIn(512, 1024) + 32) / 64) * 64
         val clampedSteps = steps.coerceIn(15, 40)
-        val maxParallel = settings.gpuTier.maxSafeParallel.coerceIn(1, 16)
+        val maxParallel = (if (settings.isColabBackend) {
+            ModalImageGenStore.loadCachedColabEndpoint(appContext)?.maxParallel
+                ?: ColabBridgePolicy.maxParallelForGpuLabel(settings.activeGpuLabel)
+        } else {
+            settings.gpuTier.maxSafeParallel
+        }).coerceIn(1, 16)
 
         // Smart LoRA-aware partitioning:
         // Cards without card-specific <lora:...> run in optimal parallel batches;
@@ -2260,6 +2532,7 @@ class ModalVisualBridge private constructor(
                     if (thumbBatchCancelRequested.get()) break
 
                     res.onSuccess { response ->
+                        val curThumbSettings = ModalImageGenStore.load(appContext)
                         ModalImageGenStore.recordGenerationTelemetry(
                             context = appContext,
                             imagesCount = response.images.size,
@@ -2268,7 +2541,9 @@ class ModalVisualBridge private constructor(
                             modelLoadSec = response.modelLoadSec ?: 0.0,
                             wasColdStart = response.wasColdStart,
                             warmTtlSec = response.warmTtlSec,
-                            gpuTier = ModalGpuTier.fromApi(response.gpu)
+                            gpuTier = ModalGpuTier.fromApi(response.gpu),
+                            chargeUsd = !curThumbSettings.isColabBackend,
+                            gpuDisplayLabelOverride = if (curThumbSettings.isColabBackend) response.gpu else null
                         )
                         var boundAny = false
                         val stamp = tsFmt.format(Date())
@@ -2316,7 +2591,8 @@ class ModalVisualBridge private constructor(
                 val tot = thumbBatchTotal
                 thumbBatchRunning = false
                 thumbBatchCurrentLabel = ""
-                if (ModalImageGenStore.load(appContext).idleShutdownSeconds <= 0) {
+                val thumbEndSettings = ModalImageGenStore.load(appContext)
+                if (!thumbEndSettings.isColabBackend && thumbEndSettings.idleShutdownSeconds <= 0) {
                     ModalImageGenStore.markGpuSleptNow(appContext)
                     scope.launch {
                         runCatching { ModalImageGenClient.sleepGpuNow(appContext) }

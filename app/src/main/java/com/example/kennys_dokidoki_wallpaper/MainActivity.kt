@@ -1761,7 +1761,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     return@launch
                 }
 
-                if (ModalImageGenStore.isModalActive(this@MainActivity)) {
+                if (ModalImageGenStore.isCloudGpuActive(this@MainActivity)) {
                     runModalGenerationBatch(startSnapshot, preparedImages)
                     return@launch
                 }
@@ -3375,11 +3375,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         preparedImages: List<GeneratedImageTagBinding.PreparedImage>
     ) {
         val modalSettings = ModalImageGenStore.load(this)
-        if (!modalSettings.isConfigured) {
+        if (!modalSettings.isActiveEndpointConfigured) {
             GenerationProgressManager.endGeneration(force = true)
             Toast.makeText(
                 this,
-                "Modal エンドポイント URL が未設定です。設定画面から登録してください。",
+                if (modalSettings.isColabBackend) {
+                    "Colab Bridge 共有フォルダが未設定です。設定画面から登録してください。"
+                } else {
+                    "Modal エンドポイント URL が未設定です。設定画面から登録してください。"
+                },
                 Toast.LENGTH_LONG
             ).show()
             ModalImageGenSettingsUi.showSettingsDialog(this, fullScreen = false) {
@@ -3388,6 +3392,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             return
         }
 
+        val backendLabel = modalSettings.activeBackendDisplayName
+        val backendShort = modalSettings.activeBackendShortName
         val total = preparedImages.size.coerceAtLeast(1)
         var savedCount = 0
         var lastError: String? = null
@@ -3400,7 +3406,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     isGenerating = true,
                     progress = idx.toFloat() / total.toFloat(),
                     currentImage = GenerationProgressManager.state.value.currentImage,
-                    statusText = "Modal L40S で生成中... ($humanIdx/$total)",
+                    statusText = "$backendLabel で生成中... ($humanIdx/$total)",
                     currentImageProgress = 0.2f,
                     completedCount = idx
                 )
@@ -3452,14 +3458,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                             isGenerating = true,
                             progress = humanIdx.toFloat() / total.toFloat(),
                             currentImage = previewBmp,
-                            statusText = "Modal (${response.gpu}) $humanIdx/$total 完了 $elapsedLabel".trim(),
+                            statusText = "$backendShort (${response.gpu}) $humanIdx/$total 完了 $elapsedLabel".trim(),
                             currentImageProgress = 1.0f,
                             completedCount = humanIdx
                         )
                     }
                 }.onFailure { err ->
                     lastError = err.message ?: err.javaClass.simpleName
-                    Log.e("Generation", "Modal image #$humanIdx failed", err)
+                    Log.e("Generation", "$backendShort image #$humanIdx failed", err)
                 }
 
                 if (GenerationProgressManager.shouldStopGracefully) break
@@ -3467,7 +3473,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         } catch (err: Exception) {
             if (err is CancellationException) throw err
             lastError = err.message ?: err.javaClass.simpleName
-            Log.e("Generation", "Modal batch failed", err)
+            Log.e("Generation", "$backendShort batch failed", err)
         } finally {
             GenerationProgressManager.endGeneration(force = true)
         }
@@ -3476,13 +3482,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             val suffix = if (lastError != null) "（一部エラーあり）" else ""
             Toast.makeText(
                 this,
-                "Modal生成完了: $savedCount/${preparedImages.size}枚$suffix（ギャラリーに保存しました）",
+                "${backendShort}生成完了: $savedCount/${preparedImages.size}枚$suffix（ギャラリーに保存しました）",
                 Toast.LENGTH_LONG
             ).show()
         } else {
             Toast.makeText(
                 this,
-                "Modal生成に失敗しました: ${lastError ?: "不明なエラー"}",
+                "${backendShort}生成に失敗しました: ${lastError ?: "不明なエラー"}",
                 Toast.LENGTH_LONG
             ).show()
         }

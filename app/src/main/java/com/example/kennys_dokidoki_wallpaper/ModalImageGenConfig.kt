@@ -49,7 +49,8 @@ enum class ModalGpuTier(
 
 enum class ImageGenBackend(val prefValue: String, val displayLabel: String) {
     PC_FORGE("pc_forge", "PC Forge"),
-    MODAL_SERVERLESS("modal_serverless", "Modal GPU");
+    MODAL_SERVERLESS("modal_serverless", "Modal GPU"),
+    COLAB_BRIDGE("colab_bridge", "Colab GPU");
 
     companion object {
         fun fromPref(raw: String?): ImageGenBackend {
@@ -100,10 +101,15 @@ data class ModalEfficiencyStats(
     val lastFinishedAtMs: Long = 0L,
     val warmTtlSec: Int = 120,
     val totalEstimatedCostUsd: Double = 0.0,
-    val lastGpuTier: String = "L40S"
+    val lastGpuTier: String = "L40S",
+    val hasExplicitCostTracking: Boolean = false
 ) {
     val estimatedCostUsd: Double
-        get() = if (totalEstimatedCostUsd > 0.0) totalEstimatedCostUsd else totalGpuSec * L40S_USD_PER_SEC
+        get() = if (hasExplicitCostTracking || totalEstimatedCostUsd > 0.0) {
+            totalEstimatedCostUsd
+        } else {
+            totalGpuSec * L40S_USD_PER_SEC
+        }
 
     val avgSecPerImage: Double
         get() = if (totalImages > 0) totalGpuSec / totalImages.toDouble() else 0.0
@@ -129,6 +135,7 @@ data class ModalEfficiencyStats(
         put("warmTtlSec", warmTtlSec)
         put("totalEstimatedCostUsd", totalEstimatedCostUsd)
         put("lastGpuTier", lastGpuTier)
+        put("hasExplicitCostTracking", hasExplicitCostTracking)
         put("estimatedCostUsd", estimatedCostUsd)
         put("avgSecPerImage", avgSecPerImage)
         put("warmHitRatePct", warmHitRatePct)
@@ -153,7 +160,8 @@ data class ModalEfficiencyStats(
             lastFinishedAtMs = obj.optLong("lastFinishedAtMs", 0L),
             warmTtlSec = obj.optInt("warmTtlSec", 120).coerceIn(15, 600),
             totalEstimatedCostUsd = obj.optDouble("totalEstimatedCostUsd", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-            lastGpuTier = obj.optString("lastGpuTier", "L40S").ifBlank { "L40S" }
+            lastGpuTier = obj.optString("lastGpuTier", "L40S").ifBlank { "L40S" },
+            hasExplicitCostTracking = obj.optBoolean("hasExplicitCostTracking", false)
         )
     }
 }
@@ -248,7 +256,7 @@ data class ModalCatalog(
     }
 }
 
-/** Modal サーバーレス画像生成の設定スナップショット。 */
+/** Modal / Colab クラウド画像生成の設定スナップショット。 */
 data class ModalImageGenSettings(
     val backend: ImageGenBackend = ImageGenBackend.PC_FORGE,
     val baseUrl: String = "",
@@ -262,10 +270,50 @@ data class ModalImageGenSettings(
     val triggerMode: ModalGenTriggerMode = ModalGenTriggerMode.GACHA_TAP,
     val localBaselineSecPerImage: Float = 18.0f,
     val idleShutdownSeconds: Int = 60,
-    val gpuTier: ModalGpuTier = ModalGpuTier.L40S
+    val gpuTier: ModalGpuTier = ModalGpuTier.L40S,
+    val colabSharedFolderId: String = "",
+    val colabEndpointUrl: String = "",
+    val colabApiToken: String = "",
+    val colabGpuLabel: String = "A100-40GB",
+    val colabPreferredGpu: String = "A100",
+    val colabIdleTimeoutSec: Int = ColabBridgePolicy.DEFAULT_IDLE_TIMEOUT_SEC,
+    val colabEndpointStatus: String = "stopped",
+    val colabCcuBalance: Double = -1.0,
+    val colabEndpointUpdatedAtMs: Long = 0L
 ) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank()
+
+    val isColabBackend: Boolean
+        get() = backend == ImageGenBackend.COLAB_BRIDGE
+
+    val isCloudGpuBackend: Boolean
+        get() = backend == ImageGenBackend.MODAL_SERVERLESS || backend == ImageGenBackend.COLAB_BRIDGE
+
+    val activeEndpointUrl: String
+        get() = if (isColabBackend) colabEndpointUrl else baseUrl
+
+    val activeApiToken: String
+        get() = if (isColabBackend) colabApiToken else apiToken
+
+    val isActiveEndpointConfigured: Boolean
+        get() = if (isColabBackend) {
+            colabEndpointUrl.isNotBlank() || colabSharedFolderId.isNotBlank()
+        } else {
+            baseUrl.isNotBlank()
+        }
+
+    val activeBackendDisplayName: String
+        get() = if (isColabBackend) "Colab (${colabGpuLabel.ifBlank { colabPreferredGpu }})" else "Modal (${gpuTier.apiValue})"
+
+    val activeBackendShortName: String
+        get() = if (isColabBackend) "Colab" else "Modal"
+
+    val activeGpuLabel: String
+        get() = if (isColabBackend) colabGpuLabel.ifBlank { colabPreferredGpu } else gpuTier.apiValue
+
+    val activeIdleTimeoutSec: Int
+        get() = if (isColabBackend) colabIdleTimeoutSec else idleShutdownSeconds
 
     val activeLoras: List<ModalLoraSpec>
         get() = selectedLoras.filter { it.enabled && it.name.isNotBlank() }
@@ -359,7 +407,7 @@ object ModalImageGenProtocol {
             put("cfg_scale", cfgScale.coerceIn(1.0f, 30.0f).toDouble())
             put("sampler", sampler.trim().ifEmpty { "Euler a" })
             put("batch_count", batchCount.coerceIn(1, 16))
-            put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(0, 180))
+            put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(0, ColabBridgePolicy.MAX_IDLE_TIMEOUT_SEC))
             put("gpu", gpuTier.apiValue)
             if (seed != null && seed >= 0L) {
                 put("seed", seed)
@@ -418,7 +466,7 @@ object ModalImageGenProtocol {
             put("cfg_scale", cfgScale.coerceIn(1.0f, 30.0f).toDouble())
             put("sampler", sampler.trim().ifEmpty { "Euler a" })
             put("batch_count", safePrompts.size)
-            put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(0, 180))
+            put("idle_timeout_sec", idleTimeoutSeconds.coerceIn(0, ColabBridgePolicy.MAX_IDLE_TIMEOUT_SEC))
             put("gpu", gpuTier.apiValue)
             safeSeeds.firstOrNull()?.let { put("seed", it) }
             if (checkpoint.isNotBlank()) {
@@ -538,6 +586,16 @@ object ModalImageGenStore {
     private const val KEY_EFFICIENCY_STATS = "modal_gen_efficiency_stats_json"
     private const val KEY_IDLE_SHUTDOWN_SEC = "modal_gen_idle_shutdown_sec"
     private const val KEY_GPU_TIER = "modal_gen_gpu_tier"
+    private const val KEY_COLAB_SHARED_FOLDER_ID = "colab_bridge_shared_folder_id"
+    private const val KEY_COLAB_ENDPOINT_URL = "colab_bridge_endpoint_url"
+    private const val KEY_COLAB_API_TOKEN = "colab_bridge_api_token"
+    private const val KEY_COLAB_GPU_LABEL = "colab_bridge_gpu_label"
+    private const val KEY_COLAB_PREFERRED_GPU = "colab_bridge_preferred_gpu"
+    private const val KEY_COLAB_IDLE_TIMEOUT_SEC = "colab_bridge_idle_timeout_sec"
+    private const val KEY_COLAB_ENDPOINT_STATUS = "colab_bridge_endpoint_status"
+    private const val KEY_COLAB_CCU_BALANCE = "colab_bridge_ccu_balance"
+    private const val KEY_COLAB_ENDPOINT_UPDATED_MS = "colab_bridge_endpoint_updated_ms"
+    private const val KEY_COLAB_ENDPOINT_JSON_CACHE = "colab_bridge_endpoint_json_cache"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -558,7 +616,18 @@ object ModalImageGenStore {
             triggerMode = ModalGenTriggerMode.fromPref(p.getString(KEY_TRIGGER_MODE, null)),
             localBaselineSecPerImage = p.getFloat(KEY_LOCAL_BASELINE_SEC, 18.0f).coerceIn(2.0f, 120.0f),
             idleShutdownSeconds = p.getInt(KEY_IDLE_SHUTDOWN_SEC, 60).coerceIn(0, 180),
-            gpuTier = ModalGpuTier.fromApi(p.getString(KEY_GPU_TIER, null))
+            gpuTier = ModalGpuTier.fromApi(p.getString(KEY_GPU_TIER, null)),
+            colabSharedFolderId = ColabBridgePolicy.extractDriveFolderId(p.getString(KEY_COLAB_SHARED_FOLDER_ID, "")),
+            colabEndpointUrl = ModalImageGenProtocol.normalizeBaseUrl(p.getString(KEY_COLAB_ENDPOINT_URL, "") ?: ""),
+            colabApiToken = (p.getString(KEY_COLAB_API_TOKEN, "") ?: "").trim(),
+            colabGpuLabel = (p.getString(KEY_COLAB_GPU_LABEL, "A100-40GB") ?: "A100-40GB").trim().ifEmpty { "A100-40GB" },
+            colabPreferredGpu = ColabBridgePolicy.normalizePreferredGpu(p.getString(KEY_COLAB_PREFERRED_GPU, "A100")),
+            colabIdleTimeoutSec = ColabBridgePolicy.clampIdleTimeoutSec(
+                p.getInt(KEY_COLAB_IDLE_TIMEOUT_SEC, ColabBridgePolicy.DEFAULT_IDLE_TIMEOUT_SEC)
+            ),
+            colabEndpointStatus = (p.getString(KEY_COLAB_ENDPOINT_STATUS, "stopped") ?: "stopped").trim(),
+            colabCcuBalance = p.getFloat(KEY_COLAB_CCU_BALANCE, -1.0f).toDouble(),
+            colabEndpointUpdatedAtMs = p.getLong(KEY_COLAB_ENDPOINT_UPDATED_MS, 0L)
         )
     }
 
@@ -583,7 +652,87 @@ object ModalImageGenStore {
             .putFloat(KEY_LOCAL_BASELINE_SEC, settings.localBaselineSecPerImage.coerceIn(2.0f, 120.0f))
             .putInt(KEY_IDLE_SHUTDOWN_SEC, settings.idleShutdownSeconds.coerceIn(0, 180))
             .putString(KEY_GPU_TIER, settings.gpuTier.apiValue)
+            .putString(KEY_COLAB_SHARED_FOLDER_ID, ColabBridgePolicy.extractDriveFolderId(settings.colabSharedFolderId))
+            .putString(KEY_COLAB_ENDPOINT_URL, ModalImageGenProtocol.normalizeBaseUrl(settings.colabEndpointUrl))
+            .putString(KEY_COLAB_API_TOKEN, settings.colabApiToken.trim())
+            .putString(KEY_COLAB_GPU_LABEL, settings.colabGpuLabel.trim().ifEmpty { "A100-40GB" })
+            .putString(KEY_COLAB_PREFERRED_GPU, ColabBridgePolicy.normalizePreferredGpu(settings.colabPreferredGpu))
+            .putInt(KEY_COLAB_IDLE_TIMEOUT_SEC, ColabBridgePolicy.clampIdleTimeoutSec(settings.colabIdleTimeoutSec))
+            .putString(KEY_COLAB_ENDPOINT_STATUS, settings.colabEndpointStatus.trim().ifEmpty { "stopped" })
+            .putFloat(KEY_COLAB_CCU_BALANCE, settings.colabCcuBalance.toFloat())
+            .putLong(KEY_COLAB_ENDPOINT_UPDATED_MS, settings.colabEndpointUpdatedAtMs)
             .apply()
+    }
+
+    fun saveColabConfig(
+        context: Context,
+        sharedFolderIdOrUrl: String,
+        preferredGpu: String,
+        idleTimeoutSec: Int
+    ) {
+        val cleanFolder = ColabBridgePolicy.extractDriveFolderId(sharedFolderIdOrUrl)
+        val cleanGpu = ColabBridgePolicy.normalizePreferredGpu(preferredGpu)
+        val clampedIdle = ColabBridgePolicy.clampIdleTimeoutSec(idleTimeoutSec)
+        prefs(context).edit()
+            .putString(KEY_COLAB_SHARED_FOLDER_ID, cleanFolder)
+            .putString(KEY_COLAB_PREFERRED_GPU, cleanGpu)
+            .putInt(KEY_COLAB_IDLE_TIMEOUT_SEC, clampedIdle)
+            .apply()
+    }
+
+    fun applyColabEndpoint(context: Context, info: ColabEndpointInfo) {
+        val editor = prefs(context).edit()
+            .putString(KEY_COLAB_ENDPOINT_STATUS, info.status)
+            .putString(KEY_COLAB_GPU_LABEL, info.gpu.ifBlank { "A100-40GB" })
+            .putLong(KEY_COLAB_ENDPOINT_UPDATED_MS, maxOf(info.updatedAtMs, info.fetchedAtMs))
+            .putString(KEY_COLAB_ENDPOINT_JSON_CACHE, info.toJson().toString())
+        if (info.isReadyStatus) {
+            editor.putString(KEY_COLAB_ENDPOINT_URL, ModalImageGenProtocol.normalizeBaseUrl(info.url))
+            editor.putString(KEY_COLAB_API_TOKEN, info.token.trim())
+        } else if (info.status.equals("stopped", ignoreCase = true)) {
+            editor.putString(KEY_COLAB_ENDPOINT_URL, "")
+            editor.putString(KEY_COLAB_API_TOKEN, "")
+        }
+        if (info.ccuBalance >= 0.0) {
+            editor.putFloat(KEY_COLAB_CCU_BALANCE, info.ccuBalance.toFloat())
+        }
+        if (info.isReadyStatus && getBackend(context) == ImageGenBackend.COLAB_BRIDGE) {
+            val curParallel = prefs(context).getInt(KEY_PARALLEL_BATCH_SIZE, 4)
+            val safeParallel = ColabBridgePolicy.clampParallelBatchSize(curParallel, info.maxParallel)
+            if (safeParallel != curParallel) {
+                editor.putInt(KEY_PARALLEL_BATCH_SIZE, safeParallel)
+            }
+        }
+        editor.apply()
+    }
+
+    /** Colab モード選択時に、現在の並列バッチ数が Colab GPU の安全上限を超えないよう調整する。 */
+    fun clampParallelForColabIfNeeded(context: Context): Int {
+        val cur = load(context)
+        if (!cur.isColabBackend) return cur.parallelBatchSize
+        val cached = loadCachedColabEndpoint(context)
+        val maxP = cached?.maxParallel ?: ColabBridgePolicy.maxParallelForGpuLabel(cur.activeGpuLabel)
+        val clamped = ColabBridgePolicy.clampParallelBatchSize(cur.parallelBatchSize, maxP)
+        if (clamped != cur.parallelBatchSize) {
+            prefs(context).edit().putInt(KEY_PARALLEL_BATCH_SIZE, clamped).apply()
+        }
+        return clamped
+    }
+
+    fun loadCachedColabEndpoint(context: Context): ColabEndpointInfo? {
+        val raw = prefs(context).getString(KEY_COLAB_ENDPOINT_JSON_CACHE, null) ?: return null
+        return ColabBridgePolicy.parseEndpointJson(raw, prefs(context).getLong(KEY_COLAB_ENDPOINT_UPDATED_MS, 0L))
+    }
+
+    fun markColabStoppedLocally(context: Context) {
+        val cached = loadCachedColabEndpoint(context)
+        val stopped = (cached ?: ColabEndpointInfo()).copy(
+            status = "stopped",
+            url = "",
+            token = "",
+            updatedAtMs = System.currentTimeMillis()
+        )
+        applyColabEndpoint(context, stopped)
     }
 
     fun loadStats(context: Context): ModalEfficiencyStats {
@@ -601,13 +750,15 @@ object ModalImageGenStore {
         modelLoadSec: Double,
         wasColdStart: Boolean,
         warmTtlSec: Int,
-        gpuTier: ModalGpuTier = ModalGpuTier.L40S
+        gpuTier: ModalGpuTier = ModalGpuTier.L40S,
+        chargeUsd: Boolean = true,
+        gpuDisplayLabelOverride: String? = null
     ): ModalEfficiencyStats {
         val cur = loadStats(context)
         val safeElapsed = elapsedSec.coerceAtLeast(0.0)
         val safeInf = inferenceSec.coerceAtLeast(0.0)
         val prevCost = cur.estimatedCostUsd
-        val addedCost = safeElapsed * gpuTier.usdPerSec
+        val addedCost = if (chargeUsd) safeElapsed * gpuTier.usdPerSec else 0.0
         val updated = cur.copy(
             totalImages = cur.totalImages + imagesCount.coerceAtLeast(0),
             totalBatches = cur.totalBatches + 1,
@@ -620,9 +771,10 @@ object ModalImageGenStore {
             lastBatchSize = imagesCount.coerceAtLeast(0),
             lastWasColdStart = wasColdStart,
             lastFinishedAtMs = System.currentTimeMillis(),
-            warmTtlSec = warmTtlSec.coerceIn(15, 600),
+            warmTtlSec = warmTtlSec.coerceIn(15, ColabBridgePolicy.MAX_IDLE_TIMEOUT_SEC),
             totalEstimatedCostUsd = prevCost + addedCost,
-            lastGpuTier = gpuTier.apiValue
+            lastGpuTier = gpuDisplayLabelOverride?.takeIf { it.isNotBlank() } ?: gpuTier.apiValue,
+            hasExplicitCostTracking = true
         )
         prefs(context).edit()
             .putString(KEY_EFFICIENCY_STATS, updated.toJson().toString())
@@ -652,6 +804,14 @@ object ModalImageGenStore {
     fun isModalActive(context: Context): Boolean =
         getBackend(context) == ImageGenBackend.MODAL_SERVERLESS
 
+    fun isColabActive(context: Context): Boolean =
+        getBackend(context) == ImageGenBackend.COLAB_BRIDGE
+
+    fun isCloudGpuActive(context: Context): Boolean {
+        val b = getBackend(context)
+        return b == ImageGenBackend.MODAL_SERVERLESS || b == ImageGenBackend.COLAB_BRIDGE
+    }
+
     fun loadCachedCatalog(context: Context): ModalCatalog {
         val raw = prefs(context).getString(KEY_CATALOG_CACHE, null) ?: return ModalCatalog()
         return runCatching {
@@ -667,6 +827,21 @@ object ModalImageGenStore {
 
     fun buildSummaryLabel(context: Context): String {
         val s = load(context)
+        if (s.backend == ImageGenBackend.COLAB_BRIDGE) {
+            val statusPart = when (s.colabEndpointStatus.lowercase()) {
+                "ready" -> "稼働中 (${s.colabGpuLabel})"
+                "starting", "loading" -> "起動中…"
+                else -> "停止中"
+            }
+            val cuPart = if (s.colabCcuBalance >= 0.0) {
+                " · 残${String.format(java.util.Locale.US, "%.0f", s.colabCcuBalance)}CU"
+            } else ""
+            return if (s.colabSharedFolderId.isNotBlank() || s.colabEndpointUrl.isNotBlank()) {
+                "Colab · $statusPart$cuPart"
+            } else {
+                "Colab 未設定（共有フォルダ ID を登録）"
+            }
+        }
         val mode = if (s.backend == ImageGenBackend.MODAL_SERVERLESS) "有効" else "待機中"
         val modelPart = s.selectedCheckpoint.ifBlank { "モデル未選択" }
         val loraCount = s.activeLoras.size

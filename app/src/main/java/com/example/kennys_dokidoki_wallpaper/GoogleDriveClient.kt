@@ -578,7 +578,7 @@ object GoogleDriveClient {
         val (headerBytes, footerBytes) = buildMultipartEnvelope(boundary, metaJson, mimeType)
         val totalLen = headerBytes.size.toLong() + contentLength + footerBytes.size.toLong()
 
-        val url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime"
+        val url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime&supportsAllDrives=true"
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -622,7 +622,7 @@ object GoogleDriveClient {
         val (headerBytes, footerBytes) = buildMultipartEnvelope(boundary, metaJson, mimeType)
         val totalLen = headerBytes.size.toLong() + contentLength + footerBytes.size.toLong()
 
-        val url = "https://www.googleapis.com/upload/drive/v3/files/$fileId?uploadType=multipart&fields=id,name,modifiedTime"
+        val url = "https://www.googleapis.com/upload/drive/v3/files/$fileId?uploadType=multipart&fields=id,name,modifiedTime&supportsAllDrives=true"
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -1002,7 +1002,7 @@ object GoogleDriveClient {
         val orderBy = java.net.URLEncoder.encode("modifiedTime desc", "UTF-8")
         val fileSearch = getJson(
             accessToken,
-            "https://www.googleapis.com/drive/v3/files?q=$qFile&fields=$fields&orderBy=$orderBy&pageSize=1"
+            "https://www.googleapis.com/drive/v3/files?q=$qFile&fields=$fields&orderBy=$orderBy&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true"
         )
         val first = fileSearch.optJSONArray("files")?.optJSONObject(0) ?: return null
         return parseRemoteFileInfo(first)
@@ -1046,6 +1046,56 @@ object GoogleDriveClient {
         }
         userDataRootFolderCache[cacheKey] = userDataFolderId
         userDataFolderId
+    }
+
+    /**
+     * 指定フォルダ ID 直下のファイルを名前で検索して fileId と modifiedTime を返す。
+     */
+    suspend fun findFileInFolderByNameDirect(
+        accessToken: String,
+        folderId: String,
+        fileName: String
+    ): RemoteDriveFileInfo? = withContext(Dispatchers.IO) {
+        val cleanFolderId = folderId.trim()
+        val cleanName = fileName.trim()
+        if (cleanFolderId.isEmpty() || cleanName.isEmpty()) return@withContext null
+        findFileInFolderDirect(accessToken, cleanFolderId, cleanName)
+    }
+
+    /**
+     * 指定フォルダ ID 直下の JSON ファイルを上書き更新（存在しなければ新規作成）する。
+     */
+    suspend fun upsertJsonInFolderDirect(
+        accessToken: String,
+        folderId: String,
+        fileName: String,
+        jsonText: String
+    ): RemoteDriveFileInfo? = withContext(Dispatchers.IO) {
+        val cleanFolderId = folderId.trim()
+        val cleanName = fileName.trim()
+        if (cleanFolderId.isEmpty() || cleanName.isEmpty()) return@withContext null
+        val existing = findFileInFolderDirect(accessToken, cleanFolderId, cleanName)
+        val bytes = jsonText.toByteArray(Charsets.UTF_8)
+        val mime = "application/json; charset=UTF-8"
+        val writeResp = if (existing != null) {
+            overwriteMultipartDirectJson(accessToken, existing.fileId, cleanName, mime, bytes.size.toLong()) { out ->
+                writeBytesWithProgress(out, bytes, null)
+            }
+        } else {
+            uploadMultipartDirectJson(accessToken, cleanFolderId, cleanName, mime, bytes.size.toLong()) { out ->
+                writeBytesWithProgress(out, bytes, null)
+            }
+        }
+        val parsed = parseRemoteFileInfo(writeResp)
+        if (parsed != null) {
+            val effectiveMod = if (parsed.modifiedTimeMs > 0L) parsed.modifiedTimeMs else System.currentTimeMillis()
+            return@withContext parsed.copy(modifiedTimeMs = effectiveMod)
+        }
+        val fallbackId = existing?.fileId.orEmpty()
+        if (fallbackId.isBlank()) {
+            return@withContext null
+        }
+        RemoteDriveFileInfo(fileId = fallbackId, modifiedTimeMs = System.currentTimeMillis())
     }
 
     /**
@@ -1232,7 +1282,7 @@ object GoogleDriveClient {
         onBytesRead: ((Long) -> Unit)? = null
     ): Pair<File, String> = withContext(Dispatchers.IO) {
         val url = "https://www.googleapis.com/drive/v3/files/" +
-            "${java.net.URLEncoder.encode(fileId, "UTF-8")}?alt=media"
+            "${java.net.URLEncoder.encode(fileId, "UTF-8")}?alt=media&supportsAllDrives=true"
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = CONNECT_TIMEOUT_MS
@@ -1619,7 +1669,7 @@ object GoogleDriveClient {
         fileId: String
     ): String = withContext(Dispatchers.IO) {
         val url = "https://www.googleapis.com/drive/v3/files/" +
-            "${java.net.URLEncoder.encode(fileId, "UTF-8")}?alt=media"
+            "${java.net.URLEncoder.encode(fileId, "UTF-8")}?alt=media&supportsAllDrives=true"
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = CONNECT_TIMEOUT_MS
