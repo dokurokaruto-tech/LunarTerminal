@@ -1315,22 +1315,27 @@ class ModalVisualBridge private constructor(
             }
         }
 
-        // 2. For each random-enabled category that contains LoRA cards, draw 1 card once and pin it
+        // 2. For each random-enabled category that contains LoRA cards in its active pool, draw 1 card once and pin it.
+        // Excluded cards are ignored, and non-LoRA-named mixed categories are only pinned when a LoRA card is actually drawn.
         val remainingRandomCats = linkedSetOf<String>()
         snapshot.randomEnabledCategories.forEach { category ->
             val inCategory = snapshot.roster.filter { it.category == category }
-            val isLoraCategory = category.contains("lora", ignoreCase = true) ||
-                inCategory.any { it.mainPrompt.contains("<lora:", ignoreCase = true) }
-            if (!isLoraCategory) {
+            val included = inCategory.filter { snapshot.randomizerIncludedIds.contains(it.id) }
+            val basePool = if (included.isNotEmpty()) included else inCategory
+            val isExplicitLoraCategory = category.contains("lora", ignoreCase = true)
+            val hasLoraInPool = basePool.any { it.mainPrompt.contains("<lora:", ignoreCase = true) }
+            if (!isExplicitLoraCategory && !hasLoraInPool) {
                 remainingRandomCats.add(category)
                 return@forEach
             }
-            val included = inCategory.filter { snapshot.randomizerIncludedIds.contains(it.id) }
-            val basePool = if (included.isNotEmpty()) included else inCategory
             val pool = basePool.filter { !it.useIndividualRandomizer || it.id in chosenIds }
                 .ifEmpty { basePool }
             if (pool.isNotEmpty()) {
                 val picked = pool[Random.nextInt(pool.size)]
+                if (!isExplicitLoraCategory && !picked.mainPrompt.contains("<lora:", ignoreCase = true)) {
+                    remainingRandomCats.add(category)
+                    return@forEach
+                }
                 if (picked.id !in chosenIds) {
                     pinnedSelected.add(picked.copy(useIndividualRandomizer = false) to 1)
                     chosenIds.add(picked.id)
