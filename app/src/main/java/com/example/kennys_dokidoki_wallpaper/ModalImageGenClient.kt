@@ -111,185 +111,86 @@ object ModalImageGenClient {
         return this
     }
 
-    private suspend fun resolveEffectiveSettings(context: Context): ModalImageGenSettings {
-        var settings = ModalImageGenStore.load(context)
-        if (settings.isColabBackend &&
-            settings.colabSharedFolderId.isNotBlank() &&
-            (settings.colabEndpointUrl.isBlank() || !settings.colabEndpointStatus.equals("ready", ignoreCase = true))
-        ) {
-            ColabBridgeClient.fetchEndpointFromDrive(context)
-            settings = ModalImageGenStore.load(context)
-        }
-        return settings
-    }
-
-    /**
-     * Colab トンネル失効・再起動に伴うエラー時に Drive から `colab_endpoint.json` を 1 回再取得し、
-     * URL またはトークンが更新されていれば新しい設定を返す（変化なければ null）。
-     */
-    private suspend fun tryRefreshColabEndpointIfChanged(
-        context: Context,
-        prevUrl: String,
-        prevToken: String
-    ): ModalImageGenSettings? {
-        val cur = ModalImageGenStore.load(context)
-        if (!cur.isColabBackend || cur.colabSharedFolderId.isBlank()) return null
-        val fetchRes = ColabBridgeClient.fetchEndpointFromDrive(context)
-        if (fetchRes.isFailure) return null
-        val updated = ModalImageGenStore.load(context)
-        val newUrl = updated.activeEndpointUrl
-        val newToken = updated.activeApiToken
-        if (newUrl.isBlank()) return null
-        return if (newUrl != prevUrl || newToken != prevToken) {
-            Log.i(TAG, "Colab endpoint refreshed from Drive: $prevUrl -> $newUrl")
-            updated
-        } else {
-            null
-        }
-    }
-
     /** GET {baseUrl}/health で接続・GPU・モデル数を診断する。 */
     suspend fun probe(context: Context): ModalProbeResult = withContext(Dispatchers.IO) {
-        var settings = resolveEffectiveSettings(context)
-        if (settings.activeEndpointUrl.isBlank()) {
+        val settings = ModalImageGenStore.load(context)
+        if (!settings.isConfigured) {
             return@withContext ModalProbeResult(
                 ok = false,
                 statusCode = 0,
-                message = if (settings.isColabBackend) {
-                    "Colab GPU が起動していないか、colab_endpoint.json が未取得です。"
-                } else {
-                    "Modal エンドポイント URL が未設定です。"
-                }
+                message = "Modal エンドポイント URL が未設定です。"
             )
         }
-
-        for (attempt in 0..1) {
-            val endpointUrl = settings.activeEndpointUrl
-            val apiToken = settings.activeApiToken
-            val url = "$endpointUrl/health?gpu=${settings.gpuTier.apiValue}"
-            val started = System.currentTimeMillis()
-            try {
-                val client = buildClient(timeoutSec = 30)
-                val request = Request.Builder()
-                    .url(url)
-                    .get()
-                    .applyAuth(apiToken)
-                    .build()
-                client.newCall(request).execute().use { response ->
-                    val latency = System.currentTimeMillis() - started
-                    val body = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        if (attempt == 0 && settings.isColabBackend &&
-                            ColabBridgePolicy.shouldRefreshEndpointOnHttpStatus(response.code)
-                        ) {
-                            val refreshed = tryRefreshColabEndpointIfChanged(context, endpointUrl, apiToken)
-                            if (refreshed != null) {
-                                settings = refreshed
-                                continue
-                            }
-                        }
-                        return@withContext ModalProbeResult(
-                            ok = false,
-                            statusCode = response.code,
-                            message = "HTTP ${response.code}: ${body.take(160).ifBlank { response.message }}",
-                            latencyMs = latency
-                        )
-                    }
-                    val json = runCatching { JSONObject(body) }.getOrNull()
-                    val gpu = json?.optString("gpu", settings.activeGpuLabel)?.takeIf { it.isNotBlank() }
-                        ?: settings.activeGpuLabel
-                    val ckptCount = json?.optInt("checkpoint_count", 0) ?: 0
-                    val loraCount = json?.optInt("lora_count", 0) ?: 0
+        val url = "${settings.baseUrl}/health?gpu=${settings.gpuTier.apiValue}"
+        val started = System.currentTimeMillis()
+        try {
+            val client = buildClient(timeoutSec = 30)
+            val request = Request.Builder()
+                .url(url)
+                .get()
+                .applyAuth(settings.apiToken)
+                .build()
+            client.newCall(request).execute().use { response ->
+                val latency = System.currentTimeMillis() - started
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
                     return@withContext ModalProbeResult(
-                        ok = true,
+                        ok = false,
                         statusCode = response.code,
-                        gpu = gpu,
-                        checkpointCount = ckptCount,
-                        loraCount = loraCount,
-                        message = "接続OK ($gpu / ${latency}ms)",
+                        message = "HTTP ${response.code}: ${body.take(160).ifBlank { response.message }}",
                         latencyMs = latency
                     )
                 }
-            } catch (e: Exception) {
-                if (attempt == 0 && settings.isColabBackend &&
-                    ColabBridgePolicy.shouldRefreshEndpointOnThrowable(e)
-                ) {
-                    val refreshed = tryRefreshColabEndpointIfChanged(context, endpointUrl, apiToken)
-                    if (refreshed != null) {
-                        settings = refreshed
-                        continue
-                    }
-                }
-                val latency = System.currentTimeMillis() - started
-                Log.w(TAG, "${settings.activeBackendShortName} probe failed: $url", e)
-                return@withContext ModalProbeResult(
-                    ok = false,
-                    statusCode = 0,
-                    message = e.message ?: e.javaClass.simpleName,
+                val json = runCatching { JSONObject(body) }.getOrNull()
+                val gpu = json?.optString("gpu", "L40S")?.takeIf { it.isNotBlank() } ?: "L40S"
+                val ckptCount = json?.optInt("checkpoint_count", 0) ?: 0
+                val loraCount = json?.optInt("lora_count", 0) ?: 0
+                ModalProbeResult(
+                    ok = true,
+                    statusCode = response.code,
+                    gpu = gpu,
+                    checkpointCount = ckptCount,
+                    loraCount = loraCount,
+                    message = "接続OK ($gpu / ${latency}ms)",
                     latencyMs = latency
                 )
             }
-        }
-        ModalProbeResult(ok = false, statusCode = 0, message = "接続確認に失敗しました。")
-    }
-
-    /** GET {baseUrl}/models で Modal Volume / Colab モデル・LoRA 一覧を取得しキャッシュする。 */
-    suspend fun fetchCatalog(context: Context): Result<ModalCatalog> = withContext(Dispatchers.IO) {
-        var settings = resolveEffectiveSettings(context)
-        if (settings.activeEndpointUrl.isBlank()) {
-            return@withContext Result.failure(
-                IllegalStateException(
-                    if (settings.isColabBackend) "Colab エンドポイントが未起動です。" else "Modal エンドポイント URL が未設定です。"
-                )
+        } catch (e: Exception) {
+            val latency = System.currentTimeMillis() - started
+            Log.w(TAG, "Modal probe failed: $url", e)
+            ModalProbeResult(
+                ok = false,
+                statusCode = 0,
+                message = e.message ?: e.javaClass.simpleName,
+                latencyMs = latency
             )
         }
+    }
+
+    /** GET {baseUrl}/models で Modal Volume 内の Checkpoint / LoRA 一覧を取得しキャッシュする。 */
+    suspend fun fetchCatalog(context: Context): Result<ModalCatalog> = withContext(Dispatchers.IO) {
+        val settings = ModalImageGenStore.load(context)
+        if (!settings.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
+        }
+        val url = "${settings.baseUrl}/models"
         runCatching {
             val client = buildClient(timeoutSec = 60)
-            var lastExc: Exception? = null
-            for (attempt in 0..1) {
-                val endpointUrl = settings.activeEndpointUrl
-                val apiToken = settings.activeApiToken
-                val url = "$endpointUrl/models"
-                try {
-                    val request = Request.Builder()
-                        .url(url)
-                        .get()
-                        .applyAuth(apiToken)
-                        .build()
-                    client.newCall(request).execute().use { response ->
-                        val body = response.body?.string().orEmpty()
-                        if (!response.isSuccessful) {
-                            if (attempt == 0 && settings.isColabBackend &&
-                                ColabBridgePolicy.shouldRefreshEndpointOnHttpStatus(response.code)
-                            ) {
-                                val refreshed = tryRefreshColabEndpointIfChanged(context, endpointUrl, apiToken)
-                                if (refreshed != null) {
-                                    settings = refreshed
-                                    continue
-                                }
-                            }
-                            throw IOException("HTTP ${response.code}: ${body.take(4000).ifBlank { response.message }}")
-                        }
-                        val json = JSONObject(body)
-                        val catalog = ModalImageGenProtocol.parseCatalogJson(json)
-                        ModalImageGenStore.saveCachedCatalog(context, catalog)
-                        return@runCatching catalog
-                    }
-                } catch (e: Exception) {
-                    if (attempt == 0 && settings.isColabBackend &&
-                        ColabBridgePolicy.shouldRefreshEndpointOnThrowable(e)
-                    ) {
-                        val refreshed = tryRefreshColabEndpointIfChanged(context, endpointUrl, apiToken)
-                        if (refreshed != null) {
-                            settings = refreshed
-                            continue
-                        }
-                    }
-                    lastExc = e
-                    break
+            val request = Request.Builder()
+                .url(url)
+                .get()
+                .applyAuth(settings.apiToken)
+                .build()
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code}: ${body.take(4000).ifBlank { response.message }}")
                 }
+                val json = JSONObject(body)
+                val catalog = ModalImageGenProtocol.parseCatalogJson(json)
+                ModalImageGenStore.saveCachedCatalog(context, catalog)
+                catalog
             }
-            throw (lastExc ?: IOException("カタログ取得に失敗しました。"))
         }
     }
 
@@ -306,14 +207,11 @@ object ModalImageGenClient {
         seed: Long?,
         batchCount: Int = 1
     ): Result<ModalGenerateResponse> = withContext(Dispatchers.IO) {
-        var settings = resolveEffectiveSettings(context)
-        if (settings.activeEndpointUrl.isBlank()) {
-            return@withContext Result.failure(
-                IllegalStateException(
-                    if (settings.isColabBackend) "Colab GPU が起動していません。先に Colab 起動を実行してください。" else "Modal エンドポイント URL が未設定です。"
-                )
-            )
+        val settings = ModalImageGenStore.load(context)
+        if (!settings.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
         }
+        val url = "${settings.baseUrl}/generate"
         val payload = ModalImageGenProtocol.buildGenerateRequestJson(
             prompt = prompt,
             negativePrompt = negativePrompt,
@@ -326,138 +224,112 @@ object ModalImageGenClient {
             checkpoint = settings.selectedCheckpoint,
             loras = settings.activeLoras,
             batchCount = batchCount,
-            idleTimeoutSeconds = settings.activeIdleTimeoutSec,
+            idleTimeoutSeconds = settings.idleShutdownSeconds,
             gpuTier = settings.gpuTier
         )
         val startedNs = System.nanoTime()
         runCatching {
             val client = buildClient(timeoutSec = settings.timeoutSeconds)
-            var lastExc: Exception? = null
-            for (attempt in 0..1) {
-                val endpointUrl = settings.activeEndpointUrl
-                val apiToken = settings.activeApiToken
-                val url = "$endpointUrl/generate"
-                val request = Request.Builder()
-                    .url(url)
-                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                    .applyAuth(apiToken)
-                    .build()
-                val call = client.newCall(request)
-                activeGenerateCall = call
-                try {
-                    call.execute().use { response ->
-                        val body = response.body?.string().orEmpty()
-                        if (!response.isSuccessful) {
-                            if (attempt == 0 && settings.isColabBackend &&
-                                ColabBridgePolicy.shouldRefreshEndpointOnHttpStatus(response.code)
-                            ) {
-                                val refreshed = tryRefreshColabEndpointIfChanged(context, endpointUrl, apiToken)
-                                if (refreshed != null) {
-                                    settings = refreshed
-                                    continue
-                                }
+            val request = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .applyAuth(settings.apiToken)
+                .build()
+            val call = client.newCall(request)
+            activeGenerateCall = call
+            try {
+                call.execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code}: ${body.take(240).ifBlank { response.message }}")
+                }
+                val json = JSONObject(body)
+                val encodedImages = ModalImageGenProtocol.parseGenerateResponseJson(json)
+                if (encodedImages.isEmpty()) {
+                    throw IOException("Modal レスポンスに画像データが含まれていません。")
+                }
+                val decoded = encodedImages.map { item ->
+                    val bytes = Base64.decode(item.base64Png, Base64.DEFAULT)
+                    if (bytes.isEmpty()) {
+                        throw IOException("Base64 画像のデコード結果が空です。")
+                    }
+                    ModalGeneratedImageBytes(
+                        pngBytes = bytes,
+                        seed = item.seed,
+                        filename = item.filename
+                    )
+                }
+                val gpu = json.optString("gpu", "L40S").ifBlank { "L40S" }
+                val elapsed = if (json.has("elapsed_sec") && !json.isNull("elapsed_sec")) {
+                    json.optDouble("elapsed_sec", Double.NaN).takeIf { !it.isNaN() }
+                } else {
+                    null
+                }
+                val infSec = if (json.has("inference_sec") && !json.isNull("inference_sec")) {
+                    json.optDouble("inference_sec", Double.NaN).takeIf { !it.isNaN() }
+                } else null
+                val loadSec = if (json.has("model_load_sec") && !json.isNull("model_load_sec")) {
+                    json.optDouble("model_load_sec", Double.NaN).takeIf { !it.isNaN() }
+                } else null
+                val appliedList = mutableListOf<String>()
+                val appliedArr = json.optJSONArray("applied_loras")
+                if (appliedArr != null) {
+                    for (i in 0 until appliedArr.length()) {
+                        val obj = appliedArr.optJSONObject(i)
+                        if (obj != null) {
+                            val name = obj.optString("name", "").trim()
+                            val w = obj.optDouble("weight", 0.8)
+                            if (name.isNotEmpty()) {
+                                val shortName = name.removeSuffix(".safetensors").removeSuffix(".ckpt")
+                                appliedList.add("$shortName (${String.format(java.util.Locale.US, "%.2f", w)})")
                             }
-                            throw IOException("HTTP ${response.code}: ${body.take(240).ifBlank { response.message }}")
-                        }
-                        val json = JSONObject(body)
-                        val encodedImages = ModalImageGenProtocol.parseGenerateResponseJson(json)
-                        if (encodedImages.isEmpty()) {
-                            throw IOException("${settings.activeBackendShortName} レスポンスに画像データが含まれていません。")
-                        }
-                        val decoded = encodedImages.map { item ->
-                            val bytes = Base64.decode(item.base64Png, Base64.DEFAULT)
-                            if (bytes.isEmpty()) {
-                                throw IOException("Base64 画像のデコード結果が空です。")
-                            }
-                            ModalGeneratedImageBytes(
-                                pngBytes = bytes,
-                                seed = item.seed,
-                                filename = item.filename
-                            )
-                        }
-                        val gpu = json.optString("gpu", settings.activeGpuLabel).ifBlank { settings.activeGpuLabel }
-                        val elapsed = if (json.has("elapsed_sec") && !json.isNull("elapsed_sec")) {
-                            json.optDouble("elapsed_sec", Double.NaN).takeIf { !it.isNaN() }
                         } else {
-                            null
+                            val rawName = appliedArr.optString(i, "").trim()
+                            if (rawName.isNotEmpty()) appliedList.add(rawName)
                         }
-                        val infSec = if (json.has("inference_sec") && !json.isNull("inference_sec")) {
-                            json.optDouble("inference_sec", Double.NaN).takeIf { !it.isNaN() }
-                        } else null
-                        val loadSec = if (json.has("model_load_sec") && !json.isNull("model_load_sec")) {
-                            json.optDouble("model_load_sec", Double.NaN).takeIf { !it.isNaN() }
-                        } else null
-                        val appliedList = mutableListOf<String>()
-                        val appliedArr = json.optJSONArray("applied_loras")
-                        if (appliedArr != null) {
-                            for (i in 0 until appliedArr.length()) {
-                                val obj = appliedArr.optJSONObject(i)
-                                if (obj != null) {
-                                    val name = obj.optString("name", "").trim()
-                                    val w = obj.optDouble("weight", 0.8)
-                                    if (name.isNotEmpty()) {
-                                        val shortName = name.removeSuffix(".safetensors").removeSuffix(".ckpt")
-                                        appliedList.add("$shortName (${String.format(java.util.Locale.US, "%.2f", w)})")
-                                    }
-                                } else {
-                                    val rawName = appliedArr.optString(i, "").trim()
-                                    if (rawName.isNotEmpty()) appliedList.add(rawName)
-                                }
-                            }
-                        }
-                        val missingList = mutableListOf<String>()
-                        val missingArr = json.optJSONArray("missing_loras")
-                        if (missingArr != null) {
-                            for (i in 0 until missingArr.length()) {
-                                val rawName = missingArr.optString(i, "").trim()
-                                if (rawName.isNotEmpty()) missingList.add(rawName)
-                            }
-                        }
-                        val wallSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 1000.0) / 1000.0
-                        val timingsStr = json.optJSONObject("timings")?.toString()
-                        return@runCatching ModalGenerateResponse(
-                            images = decoded,
-                            gpu = gpu,
-                            elapsedSec = elapsed,
-                            inferenceSec = infSec,
-                            modelLoadSec = loadSec,
-                            wasColdStart = json.optBoolean("was_cold_start", false),
-                            batchSize = json.optInt("batch_size", decoded.size),
-                            warmTtlSec = json.optInt("warm_ttl_sec", settings.activeIdleTimeoutSec).coerceIn(15, ColabBridgePolicy.MAX_IDLE_TIMEOUT_SEC),
-                            loraGroups = json.optInt("lora_groups", 1).coerceAtLeast(1),
-                            appliedLoras = appliedList,
-                            missingLoras = missingList,
-                            usedCompel = json.optBoolean("used_compel", false),
-                            httpRoundTripSec = wallSec,
-                            timingsJson = timingsStr
-                        )
-                    }
-                } catch (e: Exception) {
-                    if (attempt == 0 && settings.isColabBackend &&
-                        ColabBridgePolicy.shouldRefreshEndpointOnThrowable(e)
-                    ) {
-                        val refreshed = tryRefreshColabEndpointIfChanged(context, endpointUrl, apiToken)
-                        if (refreshed != null) {
-                            settings = refreshed
-                            continue
-                        }
-                    }
-                    lastExc = e
-                    break
-                } finally {
-                    if (activeGenerateCall === call) {
-                        activeGenerateCall = null
                     }
                 }
+                val missingList = mutableListOf<String>()
+                val missingArr = json.optJSONArray("missing_loras")
+                if (missingArr != null) {
+                    for (i in 0 until missingArr.length()) {
+                        val rawName = missingArr.optString(i, "").trim()
+                        if (rawName.isNotEmpty()) missingList.add(rawName)
+                    }
+                }
+                val wallSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 1000.0) / 1000.0
+                val timingsStr = json.optJSONObject("timings")?.toString()
+                ModalGenerateResponse(
+                    images = decoded,
+                    gpu = gpu,
+                    elapsedSec = elapsed,
+                    inferenceSec = infSec,
+                    modelLoadSec = loadSec,
+                    wasColdStart = json.optBoolean("was_cold_start", false),
+                    batchSize = json.optInt("batch_size", decoded.size),
+                    warmTtlSec = json.optInt("warm_ttl_sec", 60).coerceIn(15, 600),
+                    loraGroups = json.optInt("lora_groups", 1).coerceAtLeast(1),
+                    appliedLoras = appliedList,
+                    missingLoras = missingList,
+                    usedCompel = json.optBoolean("used_compel", false),
+                    httpRoundTripSec = wallSec,
+                    timingsJson = timingsStr
+                )
             }
-            throw (lastExc ?: IOException("${settings.activeBackendShortName} 生成に失敗しました。"))
+            } finally {
+                if (activeGenerateCall === call) {
+                    activeGenerateCall = null
+                }
+            }
         }
     }
 
     /**
      * POST {baseUrl}/generate で複数プロンプトを 1 回の GPU 推論で生成する（1バッチ＝1試行）。
-     * Colab バックエンドでトンネル失効（401/502/503/530 または接続前ネットワークエラー）が起きた場合のみ、
-     * Drive から `colab_endpoint.json` を自動再取得し URL/トークンが更新されていれば 1 回自動リトライする。
+     * GPU 未確保（runners=0 & backlog=0 & サーバー側キャンセル完了）が明示保証された HTTP 503/429 の場合は
+     * [ModalGpuAcquireSkippedException] を返し、バーストキュー側で安全に次のバッチへ進めるようにする。
+     * タイムアウト・通信断・504・409 等、サーバー状態が未確定なエラーは通常の IOException として返し、
+     * 二重課金防止のため後続キューも停止させる。
      */
     suspend fun generateBatch(
         context: Context,
@@ -469,27 +341,21 @@ object ModalImageGenClient {
         steps: Int,
         cfgScale: Float,
         sampler: String,
-        idleTimeoutSecondsOverride: Int? = null
+        idleTimeoutSecondsOverride: Int? = null,
+        initImagesBase64: List<String?> = emptyList(),
+        denoisingStrength: Float? = null
     ): Result<ModalGenerateResponse> = withContext(Dispatchers.IO) {
-        var settings = resolveEffectiveSettings(context)
-        if (settings.activeEndpointUrl.isBlank()) {
-            return@withContext Result.failure(
-                IllegalStateException(
-                    if (settings.isColabBackend) "Colab GPU が起動していません（colab_endpoint.json を確認してください）。" else "Modal エンドポイント URL が未設定です。"
-                )
-            )
+        val settings = ModalImageGenStore.load(context)
+        if (!settings.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
         }
         if (!isGenerateInFlight.compareAndSet(false, true)) {
             return@withContext Result.failure(
-                IOException("二重課金防止ガード: 別のクラウド生成リクエストが実行中のため新規送信をブロックしました。")
+                IOException("二重課金防止ガード: 別の Modal 生成リクエストが実行中のため新規送信をブロックしました。")
             )
         }
         cancelRequested.set(false)
-        val effectiveIdleSec = if (settings.isColabBackend) {
-            settings.colabIdleTimeoutSec
-        } else {
-            idleTimeoutSecondsOverride ?: settings.idleShutdownSeconds
-        }
+        val url = "${settings.baseUrl}/generate"
         val payload = ModalImageGenProtocol.buildBatchGenerateRequestJson(
             prompts = prompts,
             negativePrompts = negativePrompts,
@@ -501,13 +367,22 @@ object ModalImageGenClient {
             sampler = sampler,
             checkpoint = settings.selectedCheckpoint,
             loras = settings.selectedLoras,
-            idleTimeoutSeconds = effectiveIdleSec,
+            idleTimeoutSeconds = idleTimeoutSecondsOverride ?: settings.idleShutdownSeconds,
             gpuTier = settings.gpuTier
         ).apply {
             put("request_id", UUID.randomUUID().toString())
             put("acquire_timeout_sec", DEFAULT_ACQUIRE_TIMEOUT_SEC)
             put("server_timeout_sec", DEFAULT_SERVER_EXEC_TIMEOUT_SEC)
             put("expires_in_sec", 45)
+            if (initImagesBase64.any { !it.isNullOrBlank() }) {
+                val initArr = JSONArray()
+                for (idx in prompts.indices) {
+                    initArr.put(initImagesBase64.getOrNull(idx).orEmpty())
+                }
+                put("init_images", initArr)
+                val safeStrength = (denoisingStrength ?: 0.38f).coerceIn(0.10f, 0.95f)
+                put("denoising_strength", safeStrength.toDouble())
+            }
         }
         val effectiveTimeoutSec = maxOf(settings.timeoutSeconds, if (prompts.size >= 8) 260 else 240)
         val httpClient = buildClient(timeoutSec = effectiveTimeoutSec)
@@ -515,115 +390,81 @@ object ModalImageGenClient {
 
         try {
             runCatching {
-                var lastExc: Exception? = null
-                for (attempt in 0..1) {
-                    if (cancelRequested.get()) {
-                        throw CancellationException("ユーザー操作によりキャンセルされました。")
-                    }
-                    val endpointUrl = settings.activeEndpointUrl
-                    val apiToken = settings.activeApiToken
-                    val backendShort = settings.activeBackendShortName
-                    val gpuLabel = settings.activeGpuLabel
-                    val url = "$endpointUrl/generate"
-                    val req = Request.Builder()
-                        .url(url)
-                        .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                        .applyAuth(apiToken)
-                        .build()
-                    val call = httpClient.newCall(req)
-                    activeGenerateCall = call
-                    try {
-                        call.execute().use { res ->
-                            val elapsedNowSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 10.0) / 10.0
-                            if (!res.isSuccessful) {
-                                val raw = res.body?.string().orEmpty()
-                                val errJson = runCatching { JSONObject(raw) }.getOrNull()
-
-                                // Colab トンネル失効時は Drive から最新エンドポイントを再取得して 1 回自動リトライ
-                                if (attempt == 0 && settings.isColabBackend &&
-                                    ColabBridgePolicy.shouldRefreshEndpointOnHttpStatus(res.code)
-                                ) {
-                                    val refreshed = tryRefreshColabEndpointIfChanged(context, endpointUrl, apiToken)
-                                    if (refreshed != null) {
-                                        settings = refreshed
-                                        continue
-                                    }
-                                }
-
-                                // 5重チェック: Modal サーバー側で「未確保・キャンセル完了・runners==0・backlog==0」が明示保証された場合のみスキップ例外にする
-                                val isVerifiedSafeAcquireSkip = !settings.isColabBackend &&
-                                    (res.code == 503 || res.code == 429) &&
-                                    errJson != null &&
-                                    errJson.optBoolean("retryable", false) &&
-                                    !errJson.optBoolean("gpu_acquired", true) &&
-                                    errJson.optBoolean("cancelled", false) &&
-                                    errJson.optInt("runners", -1) == 0 &&
-                                    errJson.optInt("backlog", -1) == 0
-                                if (isVerifiedSafeAcquireSkip) {
-                                    val detail = errJson?.optString("detail", "").orEmpty()
-                                        .ifBlank { "$backendShort $gpuLabel のGPU確保に失敗したためキャンセルしました。" }
-                                    throw ModalGpuAcquireSkippedException(
-                                        gpu = gpuLabel,
-                                        detail = detail,
-                                        message = "$detail (HTTP ${res.code}, elapsed=${elapsedNowSec}s)"
-                                    )
-                                }
-                                val reason = errJson?.optString("reason", "").orEmpty()
-                                if (res.code == 409 && reason == "backlog_not_empty") {
-                                    val backlog = errJson?.optInt("backlog", -1) ?: -1
-                                    val countLabel = if (backlog > 0) "${backlog}件" else "複数"
-                                    throw IOException(
-                                        "$backendShort $gpuLabel に過去の待機ジョブが${countLabel}残っているため一時ブロック中です [elapsed=${elapsedNowSec}s]"
-                                    )
-                                }
-                                throw IOException("$backendShort 生成失敗 (HTTP ${res.code}, GPU=$gpuLabel, batch=${prompts.size}, elapsed=${elapsedNowSec}s, timeout=${effectiveTimeoutSec}s): ${raw.take(4000).ifBlank { res.message }}")
-                            }
-                            val body = res.body ?: throw IllegalStateException("$backendShort 応答ボディが空です (GPU=$gpuLabel, elapsed=${elapsedNowSec}s)。")
-                            val parsedRes = JsonReader(body.charStream().buffered()).use { reader ->
-                                parseGenerateResponseStream(reader, startedNs)
-                            }
-                            if (parsedRes.images.isEmpty()) {
-                                throw IllegalStateException("$backendShort 応答に画像データが含まれていません (GPU=$gpuLabel, elapsed=${elapsedNowSec}s)。")
-                            }
-                            return@runCatching parsedRes
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: ModalGpuAcquireSkippedException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (attempt == 0 && settings.isColabBackend &&
-                            ColabBridgePolicy.shouldRefreshEndpointOnThrowable(e)
-                        ) {
-                            val refreshed = tryRefreshColabEndpointIfChanged(context, endpointUrl, apiToken)
-                            if (refreshed != null) {
-                                settings = refreshed
-                                continue
-                            }
-                        }
+                if (cancelRequested.get()) {
+                    throw CancellationException("ユーザー操作によりキャンセルされました。")
+                }
+                val req = Request.Builder()
+                    .url(url)
+                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .applyAuth(settings.apiToken)
+                    .build()
+                val call = httpClient.newCall(req)
+                activeGenerateCall = call
+                try {
+                    call.execute().use { res ->
                         val elapsedNowSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 10.0) / 10.0
-                        if (e.message?.contains("elapsed=") == true) {
-                            lastExc = e
-                            break
+                        if (!res.isSuccessful) {
+                            val raw = res.body?.string().orEmpty()
+                            val errJson = runCatching { JSONObject(raw) }.getOrNull()
+                            // 5重チェック: サーバー側で「未確保・キャンセル完了・runners==0・backlog==0」が明示保証された場合のみスキップ例外にする
+                            val isVerifiedSafeAcquireSkip = (res.code == 503 || res.code == 429) &&
+                                errJson != null &&
+                                errJson.optBoolean("retryable", false) &&
+                                !errJson.optBoolean("gpu_acquired", true) &&
+                                errJson.optBoolean("cancelled", false) &&
+                                errJson.optInt("runners", -1) == 0 &&
+                                errJson.optInt("backlog", -1) == 0
+                            if (isVerifiedSafeAcquireSkip) {
+                                val detail = errJson?.optString("detail", "").orEmpty()
+                                    .ifBlank { "Modal ${settings.gpuTier.apiValue} のGPU確保に失敗したためキャンセルしました。" }
+                                throw ModalGpuAcquireSkippedException(
+                                    gpu = settings.gpuTier.apiValue,
+                                    detail = detail,
+                                    message = "$detail (HTTP ${res.code}, elapsed=${elapsedNowSec}s)"
+                                )
+                            }
+                            val reason = errJson?.optString("reason", "").orEmpty()
+                            if (res.code == 409 && reason == "backlog_not_empty") {
+                                val backlog = errJson?.optInt("backlog", -1) ?: -1
+                                val countLabel = if (backlog > 0) "${backlog}件" else "複数"
+                                throw IOException(
+                                    "Modal ${settings.gpuTier.apiValue} に過去の待機ジョブが${countLabel}残っているため一時ブロック中です（自動で消化されるまで待つか、A10G / L40S / H100 に切替えてください） [elapsed=${elapsedNowSec}s]"
+                                )
+                            }
+                            throw IOException("Modal 生成失敗 (HTTP ${res.code}, GPU=${settings.gpuTier.apiValue}, batch=${prompts.size}, elapsed=${elapsedNowSec}s, timeout=${effectiveTimeoutSec}s): ${raw.take(4000).ifBlank { res.message }}")
                         }
-                        val hint = when {
-                            e is java.net.SocketTimeoutException -> "クライアント応答待ちタイムアウト（コールドスタートまたは高ステップ並列生成で ${effectiveTimeoutSec}s 超過）"
-                            e is java.net.UnknownHostException -> "DNS名前解決失敗（通信状態またはトンネル更新を確認）"
-                            e is java.net.ConnectException -> "サーバー接続失敗"
-                            else -> e.javaClass.simpleName
+                        val body = res.body ?: throw IllegalStateException("Modal 応答ボディが空です (GPU=${settings.gpuTier.apiValue}, elapsed=${elapsedNowSec}s)。")
+                        // Stream-parse JSON directly so 8x/16x Full HD batches never hold a giant JSON string in Java heap.
+                        val parsedRes = JsonReader(body.charStream().buffered()).use { reader ->
+                            parseGenerateResponseStream(reader, startedNs)
                         }
-                        lastExc = IOException(
-                            "${e.javaClass.simpleName}: ${e.message ?: "(no message)"} | $hint | Backend=$backendShort, GPU=$gpuLabel, batch=${prompts.size}, elapsed=${elapsedNowSec}s, clientTimeout=${effectiveTimeoutSec}s",
-                            e
-                        )
-                        break
-                    } finally {
-                        if (activeGenerateCall === call) {
-                            activeGenerateCall = null
+                        if (parsedRes.images.isEmpty()) {
+                            throw IllegalStateException("Modal 応答に画像データが含まれていません (GPU=${settings.gpuTier.apiValue}, elapsed=${elapsedNowSec}s)。")
                         }
+                        parsedRes
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ModalGpuAcquireSkippedException) {
+                    throw e
+                } catch (e: Exception) {
+                    val elapsedNowSec = kotlin.math.round(((System.nanoTime() - startedNs) / 1_000_000_000.0) * 10.0) / 10.0
+                    if (e.message?.contains("elapsed=") == true) throw e
+                    val hint = when {
+                        e is java.net.SocketTimeoutException -> "クライアント応答待ちタイムアウト（コールドスタートまたは高ステップ並列生成で ${effectiveTimeoutSec}s 超過）"
+                        e is java.net.UnknownHostException -> "DNS名前解決失敗（通信状態を確認）"
+                        e is java.net.ConnectException -> "サーバー接続失敗"
+                        else -> e.javaClass.simpleName
+                    }
+                    throw IOException(
+                        "${e.javaClass.simpleName}: ${e.message ?: "(no message)"} | $hint | GPU=${settings.gpuTier.apiValue}, batch=${prompts.size}, elapsed=${elapsedNowSec}s, clientTimeout=${effectiveTimeoutSec}s",
+                        e
+                    )
+                } finally {
+                    if (activeGenerateCall === call) {
+                        activeGenerateCall = null
                     }
                 }
-                throw (lastExc ?: IOException("${settings.activeBackendShortName} 生成に失敗しました。"))
             }
         } finally {
             isGenerateInFlight.set(false)
@@ -634,16 +475,13 @@ object ModalImageGenClient {
      * Modal から受け取った PNG バイト列を LunarTerminal の管理フォルダ (visual/images) に保存し、
      * プロンプト・カード状態・タグを紐づけて DataManager とクラウド差分同期へ登録する。
      */
-    /** POST {baseUrl}/sleep (Colab 時は /shutdown + 親PC停止指示) で GPU コンテナ/ランタイムを即座に終了する。 */
+    /** POST {baseUrl}/sleep で起動中の Modal GPU コンテナを即座に終了（課金停止）する。 */
     suspend fun sleepGpuNow(
         context: Context,
         targetGpu: String = "ALL",
         force: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val settings = ModalImageGenStore.load(context)
-        if (settings.isColabBackend) {
-            return@withContext ColabBridgeClient.shutdownColabSession(context, force = force)
-        }
         if (!settings.isConfigured) {
             return@withContext Result.failure(IllegalStateException("Modal エンドポイント URL が未設定です。"))
         }
@@ -823,8 +661,7 @@ object ModalImageGenClient {
         runCatching {
             val visualRoot = PersistentStorageResolver.visualImagesDir(context).apply { mkdirs() }
             val prefix = ImageTimestampPolicy.formatPrefix(System.currentTimeMillis())
-            val ext = ColabBridgePolicy.detectImageFileExtension(pngBytes)
-            val safeFile = File(visualRoot, "${prefix}_MODAL_${sequenceIndex}.$ext")
+            val safeFile = File(visualRoot, "${prefix}_MODAL_${sequenceIndex}.png")
             safeFile.writeBytes(pngBytes)
             val localUri = Uri.fromFile(safeFile)
 

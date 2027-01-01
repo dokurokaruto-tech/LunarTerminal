@@ -13,6 +13,7 @@ import android.graphics.RectF
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.widget.Toast
@@ -30,7 +31,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
@@ -117,7 +120,9 @@ class ModalVisualBridge private constructor(
         val preparedImages: List<GeneratedImageTagBinding.PreparedImage>,
         val seeds: List<Long?>,
         val lockToPrepared: Boolean = false,
-        val lockedLoraIds: Set<String> = emptySet()
+        val lockedLoraIds: Set<String> = emptySet(),
+        val initImageUris: List<String?> = emptyList(),
+        val denoisingStrength: Float? = null
     )
 
     private class LiveLoraLockState(
@@ -130,7 +135,9 @@ class ModalVisualBridge private constructor(
         val preparedItems: List<GeneratedImageTagBinding.PreparedImage>,
         val targetWidth: Int,
         val targetHeight: Int,
-        val targetSteps: Int
+        val targetSteps: Int,
+        val initImageUris: List<String?> = emptyList(),
+        val denoisingStrength: Float? = null
     )
 
     private val queueLock = Any()
@@ -887,7 +894,9 @@ class ModalVisualBridge private constructor(
                     val builtNow = buildHdRegenCloudBatches(
                         preparedItems = hdPendingToRun.preparedItems,
                         settings = liveSettings,
-                        cachedColab = liveColab
+                        cachedColab = liveColab,
+                        initImageUris = hdPendingToRun.initImageUris,
+                        denoisingStrength = hdPendingToRun.denoisingStrength
                     )
                     if (builtNow.isNotEmpty()) {
                         enqueuePreparedCloudBatchesNow(builtNow)
@@ -1379,7 +1388,8 @@ class ModalVisualBridge private constructor(
             return JSONObject().put("ok", false).put("reason", "unconfigured").toString()
         }
 
-
+        val batchSize = resolveEffectiveBatchSize(settings)
+        val baseSnapshot = buildCurrentBuilderSnapshot(batchSize)
         if (baseSnapshot.selected.isEmpty() && baseSnapshot.randomEnabledCategories.isEmpty()) {
             runOnUi {
                 Toast.makeText(
@@ -1390,9 +1400,6 @@ class ModalVisualBridge private constructor(
             }
             return JSONObject().put("ok", false).put("reason", "no_cards").toString()
         }
-
-        val batchSize = resolveEffectiveBatchSize(settings)
-        val baseSnapshot = buildCurrentBuilderSnapshot(batchSize)
         val (effectiveSnapshot, lockedRandomIds) = if (safeRepeats > 1) {
             lockLoraRandomCategoriesForRepeat(baseSnapshot)
         } else {
@@ -1549,26 +1556,33 @@ class ModalVisualBridge private constructor(
     private fun buildHdRegenCloudBatches(
         preparedItems: List<GeneratedImageTagBinding.PreparedImage>,
         settings: ModalImageGenSettings,
-        cachedColab: ColabEndpointInfo?
+        cachedColab: ColabEndpointInfo?,
+        initImageUris: List<String?> = emptyList(),
+        denoisingStrength: Float? = null
     ): List<QueuedCloudBatch> {
         if (preparedItems.isEmpty()) return emptyList()
         // Group by (width, height) first because generateBatch sends one resolution per parallel chunk,
         // then sort by LoRA signature within each resolution group to minimize GPU LoRA reloads.
-        val byDim = preparedItems.groupBy { it.width to it.height }
+        val pairedItems = preparedItems.mapIndexed { idx, item ->
+            item to initImageUris.getOrNull(idx)?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        val byDim = pairedItems.groupBy { it.first.width to it.first.height }
         val builtBatches = mutableListOf<QueuedCloudBatch>()
-        for ((dim, groupItems) in byDim) {
+        for ((dim, groupPairs) in byDim) {
             val (dimW, dimH) = dim
-            val sortedItems = groupItems.sortedBy { extractLoraSignatureKey(it.prompt) }
+            val sortedPairs = groupPairs.sortedBy { extractLoraSignatureKey(it.first.prompt) }
             val hdPlan = computeSmartParallelPlanForDimensions(settings, dimW, dimH, cachedColab)
             val chunkSize = hdPlan.recommended.coerceIn(1, 16)
-            val lead = sortedItems.first()
+            val lead = sortedPairs.first().first
             val baseSnapshot = buildCurrentBuilderSnapshot(chunkSize).copy(
                 width = dimW,
                 height = dimH,
                 steps = lead.steps,
                 sampler = lead.sampler
             )
-            sortedItems.chunked(chunkSize).forEach { chunk ->
+            sortedPairs.chunked(chunkSize).forEach { chunkPairs ->
+                val chunk = chunkPairs.map { it.first }
+                val chunkUris = chunkPairs.map { it.second }
                 val seeds = chunk.map { p ->
                     p.seed?.takeIf { it >= 0L } ?: Random.nextLong(1L, Int.MAX_VALUE.toLong())
                 }
@@ -1577,7 +1591,9 @@ class ModalVisualBridge private constructor(
                         snapshot = baseSnapshot,
                         preparedImages = chunk,
                         seeds = seeds,
-                        lockToPrepared = true
+                        lockToPrepared = true,
+                        initImageUris = chunkUris,
+                        denoisingStrength = denoisingStrength
                     )
                 )
             }
@@ -1627,6 +1643,8 @@ class ModalVisualBridge private constructor(
             val defaultCfg = prefs.getFloat("gen_cfg_scale", BuilderGenSettingPolicy.DEFAULT_CFG_SCALE)
 
             val preparedItems = mutableListOf<GeneratedImageTagBinding.PreparedImage>()
+            val initImageUris = mutableListOf<String?>()
+            var requestedStrength: Float? = null
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val prompt = obj.optString("prompt", "").trim()
@@ -1646,6 +1664,15 @@ class ModalVisualBridge private constructor(
                         if (tVal.isNotEmpty()) itemTags.add(tVal)
                     }
                 }
+                val itemDenoise = obj.optDouble("denoisingStrength", 0.0)
+                val itemSourceUri = if (itemDenoise > 0.0) {
+                    obj.optString("sourceUri", "").trim().takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+                if (itemDenoise > 0.0 && requestedStrength == null) {
+                    requestedStrength = itemDenoise.toFloat().coerceIn(0.10f, 0.95f)
+                }
                 preparedItems.add(
                     GeneratedImageTagBinding.PreparedImage(
                         prompt = prompt,
@@ -1663,6 +1690,7 @@ class ModalVisualBridge private constructor(
                         seed = seedVal
                     )
                 )
+                initImageUris.add(itemSourceUri)
             }
             if (preparedItems.isEmpty()) {
                 return JSONObject().put("ok", false).put("reason", "no_valid_prompts").toString()
@@ -1676,14 +1704,16 @@ class ModalVisualBridge private constructor(
                     preparedItems = preparedItems,
                     targetWidth = safeW,
                     targetHeight = safeH,
-                    targetSteps = safeSteps
+                    targetSteps = safeSteps,
+                    initImageUris = initImageUris,
+                    denoisingStrength = requestedStrength
                 )
                 val prefGpu = settings.colabPreferredGpu.ifBlank { "A100" }
                 requestColabStartInternal(prefGpu, showToast = false)
                 runOnUi {
                     Toast.makeText(
                         appContext,
-                        "✨ Colab起動後に高画質再生成（${preparedItems.size}枚・${safeW}×${safeH}・${safeSteps}st）を自動開始します",
+                        "Colab起動後に高画質再生成（${preparedItems.size}枚・${safeW}×${safeH}・${safeSteps}st）を自動開始します",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -1694,7 +1724,13 @@ class ModalVisualBridge private constructor(
                     .toString()
             }
 
-            val builtBatches = buildHdRegenCloudBatches(preparedItems, settings, cachedColab)
+            val builtBatches = buildHdRegenCloudBatches(
+                preparedItems = preparedItems,
+                settings = settings,
+                cachedColab = cachedColab,
+                initImageUris = initImageUris,
+                denoisingStrength = requestedStrength
+            )
             val chunkSize = builtBatches.firstOrNull()?.preparedImages?.size ?: 1
             val (newDepth, newTotal) = enqueuePreparedCloudBatchesNow(builtBatches)
             runOnUi {
@@ -1811,7 +1847,7 @@ class ModalVisualBridge private constructor(
         var randomCatsCopy = emptySet<String>()
         var includedCopy = emptySet<String>()
         var colorsCopy = emptyMap<String, CardColorPolicy.ColorConfig>()
-        var weightsCopy = emptyMap<String, Float>()
+        var weightsCopy = emptyMap<String, Double>()
         for (attempt in 0 until 3) {
             try {
                 cardsCopy = ArrayList(PromptCardManager.promptCards)
@@ -2039,7 +2075,9 @@ class ModalVisualBridge private constructor(
                     overallTotal = totalQueuedInBurst.coerceAtLeast(completedInBurst + next.preparedImages.size),
                     attemptIndex = currentAttemptInBurst,
                     totalAttempts = totalAttemptsInBurst.coerceAtLeast(currentAttemptInBurst),
-                    skippedSoFar = skippedAcquireBatches
+                    skippedSoFar = skippedAcquireBatches,
+                    chunkInitImageUris = next.initImageUris,
+                    denoisingStrength = next.denoisingStrength
                 )
                 totalSaved += outcome.first
                 if (outcome.first > 0) {
@@ -2093,6 +2131,10 @@ class ModalVisualBridge private constructor(
                         val prefGpu = startSettings.colabPreferredGpu.ifBlank { "A100" }
                         if (next.lockToPrepared) {
                             val allPrepared = remainingBatches.flatMap { it.preparedImages }
+                            val allInitUris = remainingBatches.flatMap { batch ->
+                                List(batch.preparedImages.size) { idx -> batch.initImageUris.getOrNull(idx) }
+                            }
+                            val savedStrength = remainingBatches.firstNotNullOfOrNull { it.denoisingStrength }
                             val lead = allPrepared.firstOrNull()
                             pendingColabAutoRepeatCount = 0
                             pendingColabHdRegen = if (allPrepared.isNotEmpty()) {
@@ -2100,7 +2142,9 @@ class ModalVisualBridge private constructor(
                                     preparedItems = allPrepared,
                                     targetWidth = lead?.width?.takeIf { it > 0 } ?: 1080,
                                     targetHeight = lead?.height?.takeIf { it > 0 } ?: 1920,
-                                    targetSteps = lead?.steps?.takeIf { it > 0 } ?: 40
+                                    targetSteps = lead?.steps?.takeIf { it > 0 } ?: 40,
+                                    initImageUris = allInitUris,
+                                    denoisingStrength = savedStrength
                                 )
                             } else null
                             autoRestartRecoveryMessage =
@@ -2275,6 +2319,7 @@ class ModalVisualBridge private constructor(
         try {
             var offset = 0
             var lastAppliedLiveFingerprint: String? = LiveBatchPromptPolicy.fingerprint(startSnapshot)
+            val liveLoraLockState = LiveLoraLockState()
             while (offset < effectivePrepared.size) {
                 if (GenerationProgressManager.shouldInterrupt) break
                 currentAttemptInBurst += 1
@@ -2290,10 +2335,10 @@ class ModalVisualBridge private constructor(
                 }
                 val (resolvedChunkBatch, appliedFp, shouldNotifyLiveSwap) = if (offset > 0) {
                     resolveLiveBatchIfChanged(
-                        fallbackSnapshot = startSnapshot,
-                        fallbackPrepared = fallbackChunk,
-                        fallbackSeeds = fallbackSeeds,
-                        lastAppliedFingerprint = lastAppliedLiveFingerprint
+                        fallbackBatch = QueuedCloudBatch(startSnapshot, fallbackChunk, fallbackSeeds),
+                        lastAppliedFingerprint = lastAppliedLiveFingerprint,
+                        keepLoraLockedForRepeat = effectivePrepared.size > chunkSize,
+                        liveLoraLockState = liveLoraLockState
                     )
                 } else {
                     Triple(
@@ -2401,6 +2446,43 @@ class ModalVisualBridge private constructor(
         }
     }
 
+    private suspend fun loadInitImageBase64ForUri(rawUri: String?): String? = withContext(Dispatchers.IO) {
+        val trimmed = rawUri?.trim().orEmpty()
+        if (trimmed.isEmpty()) return@withContext null
+        runCatching {
+            val parsed = Uri.parse(trimmed)
+            val rawBytes: ByteArray? = when {
+                trimmed.startsWith("content://") -> {
+                    appContext.contentResolver.openInputStream(parsed)?.use { it.readBytes() }
+                }
+                trimmed.startsWith("file://") -> {
+                    parsed.path?.let { File(it) }?.takeIf { it.isFile && it.length() > 0L }?.let { f ->
+                        FileInputStream(f).use { it.readBytes() }
+                    }
+                }
+                ImageStoragePolicy.isRemote(parsed) -> {
+                    val cached = OriginalImageMemoryCache.getFileIfPresent(parsed)
+                        ?: OriginalImageMemoryCache.getFile(parsed)
+                    if (cached != null && cached.isFile && cached.length() > 0L) {
+                        FileInputStream(cached).use { it.readBytes() }
+                    } else null
+                }
+                else -> null
+            }
+            if (rawBytes == null || rawBytes.isEmpty()) return@runCatching null
+            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return@runCatching null
+            try {
+                val out = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 94, out)
+                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            } finally {
+                bmp.recycle()
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to load init image for img2img ($trimmed): ${err.message}")
+        }.getOrNull()
+    }
+
     private suspend fun executeParallelChunk(
         snapshot: GeneratedImageTagBinding.Snapshot,
         chunkPrepared: List<GeneratedImageTagBinding.PreparedImage>,
@@ -2409,7 +2491,9 @@ class ModalVisualBridge private constructor(
         overallTotal: Int,
         attemptIndex: Int = 1,
         totalAttempts: Int = 1,
-        skippedSoFar: Int = 0
+        skippedSoFar: Int = 0,
+        chunkInitImageUris: List<String?> = emptyList(),
+        denoisingStrength: Float? = null
     ): Triple<Int, String?, Boolean> {
         val modalSettings = ModalImageGenStore.load(appContext)
         val n = chunkPrepared.size.coerceAtLeast(1)
@@ -2473,6 +2557,11 @@ class ModalVisualBridge private constructor(
 
         val hasMoreBurstPending = synchronized(queueLock) { burstQueue.isNotEmpty() }
         val idleOverrideBurst = if (hasMoreBurstPending && ModalImageGenStore.load(appContext).idleShutdownSeconds <= 0) 30 else null
+        val resolvedInitBase64: List<String?> = if (denoisingStrength != null && chunkInitImageUris.any { !it.isNullOrBlank() }) {
+            chunkPrepared.indices.map { idx -> loadInitImageBase64ForUri(chunkInitImageUris.getOrNull(idx)) }
+        } else {
+            emptyList()
+        }
         val result = try {
             ModalImageGenClient.generateBatch(
                 context = appContext,
@@ -2484,7 +2573,9 @@ class ModalVisualBridge private constructor(
                 steps = effectiveSteps,
                 cfgScale = leadPrepared.cfgScale,
                 sampler = effectiveSampler,
-                idleTimeoutSecondsOverride = idleOverrideBurst
+                idleTimeoutSecondsOverride = idleOverrideBurst,
+                initImagesBase64 = resolvedInitBase64,
+                denoisingStrength = denoisingStrength
             )
         } finally {
             progressTickerJob.cancel()

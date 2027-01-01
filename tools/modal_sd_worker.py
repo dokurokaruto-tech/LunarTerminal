@@ -892,9 +892,17 @@ class LunarSDXLWorkerV2:
         steps: int,
         cfg_scale: float,
         generators: list[Any],
+        chunk_init_images: list[Any] | None = None,
+        denoising_strength: float | None = None,
     ) -> tuple[Any, bool, float, float]:
-        """Run SDXL inference using Forge-faithful unlimited-length weighted prompt encoding with safe fallback."""
+        """Run SDXL inference (txt2img or img2img) using Forge-faithful unlimited-length weighted prompt encoding."""
         has_any_neg = any(bool(n) for n in chunk_negs)
+        use_img2img = bool(chunk_init_images) and len(chunk_init_images) == len(chunk_prompts)
+        active_pipe = self.pipe
+        safe_strength = max(0.10, min(0.95, float(denoising_strength or 0.38)))
+        if use_img2img:
+            from diffusers import StableDiffusionXLImg2ImgPipeline
+            active_pipe = StableDiffusionXLImg2ImgPipeline.from_pipe(self.pipe)
         try:
             t_c0 = time.perf_counter()
             cond, pooled, neg_cond, neg_pooled, max_toks = self._encode_sdxl_long_weighted(
@@ -903,36 +911,61 @@ class LunarSDXLWorkerV2:
             compel_sec = time.perf_counter() - t_c0
             print(
                 f"[LunarSDXLWorker] Long-weighted prompt encoded: max_tokens={max_toks}, "
-                f"embeds_shape={tuple(cond.shape)}, encode_sec={compel_sec:.3f}s"
+                f"embeds_shape={tuple(cond.shape)}, encode_sec={compel_sec:.3f}s, "
+                f"mode={'img2img(' + str(round(safe_strength, 2)) + ')' if use_img2img else 'txt2img'}"
             )
 
             t_u0 = time.perf_counter()
-            out = self.pipe(
-                prompt_embeds=cond,
-                pooled_prompt_embeds=pooled,
-                negative_prompt_embeds=neg_cond,
-                negative_pooled_prompt_embeds=neg_pooled,
-                width=width,
-                height=height,
-                num_inference_steps=steps,
-                guidance_scale=cfg_scale,
-                generator=generators,
-            )
+            if use_img2img:
+                out = active_pipe(
+                    image=chunk_init_images,
+                    strength=safe_strength,
+                    prompt_embeds=cond,
+                    pooled_prompt_embeds=pooled,
+                    negative_prompt_embeds=neg_cond,
+                    negative_pooled_prompt_embeds=neg_pooled,
+                    num_inference_steps=steps,
+                    guidance_scale=cfg_scale,
+                    generator=generators,
+                )
+            else:
+                out = active_pipe(
+                    prompt_embeds=cond,
+                    pooled_prompt_embeds=pooled,
+                    negative_prompt_embeds=neg_cond,
+                    negative_pooled_prompt_embeds=neg_pooled,
+                    width=width,
+                    height=height,
+                    num_inference_steps=steps,
+                    guidance_scale=cfg_scale,
+                    generator=generators,
+                )
             unet_vae_sec = time.perf_counter() - t_u0
             return out, True, compel_sec, unet_vae_sec
         except Exception as exc:
             print(f"[LunarSDXLWorker] Long-weighted encoder failed (falling back to standard pipe): {exc}")
 
         t_u0 = time.perf_counter()
-        out = self.pipe(
-            prompt=chunk_prompts,
-            negative_prompt=chunk_negs if has_any_neg else None,
-            width=width,
-            height=height,
-            num_inference_steps=steps,
-            guidance_scale=cfg_scale,
-            generator=generators,
-        )
+        if use_img2img:
+            out = active_pipe(
+                image=chunk_init_images,
+                strength=safe_strength,
+                prompt=chunk_prompts,
+                negative_prompt=chunk_negs if has_any_neg else None,
+                num_inference_steps=steps,
+                guidance_scale=cfg_scale,
+                generator=generators,
+            )
+        else:
+            out = active_pipe(
+                prompt=chunk_prompts,
+                negative_prompt=chunk_negs if has_any_neg else None,
+                width=width,
+                height=height,
+                num_inference_steps=steps,
+                guidance_scale=cfg_scale,
+                generator=generators,
+            )
         unet_vae_sec = time.perf_counter() - t_u0
         return out, False, 0.0, unet_vae_sec
 
@@ -1039,11 +1072,36 @@ class LunarSDXLWorkerV2:
                 chosen = base_seed + idx
             seeds_list.append(chosen)
 
-        # Extract inline `<lora:name:weight>` per prompt and group items by effective LoRA signature
+        # Optional init_images / init_image_base64 for composition-preserving img2img HD refinement
+        from PIL import Image
+        raw_init_images = payload.get("init_images")
+        single_init_b64 = str(payload.get("init_image_base64") or "").strip()
+        denoising_strength_val = max(0.10, min(0.95, float(payload.get("denoising_strength", 0.38) or 0.38)))
+        init_pil_list: list[Any] = [None] * total_n
+        for idx in range(total_n):
+            b64_item = ""
+            if isinstance(raw_init_images, list) and idx < len(raw_init_images) and raw_init_images[idx]:
+                b64_item = str(raw_init_images[idx]).strip()
+            elif single_init_b64:
+                b64_item = single_init_b64
+            if b64_item:
+                if "," in b64_item and b64_item.lower().startswith("data:"):
+                    b64_item = b64_item.split(",", 1)[1]
+                try:
+                    raw_img_bytes = base64.b64decode(b64_item)
+                    pil_img = Image.open(io.BytesIO(raw_img_bytes)).convert("RGB")
+                    if pil_img.size != (width, height):
+                        pil_img = pil_img.resize((width, height), Image.Resampling.LANCZOS)
+                    init_pil_list[idx] = pil_img
+                except Exception as exc:
+                    print(f"[LunarSDXLWorker] Failed to decode init_image[{idx}] (falling back to txt2img): {exc}")
+                    init_pil_list[idx] = None
+
+        # Extract inline `<lora:name:weight>` per prompt and group items by (LoRA signature, is_img2img)
         cleaned_prompts: list[str] = []
         missing_inline_loras: list[str] = []
         applied_lora_names: OrderedDict[str, float] = OrderedDict()
-        groups: OrderedDict[tuple[tuple[str, float], ...], list[int]] = OrderedDict()
+        groups: OrderedDict[tuple[tuple[tuple[str, float], ...], bool], list[int]] = OrderedDict()
 
         for idx, raw_p in enumerate(prompts_list):
             cleaned_p, inline_tags = _extract_inline_loras(raw_p)
@@ -1062,12 +1120,15 @@ class LunarSDXLWorkerV2:
             lora_sig = _merge_lora_specs(base_stack, inline_resolved)
             for lname, lweight in lora_sig:
                 applied_lora_names[lname] = lweight
-            groups.setdefault(lora_sig, []).append(idx)
+            g_key = (lora_sig, init_pil_list[idx] is not None)
+            groups.setdefault(g_key, []).append(idx)
 
         ordered_group_keys = list(groups.keys())
-        if self.loaded_loras in groups and len(ordered_group_keys) > 1:
-            ordered_group_keys.remove(self.loaded_loras)
-            ordered_group_keys.insert(0, self.loaded_loras)
+        matching_loaded = [k for k in ordered_group_keys if k[0] == self.loaded_loras]
+        if matching_loaded and len(ordered_group_keys) > 1:
+            for mk in reversed(matching_loaded):
+                ordered_group_keys.remove(mk)
+                ordered_group_keys.insert(0, mk)
 
         ckpt_load_sec = model_load_sec_total
         lora_cache_copy_sec = 0.0
@@ -1090,7 +1151,7 @@ class LunarSDXLWorkerV2:
         if len(ordered_group_keys) > 1:
             upcoming_loras: list[str] = []
             seen_prefetch: set[str] = set()
-            for future_sig in ordered_group_keys[1:]:
+            for future_sig, _is_i2i in ordered_group_keys[1:]:
                 for lname, _ in future_sig:
                     if lname not in seen_prefetch and lname not in self.loaded_adapter_map:
                         seen_prefetch.add(lname)
@@ -1101,7 +1162,8 @@ class LunarSDXLWorkerV2:
                     prefetch_pool.submit(self._prefetch_lora_silent, lname)
 
         try:
-            for lora_sig in ordered_group_keys:
+            for g_key in ordered_group_keys:
+                lora_sig, is_i2i_group = g_key
                 t_l0 = time.perf_counter()
                 lstats = self._sync_loras_tuple(lora_sig)
                 model_load_sec_total += time.perf_counter() - t_l0
@@ -1115,13 +1177,14 @@ class LunarSDXLWorkerV2:
                 if lstats.get("fused"):
                     lora_fused_any = True
 
-                group_indices = groups[lora_sig]
+                group_indices = groups[g_key]
                 t_i0 = time.perf_counter()
                 for start in range(0, len(group_indices), max_parallel_chunk):
                     sub_indices = group_indices[start : start + max_parallel_chunk]
                     chunk_prompts = [cleaned_prompts[i] for i in sub_indices]
                     chunk_negs = [negs_list[i] for i in sub_indices]
                     chunk_seeds = [seeds_list[i] for i in sub_indices]
+                    chunk_inits = [init_pil_list[i] for i in sub_indices] if is_i2i_group else None
                     generators = [torch.Generator(device="cuda").manual_seed(s) for s in chunk_seeds]
                     out, used_compel, compel_sec, unet_vae_sec = self._run_pipe_chunk(
                         chunk_prompts=chunk_prompts,
@@ -1131,6 +1194,8 @@ class LunarSDXLWorkerV2:
                         steps=steps,
                         cfg_scale=cfg_scale,
                         generators=generators,
+                        chunk_init_images=chunk_inits,
+                        denoising_strength=denoising_strength_val if is_i2i_group else None,
                     )
                     compel_sec_total += compel_sec
                     unet_vae_sec_total += unet_vae_sec
