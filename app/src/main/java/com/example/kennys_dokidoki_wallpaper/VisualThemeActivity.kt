@@ -1719,6 +1719,39 @@ class VisualThemeActivity : AppCompatActivity() {
             )
         }
 
+        private fun notifyWebViewLibraryUpdated(reason: String = "library_changed", addedCount: Int = 0) {
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    val safeReason = JSONObject.quote(reason)
+                    webView.evaluateJavascript(
+                        "(function(){ if (typeof window.onLunarVisualLibraryUpdated === 'function') { window.onLunarVisualLibraryUpdated($safeReason, $addedCount); } else if (typeof window.onLunarVisualResume === 'function') { window.onLunarVisualResume(); } })();",
+                        null
+                    )
+                }
+            }
+        }
+
+        private fun ensureDraftSeededBeforeSave(uriStr: String, parsed: Uri) {
+            val cached = loadedGeneratedImages[uriStr] ?: return
+            runCatching {
+                GeneratedImageDraftStore.seedGeneratedSource(
+                    this@VisualThemeActivity,
+                    parsed,
+                    cached.tags,
+                    cached.cardStates,
+                    cached.width,
+                    cached.height,
+                    cached.steps,
+                    cached.sampler,
+                    cached.prompt,
+                    cached.randomPickedIds,
+                    cached.randomEnabledCategories,
+                    cached.seed,
+                    cached.negativePrompt
+                )
+            }
+        }
+
         private fun confirmAndDeleteEntry(entry: ImageEntry) {
             val deletedUid = buildImageUid(entry)
             AlertDialog.Builder(this@VisualThemeActivity)
@@ -2539,6 +2572,11 @@ class VisualThemeActivity : AppCompatActivity() {
                             pageSize = pageSize,
                             skipMissRefresh = cleanCursor != null && pageSize > GenerationAgentClient.LIBRARY_PAGE_SIZE
                         )
+                        if (page.images.isNotEmpty()) {
+                            runCatching {
+                                GeneratedImageDraftStore.seedPage(this@VisualThemeActivity, page.images)
+                            }
+                        }
                         val savedKeys = runCatching {
                             GeneratedSavedImages.keys(this@VisualThemeActivity, cleanRemote)
                         }.getOrDefault(emptySet())
@@ -2771,12 +2809,18 @@ class VisualThemeActivity : AppCompatActivity() {
                     put("uri", imageUri)
                 }
                 try {
+                    val parsedUri = Uri.parse(imageUri)
+                    ensureDraftSeededBeforeSave(imageUri, parsedUri)
                     val saved = GeneratedImageDeviceStore.save(
                         this@VisualThemeActivity,
-                        Uri.parse(imageUri),
+                        parsedUri,
                         date.ifBlank { "downloaded" }
                     )
                     if (saved != null) {
+                        if (saved.addedToLibrary) {
+                            refreshOrderedImages()
+                            notifyWebViewLibraryUpdated("download", 1)
+                        }
                         res.put("ok", true)
                         res.put("addedToLibrary", saved.addedToLibrary)
                         res.put("message", if (saved.addedToLibrary) "端末へ保存し、全画像に追加しました" else "端末へ保存しました")
@@ -2956,6 +3000,7 @@ class VisualThemeActivity : AppCompatActivity() {
                 var addedCount = 0
                 uris.forEach { uriStr ->
                     val parsed = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return@forEach
+                    ensureDraftSeededBeforeSave(uriStr, parsed)
                     val saved = runCatching {
                         GeneratedImageDeviceStore.save(
                             this@VisualThemeActivity,
@@ -2965,11 +3010,16 @@ class VisualThemeActivity : AppCompatActivity() {
                     }.getOrNull()
                     if (saved != null) {
                         savedUris.put(uriStr)
-                        if (saved.addedToLibrary) addedCount++
+                        if (saved.addedToLibrary) {
+                            addedCount++
+                            refreshOrderedImages()
+                            notifyWebViewLibraryUpdated("batch_download_progress", addedCount)
+                        }
                     }
                 }
                 if (addedCount > 0) {
                     refreshOrderedImages()
+                    notifyWebViewLibraryUpdated("batch_download_done", addedCount)
                 }
                 val totalSaved = savedUris.length()
                 lastGeneratedActionJson = JSONObject().apply {
