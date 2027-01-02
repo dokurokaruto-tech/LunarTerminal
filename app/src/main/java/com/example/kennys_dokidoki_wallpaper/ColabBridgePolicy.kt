@@ -24,7 +24,12 @@ data class ColabEndpointInfo(
     val ccuHourlyRate: Double = 0.0,
     val hostStatus: String = "",
     val hostMessage: String = "",
+    val hostVersion: String = "",
     val stopReason: String = "",
+    val phase: String = "",
+    val phaseElapsedSec: Int = 0,
+    val requestedGpu: String = "",
+    val errorCode: String = "",
     val fetchedAtMs: Long = 0L
 ) {
     val isReadyStatus: Boolean
@@ -49,7 +54,12 @@ data class ColabEndpointInfo(
         put("ccuHourlyRate", ccuHourlyRate)
         put("hostStatus", hostStatus)
         put("hostMessage", hostMessage)
+        put("hostVersion", hostVersion)
         put("stopReason", stopReason)
+        put("phase", phase)
+        put("phaseElapsedSec", phaseElapsedSec)
+        put("requestedGpu", requestedGpu)
+        put("errorCode", errorCode)
         put("fetchedAtMs", fetchedAtMs)
     }
 }
@@ -188,7 +198,12 @@ object ColabBridgePolicy {
                 ccuHourlyRate = ccuHourlyRate,
                 hostStatus = obj.optString("hostStatus", "").trim(),
                 hostMessage = obj.optString("hostMessage", "").trim(),
+                hostVersion = obj.optString("hostVersion", "").trim(),
                 stopReason = obj.optString("stopReason", "").trim(),
+                phase = obj.optString("phase", "").trim(),
+                phaseElapsedSec = obj.optInt("phaseElapsedSec", 0).coerceAtLeast(0),
+                requestedGpu = obj.optString("requestedGpu", "").trim(),
+                errorCode = obj.optString("errorCode", "").trim(),
                 fetchedAtMs = fetchedAtMs
             )
         }.getOrNull()
@@ -231,7 +246,9 @@ object ColabBridgePolicy {
         preferredGpu: String = "A100",
         idleTimeoutSec: Int = DEFAULT_IDLE_TIMEOUT_SEC,
         requestedAtMs: Long = System.currentTimeMillis(),
-        requestId: String = ""
+        requestId: String = "",
+        fallbackGpus: List<String>? = null,
+        forceResetSessions: Boolean = false
     ): JSONObject {
         val cleanAction = action.trim().lowercase().ifEmpty { "start" }
         return JSONObject().apply {
@@ -242,6 +259,17 @@ object ColabBridgePolicy {
             put("requestedAtMs", requestedAtMs)
             if (requestId.isNotBlank()) {
                 put("requestId", requestId.trim())
+            }
+            if (fallbackGpus != null) {
+                val arr = org.json.JSONArray()
+                fallbackGpus.map { it.trim().uppercase() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .forEach { arr.put(it) }
+                put("fallbackGpus", arr)
+            }
+            if (forceResetSessions) {
+                put("forceResetSessions", true)
             }
         }
     }

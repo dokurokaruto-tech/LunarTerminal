@@ -164,4 +164,59 @@ class ColabBridgePolicyTest {
         assertEquals("png", ColabBridgePolicy.detectImageFileExtension(pngBytes))
         assertEquals("png", ColabBridgePolicy.detectImageFileExtension(byteArrayOf(1, 2, 3)))
     }
+
+    @Test
+    fun parseEndpointJson_andControlCommand_supportPhaseErrorCodeOfflineAndFallbackGpus() {
+        val nowMs = 1_800_000_000_000L
+        val errJson = """
+            {
+              "version": 1,
+              "status": "error",
+              "phase": "error",
+              "phaseElapsedSec": 57,
+              "url": "",
+              "gpu": "A100",
+              "requestedGpu": "A100",
+              "errorCode": "GPU_UNAVAILABLE",
+              "hostVersion": "f9a1b2c",
+              "hostMessage": "Colab A100 の在庫不足により割り当てできませんでした",
+              "updatedAtMs": $nowMs
+            }
+        """.trimIndent()
+        val parsedErr = ColabBridgePolicy.parseEndpointJson(errJson, fetchedAtMs = nowMs)
+        assertNotNull(parsedErr)
+        requireNotNull(parsedErr)
+        assertEquals("error", parsedErr.phase)
+        assertEquals(57, parsedErr.phaseElapsedSec)
+        assertEquals("A100", parsedErr.requestedGpu)
+        assertEquals("GPU_UNAVAILABLE", parsedErr.errorCode)
+        assertEquals("f9a1b2c", parsedErr.hostVersion)
+        assertFalse(ColabBridgePolicy.isEndpointLive(parsedErr, nowMs = nowMs))
+
+        val offlineInfo = parsedErr.copy(status = "offline", phase = "offline", url = "")
+        assertFalse(ColabBridgePolicy.isEndpointLive(offlineInfo, nowMs = nowMs))
+
+        val cmdWithFallback = ColabBridgePolicy.buildControlCommandJson(
+            action = "start",
+            preferredGpu = "A100",
+            idleTimeoutSec = 60,
+            requestedAtMs = 999L,
+            requestId = "req-fb",
+            fallbackGpus = listOf("l4", "T4", "L4"),
+            forceResetSessions = true
+        )
+        assertEquals(60, cmdWithFallback.getInt("idleTimeoutSec"))
+        assertTrue(cmdWithFallback.getBoolean("forceResetSessions"))
+        val fbArr = cmdWithFallback.getJSONArray("fallbackGpus")
+        assertEquals(2, fbArr.length())
+        assertEquals("L4", fbArr.getString(0))
+        assertEquals("T4", fbArr.getString(1))
+
+        val cmdDisabledFallback = ColabBridgePolicy.buildControlCommandJson(
+            action = "start",
+            preferredGpu = "A100",
+            fallbackGpus = emptyList()
+        )
+        assertEquals(0, cmdDisabledFallback.getJSONArray("fallbackGpus").length())
+    }
 }

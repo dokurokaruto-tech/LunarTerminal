@@ -173,17 +173,37 @@ internal object ModalImageGenSettingsUi {
         colabGpuValueView = findTrailingTextView(colabGpuRow)
         AppleMusicSettingsUi.addCardRow(activity, colabGpuGroup, colabGpuRow, showDivider = false)
 
-        val colabStatusLabel = TextView(activity).apply {
-            val cuHint = if (initial.colabCcuBalance >= 0.0) {
-                " · 残 ${String.format(Locale.US, "%.1f", initial.colabCcuBalance)} CU"
-            } else ""
-            text = if (initial.colabEndpointUrl.isNotBlank()) {
-                "Colab状態: ${initial.colabEndpointStatus} (${initial.colabGpuLabel})$cuHint\n${initial.colabEndpointUrl}"
+        val initialCachedColab = ModalImageGenStore.loadCachedColabEndpoint(activity)
+
+        fun formatColabStatusText(info: ColabEndpointInfo?): String {
+            val status = info?.status?.ifBlank { initial.colabEndpointStatus } ?: initial.colabEndpointStatus
+            val gpu = info?.gpu?.ifBlank { initial.colabGpuLabel } ?: initial.colabGpuLabel
+            val url = info?.url?.ifBlank { initial.colabEndpointUrl } ?: initial.colabEndpointUrl
+            val cu = info?.ccuBalance ?: initial.colabCcuBalance
+            val cuHint = if (cu >= 0.0) " · 残 ${String.format(Locale.US, "%.1f", cu)} CU" else ""
+            val verHint = info?.hostVersion?.takeIf { it.isNotBlank() }?.let { " · host:$it" } ?: ""
+            val codeHint = info?.errorCode?.takeIf { it.isNotBlank() }?.let { "\nエラー分類: [$it]" } ?: ""
+            val msgHint = info?.hostMessage?.takeIf { it.isNotBlank() }?.let { " $it" } ?: ""
+            val live = ColabBridgePolicy.isEndpointLive(info)
+            return if (live && url.isNotBlank()) {
+                "✓ 稼働中 ($gpu)$cuHint$verHint\n$url"
+            } else if (url.isNotBlank()) {
+                "Colab状態: $status ($gpu)$cuHint$verHint$codeHint$msgHint\n$url"
             } else {
-                "Colab状態: ${initial.colabEndpointStatus}$cuHint（共有フォルダの colab_endpoint.json を自動取得）"
+                "Colab状態: $status$cuHint$verHint$codeHint$msgHint"
             }
+        }
+
+        val colabStatusLabel = TextView(activity).apply {
+            text = formatColabStatusText(initialCachedColab)
             textSize = 12f
-            setTextColor(AppleMusicSettingsUi.COLOR_TEXT_SECONDARY)
+            setTextColor(
+                when {
+                    ColabBridgePolicy.isEndpointLive(initialCachedColab) -> AppleMusicSettingsUi.COLOR_GREEN
+                    !initialCachedColab?.errorCode.isNullOrBlank() -> AppleMusicSettingsUi.COLOR_DESTRUCTIVE
+                    else -> AppleMusicSettingsUi.COLOR_TEXT_SECONDARY
+                }
+            )
             setPadding(dp(activity, 4), dp(activity, 6), dp(activity, 4), dp(activity, 10))
         }
 
@@ -215,6 +235,8 @@ internal object ModalImageGenSettingsUi {
             )
         }
 
+        lateinit var forceResetStartBtn: android.view.View
+
         val syncColabBtn = AppleMusicSettingsUi.secondaryButton(activity, "colab_endpoint.json を Drive から自動同期") {
             persistCurrentDraft()
             colabStatusLabel.text = "共有フォルダから colab_endpoint.json を取得中…"
@@ -222,16 +244,21 @@ internal object ModalImageGenSettingsUi {
             activity.lifecycleScope.launch {
                 val res = ColabBridgeClient.fetchEndpointFromDrive(activity)
                 res.onSuccess { info ->
-                    val cuStr = if (info.ccuBalance >= 0.0) " · 残${String.format(Locale.US, "%.1f", info.ccuBalance)}CU" else ""
                     val live = ColabBridgePolicy.isEndpointLive(info)
-                    colabStatusLabel.text = if (live) {
-                        "✓ 稼働中 (${info.gpu})$cuStr\n${info.url}"
-                    } else {
-                        "状態: ${info.status}$cuStr ${info.hostMessage}".trim()
-                    }
+                    colabStatusLabel.text = formatColabStatusText(info)
                     colabStatusLabel.setTextColor(
-                        if (live) AppleMusicSettingsUi.COLOR_GREEN else AppleMusicSettingsUi.COLOR_TEXT_SECONDARY
+                        when {
+                            live -> AppleMusicSettingsUi.COLOR_GREEN
+                            info.errorCode.isNotBlank() || info.status.equals("error", ignoreCase = true) ->
+                                AppleMusicSettingsUi.COLOR_DESTRUCTIVE
+                            else -> AppleMusicSettingsUi.COLOR_TEXT_SECONDARY
+                        }
                     )
+                    forceResetStartBtn.visibility = if (info.errorCode.equals("SESSION_LIMIT", ignoreCase = true)) {
+                        android.view.View.VISIBLE
+                    } else {
+                        android.view.View.GONE
+                    }
                     Toast.makeText(activity, if (live) "Colab エンドポイントを自動適用しました" else "Colab は現在 ${info.status} です", Toast.LENGTH_SHORT).show()
                 }.onFailure { err ->
                     colabStatusLabel.text = "✕ 取得失敗: ${err.message}"
@@ -244,6 +271,48 @@ internal object ModalImageGenSettingsUi {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(activity, 8) }
+        }
+
+        forceResetStartBtn = AppleMusicSettingsUi.secondaryButton(activity, "既存セッションを強制解放して起動 (SESSION_LIMIT解消)") {
+            persistCurrentDraft()
+            AppleMusicSettingsUi.showConfirmPopup(
+                context = activity,
+                title = "既存 Colab セッションを強制解放しますか？",
+                message = "親アカウント上の既存 Colab セッションを終了してから $colabPreferredGpu を再起動します。",
+                positiveLabel = "解放して起動",
+                negativeLabel = "キャンセル"
+            ) {
+                colabStatusLabel.text = "既存セッション解放付きで $colabPreferredGpu 起動指示を送信中…"
+                colabStatusLabel.setTextColor(AppleMusicSettingsUi.COLOR_AMBER)
+                activity.lifecycleScope.launch {
+                    val res = ColabBridgeClient.sendControlCommand(
+                        context = activity,
+                        action = "start",
+                        preferredGpu = colabPreferredGpu,
+                        forceResetSessions = true
+                    )
+                    res.onSuccess {
+                        colabStatusLabel.text = "✓ 強制セッション解放＋起動リクエストを送信しました"
+                        colabStatusLabel.setTextColor(AppleMusicSettingsUi.COLOR_GREEN)
+                        forceResetStartBtn.visibility = android.view.View.GONE
+                        Toast.makeText(activity, "既存セッション解放付きで起動指示を送信しました", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        colabStatusLabel.text = "✕ 送信失敗: ${err.message}"
+                        colabStatusLabel.setTextColor(AppleMusicSettingsUi.COLOR_DESTRUCTIVE)
+                        Toast.makeText(activity, "起動指示失敗: ${err.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(activity, 8) }
+            visibility = if (initialCachedColab?.errorCode.equals("SESSION_LIMIT", ignoreCase = true)) {
+                android.view.View.VISIBLE
+            } else {
+                android.view.View.GONE
+            }
         }
 
         val startColabBtn = AppleMusicSettingsUi.secondaryButton(activity, "親PCホストへ Colab GPU 起動リクエスト送信") {
@@ -293,6 +362,7 @@ internal object ModalImageGenSettingsUi {
         }
 
         container.addView(syncColabBtn)
+        container.addView(forceResetStartBtn)
         container.addView(startColabBtn)
         container.addView(stopColabBtn)
 

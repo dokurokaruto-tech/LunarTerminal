@@ -689,7 +689,11 @@ object ModalImageGenStore {
         if (info.isReadyStatus) {
             editor.putString(KEY_COLAB_ENDPOINT_URL, ModalImageGenProtocol.normalizeBaseUrl(info.url))
             editor.putString(KEY_COLAB_API_TOKEN, info.token.trim())
-        } else if (info.status.equals("stopped", ignoreCase = true)) {
+        } else if (
+            info.status.equals("stopped", ignoreCase = true) ||
+            info.status.equals("offline", ignoreCase = true) ||
+            info.status.equals("error", ignoreCase = true)
+        ) {
             editor.putString(KEY_COLAB_ENDPOINT_URL, "")
             editor.putString(KEY_COLAB_API_TOKEN, "")
         }

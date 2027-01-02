@@ -79,7 +79,9 @@ object ColabBridgeClient {
         context: Context,
         action: String,
         preferredGpu: String? = null,
-        idleTimeoutSec: Int? = null
+        idleTimeoutSec: Int? = null,
+        fallbackGpus: List<String>? = null,
+        forceResetSessions: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val app = context.applicationContext
@@ -101,7 +103,9 @@ object ColabBridgeClient {
                 preferredGpu = gpu,
                 idleTimeoutSec = idleSec,
                 requestedAtMs = System.currentTimeMillis(),
-                requestId = reqId
+                requestId = reqId,
+                fallbackGpus = fallbackGpus,
+                forceResetSessions = forceResetSessions
             )
 
             DriveSessionCache.withValidSession(app, webAppUrl, token) { session ->
