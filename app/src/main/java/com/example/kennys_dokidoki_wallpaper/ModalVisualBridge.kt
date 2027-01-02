@@ -367,11 +367,6 @@ class ModalVisualBridge private constructor(
                     put("statusMessage", colabStatusMessage)
                     put("hostStatus", cachedColab?.hostStatus.orEmpty())
                     put("hostMessage", cachedColab?.hostMessage.orEmpty())
-                    put("hostVersion", cachedColab?.hostVersion.orEmpty())
-                    put("phase", cachedColab?.phase.orEmpty())
-                    put("phaseElapsedSec", cachedColab?.phaseElapsedSec ?: 0)
-                    put("requestedGpu", cachedColab?.requestedGpu.orEmpty())
-                    put("errorCode", cachedColab?.errorCode.orEmpty())
                     put("strictGpuRetry", isColabStrictGpuRetryEnabled())
                     put("pendingHdRegenCount", pendingColabHdRegen?.preparedItems?.size ?: 0)
                 })
@@ -584,7 +579,14 @@ class ModalVisualBridge private constructor(
                 else -> 40.0
             }
         }
-        return settings.gpuTier.vramGb.toDouble()
+        return when (settings.gpuTier) {
+            ModalGpuTier.B300 -> 288.0
+            ModalGpuTier.B200 -> 192.0
+            ModalGpuTier.H100 -> 80.0
+            ModalGpuTier.L40S -> 48.0
+            ModalGpuTier.L4 -> 24.0
+            else -> 40.0
+        }
     }
 
     private fun computeSmartParallelPlan(
@@ -731,8 +733,7 @@ class ModalVisualBridge private constructor(
             preferredGpu.ifBlank { ModalImageGenStore.load(appContext).colabPreferredGpu }
         )
         val strictRetry = isColabStrictGpuRetryEnabled()
-        val maxAttempts = if (strictRetry) 3 else 1
-        val fallbackGpusForRequest = if (strictRetry) emptyList() else listOf("L4")
+        val maxAttempts = if (strictRetry) 5 else 1
         val perAttemptTimeoutMs = 360_000L // 6 minutes per attempt (avoids 4-min false timeouts)
 
         colabPollJob = scope.launch {
@@ -749,8 +750,7 @@ class ModalVisualBridge private constructor(
                 val sendRes = ColabBridgeClient.sendControlCommand(
                     context = appContext,
                     action = "start",
-                    preferredGpu = targetGpu,
-                    fallbackGpus = fallbackGpusForRequest
+                    preferredGpu = targetGpu
                 )
                 if (sendRes.isFailure) {
                     val errMsg = sendRes.exceptionOrNull()?.message ?: "送信失敗"
@@ -806,14 +806,8 @@ class ModalVisualBridge private constructor(
                             lastProbeAtMs = System.currentTimeMillis()
                             runCatching { ModalImageGenClient.fetchCatalog(appContext) }
                             break
-                        } else if (isFresh && (
-                                info.status.equals("error", ignoreCase = true) ||
-                                    info.errorCode.equals("CAPTCHA", ignoreCase = true) ||
-                                    info.errorCode.equals("AUTH_REQUIRED", ignoreCase = true)
-                                )
-                        ) {
-                            val codeTag = if (info.errorCode.isNotBlank()) "[${info.errorCode}] " else ""
-                            colabStatusMessage = "起動エラー: $codeTag${info.hostMessage.ifBlank { info.stopReason }}"
+                        } else if (isFresh && info.status.equals("error", ignoreCase = true)) {
+                            colabStatusMessage = "起動エラー: ${info.hostMessage.ifBlank { info.stopReason }}"
                             attemptHadError = true
                             finalErrorSet = true
                             break
@@ -969,31 +963,6 @@ class ModalVisualBridge private constructor(
         colabStatusMessage = "起動待機をキャンセルしました"
         onNotifyModal("colab_start_cancelled")
         return true
-    }
-
-    @JavascriptInterface
-    fun requestColabHostUpdate(showToast: Boolean) {
-        scope.launch {
-            val res = ColabBridgeClient.sendControlCommand(appContext, action = "update")
-            res.onSuccess {
-                colabStatusMessage = "親PCホストへ最新コード更新コマンドを送信しました"
-                onNotifyModal("colab_update_requested")
-                if (showToast) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(appContext, colabStatusMessage, Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }.onFailure { err ->
-                val msg = err.message ?: err.javaClass.simpleName
-                colabStatusMessage = "更新指示エラー: $msg"
-                onNotifyModal("colab_update_error")
-                if (showToast) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(appContext, colabStatusMessage, Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-        }
     }
 
     @JavascriptInterface
@@ -2753,7 +2722,7 @@ class ModalVisualBridge private constructor(
         val effectiveSampler = leadPrepared.sampler.ifBlank { snapshot.sampler }
 
         val hasMoreBurstPending = synchronized(queueLock) { burstQueue.isNotEmpty() }
-        val idleOverrideBurst = if (!modalSettings.isColabBackend && hasMoreBurstPending && modalSettings.idleShutdownSeconds <= 0) 30 else null
+        val idleOverrideBurst = if (hasMoreBurstPending && ModalImageGenStore.load(appContext).idleShutdownSeconds <= 0) 30 else null
         val resolvedInitBase64: List<String?> = if (denoisingStrength != null && chunkInitImageUris.any { !it.isNullOrBlank() }) {
             chunkPrepared.indices.map { idx -> loadInitImageBase64ForUri(chunkInitImageUris.getOrNull(idx)) }
         } else {
