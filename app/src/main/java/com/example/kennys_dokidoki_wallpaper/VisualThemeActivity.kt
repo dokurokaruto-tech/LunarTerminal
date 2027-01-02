@@ -1599,6 +1599,7 @@ class VisualThemeActivity : AppCompatActivity() {
             }
             root.put("categories", catsArr)
 
+            val styleResult = StyleLookExtractor.analyzeLibrary(this@VisualThemeActivity, orderedImages)
             val imagesArr = JSONArray()
             for (i in orderedImages.indices) {
                 val entry = orderedImages[i]
@@ -1621,9 +1622,45 @@ class VisualThemeActivity : AppCompatActivity() {
                 val effArr = JSONArray()
                 TagManager.getEffectiveTags(entry.tags).sorted().forEach { effArr.put(it) }
                 obj.put("effectiveTags", effArr)
+                val look = styleResult.byIndex.getOrNull(i)
+                if (look != null) {
+                    obj.put("lookKey", look.lookKey)
+                    obj.put("lookLabel", look.lookLabel)
+                    obj.put("styleStrength", look.maxWeight)
+                    val styleLorasArr = JSONArray()
+                    look.styleLoras.forEach { hit ->
+                        val sObj = JSONObject()
+                        sObj.put("key", hit.key)
+                        sObj.put("label", hit.label)
+                        sObj.put("weight", hit.weight)
+                        styleLorasArr.put(sObj)
+                    }
+                    obj.put("styleLoras", styleLorasArr)
+                }
                 imagesArr.put(obj)
             }
             root.put("images", imagesArr)
+
+            val styleCatalogArr = JSONArray()
+            styleResult.styleCatalog.forEach { item ->
+                val scObj = JSONObject()
+                scObj.put("key", item.key)
+                scObj.put("label", item.label)
+                scObj.put("count", item.count)
+                scObj.put("avgWeight", item.avgWeight)
+                styleCatalogArr.put(scObj)
+            }
+            root.put("styleCatalog", styleCatalogArr)
+
+            val lookCatalogArr = JSONArray()
+            styleResult.lookCatalog.forEach { item ->
+                val lcObj = JSONObject()
+                lcObj.put("key", item.key)
+                lcObj.put("label", item.label)
+                lcObj.put("count", item.count)
+                lookCatalogArr.put(lcObj)
+            }
+            root.put("lookCatalog", lookCatalogArr)
 
             val setsArr = JSONArray()
             DataManager.imageSetList.forEach { set ->
