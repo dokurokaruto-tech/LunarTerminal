@@ -44,6 +44,8 @@ internal object SyncLiveBridgeHelper {
     private const val COLOR_SUCCESS_SOFT = 0x2430D158
     private const val COLOR_WARN = 0xFFFF9F0A.toInt()
     private const val COLOR_OFF_DOT = 0xFF636366.toInt()
+    private const val COLOR_ACCENT_BLUE = 0xFF0A84FF.toInt()
+    private const val COLOR_ACCENT_BLUE_SOFT = 0x260A84FF
 
     private const val MAX_LOG_ITEMS = 500
     private const val MAX_TAG_CHANGE_ITEMS = 120
@@ -65,17 +67,28 @@ internal object SyncLiveBridgeHelper {
         }
     }
 
+    data class SyncPlanApplyResult(
+        val ok: Boolean,
+        val title: String,
+        val detail: String,
+        val changedCount: Int
+    )
+
     fun createToggleBar(
         context: Context,
         dp: Float,
         scope: CoroutineScope,
         screenName: String,
+        onApplyPlan: ((JSONObject) -> SyncPlanApplyResult)? = null,
         buildPayload: () -> JSONObject
     ): BridgeBarController {
         var isUploading = false
+        var isApplyingPlan = false
         var lastUploadedTimeLabel: String? = null
+        var lastAppliedPlanLabel: String? = null
         var lastUploadError: String? = null
         var uploadJob: Job? = null
+        var planJob: Job? = null
 
         val containerBg = GradientDrawable().apply {
             cornerRadius = 14f * dp
@@ -84,8 +97,7 @@ internal object SyncLiveBridgeHelper {
         }
 
         val container = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             background = containerBg
             setPadding((12 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
             layoutParams = LinearLayout.LayoutParams(
@@ -94,6 +106,27 @@ internal object SyncLiveBridgeHelper {
             ).apply {
                 setMargins((20 * dp).toInt(), (4 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
             }
+        }
+
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val actionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (7 * dp).toInt()
+            }
+            visibility = View.GONE
         }
 
         val statusDot = View(context).apply {
@@ -159,10 +192,41 @@ internal object SyncLiveBridgeHelper {
             )
         }
 
-        container.addView(statusDot)
-        container.addView(textCol)
-        container.addView(btnResend)
-        container.addView(btnToggle)
+        val btnApplyPlan = TextView(context).apply {
+            text = "AIプラン適用"
+            textSize = 11.5f
+            setTextColor(COLOR_ACCENT_BLUE)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
+            background = GradientDrawable().apply {
+                cornerRadius = 12f * dp
+                setColor(COLOR_ACCENT_BLUE_SOFT)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+            visibility = if (onApplyPlan != null) View.VISIBLE else View.GONE
+        }
+
+        btnResend.gravity = Gravity.CENTER
+        btnResend.layoutParams = LinearLayout.LayoutParams(
+            if (onApplyPlan != null) 0 else ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            if (onApplyPlan != null) 1f else 0f
+        )
+
+        topRow.addView(statusDot)
+        topRow.addView(textCol)
+        topRow.addView(btnToggle)
+        actionRow.addView(btnApplyPlan)
+        actionRow.addView(btnResend)
+        container.addView(topRow)
+        container.addView(actionRow)
 
         fun updateUi() {
             val running = TerminalBridgeService.isRunning
@@ -181,10 +245,19 @@ internal object SyncLiveBridgeHelper {
                     cornerRadius = 14f * dp
                     setColor(COLOR_SUCCESS)
                 }
-                btnResend.visibility = if (isUploading) View.GONE else View.VISIBLE
+                actionRow.visibility = View.VISIBLE
+                btnResend.visibility = View.VISIBLE
+                btnResend.isEnabled = !isUploading
+                btnResend.alpha = if (isUploading) 0.5f else 1f
+                btnApplyPlan.visibility = if (onApplyPlan != null) View.VISIBLE else View.GONE
+                btnApplyPlan.isEnabled = !isApplyingPlan
+                btnApplyPlan.alpha = if (isApplyingPlan) 0.5f else 1f
+                btnApplyPlan.text = if (isApplyingPlan) "プラン取得中..." else "AIプラン適用"
                 tvStatus.text = when {
+                    isApplyingPlan -> "接続中 · AI同期プランをDriveから取得中..."
                     isUploading -> "接続中 · 差分ログをDriveへ送信中..."
                     lastUploadError != null -> "接続中 · ログ送信失敗（再送可）"
+                    lastAppliedPlanLabel != null -> "AIプラン適用済み · $lastAppliedPlanLabel"
                     lastUploadedTimeLabel != null -> "接続中 · 差分ログ送信済み ($lastUploadedTimeLabel)"
                     else -> "接続中 · 差分ログを自動連携します"
                 }
@@ -202,8 +275,9 @@ internal object SyncLiveBridgeHelper {
                     cornerRadius = 14f * dp
                     setColor(COLOR_ELEVATED)
                 }
+                actionRow.visibility = View.GONE
                 btnResend.visibility = View.GONE
-                tvStatus.text = "ONでGeminiと接続・表示中の差分ログをDriveへ送信"
+                tvStatus.text = "ONでGeminiと接続・差分ログ送信＆AIプラン適用"
                 tvStatus.setTextColor(COLOR_SECONDARY)
             }
         }
@@ -315,6 +389,55 @@ internal object SyncLiveBridgeHelper {
 
         btnResend.setOnClickListener {
             uploadCurrentContext(showToast = true)
+        }
+
+        btnApplyPlan.setOnClickListener {
+            val handler = onApplyPlan ?: return@setOnClickListener
+            if (isApplyingPlan) return@setOnClickListener
+            planJob?.cancel()
+            isApplyingPlan = true
+            updateUi()
+            planJob = scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    TerminalLiveDriveWorker.downloadSyncPlan(context.applicationContext)
+                }
+                isApplyingPlan = false
+                res.onSuccess { planJson ->
+                    if (planJson == null) {
+                        updateUi()
+                        Toast.makeText(
+                            context,
+                            "Drive に AI同期プラン (sync_plan_latest.json) が見つかりませんでした",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@onSuccess
+                    }
+                    val applied = runCatching { handler(planJson) }.getOrElse { err ->
+                        SyncPlanApplyResult(
+                            ok = false,
+                            title = "プラン適用エラー",
+                            detail = err.message ?: "不明なエラー",
+                            changedCount = 0
+                        )
+                    }
+                    if (applied.ok) {
+                        lastAppliedPlanLabel = applied.title
+                    }
+                    updateUi()
+                    ApplePopupAlertDialogBuilder(context)
+                        .setTitle(if (applied.ok) "AI同期プランを適用しました" else "AI同期プランを適用できませんでした")
+                        .setMessage(applied.detail)
+                        .setPositiveButton("OK", null)
+                        .show()
+                }.onFailure { err ->
+                    updateUi()
+                    Toast.makeText(
+                        context,
+                        "AI同期プランの取得に失敗: ${err.message ?: "不明なエラー"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
         }
 
         // 通知バー等から外部停止された場合にも表示を同期する軽量ポーリング
@@ -583,5 +706,152 @@ internal object SyncLiveBridgeHelper {
             .put("tagDiff", tagObj)
             .put("truncated", audioItems.size > MAX_LOG_ITEMS)
             .put("audioItems", itemsArr)
+    }
+
+    /**
+     * Gemini が Drive へ出力した sync_plan_latest.json を解析し、
+     * 表示中の VisualSyncItem リストへ方向・タグ修正を一括反映する（自動実行はせず確認待ちにする）。
+     */
+    fun applyVisualSyncPlan(
+        items: List<VisualSyncItem>,
+        plan: JSONObject
+    ): SyncPlanApplyResult {
+        val targetScreen = plan.optString("screen", "").trim()
+        if (targetScreen.isNotEmpty() && targetScreen != "visual_sync") {
+            return SyncPlanApplyResult(
+                ok = false,
+                title = "対象画面不一致",
+                detail = "このプランは "$targetScreen" 向けのため、ビジュアル同期画面には適用できません。",
+                changedCount = 0
+            )
+        }
+
+        fun parseAction(raw: String?): VisualSyncAction? {
+            val norm = raw?.trim()?.uppercase(Locale.US).orEmpty()
+            return when (norm) {
+                "MERGE" -> VisualSyncAction.MERGE
+                "DRIVE_TO_PHONE", "CLOUD", "PULL" -> VisualSyncAction.DRIVE_TO_PHONE
+                "PHONE_TO_DRIVE", "PHONE", "DEVICE", "PUSH" -> VisualSyncAction.PHONE_TO_DRIVE
+                "TRASH_DRIVE", "TRASH", "DELETE_CLOUD" -> VisualSyncAction.TRASH_DRIVE
+                "SKIP", "NONE" -> VisualSyncAction.SKIP
+                else -> null
+            }
+        }
+
+        val defaultAction = parseAction(plan.optString("defaultAction", ""))
+        val kindActions = HashMap<String, VisualSyncAction>()
+        plan.optJSONObject("kindActions")?.let { obj ->
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                parseAction(obj.optString(k, ""))?.let { act ->
+                    kindActions[k.trim().uppercase(Locale.US)] = act
+                }
+            }
+        }
+
+        val itemActions = HashMap<String, VisualSyncAction>()
+        plan.optJSONObject("itemActions")?.let { obj ->
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                parseAction(obj.optString(k, ""))?.let { act ->
+                    itemActions[k.trim()] = act
+                }
+            }
+        }
+
+        val itemTags = HashMap<String, Set<String>>()
+        plan.optJSONObject("itemTags")?.let { obj ->
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val arr = obj.optJSONArray(k) ?: continue
+                val set = LinkedHashSet<String>()
+                for (i in 0 until arr.length()) {
+                    val t = arr.optString(i, "").trim()
+                    if (t.isNotEmpty()) set.add(t)
+                }
+                itemTags[k.trim()] = set
+            }
+        }
+
+        val rulesArr = plan.optJSONArray("rules")
+        var changedCount = 0
+        var tagOverrideCount = 0
+
+        for (item in items) {
+            var nextAction: VisualSyncAction? = defaultAction
+            kindActions[item.kind.name]?.let { nextAction = it }
+
+            if (rulesArr != null) {
+                for (i in 0 until rulesArr.length()) {
+                    val rule = rulesArr.optJSONObject(i) ?: continue
+                    val act = parseAction(rule.optString("action", "")) ?: continue
+                    val rKind = rule.optString("kind", "").trim()
+                    if (rKind.isNotEmpty() && !rKind.equals(item.kind.name, ignoreCase = true)) continue
+                    val rPrefix = rule.optString("titlePrefix", "").trim()
+                    if (rPrefix.isNotEmpty() && !item.title.startsWith(rPrefix, ignoreCase = true)) continue
+                    val rContains = rule.optString("titleContains", "").trim()
+                    if (rContains.isNotEmpty() && !item.title.contains(rContains, ignoreCase = true)) continue
+                    val rSubContains = rule.optString("subtitleContains", "").trim()
+                    if (rSubContains.isNotEmpty() && !item.subtitle.contains(rSubContains, ignoreCase = true)) continue
+                    nextAction = act
+                }
+            }
+
+            val directAct = itemActions[item.id]
+                ?: itemActions[item.title]
+                ?: item.cloudFileName?.let { itemActions[it] }
+            if (directAct != null) {
+                nextAction = directAct
+            }
+
+            if (nextAction != null && item.action != nextAction) {
+                item.action = nextAction
+                changedCount++
+            }
+
+            val directTags = itemTags[item.id]
+                ?: itemTags[item.title]
+                ?: item.cloudFileName?.let { itemTags[it] }
+            if (directTags != null) {
+                item.editedTags = directTags
+                tagOverrideCount++
+            }
+        }
+
+        val mergeCnt = items.count { it.action == VisualSyncAction.MERGE }
+        val pullCnt = items.count { it.action == VisualSyncAction.DRIVE_TO_PHONE }
+        val pushCnt = items.count { it.action == VisualSyncAction.PHONE_TO_DRIVE }
+        val trashCnt = items.count { it.action == VisualSyncAction.TRASH_DRIVE }
+        val skipCnt = items.count { it.action == VisualSyncAction.SKIP }
+
+        val planTitle = plan.optString("title", "").trim().ifEmpty {
+            plan.optString("planId", "").trim().ifEmpty { "AI同期プラン" }
+        }
+        val planSummary = plan.optString("summary", "").trim()
+        val detail = buildString {
+            appendLine(planTitle)
+            if (planSummary.isNotEmpty()) {
+                appendLine()
+                appendLine(planSummary)
+            }
+            appendLine()
+            appendLine("・方向を変更した項目: ${changedCount}件")
+            if (tagOverrideCount > 0) {
+                appendLine("・個別タグ指定: ${tagOverrideCount}件")
+            }
+            appendLine("・両方統合: ${mergeCnt}件 / 端末へ取得: ${pullCnt}件")
+            appendLine("・クラウドへ保存: ${pushCnt}件 / クラウド削除: ${trashCnt}件 / スキップ: ${skipCnt}件")
+            appendLine()
+            append("各カードの設定を確認してから、下の実行ボタンを押してください。")
+        }
+        return SyncPlanApplyResult(
+            ok = true,
+            title = planTitle,
+            detail = detail,
+            changedCount = changedCount
+        )
     }
 }

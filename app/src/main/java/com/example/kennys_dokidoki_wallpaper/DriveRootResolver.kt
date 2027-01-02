@@ -48,6 +48,8 @@ internal object DriveRootResolver {
     private const val KEY_SNAPSHOTS_ID = "drive_resolved_snapshots_id"
     private const val KEY_THREEJS_WORKS_ID = "drive_resolved_threejs_works_id"
     private const val KEY_SCRIPTS_ID = "drive_resolved_scripts_id"
+    private const val KEY_LAYOUT_RESOLVED_AT_MS = "drive_resolved_layout_at_ms"
+    private const val LAYOUT_CACHE_TTL_MS = 6L * 60L * 60L * 1000L
 
     private const val DIR_MUSIC_EXACT = "lunartune music data"
     private const val DIR_USER_DATA_EXACT = "user data"
@@ -167,6 +169,7 @@ internal object DriveRootResolver {
             .putString(KEY_SNAPSHOTS_ID, layout.snapshotsFolderId.orEmpty())
             .putString(KEY_THREEJS_WORKS_ID, layout.threeJsWorksFolderId.orEmpty())
             .putString(KEY_SCRIPTS_ID, layout.scriptsFolderId.orEmpty())
+            .putLong(KEY_LAYOUT_RESOLVED_AT_MS, System.currentTimeMillis())
             .apply()
         val resolvedMusicId = layout.musicFolderId
         if (!resolvedMusicId.isNullOrBlank()) {
@@ -180,7 +183,7 @@ internal object DriveRootResolver {
         PersistentSyncConfigStore.saveCurrentConfig(app)
     }
 
-    /** キャッシュ済みのフォルダ構成があれば即返し、未キャッシュ時のみ Drive API で解決・保存する */
+    /** キャッシュ済みのフォルダ構成が有効期限内なら即返し、期限切れ・再インストール直後・強制更新時は Drive API で最新構成を自動解決する */
     suspend fun resolveLayoutCached(
         context: Context,
         accessToken: String,
@@ -189,9 +192,12 @@ internal object DriveRootResolver {
         mode: LayoutFetchMode = LayoutFetchMode.USE_CACHE
     ): DriveRootLayout {
         val app = context.applicationContext
-        if (mode == LayoutFetchMode.USE_CACHE) {
-            val cached = getCachedLayout(app, rootFolderId)
-            if (cached != null) {
+        val cached = getCachedLayout(app, rootFolderId)
+        if (mode == LayoutFetchMode.USE_CACHE && cached != null) {
+            val resolvedAtMs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getLong(KEY_LAYOUT_RESOLVED_AT_MS, 0L)
+            val ageMs = System.currentTimeMillis() - resolvedAtMs
+            if (resolvedAtMs > 0L && ageMs in 0L until LAYOUT_CACHE_TTL_MS) {
                 return cached
             }
         }
@@ -201,8 +207,9 @@ internal object DriveRootResolver {
             !resolved.userDataFolderId.isNullOrBlank()
         ) {
             saveResolvedLayout(app, resolved)
+            return resolved
         }
-        return resolved
+        return cached ?: resolved
     }
 
     internal fun matchMusicSubfolder(subfolders: List<Pair<String, String>>): Pair<String, String>? {

@@ -1331,12 +1331,18 @@ internal object VisualCloudDiffSync {
                 val configuredRoot = DriveRootResolver.getRootFolder(app)
                 if (configuredRoot != null) {
                     var activeSession = rawSession
+                    val layoutFetchMode = if (forceFullRefresh) {
+                        LayoutFetchMode.FORCE_REFRESH
+                    } else {
+                        LayoutFetchMode.USE_CACHE
+                    }
                     val layout = try {
                         DriveRootResolver.resolveLayoutCached(
                             app,
                             activeSession.accessToken,
                             configuredRoot.first,
-                            configuredRoot.second
+                            configuredRoot.second,
+                            mode = layoutFetchMode
                         )
                     } catch (exc: IOException) {
                         if (!DriveSessionCachePolicy.isAuthError(exc.message)) {
@@ -1348,7 +1354,8 @@ internal object VisualCloudDiffSync {
                             app,
                             activeSession.accessToken,
                             configuredRoot.first,
-                            configuredRoot.second
+                            configuredRoot.second,
+                            mode = layoutFetchMode
                         )
                     }
                     snapshotsFolderId = layout.snapshotsFolderId

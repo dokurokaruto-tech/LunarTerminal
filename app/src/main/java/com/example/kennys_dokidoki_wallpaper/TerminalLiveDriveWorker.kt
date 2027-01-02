@@ -200,6 +200,38 @@ internal object TerminalLiveDriveWorker {
         }
     }
 
+    /**
+     * Gemini と合意して Drive の Live Bridge フォルダへ配置した AI同期プラン (sync_plan_latest.json) を取得する。
+     * inbox を優先し、無ければ outbox もフォールバック探索する。
+     */
+    suspend fun downloadSyncPlan(
+        context: Context,
+        fileName: String = "sync_plan_latest.json"
+    ): Result<JSONObject?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val deviceId = DeviceProfileStore.getDeviceId(context)
+            ensureCacheForDevice(deviceId)
+            TerminalBridgeEngine.withDriveTerminal(context) { accessToken, terminalId ->
+                val inboxId = getInboxId(accessToken, terminalId)
+                val inboxFiles = GoogleDriveClient.listFolderFilesDirect(accessToken, inboxId)
+                var planFileId = inboxFiles[fileName]
+                if (planFileId.isNullOrBlank()) {
+                    val outboxId = getOutboxId(accessToken, terminalId)
+                    val outboxFiles = GoogleDriveClient.listFolderFilesDirect(accessToken, outboxId)
+                    planFileId = outboxFiles[fileName]
+                }
+                if (planFileId.isNullOrBlank()) {
+                    return@withDriveTerminal null
+                }
+                val rawJson = GoogleDriveClient.downloadFileTextDirect(accessToken, planFileId)
+                if (rawJson.isBlank()) {
+                    return@withDriveTerminal null
+                }
+                JSONObject(rawJson)
+            }
+        }
+    }
+
     suspend fun pollAndProcessOnce(
         context: Context,
         readOnly: Boolean,

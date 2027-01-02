@@ -483,7 +483,26 @@ internal object VisualCloudSyncDialog {
             context = context,
             dp = dp,
             scope = scope,
-            screenName = "visual_sync"
+            screenName = "visual_sync",
+            onApplyPlan = { planJson ->
+                val result = SyncLiveBridgeHelper.applyVisualSyncPlan(syncItems, planJson)
+                if (result.ok) {
+                    userSelectedActions.clear()
+                    for (it in syncItems) {
+                        userSelectedActions[it.id] = it.action
+                    }
+                    val syncById = syncItems.associateBy { it.id }
+                    for (i in displayedItems.indices) {
+                        val updated = syncById[displayedItems[i].id]
+                        if (updated != null) {
+                            displayedItems[i] = updated
+                        }
+                    }
+                    adapter.notifyDataSetChanged()
+                    updateDock()
+                }
+                result
+            }
         ) {
             SyncLiveBridgeHelper.buildVisualSyncContextPayload(
                 context = context,
