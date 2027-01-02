@@ -16,6 +16,7 @@ object GeneratedImageLifecycle {
         val description: String? = null,
         val linkedChatId: String? = null,
         val cardStates: Map<String, Int> = emptyMap(),
+        val cardWeightOverrides: Map<String, Double> = emptyMap(),
         val width: Int? = null,
         val height: Int? = null,
         val steps: Int? = null,

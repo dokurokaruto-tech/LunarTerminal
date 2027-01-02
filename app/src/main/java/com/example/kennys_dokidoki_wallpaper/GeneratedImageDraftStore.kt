@@ -25,7 +25,8 @@ object GeneratedImageDraftStore {
                 images.forEach { image ->
                     seedGeneratedSource(context, Uri.parse(image.url), image.tags, image.cardStates,
                         image.width, image.height, image.steps, image.sampler, image.prompt,
-                        image.randomPickedIds, image.randomEnabledCategories, image.seed, image.negativePrompt)
+                        image.randomPickedIds, image.randomEnabledCategories, image.seed, image.negativePrompt,
+                        image.cardWeightOverrides)
                 }
             } finally {
                 batching = false
@@ -77,7 +78,8 @@ object GeneratedImageDraftStore {
         randomPickedIds: Set<String> = emptySet(),
         randomEnabledCategories: Set<String> = emptySet(),
         seed: Long? = null,
-        negativePrompt: String? = null
+        negativePrompt: String? = null,
+        cardWeightOverrides: Map<String, Double> = emptyMap()
     ) {
         val incoming = GeneratedImageTagBinding.collect(listOf(generatedTags))
         val key = keyFor(uri)
@@ -88,11 +90,13 @@ object GeneratedImageDraftStore {
             GeneratedImageTagBinding.mergeForBrowse(existing?.tags ?: emptySet(), incoming)
         }
         val mergedCards = if (cardStates.isNotEmpty()) cardStates else existing?.cardStates.orEmpty()
+        val mergedWeights = if (cardWeightOverrides.isNotEmpty()) cardWeightOverrides else existing?.cardWeightOverrides.orEmpty()
         val next = GeneratedImageLifecycle.Draft(
             tags = mergedTags,
             description = existing?.description,
             linkedChatId = existing?.linkedChatId,
             cardStates = mergedCards,
+            cardWeightOverrides = mergedWeights,
             width = width ?: existing?.width,
             height = height ?: existing?.height,
             steps = steps ?: existing?.steps,
@@ -129,6 +133,7 @@ object GeneratedImageDraftStore {
                 description = entry.description,
                 linkedChatId = entry.linkedChatId,
                 cardStates = existing?.cardStates.orEmpty(),
+                cardWeightOverrides = existing?.cardWeightOverrides.orEmpty(),
                 width = existing?.width,
                 height = existing?.height,
                 steps = existing?.steps,
@@ -222,7 +227,8 @@ object GeneratedImageDraftStore {
                 draft.randomPickedIds,
                 draft.randomEnabledCategories,
                 draft.seed,
-                draft.negativePrompt
+                draft.negativePrompt,
+                draft.cardWeightOverrides
             )
         }
         if (!plan.chatId.isNullOrBlank()) {
@@ -301,6 +307,7 @@ object GeneratedImageDraftStore {
                         description = item.optString("description").takeIf { it.isNotBlank() && it != "null" },
                         linkedChatId = item.optString("linkedChatId").takeIf { it.isNotBlank() && it != "null" },
                         cardStates = GeneratedImageTagBinding.parseCardStates(item.optJSONObject("cardStates")),
+                        cardWeightOverrides = CardWeightPolicy.parseWeightMap(item.optJSONObject("cardWeightOverrides")),
                         width = item.optInt("width", 0).takeIf { it > 0 },
                         height = item.optInt("height", 0).takeIf { it > 0 },
                         steps = item.optInt("steps", 0).takeIf { it > 0 },
@@ -354,6 +361,9 @@ object GeneratedImageDraftStore {
                 put("cardStates", JSONObject().also { states ->
                     draft.cardStates.forEach { (id, level) -> states.put(id, level) }
                 })
+                if (draft.cardWeightOverrides.isNotEmpty()) {
+                    put("cardWeightOverrides", CardWeightPolicy.encodeWeightMap(draft.cardWeightOverrides))
+                }
                 put("width", draft.width ?: JSONObject.NULL)
                 put("height", draft.height ?: JSONObject.NULL)
                 put("steps", draft.steps ?: JSONObject.NULL)

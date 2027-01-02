@@ -59,7 +59,8 @@ object GeneratedImagePresetFactory {
             thumbnail = (thumbnailUri ?: uri).toString(),
             prompt = draft?.prompt,
             randomPickedIds = draft?.randomPickedIds.orEmpty(),
-            randomEnabledCategories = draft?.randomEnabledCategories.orEmpty()
+            randomEnabledCategories = draft?.randomEnabledCategories.orEmpty(),
+            storedWeightOverrides = draft?.cardWeightOverrides.orEmpty()
         )
     }
 

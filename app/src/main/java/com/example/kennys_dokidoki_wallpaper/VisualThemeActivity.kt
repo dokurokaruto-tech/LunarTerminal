@@ -2428,6 +2428,7 @@ class VisualThemeActivity : AppCompatActivity() {
                 }
                 PromptCardManager.randomEnabledCategories.clear()
                 PromptCardManager.randomEnabledCategories.addAll(preset.randomEnabledCategories)
+                PromptCardManager.cardWeightOverrides.clear()
                 PromptCardManager.saveInteractiveState(this@VisualThemeActivity)
                 saveBuilderGenSettings(
                     BuilderGenSettingPolicy.Settings(
@@ -2665,7 +2666,8 @@ class VisualThemeActivity : AppCompatActivity() {
                                 thumbnail = img.thumbnailUrl,
                                 prompt = img.prompt,
                                 randomPickedIds = img.randomPickedIds,
-                                randomEnabledCategories = img.randomEnabledCategories
+                                randomEnabledCategories = img.randomEnabledCategories,
+                                storedWeightOverrides = img.cardWeightOverrides
                             )
                             val isSaved = runCatching {
                                 GeneratedSavedPolicy.isSaved(img.url, savedKeys)
@@ -2693,6 +2695,12 @@ class VisualThemeActivity : AppCompatActivity() {
                                         if (k.isNotBlank() && v > 0) put(k, v)
                                     }
                                 })
+                                put(
+                                    "cardWeightOverrides",
+                                    CardWeightPolicy.encodeWeightMap(
+                                        source?.cardWeightOverrides?.takeIf { it.isNotEmpty() } ?: img.cardWeightOverrides
+                                    )
+                                )
                                 put("randomPickedIds", JSONArray(source?.randomPickedIds?.toList().orEmpty()))
                                 put("randomCategories", JSONArray(source?.randomEnabledCategories?.toList().orEmpty()))
                             })
@@ -2735,6 +2743,12 @@ class VisualThemeActivity : AppCompatActivity() {
                                         if (k.isNotBlank() && v > 0) put(k, v)
                                     }
                                 })
+                                put(
+                                    "cardWeightOverrides",
+                                    CardWeightPolicy.encodeWeightMap(
+                                        source?.cardWeightOverrides?.takeIf { it.isNotEmpty() } ?: draft?.cardWeightOverrides.orEmpty()
+                                    )
+                                )
                                 put("randomPickedIds", JSONArray(source?.randomPickedIds?.toList().orEmpty()))
                                 put("randomCategories", JSONArray(source?.randomEnabledCategories?.toList().orEmpty()))
                             })
@@ -3443,7 +3457,10 @@ class VisualThemeActivity : AppCompatActivity() {
                                     prepared?.sampler?.takeIf { it.isNotBlank() } ?: startSnapshot.sampler,
                                     prepared?.prompt,
                                     prepared?.randomPickedIds.orEmpty(),
-                                    prepared?.randomEnabledCategories.orEmpty()
+                                    prepared?.randomEnabledCategories.orEmpty(),
+                                    prepared?.seed,
+                                    prepared?.negativePrompt,
+                                    prepared?.cardWeightOverrides.orEmpty()
                                 )
                             }
                             notifyBuilderUpdated("gen_done")
@@ -3790,6 +3807,7 @@ class VisualThemeActivity : AppCompatActivity() {
             }
             if (cardsChanged) {
                 PromptCardManager.saveCards(this@VisualThemeActivity)
+                notifyLiveBatchBuilderChanged()
             }
             return JSONObject().put("status", "ok").put("tag", newClean).toString()
         }
@@ -3808,6 +3826,7 @@ class VisualThemeActivity : AppCompatActivity() {
                 }
             }
             PromptCardManager.saveCards(this@VisualThemeActivity)
+            notifyLiveBatchBuilderChanged()
             return true
         }
 

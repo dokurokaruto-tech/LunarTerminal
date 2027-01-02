@@ -698,7 +698,8 @@ object ModalImageGenClient {
                     randomPickedIds = prepared.randomPickedIds,
                     randomEnabledCategories = prepared.randomEnabledCategories,
                     seed = seed ?: prepared.seed,
-                    negativePrompt = prepared.negativePrompt
+                    negativePrompt = prepared.negativePrompt,
+                    cardWeightOverrides = prepared.cardWeightOverrides
                 )
                 val imported = GeneratedImageDraftStore.migrateOnImport(context, localUri, localUri)
                 val existing = DataManager.allImages.find { it.uri == localUri }

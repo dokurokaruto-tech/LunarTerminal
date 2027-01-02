@@ -2099,7 +2099,7 @@ class ModalVisualBridge private constructor(
             buildCurrentBuilderSnapshot(count)
         }
         val liveFp = LiveBatchPromptPolicy.fingerprint(liveSnapshot)
-        if (liveFp == fallbackFp) {
+        if (liveFp == fallbackFp && (lastAppliedFingerprint == null || lastAppliedFingerprint == liveFp)) {
             return Triple(fallbackBatch, liveFp, false)
         }
         val hasLivePromptSource =
@@ -2109,15 +2109,16 @@ class ModalVisualBridge private constructor(
             return Triple(fallbackBatch, fallbackFp, false)
         }
         val (effectiveLiveSnapshot, lockedRandomIds) = if (keepLoraLockedForRepeat) {
-            if (liveLoraLockState.fingerprint == liveFp && liveLoraLockState.lockedSnapshot != null) {
+            val preferredIds = fallbackBatch.lockedLoraIds.ifEmpty { liveLoraLockState.lockedRandomIds }
+            val lockCacheKey = "$liveFp|${preferredIds.sorted().joinToString(",")}"
+            if (liveLoraLockState.fingerprint == lockCacheKey && liveLoraLockState.lockedSnapshot != null) {
                 liveLoraLockState.lockedSnapshot!! to liveLoraLockState.lockedRandomIds
             } else {
-                val preferredIds = liveLoraLockState.lockedRandomIds.ifEmpty { fallbackBatch.lockedLoraIds }
                 val (lockedSnap, lockedIds) = lockLoraRandomCategoriesForRepeat(
                     snapshot = liveSnapshot,
                     preferredLockedIds = preferredIds
                 )
-                liveLoraLockState.fingerprint = liveFp
+                liveLoraLockState.fingerprint = lockCacheKey
                 liveLoraLockState.lockedSnapshot = lockedSnap
                 liveLoraLockState.lockedRandomIds = lockedIds
                 lockedSnap to lockedIds
@@ -2209,9 +2210,7 @@ class ModalVisualBridge private constructor(
                     item
                 } ?: break
 
-                val keepLoraLockedForRepeat = totalAttemptsInBurst > 1 ||
-                    synchronized(queueLock) { burstQueue.isNotEmpty() } ||
-                    rawNext.lockedLoraIds.isNotEmpty()
+                val keepLoraLockedForRepeat = rawNext.lockedLoraIds.isNotEmpty()
                 val (next, appliedFp, shouldNotifyLiveSwap) = if (rawNext.lockToPrepared) {
                     Triple(rawNext, lastAppliedLiveFingerprint ?: "", false)
                 } else {
