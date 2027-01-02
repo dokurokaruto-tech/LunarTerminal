@@ -43,7 +43,31 @@ object GeneratedImageDeviceStore {
     private const val DEFAULT_COMMIT_CHUNK_SIZE = 8
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val batchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val commitMutex = Mutex()
+
+    fun launchBatch(
+        context: Context,
+        sourceUris: List<Pair<String, Uri>>,
+        date: String,
+        maxConcurrency: Int = DEFAULT_BATCH_CONCURRENCY,
+        commitChunkSize: Int = DEFAULT_COMMIT_CHUNK_SIZE,
+        onChunkCommitted: ((savedSoFar: Int, addedSoFar: Int, total: Int) -> Unit)? = null,
+        onFinished: ((BatchResult) -> Unit)? = null
+    ) {
+        val app = context.applicationContext
+        batchScope.launch {
+            val result = saveBatch(
+                context = app,
+                sourceUris = sourceUris,
+                date = date,
+                maxConcurrency = maxConcurrency,
+                commitChunkSize = commitChunkSize,
+                onChunkCommitted = onChunkCommitted
+            )
+            onFinished?.invoke(result)
+        }
+    }
     private val active = MutableStateFlow<String?>(null)
     val savingUri = active.asStateFlow()
 

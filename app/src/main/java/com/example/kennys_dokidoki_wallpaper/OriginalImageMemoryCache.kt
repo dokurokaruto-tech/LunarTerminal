@@ -29,12 +29,17 @@ import java.util.concurrent.TimeUnit
 object OriginalImageMemoryCache {
     private lateinit var disk: OriginalDiskCache
     private var appContext: Context? = null
-    private val foregroundGate = Semaphore(2)
+    private val foregroundGate = Semaphore(6)
     private val prefetchGate = Semaphore(1)
 
     private val httpClient: OkHttpClient by lazy {
+        val dispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 12
+        }
         OkHttpClient.Builder()
-            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
@@ -159,7 +164,8 @@ object OriginalImageMemoryCache {
      */
     fun cancelTransfers() {
         val (jobs, calls) = synchronized(lock) {
-            downloadJobs.values.toList() to activeCalls.values.toList()
+            val nonForegroundKeys = downloadJobs.keys.filter { it !in foregroundKeys }
+            nonForegroundKeys.mapNotNull { downloadJobs[it] } to nonForegroundKeys.mapNotNull { activeCalls[it] }
         }
         calls.forEach { it.cancel() }
         jobs.forEach { it.cancel() }

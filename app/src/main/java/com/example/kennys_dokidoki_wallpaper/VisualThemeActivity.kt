@@ -2226,6 +2226,10 @@ class VisualThemeActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun refreshBaseModels() {
+            if (ModalImageGenStore.isCloudGpuActive(this@VisualThemeActivity)) {
+                notifyBuilderUpdated("models")
+                return
+            }
             lifecycleScope.launch {
                 runCatching {
                     BaseModelManager.load(this@VisualThemeActivity)
@@ -2995,63 +2999,77 @@ class VisualThemeActivity : AppCompatActivity() {
                 }
             }
             if (uris.isEmpty()) return
-            lifecycleScope.launch(Dispatchers.IO) {
-                val parsedPairs = uris.mapNotNull { uriStr ->
-                    runCatching { Uri.parse(uriStr) }.getOrNull()?.let { uriStr to it }
-                }
-                if (parsedPairs.isEmpty()) return@launch
+            val appCtx = this@VisualThemeActivity.applicationContext
+            val parsedPairs = uris.mapNotNull { uriStr ->
+                runCatching { Uri.parse(uriStr) }.getOrNull()?.let { uriStr to it }
+            }
+            if (parsedPairs.isEmpty()) return
 
-                // バッチ内の全メタデータ（タグ・プロンプト・カード状態）を一括で1回だけ DraftStore へシード
-                val cachedImages = parsedPairs.mapNotNull { (uriStr, _) -> loadedGeneratedImages[uriStr] }
-                if (cachedImages.isNotEmpty()) {
-                    runCatching {
-                        GeneratedImageDraftStore.seedPage(this@VisualThemeActivity, cachedImages)
-                    }
+            // バッチ内の全メタデータ（タグ・プロンプト・カード状態）を一括で1回だけ DraftStore へシード
+            val cachedImages = parsedPairs.mapNotNull { (uriStr, _) -> loadedGeneratedImages[uriStr] }
+            if (cachedImages.isNotEmpty()) {
+                runCatching {
+                    GeneratedImageDraftStore.seedPage(appCtx, cachedImages)
                 }
+            }
 
-                val safeDate = date.ifBlank { "downloaded" }
-                val batchResult = GeneratedImageDeviceStore.saveBatch(
-                    context = this@VisualThemeActivity,
-                    sourceUris = parsedPairs,
-                    date = safeDate,
-                    maxConcurrency = 6,
-                    commitChunkSize = 8,
-                    onChunkCommitted = { _, addedSoFar, _ ->
-                        if (addedSoFar > 0) {
+            val safeDate = date.ifBlank { "downloaded" }
+            // Activity の lifecycleScope ではなくアプリ共通の batchScope で実行し、
+            // 画面スリープ・アプリ切替・画面遷移でも300枚級のダウンロードが途中中断されないようにする
+            GeneratedImageDeviceStore.launchBatch(
+                context = appCtx,
+                sourceUris = parsedPairs,
+                date = safeDate,
+                maxConcurrency = 6,
+                commitChunkSize = 8,
+                onChunkCommitted = { _, addedSoFar, _ ->
+                    if (addedSoFar > 0 && !isFinishing && !isDestroyed) {
+                        runCatching {
                             refreshOrderedImages()
                             notifyWebViewLibraryUpdated("batch_download_progress", addedSoFar)
                         }
                     }
-                )
-
-                if (batchResult.addedCount > 0) {
-                    refreshOrderedImages()
-                    notifyWebViewLibraryUpdated("batch_download_done", batchResult.addedCount)
-                }
-
-                val savedUris = JSONArray()
-                batchResult.savedSourceUris.forEach { savedUris.put(it) }
-                val totalSaved = savedUris.length()
-                val secStr = String.format(java.util.Locale.US, "%.1f", batchResult.elapsedMs / 1000.0)
-                lastGeneratedActionJson = JSONObject().apply {
-                    put("type", "batch_download")
-                    put("savedUris", savedUris)
-                    put("ok", totalSaved > 0)
-                    put("count", totalSaved)
-                    put("addedCount", batchResult.addedCount)
-                    put("failedCount", batchResult.failedCount)
-                    put("elapsedMs", batchResult.elapsedMs)
-                    put(
-                        "message",
-                        if (totalSaved > 0) {
-                            "${totalSaved}枚を6並列で保存しました（新規追加: ${batchResult.addedCount}枚・${secStr}秒）"
+                },
+                onFinished = { batchResult ->
+                    val savedUris = JSONArray()
+                    batchResult.savedSourceUris.forEach { savedUris.put(it) }
+                    val totalSaved = savedUris.length()
+                    val secStr = String.format(java.util.Locale.US, "%.1f", batchResult.elapsedMs / 1000.0)
+                    val summaryMsg = if (totalSaved > 0) {
+                        if (batchResult.failedCount > 0) {
+                            "${totalSaved}/${parsedPairs.size}枚を6並列で保存しました（新規: ${batchResult.addedCount}枚・失敗: ${batchResult.failedCount}枚・${secStr}秒）"
                         } else {
-                            "保存できませんでした。保存先設定を確認してください"
+                            "${totalSaved}枚を6並列で保存しました（新規追加: ${batchResult.addedCount}枚・${secStr}秒）"
                         }
-                    )
-                }.toString()
-                notifyBuilderUpdated("generated_action")
-            }
+                    } else {
+                        "保存できませんでした。保存先設定を確認してください"
+                    }
+
+                    if (!isFinishing && !isDestroyed) {
+                        runCatching {
+                            if (batchResult.addedCount > 0) {
+                                refreshOrderedImages()
+                                notifyWebViewLibraryUpdated("batch_download_done", batchResult.addedCount)
+                            }
+                            lastGeneratedActionJson = JSONObject().apply {
+                                put("type", "batch_download")
+                                put("savedUris", savedUris)
+                                put("ok", totalSaved > 0)
+                                put("count", totalSaved)
+                                put("addedCount", batchResult.addedCount)
+                                put("failedCount", batchResult.failedCount)
+                                put("elapsedMs", batchResult.elapsedMs)
+                                put("message", summaryMsg)
+                            }.toString()
+                            notifyBuilderUpdated("generated_action")
+                        }
+                    } else {
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            Toast.makeText(appCtx, summaryMsg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            )
         }
 
         @JavascriptInterface
