@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 楽曲の再生・シーク・キュー進行・シャッフル・リピートを管理する再生エンジン。
@@ -416,6 +418,94 @@ object MusicPlayerController {
             if (_state.value.isPlaying || isExoPlayingSafe()) {
                 pauseInternal(PauseMode.IMMEDIATE, FocusReleaseMode.KEEP_FOCUS)
             }
+        }
+    }
+
+    /** ストレージ移住前に再生停止・ExoPlayerおよび先読みキャッシュ解放を行い、ファイルハンドル競合を防ぐ */
+    internal fun prepareForStorageMigration() {
+        val cleanup: () -> Unit = {
+            resumeOnFocusGain = false
+            clearTransientFocusTimers()
+            stopTicker()
+            releasePlayer()
+            MusicTrackMemoryPool.clearAll()
+            val cur = _state.value
+            if (cur.isPlaying) {
+                _state.value = cur.copy(isPlaying = false)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup()
+        } else {
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                try {
+                    cleanup()
+                } finally {
+                    latch.countDown()
+                }
+            }
+            runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
+        }
+    }
+
+    /** ストレージ移住・切替後に、古いパスを保持したキューとプレイヤー状態を新パスへ再同期する */
+    internal fun onStorageMigrated(context: Context, libraryTracks: List<MusicTrack>) {
+        val app = context.applicationContext
+        runOnMain {
+            appContext = app
+            stopTicker()
+            releasePlayer()
+            MusicTrackMemoryPool.clearAll()
+
+            val current = _state.value
+            if (current.queue.isEmpty()) {
+                synchronized(restoreLock) {
+                    hasRestored = false
+                }
+                ensureRestored(app, libraryTracks)
+                return@runOnMain
+            }
+
+            val byId = libraryTracks.associateBy { it.id }
+            val updatedQueue = current.queue.mapNotNull { t ->
+                if (t.isEphemeralStream) t else byId[t.id]
+            }
+            if (updatedQueue.isEmpty()) {
+                originalQueue = emptyList()
+                playHistory.clear()
+                _state.value = MusicPlaybackState(playbackMode = current.playbackMode)
+                synchronized(restoreLock) {
+                    hasRestored = false
+                }
+                ensureRestored(app, libraryTracks)
+                return@runOnMain
+            }
+
+            originalQueue = originalQueue.mapNotNull { t ->
+                if (t.isEphemeralStream) t else byId[t.id]
+            }.ifEmpty { updatedQueue }
+
+            val curTrack = current.currentTrack
+            val updatedCurrent = when {
+                curTrack == null -> updatedQueue.firstOrNull()
+                curTrack.isEphemeralStream -> curTrack
+                else -> byId[curTrack.id] ?: updatedQueue.firstOrNull()
+            }
+            val newIndex = if (updatedCurrent != null) {
+                updatedQueue.indexOfFirst { it.id == updatedCurrent.id }.takeIf { it >= 0 } ?: 0
+            } else {
+                -1
+            }
+            _state.value = current.copy(
+                currentTrack = updatedCurrent,
+                queue = updatedQueue,
+                queueIndex = newIndex,
+                isPlaying = false,
+                positionMs = 0L,
+                durationMs = (updatedCurrent?.durationMs ?: 0L).coerceAtLeast(0L)
+            )
+            persistCurrentState()
         }
     }
 
@@ -1229,7 +1319,8 @@ object MusicPlayerController {
                 updatedQueue.indices.any { idx ->
                     val oldT = current.queue[idx]
                     val newT = updatedQueue[idx]
-                    oldT.leadingSilenceMs != newT.leadingSilenceMs ||
+                    oldT.localPath != newT.localPath ||
+                        oldT.leadingSilenceMs != newT.leadingSilenceMs ||
                         oldT.loopEnabled != newT.loopEnabled ||
                         oldT.loopStartMs != newT.loopStartMs ||
                         oldT.loopEndMs != newT.loopEndMs

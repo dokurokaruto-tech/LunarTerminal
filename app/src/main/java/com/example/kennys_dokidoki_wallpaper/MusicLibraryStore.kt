@@ -60,11 +60,17 @@ object MusicLibraryStore {
 
     fun ensureLoaded(context: Context) {
         val app = context.applicationContext
-        synchronized(lock) {
+        val relocatedSnapshot = synchronized(lock) {
             if (!loaded) {
-                loadFromDiskLocked(app)
+                val relocated = loadFromDiskLocked(app)
                 loaded = true
+                if (relocated) _snapshot.value else null
+            } else {
+                null
             }
+        }
+        if (relocatedSnapshot != null) {
+            enqueuePersist(app, relocatedSnapshot)
         }
         MusicPlayerController.ensureRestored(app, _snapshot.value.tracks)
         MusicLeadingSilenceAnalyzer.scheduleLibraryScan(app, _snapshot.value.tracks)
@@ -73,23 +79,28 @@ object MusicLibraryStore {
     /** ストレージ設定変更や権限付与後に、現在の共有フォルダから再読み込みする */
     fun reloadFromStorage(context: Context) {
         val app = context.applicationContext
-        synchronized(lock) {
+        val relocatedSnapshot = synchronized(lock) {
             // リロード前に未書き出しの遅延保存を破棄し、復元済み library.json の古い値での上書きを防ぐ
             cancelPendingPersist()
-            loadFromDiskLocked(app)
+            val relocated = loadFromDiskLocked(app)
             loaded = true
+            if (relocated) _snapshot.value else null
         }
-        MusicPlayerController.ensureRestored(app, _snapshot.value.tracks)
+        if (relocatedSnapshot != null) {
+            enqueuePersist(app, relocatedSnapshot)
+        }
+        MusicPlayerController.onStorageMigrated(app, _snapshot.value.tracks)
         MusicLeadingSilenceAnalyzer.scheduleLibraryScan(app, _snapshot.value.tracks)
     }
 
-    private fun loadFromDiskLocked(app: Context) {
+    private fun loadFromDiskLocked(app: Context): Boolean {
         val raw = AtomicFiles.readUtf8(libraryFile(app))
             ?.takeIf { it.isNotBlank() }
             ?: AtomicFiles.readUtf8(libraryBackupFile(app))?.takeIf { it.isNotBlank() }
         val parsed = if (raw != null) parseSnapshot(raw) else MusicLibrarySnapshot()
         val audioDir = File(musicRoot(app), DIR_AUDIO)
         val artDir = File(musicRoot(app), DIR_ART)
+        var pathRelocated = false
         // 再インストールやストレージ切替で旧パスが無効でも、同名ファイルから自動再解決する
         val validTracks = parsed.tracks.mapNotNull { track ->
             val resolvedAudio = PersistentStorageResolver.resolveExistingFile(track.localPath, audioDir)
@@ -97,6 +108,7 @@ object MusicLibraryStore {
             val resolvedArt = PersistentStorageResolver.resolveExistingFile(track.artPath, artDir)?.absolutePath
                 ?: track.artPath
             if (resolvedAudio.absolutePath != track.localPath || resolvedArt != track.artPath) {
+                pathRelocated = true
                 track.copy(localPath = resolvedAudio.absolutePath, artPath = resolvedArt)
             } else {
                 track
@@ -104,9 +116,31 @@ object MusicLibraryStore {
         }
         val validIds = validTracks.mapTo(mutableSetOf()) { it.id }
         val cleanPlaylists = parsed.playlists.map { pl ->
-            pl.copy(trackIds = pl.trackIds.filter { it in validIds })
+            val resolvedCover = PersistentStorageResolver.resolveExistingFile(pl.coverPath, artDir)?.absolutePath
+                ?: pl.coverPath
+            if (resolvedCover != pl.coverPath) {
+                pathRelocated = true
+            }
+            pl.copy(
+                coverPath = resolvedCover,
+                trackIds = pl.trackIds.filter { it in validIds }
+            )
         }
-        _snapshot.value = parsed.copy(tracks = validTracks, playlists = cleanPlaylists)
+        val resolvedTagCustomCovers = LinkedHashMap<String, String>(parsed.tagCustomCovers.size)
+        parsed.tagCustomCovers.forEach { (tag, coverPath) ->
+            val resolved = PersistentStorageResolver.resolveExistingFile(coverPath, artDir)?.absolutePath
+                ?: coverPath
+            if (resolved != coverPath) {
+                pathRelocated = true
+            }
+            resolvedTagCustomCovers[tag] = resolved
+        }
+        _snapshot.value = parsed.copy(
+            tracks = validTracks,
+            playlists = cleanPlaylists,
+            tagCustomCovers = resolvedTagCustomCovers
+        )
+        return pathRelocated
     }
 
     fun audioFileFor(context: Context, trackId: String, extension: String): File {

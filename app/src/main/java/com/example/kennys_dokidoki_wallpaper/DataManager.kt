@@ -86,6 +86,7 @@ object DataManager {
             }
 
             val newImages = mutableListOf<ImageEntry>()
+            var uriRelocated = false
             if (imagesArray != null) {
                 val array = imagesArray
                 val tagPriorityMap = TagManager.categories
@@ -107,11 +108,21 @@ object DataManager {
                     val obj = array.getJSONObject(i)
                     val rawUri = Uri.parse(obj.getString("uri"))
                     val uri = resolveRelocatedVisualUriFast(rawUri, visualDir, visualDirectFiles, visualSubDirs)
+                    if (uri != rawUri) {
+                        uriRelocated = true
+                    }
                     val isActive = obj.optBoolean("isActive", true)
                     
-                    // クロップ済みURIの読み込み（互換性のために残す）
+                    // クロップ済みURIの読み込み（互換性のために残す・ストレージ移住時は自動再解決）
                     val croppedUriStr = obj.optString("croppedUri", "")
-                    val croppedUri = if (croppedUriStr.isNotEmpty()) Uri.parse(croppedUriStr) else null
+                    val rawCroppedUri = if (croppedUriStr.isNotEmpty()) Uri.parse(croppedUriStr) else null
+                    val croppedUri = rawCroppedUri?.let {
+                        val resolved = resolveRelocatedVisualUriFast(it, visualDir, visualDirectFiles, visualSubDirs)
+                        if (resolved != it) {
+                            uriRelocated = true
+                        }
+                        resolved
+                    }
                     
                     // クロップ範囲の読み込み
                     val cropRect = if (obj.has("crop_left")) {
@@ -236,6 +247,8 @@ object DataManager {
                     .remove(KEY_IMAGE_SETS)
                     .putLong(KEY_REVISION, System.currentTimeMillis())
                     .apply()
+            } else if (uriRelocated) {
+                runCatching { persistToFile(context) }
             }
             // PNGチャンクからの未タグ補完は起動ブロックを避けるため裏スレッドで1回だけ実行する
             if (pngEnrichScheduled.compareAndSet(false, true)) {
@@ -309,6 +322,21 @@ object DataManager {
                 val doBackup = pendingSaveBackup.getAndSet(false)
                 saveDataSyncInternal(app, doBackup)
             }
+        }
+    }
+
+    /** ストレージ移住前に非同期デバウンス保存の書き出しを確定させる */
+    internal fun flushPendingSave(context: Context) {
+        if (!isLoaded) return
+        val app = context.applicationContext
+        val hadPending = saveQueued.getAndSet(false)
+        val doBackup = pendingSaveBackup.getAndSet(false)
+        runCatching {
+            saveExecutor.submit {
+                if (hadPending || doBackup) {
+                    saveDataSyncInternal(app, doBackup)
+                }
+            }.get()
         }
     }
 

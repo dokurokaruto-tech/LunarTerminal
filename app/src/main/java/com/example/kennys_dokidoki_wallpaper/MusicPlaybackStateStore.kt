@@ -70,6 +70,20 @@ internal object MusicPlaybackStateStore {
         }
     }
 
+    /** 移住・リロード前に非同期保存キューの書き込みを完了させる */
+    fun flushPendingSave() {
+        runCatching {
+            persistExecutor.submit {
+                while (true) {
+                    val item = pendingSave.getAndSet(null) ?: break
+                    runCatching {
+                        AtomicFiles.writeUtf8(stateFile(item.first), encode(item.second))
+                    }
+                }
+            }.get()
+        }
+    }
+
     fun load(context: Context): PersistedPlaybackState? {
         val raw = runCatching { AtomicFiles.readUtf8(stateFile(context)) }.getOrNull() ?: return null
         return decode(raw)

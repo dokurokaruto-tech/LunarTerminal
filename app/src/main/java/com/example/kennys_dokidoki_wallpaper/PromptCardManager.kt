@@ -5,6 +5,7 @@ import android.net.Uri
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 object PromptCardManager {
     private const val PREFS_NAME = "prompt_card_prefs"
@@ -46,7 +47,9 @@ object PromptCardManager {
                         label = obj.optString("label"),
                         mainPrompt = obj.optString("mainPrompt"),
                         negativePrompt = obj.optString("negativePrompt"),
-                        thumbnailUri = obj.optString("thumbnailUri").let { if (it.isNotEmpty()) Uri.parse(it) else null },
+                        thumbnailUri = obj.optString("thumbnailUri").let {
+                            if (it.isNotEmpty()) resolveThumbnailUri(context, Uri.parse(it)) else null
+                        },
                         category = obj.optString("category", "未分類").ifEmpty { "未分類" },
                         useIndividualRandomizer = obj.optBoolean("useIndividualRandomizer", false),
                         randomizerProbability = obj.optInt("randomizerProbability", 50)
@@ -373,5 +376,58 @@ object PromptCardManager {
             cardWeightOverrides[cardId] = clean
         }
         saveInteractiveState(context)
+    }
+
+    private fun resolveThumbnailUri(context: Context, uri: Uri?): Uri? {
+        if (uri == null || uri.scheme != "file") return uri
+        val rawPath = uri.path ?: return uri
+        val direct = File(rawPath)
+        if (direct.isFile) return uri
+        val name = direct.name
+        if (name.isBlank()) return uri
+        val thumbsCandidate = File(PersistentStorageResolver.visualThumbsDir(context), name)
+        if (thumbsCandidate.isFile) return Uri.fromFile(thumbsCandidate)
+        val imagesCandidate = File(PersistentStorageResolver.visualImagesDir(context), name)
+        if (imagesCandidate.isFile) return Uri.fromFile(imagesCandidate)
+        return uri
+    }
+
+    /** ストレージ移住後にカードの file:// サムネイルパスを新しい保存先へ再解決して永続化する */
+    @Synchronized
+    fun relocateThumbnails(context: Context): Int {
+        if (promptCards.isEmpty()) {
+            loadCards(context)
+        }
+        var updated = 0
+        for (card in promptCards) {
+            val resolved = resolveThumbnailUri(context, card.thumbnailUri)
+            if (resolved != card.thumbnailUri) {
+                card.thumbnailUri = resolved
+                updated++
+            }
+        }
+        if (updated > 0) {
+            val cardsArray = JSONArray()
+            promptCards.forEach { card ->
+                val obj = JSONObject().apply {
+                    put("id", card.id)
+                    put("label", card.label)
+                    put("mainPrompt", card.mainPrompt)
+                    put("negativePrompt", card.negativePrompt)
+                    put("thumbnailUri", card.thumbnailUri?.toString() ?: "")
+                    put("category", card.category)
+                    put("useIndividualRandomizer", card.useIndividualRandomizer)
+                    put("randomizerProbability", card.randomizerProbability)
+                    val tagsArray = JSONArray()
+                    card.appliedTags.forEach { tagsArray.put(it) }
+                    put("appliedTags", tagsArray)
+                }
+                cardsArray.put(obj)
+            }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_CARDS, cardsArray.toString())
+                .apply()
+        }
+        return updated
     }
 }

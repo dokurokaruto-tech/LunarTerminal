@@ -8,6 +8,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.StatFs
 import android.provider.Settings
 import android.widget.LinearLayout
 import android.widget.RadioButton
@@ -26,6 +27,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class StorageLocationMode(val wireName: String, val label: String) {
     AUTO("auto", "Auto-detect"),
@@ -55,7 +57,8 @@ data class StorageMigrationResult(
     val movedFiles: Int,
     val skippedFiles: Int,
     val failedFiles: Int,
-    val movedBytes: Long
+    val movedBytes: Long,
+    val errorMessage: String? = null
 )
 
 data class StorageStatusSummary(
@@ -343,9 +346,27 @@ internal object PersistentStorageResolver {
         )
     }
 
+    private val migrationInProgress = AtomicBoolean(false)
+    private val migrationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private const val MIGRATION_FREE_SPACE_MARGIN_BYTES = 64L * 1024L * 1024L
+
+    private fun categoryDirNames(category: StorageDataCategory): List<String> = when (category) {
+        StorageDataCategory.MUSIC -> listOf(DIR_MUSIC)
+        StorageDataCategory.VISUAL -> listOf(DIR_VISUAL, DIR_VAULT)
+    }
+
+    private fun availableBytesForPath(targetDir: File): Long {
+        var probe: File? = targetDir
+        while (probe != null && !probe.exists()) {
+            probe = probe.parentFile
+        }
+        val existing = probe ?: return -1L
+        return runCatching { StatFs(existing.absolutePath).availableBytes }.getOrDefault(-1L)
+    }
+
     /**
      * 指定カテゴリ（音楽 or イラスト）の全データを本体 ⇄ SDカード間で移住する。
-     * コピー完了とファイルサイズ一致を確認してから元ファイルを削除するため安全。
+     * 再生停止・未保存フラッシュ・空き容量チェック・サイズ検証を行ってから元ファイルを削除するため安全。
      */
     fun migrateCategoryBetweenVolumes(
         context: Context,
@@ -355,84 +376,154 @@ internal object PersistentStorageResolver {
         onProgress: (String) -> Unit = {}
     ): StorageMigrationResult {
         val app = context.applicationContext
-        if (!hasAllFilesAccess()) {
-            return StorageMigrationResult(0, 0, 1, 0L)
+        if (!migrationInProgress.compareAndSet(false, true)) {
+            return StorageMigrationResult(0, 0, 1, 0L, errorMessage = "別の移住処理が実行中です。")
         }
-        val internalDir = internalBaseDir()
-        val sdDir = sdCardBaseDir(app) ?: return StorageMigrationResult(0, 0, 1, 0L)
-        val (srcBase, dstBase) = when (targetMode) {
-            StorageLocationMode.SD_CARD -> internalDir to sdDir
-            StorageLocationMode.INTERNAL -> sdDir to internalDir
-            StorageLocationMode.AUTO -> return StorageMigrationResult(0, 0, 0, 0L)
-        }
-        val srcCatDir = File(srcBase, category.dirName)
-        val dstCatDir = File(dstBase, category.dirName)
-        if (!srcCatDir.isDirectory) {
-            setMode(app, category, targetMode)
-            return StorageMigrationResult(0, 0, 0, 0L)
-        }
-
-        val allFiles = ArrayList<File>()
-        collectFilesRecursive(srcCatDir, allFiles)
-        var moved = 0
-        var skipped = 0
-        var failed = 0
-        var movedBytes = 0L
-        val srcPrefix = srcCatDir.absolutePath
-
-        for ((idx, srcFile) in allFiles.withIndex()) {
-            val rel = srcFile.absolutePath.removePrefix(srcPrefix).trimStart(File.separatorChar, '/')
-            val dstFile = File(dstCatDir, rel)
-            onProgress("Migrating ${category.label} (${idx + 1}/${allFiles.size}): ${srcFile.name}")
-            if (dstFile.isFile && dstFile.length() == srcFile.length() && srcFile.length() > 0L) {
-                skipped++
-                if (deleteSourceAfterVerify) {
-                    runCatching { srcFile.delete() }
-                }
-                continue
+        try {
+            if (!hasAllFilesAccess()) {
+                return StorageMigrationResult(0, 0, 1, 0L, errorMessage = "全ファイルアクセス権限がありません。")
             }
-            val ok = runCatching {
-                dstFile.parentFile?.mkdirs()
-                val tmp = File(dstFile.parentFile, "${dstFile.name}.migtmp")
-                srcFile.copyTo(tmp, overwrite = true)
-                val valid = tmp.isFile && tmp.length() == srcFile.length()
-                if (!valid) {
-                    tmp.delete()
-                    false
-                } else {
-                    if (dstFile.exists()) {
-                        dstFile.delete()
-                    }
-                    if (!tmp.renameTo(dstFile)) {
-                        tmp.copyTo(dstFile, overwrite = true)
-                        tmp.delete()
-                    }
-                    true
-                }
-            }.getOrDefault(false)
+            val internalDir = internalBaseDir()
+            val sdDir = sdCardBaseDir(app)
+                ?: return StorageMigrationResult(0, 0, 1, 0L, errorMessage = "SDカードが検出できません。")
+            val (srcBase, dstBase) = when (targetMode) {
+                StorageLocationMode.SD_CARD -> internalDir to sdDir
+                StorageLocationMode.INTERNAL -> sdDir to internalDir
+                StorageLocationMode.AUTO -> return StorageMigrationResult(0, 0, 0, 0L)
+            }
 
-            if (ok) {
-                moved++
-                movedBytes += srcFile.length()
-                if (deleteSourceAfterVerify) {
-                    runCatching { srcFile.delete() }
-                }
+            // 移住前に再生停止と未書き出しメタデータのフラッシュを確定させる
+            onProgress("${category.label} の事前フラッシュを実行中...")
+            if (category == StorageDataCategory.MUSIC) {
+                MusicPlayerController.prepareForStorageMigration()
+                MusicLibraryStore.flushPersistNow()
+                MusicPlaybackStateStore.flushPendingSave()
             } else {
-                failed++
+                DataManager.flushPendingSave(app)
             }
-        }
 
-        if (deleteSourceAfterVerify && failed == 0) {
-            pruneEmptyDirs(srcCatDir)
-        }
+            val dirPairs = categoryDirNames(category).map { dirName ->
+                File(srcBase, dirName) to File(dstBase, dirName)
+            }
+            val plannedFiles = ArrayList<Pair<File, File>>()
+            for ((srcDir, dstDir) in dirPairs) {
+                if (!srcDir.isDirectory) continue
+                val subFiles = ArrayList<File>()
+                collectFilesRecursive(srcDir, subFiles)
+                val srcPrefix = srcDir.absolutePath
+                for (srcFile in subFiles) {
+                    if (srcFile.name.endsWith(".migtmp")) continue
+                    val rel = srcFile.absolutePath.removePrefix(srcPrefix).trimStart(File.separatorChar, '/')
+                    plannedFiles.add(srcFile to File(dstDir, rel))
+                }
+            }
 
-        setMode(app, category, targetMode)
+            if (plannedFiles.isEmpty()) {
+                setMode(app, category, targetMode)
+                reloadCategoryAfterMigration(app, category)
+                return StorageMigrationResult(0, 0, 0, 0L)
+            }
+
+            // 移住先ボリュームの空き容量チェック（JSON は必ず上書きコピーするため常に加算）
+            var neededBytes = 0L
+            for ((srcFile, dstFile) in plannedFiles) {
+                val isJson = srcFile.name.endsWith(".json", ignoreCase = true)
+                val canSkip = !isJson && dstFile.isFile && dstFile.length() == srcFile.length() && srcFile.length() > 0L
+                if (!canSkip) {
+                    neededBytes += srcFile.length()
+                }
+            }
+            val availableBytes = availableBytesForPath(dstBase)
+            val requiredWithMargin = neededBytes + MIGRATION_FREE_SPACE_MARGIN_BYTES
+            if (availableBytes in 0L until requiredWithMargin) {
+                return StorageMigrationResult(
+                    movedFiles = 0,
+                    skippedFiles = 0,
+                    failedFiles = 1,
+                    movedBytes = 0L,
+                    errorMessage = "移住先の空き容量が不足しています（必要: ${formatMb(requiredWithMargin)} / 空き: ${formatMb(availableBytes)}）"
+                )
+            }
+
+            var moved = 0
+            var skipped = 0
+            var failed = 0
+            var movedBytes = 0L
+
+            for ((idx, pair) in plannedFiles.withIndex()) {
+                val (srcFile, dstFile) = pair
+                onProgress("Migrating ${category.label} (${idx + 1}/${plannedFiles.size}): ${srcFile.name}")
+                val isJson = srcFile.name.endsWith(".json", ignoreCase = true)
+                if (!isJson && dstFile.isFile && dstFile.length() == srcFile.length() && srcFile.length() > 0L) {
+                    skipped++
+                    if (deleteSourceAfterVerify) {
+                        runCatching { srcFile.delete() }
+                    }
+                    continue
+                }
+                val ok = runCatching {
+                    dstFile.parentFile?.mkdirs()
+                    val tmp = File(dstFile.parentFile, "${dstFile.name}.migtmp")
+                    srcFile.copyTo(tmp, overwrite = true)
+                    val valid = tmp.isFile && tmp.length() == srcFile.length()
+                    if (!valid) {
+                        tmp.delete()
+                        false
+                    } else {
+                        if (dstFile.exists()) {
+                            dstFile.delete()
+                        }
+                        if (!tmp.renameTo(dstFile)) {
+                            tmp.copyTo(dstFile, overwrite = true)
+                            tmp.delete()
+                        }
+                        true
+                    }
+                }.getOrDefault(false)
+
+                if (ok) {
+                    moved++
+                    movedBytes += srcFile.length()
+                    if (deleteSourceAfterVerify) {
+                        runCatching { srcFile.delete() }
+                    }
+                } else {
+                    failed++
+                }
+            }
+
+            if (deleteSourceAfterVerify && failed == 0) {
+                for ((srcDir, _) in dirPairs) {
+                    if (srcDir.isDirectory) {
+                        pruneEmptyDirs(srcDir)
+                    }
+                }
+            }
+
+            val shouldSwitchMode = failed == 0 || (moved + skipped) > 0
+            if (shouldSwitchMode) {
+                setMode(app, category, targetMode)
+                reloadCategoryAfterMigration(app, category)
+            }
+            val errMsg = if (!shouldSwitchMode) {
+                "移住に失敗したため保存先を切り替えませんでした（失敗: ${failed}件）"
+            } else {
+                null
+            }
+            return StorageMigrationResult(moved, skipped, failed, movedBytes, errorMessage = errMsg)
+        } finally {
+            migrationInProgress.set(false)
+        }
+    }
+
+    private fun reloadCategoryAfterMigration(app: Context, category: StorageDataCategory) {
         if (category == StorageDataCategory.MUSIC) {
             MusicLibraryStore.reloadFromStorage(app)
         } else {
             DataManager.loadData(app, forceReload = true)
+            PromptCardManager.relocateThumbnails(app)
+            PresetManager.relocateThumbnails(app)
         }
-        return StorageMigrationResult(moved, skipped, failed, movedBytes)
     }
 
     /** アプリ専用領域 (filesDir) に残っている既存コンテンツを現在の共有フォルダへ安全にコピー移行する */
@@ -524,6 +615,8 @@ internal object PersistentStorageResolver {
                     setMode(appCtx, StorageDataCategory.VISUAL, nextVisual, persistToExternal = true)
                     MusicLibraryStore.reloadFromStorage(appCtx)
                     DataManager.loadData(appCtx, forceReload = true)
+                    PromptCardManager.relocateThumbnails(appCtx)
+                    PresetManager.relocateThumbnails(appCtx)
                     buildShortSummary(appCtx)
                 }
                 Toast.makeText(appCtx, "Storage location updated ($summaryLabel)", Toast.LENGTH_LONG).show()
@@ -532,23 +625,28 @@ internal object PersistentStorageResolver {
         }
         dialog.setOnDismissListener { dialogScope.cancel() }
 
-        dialogScope.launch {
-            val summary = withContext(Dispatchers.IO) { getStatusSummary(context) }
-            root.removeAllViews()
-            populateSettingsDialogContent(
-                context = context,
-                root = root,
-                summary = summary,
-                dialogScope = dialogScope,
-                dp = dp,
-                onChanged = onChanged,
-                onRadioGroupsReady = { m, v ->
-                    rgMusicRef = m
-                    rgVisualRef = v
-                }
-            )
-            AppleMusicSettingsUi.applyAppleThemeToViewTree(root)
+        fun refreshDialogContent(statusBanner: String? = null) {
+            dialogScope.launch {
+                val summary = withContext(Dispatchers.IO) { getStatusSummary(context) }
+                root.removeAllViews()
+                populateSettingsDialogContent(
+                    context = context,
+                    root = root,
+                    summary = summary,
+                    dialogScope = dialogScope,
+                    dp = dp,
+                    initialStatusMessage = statusBanner,
+                    onRequestRefresh = { banner -> refreshDialogContent(banner) },
+                    onChanged = onChanged,
+                    onRadioGroupsReady = { m, v ->
+                        rgMusicRef = m
+                        rgVisualRef = v
+                    }
+                )
+                AppleMusicSettingsUi.applyAppleThemeToViewTree(root)
+            }
         }
+        refreshDialogContent()
     }
 
     private fun populateSettingsDialogContent(
@@ -557,6 +655,8 @@ internal object PersistentStorageResolver {
         summary: StorageStatusSummary,
         dialogScope: CoroutineScope,
         dp: Float,
+        initialStatusMessage: String? = null,
+        onRequestRefresh: (String?) -> Unit = {},
         onChanged: () -> Unit,
         onRadioGroupsReady: (RadioGroup, RadioGroup) -> Unit
     ) {
@@ -586,7 +686,12 @@ internal object PersistentStorageResolver {
             textSize = 12f
             setTextColor(AppleMusicSettingsUi.COLOR_ACCENT)
             setPadding(0, (6 * dp).toInt(), 0, (4 * dp).toInt())
-            visibility = android.view.View.GONE
+            if (!initialStatusMessage.isNullOrBlank()) {
+                text = initialStatusMessage
+                visibility = android.view.View.VISIBLE
+            } else {
+                visibility = android.view.View.GONE
+            }
         }
         root.addView(tvMigrationStatus)
 
@@ -616,7 +721,7 @@ internal object PersistentStorageResolver {
                 }
             }
             card.addView(TextView(context).apply {
-                text = "$icon ${category.label}"
+                text = if (icon.isNotBlank()) "$icon ${category.label}" else category.label
                 textSize = 15f
                 setTextColor(Color.WHITE)
                 setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
@@ -673,35 +778,46 @@ internal object PersistentStorageResolver {
                                     isEnabled = false
                                     tvMigrationStatus.visibility = android.view.View.VISIBLE
                                     tvMigrationStatus.text = "Starting ${category.label} migration..."
-                                    dialogScope.launch {
-                                        val res = withContext(Dispatchers.IO) {
-                                            migrateCategoryBetweenVolumes(
-                                                context = context,
-                                                category = category,
-                                                targetMode = targetMode,
-                                                deleteSourceAfterVerify = true
-                                            ) { msg ->
-                                                dialogScope.launch {
-                                                    tvMigrationStatus.text = msg
-                                                }
+                                    val appCtx = context.applicationContext
+                                    // ダイアログを閉じても移住コピーが途中で中断されないようアプリ寿命スコープで実行する
+                                    migrationScope.launch {
+                                        val res = migrateCategoryBetweenVolumes(
+                                            context = appCtx,
+                                            category = category,
+                                            targetMode = targetMode,
+                                            deleteSourceAfterVerify = true
+                                        ) { msg ->
+                                            dialogScope.launch {
+                                                tvMigrationStatus.text = msg
                                             }
                                         }
-                                        val msg = "${category.label} migration complete: moved ${res.movedFiles} files (${formatMb(res.movedBytes)})" +
-                                            if (res.failedFiles > 0) " / failed ${res.failedFiles}" else ""
-                                        tvMigrationStatus.text = msg
-                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                        rg.check(if (targetMode == StorageLocationMode.SD_CARD) rbSd.id else rbInternal.id)
-                                        onChanged()
+                                        val msg = res.errorMessage ?: (
+                                            "${category.label} migration complete: moved ${res.movedFiles} files (${formatMb(res.movedBytes)})" +
+                                                (if (res.skippedFiles > 0) " / skipped ${res.skippedFiles}" else "") +
+                                                (if (res.failedFiles > 0) " / failed ${res.failedFiles}" else "")
+                                        )
+                                        withContext(Dispatchers.Main) {
+                                            Toast.makeText(appCtx, msg, Toast.LENGTH_LONG).show()
+                                            onChanged()
+                                        }
+                                        dialogScope.launch {
+                                            if (res.errorMessage != null) {
+                                                isEnabled = true
+                                                tvMigrationStatus.text = msg
+                                            } else {
+                                                onRequestRefresh(msg)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         })
                 }
                 if (internalStats.fileCount > 0) {
-                    addMigrateButton("📦 Migrate Internal → SD Card (${internalStats.fileCount} files)", StorageLocationMode.SD_CARD)
+                    addMigrateButton("Migrate Internal → SD Card (${internalStats.fileCount} files)", StorageLocationMode.SD_CARD)
                 }
                 if (sdStats.fileCount > 0) {
-                    addMigrateButton("📦 Migrate SD Card → Internal (${sdStats.fileCount} files)", StorageLocationMode.INTERNAL)
+                    addMigrateButton("Migrate SD Card → Internal (${sdStats.fileCount} files)", StorageLocationMode.INTERNAL)
                 }
             }
             return card to rg
@@ -709,7 +825,7 @@ internal object PersistentStorageResolver {
 
         val (musicCard, rgMusic) = createCategoryCard(
             category = StorageDataCategory.MUSIC,
-            icon = "🎵",
+            icon = "",
             currentMode = summary.musicMode,
             internalStats = summary.internalMusic,
             sdStats = summary.sdMusic,
@@ -717,7 +833,7 @@ internal object PersistentStorageResolver {
         )
         val (visualCard, rgVisual) = createCategoryCard(
             category = StorageDataCategory.VISUAL,
-            icon = "🖼",
+            icon = "",
             currentMode = summary.visualMode,
             internalStats = summary.internalVisual,
             sdStats = summary.sdVisual,
@@ -772,20 +888,21 @@ internal object PersistentStorageResolver {
     }
 
     private fun measureCategoryStats(baseDir: File, category: StorageDataCategory): VolumeCategoryStats {
-        val target = when (category) {
-            StorageDataCategory.MUSIC -> File(File(baseDir, DIR_MUSIC), DIR_AUDIO)
-            StorageDataCategory.VISUAL -> File(File(baseDir, DIR_VISUAL), DIR_IMAGES)
-        }
-        if (!target.isDirectory) {
-            return VolumeCategoryStats(0, 0L)
-        }
         val files = ArrayList<File>()
-        collectFilesRecursive(target, files)
+        for (dirName in categoryDirNames(category)) {
+            val target = File(baseDir, dirName)
+            if (target.isDirectory) {
+                collectFilesRecursive(target, files)
+            }
+        }
+        var count = 0
         var bytes = 0L
         for (f in files) {
+            if (f.name.endsWith(".migtmp")) continue
+            count++
             bytes += f.length()
         }
-        return VolumeCategoryStats(files.size, bytes)
+        return VolumeCategoryStats(count, bytes)
     }
 
     private fun collectFilesRecursive(dir: File, out: MutableList<File>) {

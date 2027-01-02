@@ -230,13 +230,32 @@ object ChatSessionManager {
         synchronized(lock) {
             val links = loadLinksLocked(context)
             var dirty = false
+            // ストレージ移住等でボリュームパスが変わった場合でもファイル名キーで紐づけを引き継ぐ
+            val byCanonicalKey = HashMap<String, String>(links.size)
+            links.forEach { (k, v) ->
+                val key = runCatching { DeviceProfileStore.canonicalCropKey(Uri.parse(k)) }.getOrDefault("")
+                if (key.isNotBlank()) {
+                    val lower = key.lowercase()
+                    if (!byCanonicalKey.containsKey(lower) || v.isNotBlank()) {
+                        byCanonicalKey[lower] = v
+                    }
+                }
+            }
             images.forEach { entry ->
                 val uri = entry.uri.toString()
                 if (links.containsKey(uri)) {
                     entry.linkedChatId = links[uri].takeUnless { it.isNullOrBlank() }
-                } else if (!entry.linkedChatId.isNullOrBlank()) {
-                    links[uri] = entry.linkedChatId!!
-                    dirty = true
+                } else {
+                    val canonical = runCatching { DeviceProfileStore.canonicalCropKey(entry.uri) }.getOrDefault("").lowercase()
+                    if (canonical.isNotBlank() && byCanonicalKey.containsKey(canonical)) {
+                        val matched = byCanonicalKey[canonical] ?: ""
+                        entry.linkedChatId = matched.takeUnless { it.isBlank() }
+                        links[uri] = matched
+                        dirty = true
+                    } else if (!entry.linkedChatId.isNullOrBlank()) {
+                        links[uri] = entry.linkedChatId!!
+                        dirty = true
+                    }
                 }
             }
             if (dirty) saveLinksLocked(context, links)

@@ -5,6 +5,7 @@ import android.net.Uri
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 object PresetManager {
     private const val PREFS_NAME = "preset_prefs"
@@ -60,7 +61,9 @@ object PresetManager {
                         batchCount = obj.getInt("batchCount"),
                         sampler = obj.getString("sampler"),
                         randomEnabledCategories = randomCats,
-                        thumbnailUri = obj.optString("thumbnailUri", "").let { if (it.isNotEmpty()) Uri.parse(it) else null },
+                        thumbnailUri = obj.optString("thumbnailUri", "").let {
+                            if (it.isNotEmpty()) resolveThumbnailUri(context, Uri.parse(it)) else null
+                        },
                         applyGenSettings = obj.optBoolean("applyGenSettings", true),
                         baseModelName = obj.optString("baseModelName", "").ifBlank { null },
                         cfgScale = parsedCfg,
@@ -236,5 +239,69 @@ object PresetManager {
             collapsedCategories.add(category)
         }
         saveCollapsedState(context)
+    }
+
+    private fun resolveThumbnailUri(context: Context, uri: Uri?): Uri? {
+        if (uri == null || uri.scheme != "file") return uri
+        val rawPath = uri.path ?: return uri
+        val direct = File(rawPath)
+        if (direct.isFile) return uri
+        val name = direct.name
+        if (name.isBlank()) return uri
+        val thumbsCandidate = File(PersistentStorageResolver.visualThumbsDir(context), name)
+        if (thumbsCandidate.isFile) return Uri.fromFile(thumbsCandidate)
+        val imagesCandidate = File(PersistentStorageResolver.visualImagesDir(context), name)
+        if (imagesCandidate.isFile) return Uri.fromFile(imagesCandidate)
+        return uri
+    }
+
+    /** ストレージ移住後にプリセットの file:// サムネイルパスを新しい保存先へ再解決して永続化する */
+    @Synchronized
+    fun relocateThumbnails(context: Context): Int {
+        if (presets.isEmpty()) {
+            loadPresets(context)
+        }
+        var updated = 0
+        for (preset in presets) {
+            val resolved = resolveThumbnailUri(context, preset.thumbnailUri)
+            if (resolved != preset.thumbnailUri) {
+                preset.thumbnailUri = resolved
+                updated++
+            }
+        }
+        if (updated > 0) {
+            val array = JSONArray()
+            presets.forEach { preset ->
+                val obj = JSONObject().apply {
+                    put("id", preset.id)
+                    put("name", preset.name)
+                    put("category", preset.category)
+                    val statesObj = JSONObject()
+                    preset.activePromptStates.forEach { (id, level) -> statesObj.put(id, level) }
+                    put("activePromptStates", statesObj)
+                    put("width", preset.width)
+                    put("height", preset.height)
+                    put("steps", preset.steps)
+                    put("batchCount", preset.batchCount)
+                    put("sampler", preset.sampler)
+                    val randomArray = JSONArray()
+                    preset.randomEnabledCategories.forEach { randomArray.put(it) }
+                    put("randomEnabledCategories", randomArray)
+                    put("thumbnailUri", preset.thumbnailUri?.toString() ?: "")
+                    put("applyGenSettings", preset.applyGenSettings)
+                    if (!preset.baseModelName.isNullOrBlank()) {
+                        put("baseModelName", preset.baseModelName)
+                    }
+                    preset.cfgScale?.let { put("cfgScale", it.toDouble()) }
+                    preset.seedLock?.takeIf { it >= 0L }?.let { put("seedLock", it) }
+                    preset.baseNegativePrompt?.let { put("baseNegativePrompt", it) }
+                }
+                array.put(obj)
+            }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_PRESETS, array.toString())
+                .apply()
+        }
+        return updated
     }
 }
