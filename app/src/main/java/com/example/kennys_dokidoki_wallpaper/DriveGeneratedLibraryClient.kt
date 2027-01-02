@@ -408,6 +408,34 @@ object DriveGeneratedLibraryClient {
         )
     }
 
+    /**
+     * ダウンロード直前にタグが空だった画像について、最新の _index.json を参照して
+     * タグ・カード状態・プロンプト等のメタデータを補完取得する。
+     */
+    suspend fun lookupMetadataForFiles(
+        context: Context,
+        date: String,
+        fileNames: Collection<String>,
+        forceRefresh: Boolean = true
+    ): Map<String, JSONObject> = withContext(Dispatchers.IO) {
+        val cleanDate = date.trim()
+        if (!DATE_PATTERN.matches(cleanDate) || fileNames.isEmpty()) return@withContext emptyMap()
+        runCatching {
+            withDriveToken(context) { accessToken ->
+                val index = loadMetadataIndex(context, accessToken, cleanDate, forceRefresh = forceRefresh).entries
+                if (index.isEmpty()) return@withDriveToken emptyMap()
+                val result = LinkedHashMap<String, JSONObject>()
+                for (name in fileNames) {
+                    val clean = name.trim()
+                    if (clean.isEmpty()) continue
+                    val meta = findMetadataForName(index, clean)
+                    if (meta != null) result[clean] = meta
+                }
+                result
+            }
+        }.getOrDefault(emptyMap())
+    }
+
     private suspend fun loadMetadataIndex(
         context: Context,
         accessToken: String,
@@ -415,47 +443,61 @@ object DriveGeneratedLibraryClient {
         forceRefresh: Boolean = false
     ): CachedMetadataIndex {
         val now = System.currentTimeMillis()
-        if (!forceRefresh) {
-            val cached = metadataIndexCache[date]
-            if (cached != null && (now - cached.fetchedAtMs) < METADATA_INDEX_TTL_MS) {
-                return cached
-            }
+        val previous = metadataIndexCache[date]
+        if (!forceRefresh && previous != null && (now - previous.fetchedAtMs) < METADATA_INDEX_TTL_MS) {
+            return previous
         }
-        val loaded = runCatching {
-            val metaRootId = resolveMetadataRootId(context, accessToken, forceRefresh) ?: return@runCatching emptyMap()
-            val safeMetaRoot = metaRootId.trim().replace("'", "\\'")
-            val safeDate = date.trim().replace("'", "\\'")
-            val folderQuery = URLEncoder.encode(
-                "'$safeMetaRoot' in parents and trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '$safeDate'",
-                "UTF-8"
-            )
-            val folderRes = getDriveJson(
-                accessToken,
-                "https://www.googleapis.com/drive/v3/files?q=$folderQuery&fields=files(id)&pageSize=1"
-            )
-            val dateMetaFolderId = folderRes.optJSONArray("files")
-                ?.optJSONObject(0)?.optString("id")?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: return@runCatching emptyMap()
+        val result = runCatching {
+            var indexFileId = if (!forceRefresh) indexFileIdCache[date] else null
+            if (indexFileId.isNullOrBlank()) {
+                var dateMetaFolderId = if (!forceRefresh) dateMetaFolderIdCache[date] else null
+                if (dateMetaFolderId.isNullOrBlank()) {
+                    val metaRootId = resolveMetadataRootId(context, accessToken, forceRefresh)
+                        ?: return@runCatching emptyMap<String, JSONObject>()
+                    val safeMetaRoot = metaRootId.trim().replace("'", "\\'")
+                    val safeDate = date.trim().replace("'", "\\'")
+                    val folderQuery = URLEncoder.encode(
+                        "'$safeMetaRoot' in parents and trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '$safeDate'",
+                        "UTF-8"
+                    )
+                    val folderRes = getDriveJson(
+                        accessToken,
+                        "https://www.googleapis.com/drive/v3/files?q=$folderQuery&fields=files(id)&pageSize=1"
+                    )
+                    dateMetaFolderId = folderRes.optJSONArray("files")
+                        ?.optJSONObject(0)?.optString("id")?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: return@runCatching emptyMap<String, JSONObject>()
+                    dateMetaFolderIdCache[date] = dateMetaFolderId
+                }
 
-            val safeDateMeta = dateMetaFolderId.replace("'", "\\'")
-            val indexQuery = URLEncoder.encode(
-                "'$safeDateMeta' in parents and trashed = false and name = '_index.json'",
-                "UTF-8"
-            )
-            val indexRes = getDriveJson(
-                accessToken,
-                "https://www.googleapis.com/drive/v3/files?q=$indexQuery&fields=files(id)&pageSize=1"
-            )
-            val indexFileId = indexRes.optJSONArray("files")
-                ?.optJSONObject(0)?.optString("id")?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: return@runCatching emptyMap()
+                val safeDateMeta = dateMetaFolderId.replace("'", "\\'")
+                val indexQuery = URLEncoder.encode(
+                    "'$safeDateMeta' in parents and trashed = false and name = '_index.json'",
+                    "UTF-8"
+                )
+                val indexRes = getDriveJson(
+                    accessToken,
+                    "https://www.googleapis.com/drive/v3/files?q=$indexQuery&fields=files(id)&pageSize=1"
+                )
+                indexFileId = indexRes.optJSONArray("files")
+                    ?.optJSONObject(0)?.optString("id")?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: return@runCatching emptyMap<String, JSONObject>()
+                indexFileIdCache[date] = indexFileId
+            }
 
-            val rawJson = getDriveJson(
-                accessToken,
-                "https://www.googleapis.com/drive/v3/files/$indexFileId?alt=media"
-            )
+            val rawJson = try {
+                getDriveJson(
+                    accessToken,
+                    "https://www.googleapis.com/drive/v3/files/$indexFileId?alt=media"
+                )
+            } catch (e: Exception) {
+                // キャッシュしていた indexFileId が差し替え等で無効化された場合は破棄して再探索する
+                indexFileIdCache.remove(date)
+                dateMetaFolderIdCache.remove(date)
+                throw e
+            }
             val map = HashMap<String, JSONObject>(rawJson.length() * 2)
             val keys = rawJson.keys()
             while (keys.hasNext()) {
@@ -465,7 +507,12 @@ object DriveGeneratedLibraryClient {
                 map[key.lowercase()] = entry
             }
             map
-        }.getOrDefault(emptyMap())
+        }
+        if (result.isFailure) {
+            // 一時的な通信エラー時に既存の有効キャッシュを空マップで汚染しない
+            return previous ?: CachedMetadataIndex(emptyMap(), 0L)
+        }
+        val loaded = result.getOrDefault(emptyMap())
         val refreshed = CachedMetadataIndex(loaded, System.currentTimeMillis())
         metadataIndexCache[date] = refreshed
         return refreshed

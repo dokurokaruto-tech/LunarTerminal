@@ -426,6 +426,17 @@ class VisualThemeActivity : AppCompatActivity() {
 
     private fun createThemeWebViewClient(): WebViewClient {
         return object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val uri = request?.url ?: return true
+                // JSブリッジ（LunarVisual / LunarModal）保護のため、https://lunar.local 以外への遷移を遮断する
+                val isAllowed = uri.scheme.equals("https", ignoreCase = true) &&
+                    uri.host.equals("lunar.local", ignoreCase = true)
+                return !isAllowed
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -640,16 +651,27 @@ class VisualThemeActivity : AppCompatActivity() {
         return ""
     }
 
+    private fun isTrustedGoogleTokenHost(host: String?): Boolean {
+        val h = host?.lowercase(Locale.US)?.trim().orEmpty()
+        return h == "www.googleapis.com" || h.endsWith(".googleapis.com") || h.endsWith(".googleusercontent.com")
+    }
+
     private fun fetchRemoteImageBytes(urlStr: String, bearerToken: String? = null): ByteArray? {
         if (urlStr.isBlank()) return null
-        val conn = runCatching { URL(urlStr).openConnection() as HttpURLConnection }.getOrNull() ?: return null
+        val parsedUrl = runCatching { URL(urlStr) }.getOrNull() ?: return null
+        val hasBearer = !bearerToken.isNullOrBlank()
+        if (hasBearer && (!parsedUrl.protocol.equals("https", ignoreCase = true) || !isTrustedGoogleTokenHost(parsedUrl.host))) {
+            return null
+        }
+        val conn = runCatching { parsedUrl.openConnection() as HttpURLConnection }.getOrNull() ?: return null
         return try {
             conn.requestMethod = "GET"
             conn.connectTimeout = 10_000
             conn.readTimeout = 25_000
-            conn.instanceFollowRedirects = true
+            // Bearerトークン付与時は外部ドメインへの自動リダイレクトを無効化してトークン漏洩を防ぐ
+            conn.instanceFollowRedirects = !hasBearer
             conn.useCaches = true
-            if (!bearerToken.isNullOrBlank()) {
+            if (hasBearer) {
                 conn.setRequestProperty("Authorization", "Bearer $bearerToken")
             }
             if (conn.responseCode in 200..299) {
@@ -682,6 +704,7 @@ class VisualThemeActivity : AppCompatActivity() {
                                 JSONObject(String(metaBytes, Charsets.UTF_8)).optString("thumbnailLink", "").trim()
                             }.getOrDefault("")
                             if (link.isNotBlank()) {
+                                if (freshDriveThumbCache.size > 1500) freshDriveThumbCache.clear()
                                 freshDriveThumbCache[cleanFileId] = link
                                 val sized = link.replace(Regex("""=s\d+$"""), "=s$maxSize")
                                 fetchRemoteImageBytes(sized)?.let { return@withDriveToken it }
@@ -1727,6 +1750,49 @@ class VisualThemeActivity : AppCompatActivity() {
                         "(function(){ if (typeof window.onLunarVisualLibraryUpdated === 'function') { window.onLunarVisualLibraryUpdated($safeReason, $addedCount); } else if (typeof window.onLunarVisualResume === 'function') { window.onLunarVisualResume(); } })();",
                         null
                     )
+                }
+            }
+        }
+
+        private suspend fun ensureFreshTagsSeededFromDrive(
+            context: Context,
+            pairs: List<Pair<String, Uri>>,
+            fallbackDate: String
+        ) {
+            val missingByDate = LinkedHashMap<String, MutableList<Pair<String, Uri>>>()
+            for ((uriStr, parsed) in pairs) {
+                val existingDraft = GeneratedImageDraftStore.get(context, GeneratedImageDraftStore.keyFor(parsed))
+                if (existingDraft != null && existingDraft.tags.isNotEmpty()) continue
+                val ref = GeneratedImageIdentity.remoteRef(uriStr)
+                val targetDate = (ref?.date ?: fallbackDate).trim()
+                val fileName = (ref?.name ?: parsed.lastPathSegment?.substringAfterLast('/')).orEmpty().trim()
+                if (targetDate.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$")) && fileName.isNotEmpty()) {
+                    missingByDate.getOrPut(targetDate) { mutableListOf() }.add(fileName to parsed)
+                }
+            }
+            if (missingByDate.isEmpty()) return
+            for ((targetDate, entries) in missingByDate) {
+                val metaByName = DriveGeneratedLibraryClient.lookupMetadataForFiles(
+                    context = context,
+                    date = targetDate,
+                    fileNames = entries.map { it.first },
+                    forceRefresh = true
+                )
+                if (metaByName.isEmpty()) continue
+                for ((fileName, parsed) in entries) {
+                    val meta = metaByName[fileName] ?: continue
+                    val freshTags = mutableListOf<String>()
+                    meta.optJSONArray("tags")?.let { tArr ->
+                        for (i in 0 until tArr.length()) {
+                            val t = tArr.optString(i, "").trim()
+                            if (t.isNotEmpty()) freshTags.add(t)
+                        }
+                    }
+                    if (freshTags.isNotEmpty()) {
+                        runCatching {
+                            GeneratedImageDraftStore.seedGeneratedTags(context, parsed, freshTags)
+                        }
+                    }
                 }
             }
         }
@@ -2815,6 +2881,13 @@ class VisualThemeActivity : AppCompatActivity() {
                 try {
                     val parsedUri = Uri.parse(imageUri)
                     ensureDraftSeededBeforeSave(imageUri, parsedUri)
+                    runCatching {
+                        ensureFreshTagsSeededFromDrive(
+                            this@VisualThemeActivity.applicationContext,
+                            listOf(imageUri to parsedUri),
+                            date
+                        )
+                    }
                     val saved = GeneratedImageDeviceStore.save(
                         this@VisualThemeActivity,
                         parsedUri,
@@ -3014,9 +3087,14 @@ class VisualThemeActivity : AppCompatActivity() {
             }
 
             val safeDate = date.ifBlank { "downloaded" }
-            // Activity の lifecycleScope ではなくアプリ共通の batchScope で実行し、
-            // 画面スリープ・アプリ切替・画面遷移でも300枚級のダウンロードが途中中断されないようにする
-            GeneratedImageDeviceStore.launchBatch(
+            // 未タグ状態の画像が含まれる場合は、ダウンロード前に最新の _index.json からタグを1回だけ補完してからバッチを開始する
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching {
+                    ensureFreshTagsSeededFromDrive(appCtx, parsedPairs, safeDate)
+                }
+                // Activity の lifecycleScope ではなくアプリ共通の batchScope で実行し、
+                // 画面スリープ・アプリ切替・画面遷移でも300枚級のダウンロードが途中中断されないようにする
+                GeneratedImageDeviceStore.launchBatch(
                 context = appCtx,
                 sourceUris = parsedPairs,
                 date = safeDate,
@@ -3070,6 +3148,7 @@ class VisualThemeActivity : AppCompatActivity() {
                     }
                 }
             )
+            }
         }
 
         @JavascriptInterface

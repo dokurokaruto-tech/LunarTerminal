@@ -327,7 +327,23 @@ object GeneratedImageDraftStore {
         return map
     }
 
+    private const val MAX_STORED_DRAFTS = 3000
+
+    private fun pruneIfOversizedLocked(map: MutableMap<String, GeneratedImageLifecycle.Draft>) {
+        if (map.size <= MAX_STORED_DRAFTS) return
+        val excess = map.size - MAX_STORED_DRAFTS
+        val removableKeys = map.entries
+            .asSequence()
+            .filter { (_, d) -> d.linkedChatId.isNullOrBlank() && d.description.isNullOrBlank() && d.cropBounds == null }
+            .map { it.key }
+            .sorted()
+            .take(excess)
+            .toList()
+        removableKeys.forEach { map.remove(it) }
+    }
+
     private fun persistLocked(context: Context, map: MutableMap<String, GeneratedImageLifecycle.Draft>) {
+        pruneIfOversizedLocked(map)
         cache = map
         val obj = JSONObject()
         map.forEach { (key, draft) ->

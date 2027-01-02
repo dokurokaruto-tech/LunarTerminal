@@ -91,17 +91,32 @@ object ModalImageGenClient {
         runCatching { call?.cancel() }
     }
 
+    // 接続プール・スレッドプールを全リクエストで共有し、バースト生成時のスレッドリークと再接続コストを防ぐ
+    private val baseClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(120, TimeUnit.SECONDS)
+            .build()
+    }
+
     private fun buildClient(timeoutSec: Int): OkHttpClient {
         val readSec = timeoutSec.coerceIn(
             ModalImageGenSettings.MIN_TIMEOUT_SECONDS,
             ModalImageGenSettings.MAX_TIMEOUT_SECONDS
         ).toLong()
-        return OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
+        return baseClient.newBuilder()
             .readTimeout(readSec, TimeUnit.SECONDS)
             .callTimeout(readSec + 60L, TimeUnit.SECONDS)
             .build()
+    }
+
+    private fun sanitizeSecretsForLog(raw: String): String {
+        if (raw.isBlank()) return raw
+        return raw
+            .replace(Regex("(?i)(Bearer\\s+)[A-Za-z0-9._\\-+/=]+"), "$1[REDACTED]")
+            .replace(Regex("(?i)([?&](?:token|api_?key|key|secret|auth|password)=)[^&\\s]+"), "$1[REDACTED]")
     }
 
     private fun Request.Builder.applyAuth(token: String): Request.Builder {
@@ -539,8 +554,8 @@ object ModalImageGenClient {
                 put("timestampMs", System.currentTimeMillis())
                 put("timestampIso", java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()))
                 put("action", action)
-                put("endpointUrl", endpointUrl)
-                put("error", errorDetail.take(8000))
+                put("endpointUrl", sanitizeSecretsForLog(endpointUrl))
+                put("error", sanitizeSecretsForLog(errorDetail).take(8000))
                 val extraObj = JSONObject()
                 extraInfo.forEach { (k, v) -> if (v != null) extraObj.put(k, v) }
                 put("extra", extraObj)

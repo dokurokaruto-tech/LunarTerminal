@@ -1753,11 +1753,35 @@ class ModalVisualBridge private constructor(
                 val metaLookupUri = obj.optString("draftUri", "").trim()
                     .ifEmpty { obj.optString("sourceUri", "").trim() }
                 if (metaLookupUri.isNotEmpty() &&
-                    (itemCardStates.isEmpty() || itemWeightOverrides.isEmpty() || itemRandomPickedIds.isEmpty() || itemRandomCategories.isEmpty())
+                    (itemTags.isEmpty() || itemCardStates.isEmpty() || itemWeightOverrides.isEmpty() || itemRandomPickedIds.isEmpty() || itemRandomCategories.isEmpty())
                 ) {
-                    val resolvedMeta = runCatching {
-                        GeneratedImagePresetFactory.resolveSource(appContext, Uri.parse(metaLookupUri))
-                    }.getOrNull()
+                    val parsedLookupUri = runCatching { Uri.parse(metaLookupUri) }.getOrNull()
+                    if (itemTags.isEmpty() && parsedLookupUri != null) {
+                        val draftTags = runCatching {
+                            GeneratedImageDraftStore.get(appContext, GeneratedImageDraftStore.keyFor(parsedLookupUri))?.tags
+                        }.getOrNull()
+                        if (!draftTags.isNullOrEmpty()) {
+                            draftTags.forEach { t ->
+                                val trimmed = t.trim()
+                                if (trimmed.isNotEmpty() && trimmed !in itemTags) itemTags.add(trimmed)
+                            }
+                        }
+                        if (itemTags.isEmpty()) {
+                            val existingImgTags = runCatching {
+                                DataManager.loadData(appContext)
+                                DataManager.allImages.find { it.uri.toString() == metaLookupUri }?.tags
+                            }.getOrNull()
+                            existingImgTags?.forEach { t ->
+                                val trimmed = t.trim()
+                                if (trimmed.isNotEmpty() && trimmed !in itemTags) itemTags.add(trimmed)
+                            }
+                        }
+                    }
+                    val resolvedMeta = if (parsedLookupUri != null) {
+                        runCatching {
+                            GeneratedImagePresetFactory.resolveSource(appContext, parsedLookupUri)
+                        }.getOrNull()
+                    } else null
                     if (resolvedMeta != null) {
                         if (itemCardStates.isEmpty()) {
                             resolvedMeta.cardStates.forEach { (k, v) ->
@@ -1775,11 +1799,52 @@ class ModalVisualBridge private constructor(
                         }
                     }
                 }
+                // 清書時にドラフト側のタグが未取得だった場合、cardStates またはプロンプト内の LoRA から PromptCard のタグを自動復元する
+                if (itemTags.isEmpty()) {
+                    runCatching {
+                        PromptCardManager.loadCards(appContext)
+                        val cardsSnapshot = PromptCardManager.promptCards.toList()
+                        if (itemCardStates.isNotEmpty()) {
+                            val cardsById = cardsSnapshot.associateBy { it.id }
+                            itemCardStates.keys.forEach { cardId ->
+                                cardsById[cardId]?.appliedTags?.forEach { t ->
+                                    val trimmed = t.trim()
+                                    if (trimmed.isNotEmpty() && trimmed !in itemTags) itemTags.add(trimmed)
+                                }
+                            }
+                        }
+                        if (itemTags.isEmpty() && prompt.contains("<lora:", ignoreCase = true)) {
+                            val loraRegex = Regex("<\\s*(?:lora|lyco)\\s*:([^:>]+)", RegexOption.IGNORE_CASE)
+                            fun normLoraKey(s: String): String =
+                                s.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
+                                    .lowercase(Locale.ROOT).replace(Regex("[\\s_\\-]+"), "")
+                            val promptLoraKeys = loraRegex.findAll(prompt)
+                                .map { normLoraKey(it.groupValues[1]) }
+                                .filter { it.isNotEmpty() }
+                                .toSet()
+                            if (promptLoraKeys.isNotEmpty()) {
+                                cardsSnapshot.forEach { card ->
+                                    if (card.appliedTags.isEmpty()) return@forEach
+                                    val cardLoraKeys = loraRegex.findAll(card.mainPrompt)
+                                        .map { normLoraKey(it.groupValues[1]) }
+                                        .filter { it.isNotEmpty() }
+                                        .toSet()
+                                    if (cardLoraKeys.any { it in promptLoraKeys }) {
+                                        card.appliedTags.forEach { t ->
+                                            val trimmed = t.trim()
+                                            if (trimmed.isNotEmpty() && trimmed !in itemTags) itemTags.add(trimmed)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 preparedItems.add(
                     GeneratedImageTagBinding.PreparedImage(
                         prompt = prompt,
                         negativePrompt = neg,
-                        tags = itemTags,
+                        tags = itemTags.distinct(),
                         cardStates = itemCardStates,
                         cardWeightOverrides = itemWeightOverrides,
                         randomPickedIds = itemRandomPickedIds,
