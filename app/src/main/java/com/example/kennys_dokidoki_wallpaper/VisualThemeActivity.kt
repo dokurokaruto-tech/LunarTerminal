@@ -2996,42 +2996,55 @@ class VisualThemeActivity : AppCompatActivity() {
             }
             if (uris.isEmpty()) return
             lifecycleScope.launch(Dispatchers.IO) {
-                val savedUris = JSONArray()
-                var addedCount = 0
-                uris.forEach { uriStr ->
-                    val parsed = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return@forEach
-                    ensureDraftSeededBeforeSave(uriStr, parsed)
-                    val saved = runCatching {
-                        GeneratedImageDeviceStore.save(
-                            this@VisualThemeActivity,
-                            parsed,
-                            date.ifBlank { "downloaded" }
-                        )
-                    }.getOrNull()
-                    if (saved != null) {
-                        savedUris.put(uriStr)
-                        if (saved.addedToLibrary) {
-                            addedCount++
-                            refreshOrderedImages()
-                            notifyWebViewLibraryUpdated("batch_download_progress", addedCount)
-                        }
+                val parsedPairs = uris.mapNotNull { uriStr ->
+                    runCatching { Uri.parse(uriStr) }.getOrNull()?.let { uriStr to it }
+                }
+                if (parsedPairs.isEmpty()) return@launch
+
+                // バッチ内の全メタデータ（タグ・プロンプト・カード状態）を一括で1回だけ DraftStore へシード
+                val cachedImages = parsedPairs.mapNotNull { (uriStr, _) -> loadedGeneratedImages[uriStr] }
+                if (cachedImages.isNotEmpty()) {
+                    runCatching {
+                        GeneratedImageDraftStore.seedPage(this@VisualThemeActivity, cachedImages)
                     }
                 }
-                if (addedCount > 0) {
+
+                val safeDate = date.ifBlank { "downloaded" }
+                val batchResult = GeneratedImageDeviceStore.saveBatch(
+                    context = this@VisualThemeActivity,
+                    sourceUris = parsedPairs,
+                    date = safeDate,
+                    maxConcurrency = 6,
+                    commitChunkSize = 8,
+                    onChunkCommitted = { _, addedSoFar, _ ->
+                        if (addedSoFar > 0) {
+                            refreshOrderedImages()
+                            notifyWebViewLibraryUpdated("batch_download_progress", addedSoFar)
+                        }
+                    }
+                )
+
+                if (batchResult.addedCount > 0) {
                     refreshOrderedImages()
-                    notifyWebViewLibraryUpdated("batch_download_done", addedCount)
+                    notifyWebViewLibraryUpdated("batch_download_done", batchResult.addedCount)
                 }
+
+                val savedUris = JSONArray()
+                batchResult.savedSourceUris.forEach { savedUris.put(it) }
                 val totalSaved = savedUris.length()
+                val secStr = String.format(java.util.Locale.US, "%.1f", batchResult.elapsedMs / 1000.0)
                 lastGeneratedActionJson = JSONObject().apply {
                     put("type", "batch_download")
                     put("savedUris", savedUris)
                     put("ok", totalSaved > 0)
                     put("count", totalSaved)
-                    put("addedCount", addedCount)
+                    put("addedCount", batchResult.addedCount)
+                    put("failedCount", batchResult.failedCount)
+                    put("elapsedMs", batchResult.elapsedMs)
                     put(
                         "message",
                         if (totalSaved > 0) {
-                            "${totalSaved}枚を端末へ保存しました（全画像へ新規追加: ${addedCount}枚）"
+                            "${totalSaved}枚を6並列で保存しました（新規追加: ${batchResult.addedCount}枚・${secStr}秒）"
                         } else {
                             "保存できませんでした。保存先設定を確認してください"
                         }
