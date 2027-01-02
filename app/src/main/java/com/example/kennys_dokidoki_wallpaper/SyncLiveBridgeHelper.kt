@@ -721,7 +721,7 @@ internal object SyncLiveBridgeHelper {
             return SyncPlanApplyResult(
                 ok = false,
                 title = "対象画面不一致",
-                detail = "このプランは "$targetScreen" 向けのため、ビジュアル同期画面には適用できません。",
+                detail = "このプランは「$targetScreen」向けのため、ビジュアル同期画面には適用できません。",
                 changedCount = 0
             )
         }
